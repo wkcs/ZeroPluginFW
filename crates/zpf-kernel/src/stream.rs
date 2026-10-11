@@ -1,0 +1,484 @@
+//! 双向流：基于 credit 的背压、取消与 deadline（01 章 6.2 节）。
+//!
+//! 一条流有两个端点（[`StreamEnd`]），消费者持有一个，提供者持有另一个。
+//! 每个方向各有一条无界帧通道和一个额度信号量：
+//!
+//! - 发送 `Data` 帧要先拿到 1 点额度，没有额度就挂起；
+//! - 接收方调用 [`FrameReceiver::grant`] 授予额度；`End` 与 `Error` 帧不占额度；
+//! - 任一方离开（两半端点都被丢弃且没有发送过 `End`/`Error`）、或内核取消，另一方立即得知。
+
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use bytes::Bytes;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{ErrorCode, Result, ZpfError};
+
+pub const DEFAULT_INITIAL_CREDIT: u32 = 16;
+pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Data(Bytes),
+    /// 正常结束
+    End,
+    /// 异常结束
+    Error(ZpfError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLimits {
+    /// 每个方向的初始额度
+    pub initial_credit: u32,
+    /// 单个 `Data` 帧的字节数上限
+    pub max_frame_size: usize,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            initial_credit: DEFAULT_INITIAL_CREDIT,
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+        }
+    }
+}
+
+/// 两个端点共享的状态。最后一个引用消失时，`keepalive`（通常是在途计数守卫）随之释放，
+/// 所以“在途数在流关闭时才减 1”。
+struct Shared {
+    cancel: CancellationToken,
+    reason: Mutex<Option<ZpfError>>,
+    _keepalive: Box<dyn Any + Send + Sync>,
+}
+
+impl Shared {
+    /// 以 `err` 终止整条流。只有第一次调用的原因会被记录。
+    fn abort(&self, err: ZpfError) {
+        {
+            let mut reason = self.reason.lock().unwrap();
+            if reason.is_none() {
+                *reason = Some(err);
+            }
+        }
+        self.cancel.cancel();
+    }
+
+    fn reason(&self) -> ZpfError {
+        self.reason
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| ZpfError::new(ErrorCode::Cancelled, "流被内核取消"))
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // 唤醒仍在等待的 deadline 定时任务
+        self.cancel.cancel();
+    }
+}
+
+/// 一个端点的“在场”标记。该端点的发送半和接收半都被丢弃时，如果它从未发送过
+/// `End`/`Error`，就视为它放弃了这条流，终止整条流。
+struct EndGuard {
+    shared: Arc<Shared>,
+    tx_ended: AtomicBool,
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        if !self.tx_ended.load(Ordering::SeqCst) {
+            self.shared
+                .abort(ZpfError::new(ErrorCode::Cancelled, "对端离开了流"));
+        }
+    }
+}
+
+pub struct FrameSender {
+    tx: mpsc::UnboundedSender<Frame>,
+    credit: Arc<Semaphore>,
+    guard: Arc<EndGuard>,
+    max_frame_size: usize,
+}
+
+impl FrameSender {
+    /// 发送一帧。`Data` 帧会等待额度；流被取消、对端离开、帧过大、流已结束都会返回错误。
+    pub async fn send(&mut self, frame: Frame) -> Result<()> {
+        if self.guard.tx_ended.load(Ordering::SeqCst) {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "流的这一方向已经结束",
+            ));
+        }
+        let shared = &self.guard.shared;
+        if shared.cancel.is_cancelled() {
+            return Err(shared.reason());
+        }
+        match &frame {
+            Frame::Data(bytes) => {
+                if bytes.len() > self.max_frame_size {
+                    return Err(ZpfError::new(
+                        ErrorCode::ResourceExhausted,
+                        format!(
+                            "帧大小 {} 字节超过上限 {} 字节",
+                            bytes.len(),
+                            self.max_frame_size
+                        ),
+                    ));
+                }
+                let permit = tokio::select! {
+                    biased;
+                    _ = shared.cancel.cancelled() => return Err(shared.reason()),
+                    permit = self.credit.acquire() => permit,
+                };
+                permit
+                    .map_err(|_| ZpfError::new(ErrorCode::Internal, "流额度信号量已关闭"))?
+                    .forget();
+            }
+            Frame::End | Frame::Error(_) => {
+                self.guard.tx_ended.store(true, Ordering::SeqCst);
+            }
+        }
+        self.tx
+            .send(frame)
+            .map_err(|_| ZpfError::new(ErrorCode::Cancelled, "对端已离开"))
+    }
+
+    /// 以指定错误终止整条流，对端的下一次收发会得到这个错误。
+    pub fn abort(&self, err: ZpfError) {
+        self.guard.shared.abort(err);
+    }
+}
+
+pub struct FrameReceiver {
+    rx: mpsc::UnboundedReceiver<Frame>,
+    /// 对端发送方使用的额度信号量，由本接收方授予
+    credit: Arc<Semaphore>,
+    guard: Arc<EndGuard>,
+    done: bool,
+}
+
+impl FrameReceiver {
+    /// 授予对端 `n` 帧的发送额度。
+    pub fn grant(&self, n: u32) {
+        self.credit.add_permits(n as usize);
+    }
+
+    /// 接收下一帧。收到 `End` 或 `Error` 之后返回 `None`。
+    ///
+    /// 已缓冲的帧总是先于取消通知被读出。通道在没有 `End` 的情况下关闭，
+    /// 或流被取消，都会得到一个 `Frame::Error`。
+    pub async fn recv(&mut self) -> Option<Frame> {
+        if self.done {
+            return None;
+        }
+        let shared = &self.guard.shared;
+        let frame = tokio::select! {
+            biased;
+            frame = self.rx.recv() => match frame {
+                Some(frame) => frame,
+                None if shared.cancel.is_cancelled() => Frame::Error(shared.reason()),
+                None => Frame::Error(ZpfError::new(ErrorCode::Cancelled, "对端提前关闭了流")),
+            },
+            _ = shared.cancel.cancelled() => Frame::Error(shared.reason()),
+        };
+        if matches!(frame, Frame::End | Frame::Error(_)) {
+            self.done = true;
+        }
+        Some(frame)
+    }
+}
+
+/// 流的一个端点：发送半与接收半。两半可以分开交给不同的任务。
+pub struct StreamEnd {
+    pub tx: FrameSender,
+    pub rx: FrameReceiver,
+}
+
+/// 路由用来从外部终止流（例如 deadline 到期）的句柄。不延长流的生命周期。
+#[derive(Clone)]
+pub struct StreamControl {
+    shared: Weak<Shared>,
+    cancel: CancellationToken,
+}
+
+impl StreamControl {
+    pub fn abort(&self, err: ZpfError) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.abort(err);
+        }
+    }
+
+    /// 到达 `deadline` 时以 `DeadlineExceeded` 终止流；流先结束则定时任务自动退出。
+    pub fn abort_at(&self, deadline: Instant) {
+        let control = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => control.abort(ZpfError::new(
+                    ErrorCode::DeadlineExceeded,
+                    "流超过 deadline",
+                )),
+                _ = control.cancel.cancelled() => {}
+            }
+        });
+    }
+}
+
+/// 创建一条流，返回（消费者端点，提供者端点，控制句柄）。
+///
+/// `parent` 被取消时整条流随之取消；`keepalive` 在两个端点都被释放后才会被丢弃。
+pub fn pair(
+    limits: StreamLimits,
+    parent: &CancellationToken,
+    keepalive: impl Any + Send + Sync,
+) -> (StreamEnd, StreamEnd, StreamControl) {
+    let shared = Arc::new(Shared {
+        cancel: parent.child_token(),
+        reason: Mutex::new(None),
+        _keepalive: Box::new(keepalive),
+    });
+    let control = StreamControl {
+        shared: Arc::downgrade(&shared),
+        cancel: shared.cancel.clone(),
+    };
+
+    // 方向 a -> b、b -> a 各一条通道和一个额度信号量
+    let (a_to_b_tx, a_to_b_rx) = mpsc::unbounded_channel();
+    let (b_to_a_tx, b_to_a_rx) = mpsc::unbounded_channel();
+    let credit_a_to_b = Arc::new(Semaphore::new(limits.initial_credit as usize));
+    let credit_b_to_a = Arc::new(Semaphore::new(limits.initial_credit as usize));
+
+    let guard_a = Arc::new(EndGuard {
+        shared: shared.clone(),
+        tx_ended: AtomicBool::new(false),
+    });
+    let guard_b = Arc::new(EndGuard {
+        shared,
+        tx_ended: AtomicBool::new(false),
+    });
+
+    let a = StreamEnd {
+        tx: FrameSender {
+            tx: a_to_b_tx,
+            credit: credit_a_to_b.clone(),
+            guard: guard_a.clone(),
+            max_frame_size: limits.max_frame_size,
+        },
+        rx: FrameReceiver {
+            rx: b_to_a_rx,
+            credit: credit_b_to_a.clone(),
+            guard: guard_a,
+            done: false,
+        },
+    };
+    let b = StreamEnd {
+        tx: FrameSender {
+            tx: b_to_a_tx,
+            credit: credit_b_to_a,
+            guard: guard_b.clone(),
+            max_frame_size: limits.max_frame_size,
+        },
+        rx: FrameReceiver {
+            rx: a_to_b_rx,
+            credit: credit_a_to_b,
+            guard: guard_b,
+            done: false,
+        },
+    };
+    (a, b, control)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn limits(credit: u32, max: usize) -> StreamLimits {
+        StreamLimits {
+            initial_credit: credit,
+            max_frame_size: max,
+        }
+    }
+
+    fn data(s: &str) -> Frame {
+        Frame::Data(Bytes::copy_from_slice(s.as_bytes()))
+    }
+
+    fn new_pair(l: StreamLimits) -> (StreamEnd, StreamEnd, StreamControl) {
+        pair(l, &CancellationToken::new(), ())
+    }
+
+    #[tokio::test]
+    async fn frames_arrive_in_order_in_both_directions() {
+        let (mut a, mut b, _c) = new_pair(limits(8, 1024));
+        a.tx.send(data("1")).await.unwrap();
+        a.tx.send(data("2")).await.unwrap();
+        a.tx.send(Frame::End).await.unwrap();
+        b.tx.send(data("x")).await.unwrap();
+
+        assert_eq!(b.rx.recv().await, Some(data("1")));
+        assert_eq!(b.rx.recv().await, Some(data("2")));
+        assert_eq!(b.rx.recv().await, Some(Frame::End));
+        assert_eq!(b.rx.recv().await, None, "End 之后不再有帧");
+        assert_eq!(a.rx.recv().await, Some(data("x")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sender_blocks_without_credit_until_granted() {
+        let (mut a, b, _c) = new_pair(limits(2, 1024));
+        a.tx.send(data("1")).await.unwrap();
+        a.tx.send(data("2")).await.unwrap();
+
+        let blocked = tokio::time::timeout(Duration::from_millis(50), a.tx.send(data("3"))).await;
+        assert!(blocked.is_err(), "额度用完后第三帧应当挂起");
+
+        b.rx.grant(1);
+        tokio::time::timeout(Duration::from_millis(50), a.tx.send(data("3")))
+            .await
+            .expect("授予额度后应当可以发送")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_and_error_frames_do_not_need_credit() {
+        let (mut a, _b, _c) = new_pair(limits(0, 1024));
+        tokio::time::timeout(Duration::from_millis(50), a.tx.send(Frame::End))
+            .await
+            .expect("End 不应当等待额度")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected() {
+        let (mut a, _b, _c) = new_pair(limits(4, 4));
+        a.tx.send(data("1234")).await.unwrap();
+        let err = a.tx.send(data("12345")).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn sending_after_end_is_rejected() {
+        let (mut a, _b, _c) = new_pair(limits(4, 1024));
+        a.tx.send(Frame::End).await.unwrap();
+        let err = a.tx.send(data("late")).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_end_without_end_frame_cancels_the_peer() {
+        let (a, mut b, _c) = new_pair(limits(4, 1024));
+        drop(a);
+        match b.rx.recv().await {
+            Some(Frame::Error(e)) => assert_eq!(e.code, ErrorCode::Cancelled),
+            other => panic!("期望收到 Cancelled 错误帧，实际是 {other:?}"),
+        }
+        let err = b.tx.send(data("x")).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn dropping_after_end_does_not_cancel_buffered_frames() {
+        let (mut a, mut b, _c) = new_pair(limits(4, 1024));
+        a.tx.send(data("1")).await.unwrap();
+        a.tx.send(Frame::End).await.unwrap();
+        drop(a);
+        assert_eq!(b.rx.recv().await, Some(data("1")));
+        assert_eq!(b.rx.recv().await, Some(Frame::End));
+    }
+
+    #[tokio::test]
+    async fn end_halves_can_be_split_across_tasks() {
+        let (a, mut b, _c) = new_pair(limits(4, 1024));
+        let StreamEnd { mut tx, rx } = a;
+        // 只丢弃接收半，不应视为离开
+        drop(rx);
+        tx.send(data("still-here")).await.unwrap();
+        assert_eq!(b.rx.recv().await, Some(data("still-here")));
+        tx.send(Frame::End).await.unwrap();
+        assert_eq!(b.rx.recv().await, Some(Frame::End));
+    }
+
+    #[tokio::test]
+    async fn parent_cancellation_aborts_the_stream() {
+        let parent = CancellationToken::new();
+        let (mut a, mut b, _c) = pair(limits(4, 1024), &parent, ());
+        parent.cancel();
+        match b.rx.recv().await {
+            Some(Frame::Error(e)) => assert_eq!(e.code, ErrorCode::Cancelled),
+            other => panic!("期望 Cancelled，实际是 {other:?}"),
+        }
+        let err = a.tx.send(data("x")).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn explicit_abort_carries_its_error_code() {
+        let (a, mut b, _c) = new_pair(limits(4, 1024));
+        a.tx.abort(ZpfError::new(ErrorCode::PluginFault, "提供者崩溃"));
+        match b.rx.recv().await {
+            Some(Frame::Error(e)) => {
+                assert_eq!(e.code, ErrorCode::PluginFault);
+                assert!(e.retryable);
+            }
+            other => panic!("期望 PluginFault，实际是 {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_aborts_the_stream_with_deadline_exceeded() {
+        let (_a, mut b, control) = new_pair(limits(4, 1024));
+        control.abort_at(Instant::now() + Duration::from_secs(5));
+        match b.rx.recv().await {
+            Some(Frame::Error(e)) => assert_eq!(e.code, ErrorCode::DeadlineExceeded),
+            other => panic!("期望 DeadlineExceeded，实际是 {other:?}"),
+        }
+    }
+
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalive_is_released_only_after_both_ends_are_gone() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (a, b, control) = pair(
+            limits(4, 1024),
+            &CancellationToken::new(),
+            CountDrop(dropped.clone()),
+        );
+        drop(a);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "还有一个端点存活");
+        drop(b);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        // 控制句柄不延长流的生命周期，对已关闭的流调用是空操作
+        control.abort(ZpfError::new(ErrorCode::Cancelled, "无效果"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_timer_does_not_keep_a_finished_stream_alive() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (a, b, control) = pair(
+            limits(4, 1024),
+            &CancellationToken::new(),
+            CountDrop(dropped.clone()),
+        );
+        control.abort_at(Instant::now() + Duration::from_secs(3600));
+        drop(a);
+        drop(b);
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "定时任务不应持有流的所有权"
+        );
+    }
+}

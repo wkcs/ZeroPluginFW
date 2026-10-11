@@ -6,12 +6,12 @@
 pub mod error;
 pub mod graph;
 pub mod ids;
-
 pub mod manifest;
 pub mod profile;
 pub mod resolve;
 pub mod source;
 pub mod state;
+pub mod stream;
 
 #[cfg(test)]
 mod testutil;
