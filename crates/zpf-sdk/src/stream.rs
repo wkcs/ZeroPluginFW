@@ -43,7 +43,8 @@ struct State {
 /// 一条流在 SDK 内部的共享状态，流表里和 `StreamSender`/`StreamReceiver` 各持有一份。
 pub(crate) struct StreamShared {
     sid: u64,
-    host: Arc<HostInner>,
+    /// `None` 是进程内回路：帧直接送到本端接收通道，不经过宿主。
+    host: Option<Arc<HostInner>>,
     /// 发送额度
     credit: Semaphore,
     max_frame: AtomicUsize,
@@ -72,7 +73,7 @@ impl StreamShared {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Self {
             sid,
-            host,
+            host: Some(host),
             credit: Semaphore::new(0),
             max_frame: AtomicUsize::new(max_frame),
             incoming: tx,
@@ -83,6 +84,27 @@ impl StreamShared {
         });
         shared.add_credit(initial_credit);
         (shared, rx)
+    }
+
+    /// 进程内的一对端点。`auto_end_on_drop` 为真时，发送端丢弃且尚未结束则补发 `End`。
+    /// 不登记流表，丢弃时也不会向宿主归还额度。
+    pub(crate) fn loopback(auto_end_on_drop: bool) -> (StreamSender, StreamReceiver) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Self {
+            sid: 0,
+            host: None,
+            credit: Semaphore::new(0),
+            max_frame: AtomicUsize::new(usize::MAX),
+            incoming: tx,
+            accept: None,
+            accepted: AtomicBool::new(true),
+            auto_end_on_drop,
+            state: Mutex::new(State::default()),
+        });
+        (
+            StreamSender::new(shared.clone()),
+            StreamReceiver::new(shared, rx),
+        )
     }
 
     pub(crate) fn sid(&self) -> u64 {
@@ -118,7 +140,10 @@ impl StreamShared {
 
     /// 向对端归还接收额度。
     fn grant_to_peer(&self, n: u32) {
-        let _ = self.host.with_api(|api| {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let _ = host.with_api(|api| {
             // SAFETY: `api.host` 与函数表在闸门内有效。
             unsafe { (api.stream_grant)(api.host, self.sid, n) }
         });
@@ -139,7 +164,9 @@ impl StreamShared {
     /// 两个方向都结束后从流表移除。
     fn remove_if_finished(self: &Arc<Self>) {
         if self.finished() {
-            self.host.remove_stream(self);
+            if let Some(host) = &self.host {
+                host.remove_stream(self);
+            }
         }
     }
 
@@ -207,7 +234,9 @@ impl StreamShared {
             st.receiver_gone = true;
         }
         self.credit.close();
-        self.host.remove_stream(self);
+        if let Some(host) = &self.host {
+            host.remove_stream(self);
+        }
     }
 
     /// 接收端不再有人读。
@@ -228,19 +257,57 @@ impl StreamShared {
 
     /// 向内核发一帧（借用 `frame` 的缓冲）。
     fn push_to_host(&self, frame: &Frame) -> Result<()> {
-        self.host
-            .with_api(|api| {
-                let z = frame_to_z(frame);
-                // SAFETY: `api.host` 与函数表在闸门内有效；帧的缓冲借用 `frame`，内核在返回前复制。
-                unsafe { (api.stream_frame)(api.host, self.sid, z) }
-            })
-            .ok_or_else(|| Error::unavailable("插件实例已经关闭"))
+        let Some(host) = &self.host else {
+            self.deliver_local(frame.clone());
+            return Ok(());
+        };
+        host.with_api(|api| {
+            let z = frame_to_z(frame);
+            // SAFETY: `api.host` 与函数表在闸门内有效；帧的缓冲借用 `frame`，内核在返回前复制。
+            unsafe { (api.stream_frame)(api.host, self.sid, z) }
+        })
+        .ok_or_else(|| Error::unavailable("插件实例已经关闭"))
+    }
+
+    /// 进程内回路：把帧直接放进接收通道。不向宿主归还额度。
+    fn deliver_local(&self, frame: Frame) {
+        let mut st = lock(&self.state);
+        match frame {
+            Frame::Data(data) => {
+                if st.recv_done || st.receiver_gone {
+                    return;
+                }
+                let _ = self.incoming.send(Frame::Data(data));
+            }
+            Frame::End => {
+                if st.recv_done {
+                    return;
+                }
+                st.recv_done = true;
+                let _ = self.incoming.send(Frame::End);
+            }
+            Frame::Error(err) => {
+                let first = !st.recv_done;
+                st.recv_done = true;
+                st.send_done = true;
+                st.terminated.get_or_insert_with(|| err.clone());
+                if first {
+                    let _ = self.incoming.send(Frame::Error(err));
+                }
+                drop(st);
+                self.credit.close();
+            }
+        }
     }
 
     /// 发送一个数据帧：先取额度（可能等待），再发。
     async fn send_data(&self, data: Bytes) -> Result<()> {
         self.accept();
         self.check_sendable()?;
+        if self.host.is_none() {
+            self.deliver_local(Frame::Data(data));
+            return Ok(());
+        }
         let max = self.max_frame.load(Ordering::SeqCst);
         if data.len() > max {
             return Err(Error::invalid_argument(format!(
@@ -367,7 +434,9 @@ impl StreamSender {
     /// 经内核的日志管道输出一条日志。
     #[cfg(feature = "contract")]
     pub(crate) fn log(&self, level: crate::types::LogLevel, message: &str) {
-        self.shared.host.log(level, message);
+        if let Some(host) = &self.shared.host {
+            host.log(level, message);
+        }
     }
 }
 
@@ -466,6 +535,7 @@ pub(crate) async fn open_stream(
     payload: Bytes,
     codec: Codec,
     opts: InvokeOpts,
+    handles: &[u8],
 ) -> Result<StreamEnd> {
     let meta = OutMeta::new(&opts);
     let call_id = host.next_call_id();
@@ -481,8 +551,8 @@ pub(crate) async fn open_stream(
     };
     let (key, done_rx) = outbound_register(host);
     let sent = host.with_api(|api| {
-        // 流不带句柄
-        let call = meta.zcall(call_id, method, &payload, codec, &[]);
+        // 打开请求可以带句柄（与一元调用同一套 handles）；数据帧仍然不带。
+        let call = meta.zcall(call_id, method, &payload, codec, handles);
         // SAFETY: `api.host` 与函数表在闸门内有效；`call` 的缓冲借用局部变量，内核在返回前复制；
         // `ZCompletion.ctx` 是完成表的键，重复完成只会查不到表项。
         unsafe { (api.open_stream)(api.host, service.0, call, sid, outbound_completion(key)) }

@@ -642,7 +642,25 @@ impl HostContext {
         codec: Codec,
         opts: InvokeOpts,
     ) -> Result<StreamEnd> {
-        crate::stream::open_stream(&self.inner, service, method, payload, codec, opts).await
+        self.open_stream_with_handles(service, method, payload, codec, opts, Vec::new())
+            .await
+    }
+
+    /// 带句柄参数的打开流。句柄只出现在打开请求里，数据帧仍然不带句柄。
+    ///
+    /// [`Arg::Own`] 在调用发出前就交给内核，失败也不归还；[`Arg::Borrow`] 不转移调用方的句柄。
+    pub async fn open_stream_with_handles(
+        &self,
+        service: ServiceRef,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+        handles: Vec<Arg<'_>>,
+    ) -> Result<StreamEnd> {
+        let handles = encode_args(handles);
+        crate::stream::open_stream(&self.inner, service, method, payload, codec, opts, &handles)
+            .await
     }
 
     /// 释放一个句柄。

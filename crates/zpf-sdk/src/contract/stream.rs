@@ -8,8 +8,9 @@
 //! | `f(a, input: stream<I>) -> stream<T>` | [`open_duplex`] | `TypedReceiver::new` + `TypedSender::new` |
 //! | `f(a, input: stream<I>) -> result<stream<T>, E>` | [`open_duplex_result`] → `(TypedSender<I>, PendingReceiver<T, E>)` | 同第二行 |
 //!
-//! 打开流时的载荷是**除 stream 参数外**的参数命名 map；流上每个数据帧是一个独立的 CBOR 值。
-//! 流不携带句柄：帧的编解码不建立句柄作用域，含句柄的值会编码/解码失败。
+//! 打开流时的载荷是**除 stream 参数外**的参数命名 map，句柄走与一元 [`super::call`] 相同的作用域
+//! （`own` 转移、`borrow` 借出）。流上每个数据帧是一个独立的 CBOR 值，帧不带句柄：帧的编解码
+//! 不建立句柄作用域，含句柄的值会编码/解码失败。
 //!
 //! # `result<stream<T>, E>` 的首帧
 //!
@@ -18,6 +19,7 @@
 //! 且尚未发送过任何帧时发 `{"err": e}`；已经发送过数据帧才返回 `Ok(Err(_))` 是协议违规，
 //! 以 `Internal` 终止流并记 `warn` 日志。
 
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -27,11 +29,12 @@ use zpf_codec::serde::Serialize;
 use zpf_codec::serde_support::{from_slice, to_vec};
 use zpf_codec::WitResult;
 
-use super::{codec_error, encode_request};
+use super::resource::Prepared;
+use super::{codec_error, encode_outgoing};
 use crate::error::{Error, Result};
 use crate::host::HostContext;
 use crate::stream::{StreamEnd, StreamReceiver, StreamSender};
-use crate::types::{Codec, Frame, InvokeOpts, LogLevel, ServiceRef};
+use crate::types::{Arg, Codec, Frame, InvokeOpts, LogLevel, ServiceRef};
 use crate::wire::lock;
 
 // ---------------------------------------------------------------------------
@@ -45,7 +48,7 @@ pub struct TypedReceiver<T> {
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: DeserializeOwned> TypedReceiver<T> {
+impl<T> TypedReceiver<T> {
     /// 包装一个接收端。`method` 只用于错误信息。
     pub fn new(rx: StreamReceiver, method: impl Into<String>) -> Self {
         Self {
@@ -55,6 +58,13 @@ impl<T: DeserializeOwned> TypedReceiver<T> {
         }
     }
 
+    /// 取回未加类型的接收端。
+    pub fn into_inner(self) -> StreamReceiver {
+        self.rx
+    }
+}
+
+impl<T: DeserializeOwned> TypedReceiver<T> {
     /// 接收下一个值。
     ///
     /// - 数据帧：解码为 `T`；解码失败返回 `Some(Err(InvalidArgument))`（消息带方法名与路径），
@@ -67,11 +77,6 @@ impl<T: DeserializeOwned> TypedReceiver<T> {
             Frame::End => None,
             Frame::Error(err) => Some(Err(err)),
         }
-    }
-
-    /// 取回未加类型的接收端。
-    pub fn into_inner(self) -> StreamReceiver {
-        self.rx
     }
 }
 
@@ -126,7 +131,7 @@ pub struct TypedSender<T> {
     _marker: PhantomData<fn(&T)>,
 }
 
-impl<T: Serialize> TypedSender<T> {
+impl<T> TypedSender<T> {
     /// 包装一个发送端。`method` 只用于错误信息。
     pub fn new(tx: StreamSender, method: impl Into<String>) -> Self {
         Self {
@@ -136,7 +141,9 @@ impl<T: Serialize> TypedSender<T> {
             _marker: PhantomData,
         }
     }
+}
 
+impl<T: Serialize> TypedSender<T> {
     /// 发送一个值。编码失败返回 `InvalidArgument`；其余同 [`StreamSender::send`]
     /// （额度用完时等待、超过帧大小上限返回 `InvalidArgument`、流被终止后返回终止原因）。
     ///
@@ -408,6 +415,8 @@ pub async fn open_duplex_result<
 }
 
 /// 编码参数并打开流，返回未加类型的两个端点。
+///
+/// 非流参数里的句柄与一元 [`super::call`] 一样收集：`own` 转移，`borrow` 借出。数据帧不带句柄。
 pub(crate) async fn open_encoded<A: Serialize + ?Sized>(
     ctx: &HostContext,
     svc: ServiceRef,
@@ -415,9 +424,151 @@ pub(crate) async fn open_encoded<A: Serialize + ?Sized>(
     args: &A,
     opts: InvokeOpts,
 ) -> Result<StreamEnd> {
-    let payload = encode_request(method, args)?;
-    ctx.open_stream(svc, method, payload, Codec::Cbor, opts)
-        .await
+    let mut outgoing = encode_outgoing(method, args, None)?;
+    let opened = {
+        let handles: Vec<Arg<'_>> = outgoing.prepared.iter_mut().map(Prepared::as_arg).collect();
+        ctx.open_stream_with_handles(
+            svc,
+            method,
+            outgoing.payload.clone(),
+            Codec::Cbor,
+            opts,
+            handles,
+        )
+        .await?
+    };
+    // 借出的本地对象：打开已经结束，本端的临时句柄随之释放
+    drop(outgoing);
+    Ok(opened)
+}
+
+// ---------------------------------------------------------------------------
+// 进程内端点（本地对象直接调用 trait 时用）
+// ---------------------------------------------------------------------------
+
+/// 进程内相连的发送端与接收端。发送端丢弃且尚未结束时补发 `End`。不经过内核。
+pub fn in_process<T>(method: impl Into<String>) -> (TypedSender<T>, TypedReceiver<T>) {
+    let method = method.into();
+    let (tx, rx) = crate::stream::StreamShared::loopback(true);
+    (
+        TypedSender::new(tx, method.clone()),
+        TypedReceiver::new(rx, method),
+    )
+}
+
+/// 同 [`in_process`]，但发送端丢弃时不补发 `End`。第三个值在方法返回后 [`DirectionEnd::close`]。
+///
+/// 用来避免发送端先被 trait 丢弃、框架还没补首帧或返回值就发出 `End`。
+pub fn in_process_gated<T>(
+    method: impl Into<String>,
+) -> (TypedSender<T>, TypedReceiver<T>, DirectionEnd) {
+    let method = method.into();
+    let (tx, rx) = crate::stream::StreamShared::loopback(false);
+    let ender = DirectionEnd {
+        tx: tx.share(),
+        armed: true,
+    };
+    (
+        TypedSender::new(tx, method.clone()),
+        TypedReceiver::new(rx, method),
+        ender,
+    )
+}
+
+/// 本地 `result<stream<T>, E>` 的发送端、收尾器、结束句柄和原始接收端。发送端丢弃时不补发 `End`。
+pub fn local_result_stream<T: Serialize, E: Serialize>(
+    method: impl Into<String>,
+) -> (
+    TypedSender<T>,
+    ResultStreamFinisher<E>,
+    DirectionEnd,
+    StreamReceiver,
+) {
+    let method = method.into();
+    let (tx, rx) = crate::stream::StreamShared::loopback(false);
+    let ender = DirectionEnd {
+        tx: tx.share(),
+        armed: true,
+    };
+    let (out, finisher) = result_stream::<T, E>(tx, method);
+    (out, finisher, ender, rx)
+}
+
+/// 在当前运行时上执行本地对象的流方法，调用方可以同时拿到另一端。
+pub fn spawn_local(task: impl Future<Output = ()> + Send + 'static) {
+    drop(tokio::spawn(task));
+}
+
+/// 方法返回后补发 `result<stream>` 的首帧，再结束发送方向。
+pub async fn settle_local_result_direction<E: Serialize>(
+    finisher: ResultStreamFinisher<E>,
+    ender: DirectionEnd,
+    outcome: Result<std::result::Result<(), E>>,
+) -> Result<()> {
+    match finisher.finish(outcome).await {
+        Ok(()) => ender.close(Ok(())),
+        Err(e) => ender.close(Err(e)),
+    }
+}
+
+/// 同 [`settle_local_result_direction`]，然后按 [`open_result`] 读首帧。
+pub async fn settle_local_result_stream<T: DeserializeOwned, E: Serialize + DeserializeOwned>(
+    method: &str,
+    finisher: ResultStreamFinisher<E>,
+    ender: DirectionEnd,
+    rx: StreamReceiver,
+    outcome: Result<std::result::Result<(), E>>,
+) -> Result<std::result::Result<TypedReceiver<T>, E>> {
+    settle_local_result_direction(finisher, ender, outcome).await?;
+    PendingReceiver::<T, E>::new(rx, method).ready().await
+}
+
+/// 把本地客户端流的返回值写成最后一帧。`tx` 本身不在丢弃时补 `End`，由 [`DirectionEnd`] 结束。
+pub async fn finish_local_value<R: Serialize>(
+    tx: &TypedSender<R>,
+    method: &str,
+    outcome: Result<R>,
+) -> Result<()> {
+    finish_with_value(&tx.tx, method, outcome).await
+}
+
+/// 本地流的发送方向：方法返回后再结束，避免 trait 丢弃发送端时抢先发出 `End`。
+pub struct DirectionEnd {
+    tx: StreamSender,
+    armed: bool,
+}
+
+impl DirectionEnd {
+    /// `Ok` 发 `End`，`Err` 以该错误终止整条流并把错误返回给调用方。
+    pub fn close(mut self, outcome: Result<()>) -> Result<()> {
+        self.armed = false;
+        match outcome {
+            Ok(()) => {
+                let _ = self.tx.end();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.tx.fail(e.clone());
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for DirectionEnd {
+    fn drop(&mut self) {
+        if self.armed && !std::thread::panicking() {
+            let _ = self.tx.end();
+        }
+    }
+}
+
+impl std::fmt::Debug for DirectionEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectionEnd")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 还没有读首帧的 `result<stream<T>, E>` 接收端。
@@ -468,6 +619,21 @@ impl<T, E> std::fmt::Debug for PendingReceiver<T, E> {
 pub struct ClientStream<I, R> {
     tx: TypedSender<I>,
     reply: StreamReply<R>,
+}
+
+impl<I, R> ClientStream<I, R> {
+    /// 用进程内的两端拼出客户端流。`rx` 上应只有一个数据帧（返回值）随后是 `End`。
+    pub fn from_local(tx: TypedSender<I>, rx: TypedReceiver<R>) -> Self {
+        let method = rx.method.clone();
+        Self {
+            tx,
+            reply: StreamReply {
+                rx: rx.into_inner(),
+                method,
+                _marker: PhantomData,
+            },
+        }
+    }
 }
 
 impl<I: Serialize, R: DeserializeOwned> ClientStream<I, R> {

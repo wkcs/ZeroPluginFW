@@ -1057,6 +1057,31 @@ fn 服务端把收到的远端对象放进应答_所有权随应答转回() {
     assert_eq!(h.kernel.release_count(95), 0);
 }
 
+#[test]
+fn 借来的代理丢弃时不释放调用方的句柄也不登记匿名服务() {
+    let (h, ctx) = client("t.borrowed-proxy@1.0.0");
+    let original = remote(&ctx, 7);
+    let kept = id(&original);
+    let proxy = Counter(Resource::borrowed_proxy(original.as_resource()).unwrap());
+    assert_eq!(proxy.handle().expect("观察句柄还在").id(), kept);
+    drop(proxy);
+    assert_eq!(h.kernel.release_count(kept), 0, "观察代理不释放");
+    drop(original);
+    wait_until("原句柄被释放", || h.kernel.release_count(kept) == 1);
+
+    let (h, _ctx) = client("t.borrowed-proxy-local@1.0.0");
+    let e = env("t.borrowed-proxy-local@1.0.0");
+    let local = Counter::local(Tally::new(0, &e));
+    let again = Counter(Resource::borrowed_proxy(local.as_resource()).unwrap());
+    assert!(again.handle().is_none(), "本地代理没有句柄");
+    drop(again);
+    drop(local);
+    assert!(
+        lock(&h.kernel.anonymous).is_empty(),
+        "本地代理不登记匿名服务"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 登记器
 // ---------------------------------------------------------------------------

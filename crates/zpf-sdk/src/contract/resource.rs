@@ -56,6 +56,8 @@ pub(crate) struct Inbound {
 pub(crate) struct HandleCell {
     handle: Handle,
     transferred: AtomicBool,
+    /// 借出的观察句柄：编号与调用方相同，但丢弃时不释放。不能再序列化，否则会把调用方的句柄交出去。
+    view: bool,
 }
 
 impl Drop for HandleCell {
@@ -81,10 +83,20 @@ pub struct OwnSlot {
 impl OwnSlot {
     /// 把句柄放进槽。
     pub fn new(handle: Handle) -> Self {
+        Self::from_cell(handle, false)
+    }
+
+    /// 观察句柄：丢弃时不释放，序列化直接失败。
+    pub(crate) fn viewing(handle: Handle) -> Self {
+        Self::from_cell(handle, true)
+    }
+
+    fn from_cell(handle: Handle, view: bool) -> Self {
         Self {
             cell: Arc::new(HandleCell {
                 handle,
                 transferred: AtomicBool::new(false),
+                view,
             }),
         }
     }
@@ -123,9 +135,7 @@ impl std::fmt::Debug for OwnSlot {
 
 impl Serialize for OwnSlot {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        if self.is_transferred() {
-            return Err(ser::Error::custom(TRANSFERRED));
-        }
+        self.cell.ensure_movable()?;
         handle_scope::serialize(OutEntry::Own(self.cell.clone()), s)
     }
 }
@@ -143,10 +153,22 @@ pub struct BorrowSlot<'a>(&'a OwnSlot);
 
 impl Serialize for BorrowSlot<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        if self.0.is_transferred() {
-            return Err(ser::Error::custom(TRANSFERRED));
-        }
+        self.0.cell.ensure_movable()?;
         handle_scope::serialize(OutEntry::Borrow(self.0.cell.clone()), s)
+    }
+}
+
+impl HandleCell {
+    fn ensure_movable<E: ser::Error>(&self) -> std::result::Result<(), E> {
+        if self.view {
+            return Err(E::custom(
+                "借来的代理不能转移或再次借出，否则会释放调用方的句柄",
+            ));
+        }
+        if self.transferred.load(Ordering::Acquire) {
+            return Err(E::custom(TRANSFERRED));
+        }
+        Ok(())
     }
 }
 
@@ -188,6 +210,14 @@ impl RemoteObject {
     /// 发起调用用的目标；已经转移时返回 `InvalidArgument`。
     pub fn service(&self) -> Result<ServiceRef> {
         self.slot.service()
+    }
+
+    /// 观察代理：句柄丢弃时不释放。
+    pub(crate) fn viewing(ctx: HostContext, handle: Handle) -> Self {
+        Self {
+            ctx,
+            slot: OwnSlot::viewing(handle),
+        }
     }
 }
 
@@ -259,6 +289,28 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
     /// 远端代理的调用目标；本地对象或已经转移时为 `None`。
     pub fn service(&self) -> Option<ServiceRef> {
         self.handle().map(Handle::service)
+    }
+
+    /// 不取得所有权的代理。
+    ///
+    /// 远端句柄编号不变，丢弃时不释放调用方的那一份，也不能再序列化进另一次调用。
+    /// 本地对象只是多一个 `Arc` 引用，不登记匿名服务。句柄已经转移时返回 `InvalidArgument`。
+    pub fn borrowed_proxy(&self) -> Result<Self> {
+        match self {
+            Resource::Remote(remote) => {
+                let handle = remote
+                    .handle()
+                    .ok_or_else(|| Error::invalid_argument(TRANSFERRED))?
+                    .view();
+                Ok(Resource::Remote(RemoteObject::viewing(
+                    remote.ctx().clone(),
+                    handle,
+                )))
+            }
+            Resource::Local { resource, object } => {
+                Ok(Resource::local(resource, Arc::clone(object)))
+            }
+        }
     }
 
     /// 以 `borrow` 形式序列化（[`Borrowed`] 使用）。

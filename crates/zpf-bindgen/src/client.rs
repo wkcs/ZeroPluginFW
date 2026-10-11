@@ -3,10 +3,8 @@
 //! 调用形状一律走 `zpf_sdk::contract`（`call` / `open_*` / `Resource`），不在生成代码里重写
 //! 句柄作用域。服务端 trait、`serve_xxx` 与 `dispatch` 留给后续任务。
 //!
-//! 运行时做不到的两件事在这里显式处理，而不是假装能生成：
-//! - 流的打开请求与数据帧不能带句柄（`open_stream` 与流帧都不传递 handles），生成直接报错；
-//! - 本地对象上的流方法、以及含 `borrow` 参数的方法，代理只转发远端调用。进程内没有流端点，
-//!   引用也还原不成拥有的资源。
+//! 本地对象直接调用资源 trait：流端点用 `zpf_sdk::contract` 的进程内辅助，`borrow` 收成
+//! 不释放调用方句柄的代理。流的数据帧仍不能带句柄；非流参数里的句柄交给打开请求。
 
 use std::collections::BTreeMap;
 
@@ -57,6 +55,8 @@ struct PreparedParam {
     /// 由方法参数构造字段值的表达式
     init: String,
     lifetime: bool,
+    /// 本地转发时把参数转成 trait 要的拥有值。`None` 表示原样移动。
+    local: Option<String>,
 }
 
 struct PreparedFn {
@@ -66,8 +66,6 @@ struct PreparedFn {
     params: Vec<PreparedParam>,
     shape: CallShape,
     lifetime: bool,
-    /// 本地对象可以直接转发给 trait（一元、且参数里没有 borrow）
-    forward_local: bool,
 }
 
 impl Gen<'_> {
@@ -157,22 +155,11 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// 流的打开载荷与数据帧带不了句柄。校验阶段允许这种 WIT，这里拒绝生成调用。
+    /// 流的数据帧不能带句柄。`stream<T>` 的元素由 `zpf-contract` 拒绝；这里补上会变成帧的
+    /// 返回值，以及 `result<stream<T>, E>` 的错误类型。非流参数里的句柄要生成。
     fn reject_stream_handles(&self, cx: &Cx<'_>, f: &Function) -> Result<(), BindgenError> {
         if !self.is_stream_call(f) {
             return Ok(());
-        }
-        let path = func_path(&cx.iface.name, f);
-        for p in &f.params {
-            if matches!(p.ty, Type::Stream(_)) {
-                continue;
-            }
-            if self.has_handle(&p.ty) {
-                return Err(self.err(
-                    path,
-                    "流的打开请求和数据帧不能携带句柄（运行时不在 open_stream 与流帧上传递 handles）",
-                ));
-            }
         }
         let frame_has_handle = match &f.result {
             Some(Type::Result { ok, err }) if matches!(ok.as_deref(), Some(Type::Stream(_))) => {
@@ -183,10 +170,7 @@ impl Gen<'_> {
             _ => false,
         };
         if frame_has_handle {
-            return Err(self.err(
-                path,
-                "流的打开请求和数据帧不能携带句柄（运行时不在 open_stream 与流帧上传递 handles）",
-            ));
+            return Err(self.err(func_path(&cx.iface.name, f), "流的数据帧不能携带句柄"));
         }
         Ok(())
     }
@@ -240,7 +224,10 @@ impl Gen<'_> {
                 .try_for_each(|t| self.collect_ser(t, out)),
             Type::Named(r) => {
                 let Some(def) = self.contract.resolve_ref(r) else {
-                    return Ok(());
+                    unreachable!(
+                        "类型 `{}.{}` 已在校验阶段被接受，这里不应解析失败",
+                        r.interface, r.name
+                    );
                 };
                 match &def.kind {
                     TypeDefKind::Alias(inner) => self.collect_ser(inner, out),
@@ -391,6 +378,11 @@ impl Gen<'_> {
         out.open("pub fn service(&self) -> ::std::option::Option<::zpf_sdk::ServiceRef> {");
         out.line("self.inner.service()");
         out.close("}");
+        out.sep();
+        out.line("/// 不取得所有权的代理。远端句柄丢弃时不释放，本地对象不登记匿名服务。");
+        out.open("pub fn borrowed_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {");
+        out.line("::zpf_sdk::contract::Resource::borrowed_proxy(src.as_resource()).map(|inner| Self { inner })");
+        out.close("}");
         out.close("}");
 
         out.sep();
@@ -533,11 +525,6 @@ impl Gen<'_> {
             .map(|p| self.prepare_param(&p.name, &p.ty))
             .collect();
         let lifetime = params.iter().any(|p| p.lifetime);
-        // 流方法的两端对不上，含 borrow 的参数又只有引用，都不能直接转发给本地 trait。
-        let forward_local = matches!(shape, CallShape::Unary { .. })
-            && f.params
-                .iter()
-                .all(|p| !matches!(p.ty, Type::Stream(_)) && !self.contains_borrow(&p.ty));
         Ok(PreparedFn {
             rust_name: rust_fn(f),
             kernel: kernel_method(f),
@@ -545,12 +532,14 @@ impl Gen<'_> {
             params,
             shape,
             lifetime,
-            forward_local,
         })
     }
 
     fn prepare_param(&self, wit: &str, ty: &Type) -> PreparedParam {
         let rust = snake(wit);
+        let local = self
+            .contains_borrow(ty)
+            .then(|| self.to_local(ty, &rust, LocalForm::Param, 0));
         if let Some(name) = self.borrow_name(ty) {
             return PreparedParam {
                 rust,
@@ -561,6 +550,7 @@ impl Gen<'_> {
                 default: false,
                 init: format!("::zpf_sdk::contract::Borrowed({})", snake(wit)),
                 lifetime: true,
+                local,
             };
         }
         if self.refs_borrow_container(ty) {
@@ -577,6 +567,7 @@ impl Gen<'_> {
                 default,
                 init,
                 lifetime: true,
+                local,
             };
         }
         let (field_ty, with) = self.owned_ty(ty, true);
@@ -590,6 +581,7 @@ impl Gen<'_> {
             default: self.is_option(ty),
             init: snake(wit),
             lifetime,
+            local,
         }
     }
 
@@ -708,29 +700,131 @@ impl Gen<'_> {
                     self.call_expr(&f.shape, "remote.ctx()", "svc", &f.kernel)
                 ));
                 out.close("}");
-                if f.forward_local {
-                    out.line(
-                        "let object = self.inner.as_local().expect(\"资源要么是远端代理，要么是本地对象\");",
-                    );
-                    let args = f
-                        .params
-                        .iter()
-                        .map(|p| p.rust.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.line(format!("object.{}({args}).await", f.rust_name));
-                } else if matches!(f.shape, CallShape::Unary { .. }) {
-                    out.line(
-                        "Err(::zpf_sdk::Error::internal(\"本地对象上含 borrow 参数的方法不能从代理直接转发：引用还原不成拥有的资源\"))",
-                    );
-                } else {
-                    out.line(
-                        "Err(::zpf_sdk::Error::internal(\"本地对象的流方法不能从代理发起：运行时没有进程内的流端点\"))",
-                    );
-                }
+                out.line(
+                    "let object = self.inner.as_local().expect(\"资源要么是远端代理，要么是本地对象\");",
+                );
+                self.emit_local_rebind(out, f);
+                self.emit_local_call(out, f);
             }
         }
         out.close("}");
+    }
+
+    fn emit_local_rebind(&self, out: &mut Writer, f: &PreparedFn) {
+        for p in &f.params {
+            if let Some(expr) = &p.local {
+                out.line(format!("let {} = {expr}?;", p.rust));
+            }
+        }
+    }
+
+    fn emit_local_call(&self, out: &mut Writer, f: &PreparedFn) {
+        let args = f
+            .params
+            .iter()
+            .map(|p| p.rust.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let lead = if args.is_empty() {
+            String::new()
+        } else {
+            format!("{args}, ")
+        };
+        let call = |extra: &str| format!("object.{}({extra})", f.rust_name);
+        match &f.shape {
+            CallShape::Unary { .. } => {
+                out.line(format!("{}.await", call(&args)));
+            }
+            CallShape::Open { elem } => {
+                out.line(format!(
+                    "let (__tx, __rx) = ::zpf_sdk::contract::in_process::<{elem}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line(format!("{}.await?;", call(&format!("{lead}__tx"))));
+                out.line("Ok(__rx)");
+            }
+            CallShape::OpenResult { elem, err } => {
+                out.line(format!(
+                    "let (__out, __finisher, __end, __raw_rx) = ::zpf_sdk::contract::local_result_stream::<{elem}, {err}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line(format!(
+                    "let __outcome = {} .await;",
+                    call(&format!("{lead}__out"))
+                ));
+                out.line(format!(
+                    "::zpf_sdk::contract::settle_local_result_stream::<{elem}, {err}>(\"{}\", __finisher, __end, __raw_rx, __outcome).await",
+                    f.kernel
+                ));
+            }
+            CallShape::ClientStream { input, ret } => {
+                out.line(format!(
+                    "let (__in_tx, __in_rx) = ::zpf_sdk::contract::in_process::<{input}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line(format!(
+                    "let (__out_tx, __out_rx, __end) = ::zpf_sdk::contract::in_process_gated::<{ret}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line("let object = object.clone();");
+                out.open("::zpf_sdk::contract::spawn_local(async move {");
+                out.line(format!(
+                    "let __outcome = {} .await;",
+                    call(&format!("{lead}__in_rx"))
+                ));
+                out.open("let __sent: ::zpf_sdk::Result<()> = match __outcome {");
+                out.line(format!(
+                    "::zpf_sdk::Result::Ok(__value) => ::zpf_sdk::contract::finish_local_value(&__out_tx, \"{}\", ::zpf_sdk::Result::Ok(__value)).await,",
+                    f.kernel
+                ));
+                out.line("::zpf_sdk::Result::Err(__err) => ::zpf_sdk::Result::Err(__err),");
+                out.close("};");
+                out.line("let _ = __end.close(__sent);");
+                out.close("});");
+                out.line("Ok(::zpf_sdk::contract::ClientStream::from_local(__in_tx, __out_rx))");
+            }
+            CallShape::Duplex { input, elem } => {
+                out.line(format!(
+                    "let (__in_tx, __in_rx) = ::zpf_sdk::contract::in_process::<{input}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line(format!(
+                    "let (__out_tx, __out_rx, __end) = ::zpf_sdk::contract::in_process_gated::<{elem}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line("let object = object.clone();");
+                out.open("::zpf_sdk::contract::spawn_local(async move {");
+                out.line(format!(
+                    "let __outcome = {} .await;",
+                    call(&format!("{lead}__in_rx, __out_tx"))
+                ));
+                out.line("let _ = __end.close(__outcome);");
+                out.close("});");
+                out.line("Ok((__in_tx, __out_rx))");
+            }
+            CallShape::DuplexResult { input, elem, err } => {
+                out.line(format!(
+                    "let (__in_tx, __in_rx) = ::zpf_sdk::contract::in_process::<{input}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line(format!(
+                    "let (__out, __finisher, __end, __raw_rx) = ::zpf_sdk::contract::local_result_stream::<{elem}, {err}>(\"{}\");",
+                    f.kernel
+                ));
+                out.line("let object = object.clone();");
+                out.open("::zpf_sdk::contract::spawn_local(async move {");
+                out.line(format!(
+                    "let __outcome = {} .await;",
+                    call(&format!("{lead}__in_rx, __out"))
+                ));
+                out.line("let _ = ::zpf_sdk::contract::settle_local_result_direction(__finisher, __end, __outcome).await;");
+                out.close("});");
+                out.line(format!(
+                    "Ok((__in_tx, ::zpf_sdk::contract::PendingReceiver::new(__raw_rx, \"{}\")))",
+                    f.kernel
+                ));
+            }
+        }
     }
 
     fn fn_params(&self, f: &PreparedFn) -> String {
@@ -1088,6 +1182,214 @@ impl Gen<'_> {
         }
     }
 
+    /// 把客户端参数转成 trait 要的拥有值，表达式的类型是 `zpf_sdk::Result<_>`。
+    fn to_local(&self, ty: &Type, place: &str, form: LocalForm, depth: usize) -> String {
+        if matches!(form, LocalForm::Param) {
+            if let Some(name) = self.borrow_name(ty) {
+                return format!("{name}::borrowed_proxy({place})");
+            }
+            if self.refs_borrow_container(ty) {
+                return self.to_local(ty, place, LocalForm::Ref, depth);
+            }
+            return self.to_local(ty, place, LocalForm::Value, depth);
+        }
+        if matches!(form, LocalForm::Ref) {
+            if let Some(name) = self.proxy_name(ty) {
+                return format!("{name}::borrowed_proxy({place})");
+            }
+            if !self.has_handle(ty) {
+                return format!("::zpf_sdk::Result::Ok(({place}).clone())");
+            }
+        } else if !self.contains_borrow(ty) {
+            return format!("::zpf_sdk::Result::Ok({place})");
+        }
+        let child = if matches!(form, LocalForm::Ref) {
+            LocalForm::Ref
+        } else {
+            LocalForm::Value
+        };
+        let peeled = self.peel_alias(ty);
+        let v = format!("__v{depth}");
+        match peeled {
+            Type::Borrow(r) => match child {
+                LocalForm::Ref => format!("{}::borrowed_proxy({place})", pascal(r)),
+                _ => format!("{}::borrowed_proxy(({place}).0)", pascal(r)),
+            },
+            Type::List(inner) => {
+                let iter = if matches!(child, LocalForm::Ref) {
+                    format!("({place}).iter()")
+                } else {
+                    format!("({place}).into_iter()")
+                };
+                let expr = self.to_local(inner, &v, child, depth + 1);
+                format!(
+                    "{iter}.map(|{v}| {expr}).collect::<::zpf_sdk::Result<::std::vec::Vec<_>>>()"
+                )
+            }
+            Type::Option(inner) => {
+                let expr = self.to_local(inner, &v, child, depth + 1);
+                format!(
+                    "match {place} {{ ::std::option::Option::Some({v}) => ({expr}).map(::std::option::Option::Some), ::std::option::Option::None => ::zpf_sdk::Result::Ok(::std::option::Option::None) }}"
+                )
+            }
+            Type::Tuple(items) => self.tuple_local(items, place, child, depth),
+            Type::Result { ok, err } => self.result_local(ok, err, place, child, depth),
+            Type::Named(r) => self.named_local(r, place, child, depth),
+            Type::Stream(_) => unreachable!("嵌套位置的 stream 已在校验阶段拒绝"),
+            _ => unreachable!("类型含 borrow，但没有对应的本地转发形式"),
+        }
+    }
+
+    fn tuple_local(&self, items: &[Type], place: &str, form: LocalForm, depth: usize) -> String {
+        let lets: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let id = format!("__a{depth}_{i}");
+                let src = if matches!(form, LocalForm::Ref) {
+                    format!("&({place}).{i}")
+                } else {
+                    format!("__t{depth}_{i}")
+                };
+                let expr = self.to_local(t, &src, form, depth + 1);
+                format!("let {id} = {expr}?;")
+            })
+            .collect();
+        let packed: Vec<String> = (0..items.len())
+            .map(|i| format!("__a{depth}_{i}"))
+            .collect();
+        let value = match packed.as_slice() {
+            [one] => format!("({one},)"),
+            many => format!("({})", many.join(", ")),
+        };
+        let bind = if matches!(form, LocalForm::Value) {
+            let names: Vec<String> = (0..items.len())
+                .map(|i| format!("__t{depth}_{i}"))
+                .collect();
+            let pattern = match names.as_slice() {
+                [one] => format!("({one},)"),
+                many => format!("({})", many.join(", ")),
+            };
+            format!("let {pattern} = {place};")
+        } else {
+            String::new()
+        };
+        format!(
+            "{{ {bind} ( || -> ::zpf_sdk::Result<_> {{ {} Ok({value}) }} )() }}",
+            lets.join(" ")
+        )
+    }
+
+    fn result_local(
+        &self,
+        ok: &Option<Box<Type>>,
+        err: &Option<Box<Type>>,
+        place: &str,
+        form: LocalForm,
+        depth: usize,
+    ) -> String {
+        let side = |t: &Option<Box<Type>>, bind: &str| match t {
+            Some(t) => self.to_local(t, bind, form, depth + 1),
+            None => "::zpf_sdk::Result::Ok(())".to_string(),
+        };
+        let ok_bind = if ok.is_some() {
+            format!("__ok{depth}")
+        } else {
+            "_".into()
+        };
+        let err_bind = if err.is_some() {
+            format!("__err{depth}")
+        } else {
+            "_".into()
+        };
+        let ok_expr = side(ok, &format!("__ok{depth}"));
+        let err_expr = side(err, &format!("__err{depth}"));
+        format!(
+            "match {place} {{ ::zpf_codec::WitResult::Ok({ok_bind}) => ({ok_expr}).map(::zpf_codec::WitResult::Ok), ::zpf_codec::WitResult::Err({err_bind}) => ({err_expr}).map(::zpf_codec::WitResult::Err) }}"
+        )
+    }
+
+    fn named_local(
+        &self,
+        r: &zpf_contract::TypeRef,
+        place: &str,
+        form: LocalForm,
+        depth: usize,
+    ) -> String {
+        if !matches!(form, LocalForm::Ref) {
+            unreachable!("含 borrow 的命名类型在按值参数里不会出现，客户端传的是引用");
+        }
+        let Some(def) = self.contract.resolve_ref(r) else {
+            unreachable!(
+                "类型 `{}.{}` 已在校验阶段被接受，这里不应解析失败",
+                r.interface, r.name
+            );
+        };
+        let name = pascal(&r.name);
+        match &def.kind {
+            TypeDefKind::Record(fields) => {
+                let mut sorted: Vec<_> = fields.iter().collect();
+                sorted.sort_by(|a, b| {
+                    (a.name.len(), a.name.as_bytes()).cmp(&(b.name.len(), b.name.as_bytes()))
+                });
+                let inits: Vec<String> = sorted
+                    .iter()
+                    .map(|f| {
+                        let field_place = format!("&({place}).{}", snake(&f.name));
+                        let expr = self.to_local(&f.ty, &field_place, LocalForm::Ref, depth);
+                        format!("{}: ({expr})?", snake(&f.name))
+                    })
+                    .collect();
+                format!(
+                    "( || -> ::zpf_sdk::Result<_> {{ Ok({name} {{ {} }}) }} )()",
+                    inits.join(", ")
+                )
+            }
+            TypeDefKind::Variant(cases) => {
+                let arms: Vec<String> = cases
+                    .iter()
+                    .map(|c| {
+                        let case = pascal(&c.name);
+                        match &c.ty {
+                            None => {
+                                format!("{name}::{case} => ::zpf_sdk::Result::Ok({name}::{case})")
+                            }
+                            Some(t) => {
+                                let bind = format!("__p{depth}");
+                                let expr = self.to_local(t, &bind, LocalForm::Ref, depth + 1);
+                                format!("{name}::{case}({bind}) => ({expr}).map({name}::{case})")
+                            }
+                        }
+                    })
+                    .collect();
+                format!("match {place} {{ {} }}", arms.join(", "))
+            }
+            TypeDefKind::Alias(inner) => self.to_local(inner, place, form, depth),
+            _ => unreachable!("含 borrow 的命名类型在这里只能是 record、variant 或别名"),
+        }
+    }
+
+    /// 顶层（或别名到）`own<R>` / `borrow<R>` 的 Rust 类型名。
+    fn proxy_name(&self, ty: &Type) -> Option<String> {
+        let mut current = ty;
+        let mut alias_name = None;
+        loop {
+            match current {
+                Type::Own(r) | Type::Borrow(r) => {
+                    return Some(alias_name.unwrap_or_else(|| pascal(r)))
+                }
+                Type::Named(r) => match self.contract.resolve_ref(r).map(|d| &d.kind) {
+                    Some(TypeDefKind::Alias(inner)) => {
+                        alias_name = Some(pascal(&r.name));
+                        current = inner;
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     fn peel_alias<'a>(&'a self, ty: &'a Type) -> &'a Type {
         let mut current = ty;
         while let Type::Named(r) = current {
@@ -1103,6 +1405,17 @@ impl Gen<'_> {
 enum FnTarget {
     Client,
     Resource,
+}
+
+/// 本地转发时，参数在客户端方法上的形态。
+#[derive(Clone, Copy)]
+enum LocalForm {
+    /// 方法参数本身
+    Param,
+    /// 按值：嵌套 `borrow` 是 `Borrowed`
+    Value,
+    /// `place` 的类型是 `&公共类型`
+    Ref,
 }
 
 fn rust_fn(f: &Function) -> String {

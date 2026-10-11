@@ -1688,19 +1688,20 @@ async fn invalid_handle_arguments_complete_done_with_errors_and_move_nothing() {
     );
     call_ok(&p.cons_host, object, CallSpec::new(3, "echo", b"")).await;
 
-    // open_stream 带句柄：由路由拒绝，句柄原样留在调用方；插件没有收到流打开
+    // open_stream 的请求可以带句柄：与一元调用一样转移，提供者收到打开
     let spec = CallSpec::new(4, "echo", b"").handles(&[object]);
     let result = within(p.cons_host.open_stream(p.handle, &spec, 1))
         .await
         .unwrap();
-    assert_eq!(result.code, status::INVALID_ARGUMENT);
+    assert_eq!(result.code, status::OK, "{}", text(&result.payload));
     assert!(
-        text(&result.payload).contains("不能携带句柄"),
-        "{}",
-        text(&result.payload)
+        !p.prov.fake.stream_opens.lock().unwrap().is_empty(),
+        "打开请求里的句柄不应阻止流建立"
     );
-    assert!(p.prov.fake.stream_opens.lock().unwrap().is_empty());
-    call_ok(&p.cons_host, object, CallSpec::new(5, "echo", b"")).await;
+    let again = within(p.cons_host.invoke(object, &CallSpec::new(5, "echo", b"x")))
+        .await
+        .unwrap();
+    assert_eq!(again.code, status::NOT_FOUND, "own 转移后调用方不能再用");
 
     // open_stream 的 handles 长度非法：同样以 INVALID_ARGUMENT 完成，缓冲全部释放
     let spec = CallSpec::new(6, "echo", b"").raw_handles(vec![9; 3]);

@@ -7,9 +7,9 @@
 //!
 //! 句柄可以出现在参数与返回值的任意嵌套位置，经由 [`zpf_codec::handle_scope`] 收集与还原：
 //!
-//! - 出站调用 [`call`]：编码参数时建立编码作用域，收集到的条目按下标顺序变成请求的 `handles`
+//! - 出站调用 [`call`] 与打开流（[`stream::open`] 等）：编码参数时建立编码作用域，收集到的条目按下标顺序变成请求的 `handles`
 //!   （`own` 转移、`borrow` 置位 `BORROW_FLAG`、本地对象先经 [`LocalRegistrar`] 登记）；
-//!   应答在解码作用域里解码，`Reply.handles` 按下标交给应答里的句柄字段；
+//!   应答在解码作用域里解码，`Reply.handles` 按下标交给应答里的句柄字段。流的数据帧仍然不带句柄；
 //! - 入站调用 [`decode_args`]：用 `Call.handles` 建立解码作用域；
 //! - 应答 [`reply`] / [`reply_with`]：编码作用域收集到的 `own` 句柄放进 `Reply.handles`。
 //!
@@ -33,9 +33,10 @@ pub use resource::{
     RemoteObject, Resource,
 };
 pub use stream::{
-    finish_with_value, open, open_client_stream, open_duplex, open_duplex_result, open_result,
-    result_stream, ClientStream, PendingReceiver, ResultStreamFinisher, StreamReply, TypedReceiver,
-    TypedSender,
+    finish_local_value, finish_with_value, in_process, in_process_gated, local_result_stream, open,
+    open_client_stream, open_duplex, open_duplex_result, open_result, result_stream,
+    settle_local_result_direction, settle_local_result_stream, spawn_local, ClientStream,
+    DirectionEnd, PendingReceiver, ResultStreamFinisher, StreamReply, TypedReceiver, TypedSender,
 };
 
 use bytes::Bytes;
@@ -150,27 +151,40 @@ async fn call_inner<A: Serialize + ?Sized, R: DeserializeOwned>(
     opts: InvokeOpts,
     registrar: Option<&dyn LocalRegistrar>,
 ) -> Result<R> {
-    let what = format!("方法 {method} 的参数编码失败");
-    let (payload, entries) = encode_scoped(args, Error::invalid_argument, &what)?;
-    let mut prepared = prepare(entries, registrar, Side::Request, &what)?;
-    let handles: Vec<Arg<'_>> = prepared.iter_mut().map(Prepared::as_arg).collect();
-    let reply = ctx
-        .invoke_with_handles(svc, method, payload, Codec::Cbor, opts, handles)
-        .await?;
+    let mut outgoing = encode_outgoing(method, args, registrar)?;
+    let reply = {
+        let handles: Vec<Arg<'_>> = outgoing.prepared.iter_mut().map(Prepared::as_arg).collect();
+        ctx.invoke_with_handles(
+            svc,
+            method,
+            outgoing.payload.clone(),
+            Codec::Cbor,
+            opts,
+            handles,
+        )
+        .await?
+    };
     // 借出的本地对象：调用已经结束，本端的句柄随之释放
-    drop(prepared);
+    drop(outgoing);
     decode_reply(ctx, method, reply)
 }
 
-/// 编码出站请求的参数（不建立句柄作用域），错误信息带方法名。
-pub(crate) fn encode_request<A: Serialize + ?Sized>(method: &str, args: &A) -> Result<Bytes> {
-    to_vec(args).map(Bytes::from).map_err(|e| {
-        codec_error(
-            Error::invalid_argument,
-            &format!("方法 {method} 的参数编码失败"),
-            &e,
-        )
-    })
+/// 出站参数：载荷，以及按下标顺序准备好的句柄。
+pub(crate) struct Outgoing {
+    pub(crate) payload: Bytes,
+    pub(crate) prepared: Vec<Prepared>,
+}
+
+/// 在编码作用域里编码出站参数，并提交 `own` 转移与本地对象登记。一元调用和打开流共用。
+pub(crate) fn encode_outgoing<A: Serialize + ?Sized>(
+    method: &str,
+    args: &A,
+    registrar: Option<&dyn LocalRegistrar>,
+) -> Result<Outgoing> {
+    let what = format!("方法 {method} 的参数编码失败");
+    let (payload, entries) = encode_scoped(args, Error::invalid_argument, &what)?;
+    let prepared = prepare(entries, registrar, Side::Request, &what)?;
+    Ok(Outgoing { payload, prepared })
 }
 
 /// 检查应答的编码，并在解码作用域里解码载荷。

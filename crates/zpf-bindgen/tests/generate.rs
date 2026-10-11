@@ -134,7 +134,7 @@ fn side_只决定是否生成客户端_类型与常量始终在() {
     assert!(both.contains("struct CatalogClient"));
     assert!(
         client.contains("不会自动重试"),
-        "catalog.lookup 标了 @idempotent，应生成说明而不是自动重试"
+        "catalog.find 标了 @idempotent，应生成说明而不是自动重试"
     );
     assert_eq!(client, both);
 }
@@ -666,11 +666,7 @@ fn 服务端一侧不生成客户端() {
 }
 
 #[test]
-fn 流的打开请求或数据帧含句柄时报错() {
-    let open = gen_err(
-        "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func(s: borrow<r>) -> stream<u8>;\n}\n",
-    );
-    assert_err(&open, "svc.f", "句柄");
+fn 流的数据帧含句柄时报错() {
     let frame = gen_err(
         "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func(input: stream<u8>) -> own<r>;\n}\n",
     );
@@ -679,6 +675,39 @@ fn 流的打开请求或数据帧含句柄时报错() {
         "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func() -> result<stream<u8>, own<r>>;\n}\n",
     );
     assert_err(&err_ty, "svc.f", "句柄");
+}
+
+#[test]
+fn 流函数的非流参数可以在任意位置带句柄() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource r;\n\
+           record box { item: borrow<r> }\n\
+           variant slot { filled(own<r>), empty }\n\
+           f: func(\n\
+             s: borrow<r>,\n\
+             items: list<own<r>>,\n\
+             maybe: option<borrow<r>>,\n\
+             pair: tuple<borrow<r>, u32>,\n\
+             outcome: result<own<r>, string>,\n\
+             boxed: box,\n\
+             slot: slot,\n\
+           ) -> stream<u8>;\n\
+         }\n",
+    );
+    assert!(
+        out.contains("::zpf_sdk::contract::open::<"),
+        "非流参数里的句柄应生成打开流，而不是拒绝：\n{out}"
+    );
+    assert!(
+        out.contains("::zpf_sdk::contract::Borrowed"),
+        "borrow 仍按借出序列化：\n{out}"
+    );
+    assert!(
+        !out.contains("不能携带句柄"),
+        "非流参数里的句柄不应被拒绝：\n{out}"
+    );
 }
 
 #[test]
@@ -714,7 +743,7 @@ fn 借用记录里的字节与浮点按值拷出() {
 }
 
 #[test]
-fn 流函数含句柄时仅客户端生成失败() {
+fn 流函数的非流参数带句柄时客户端照常生成() {
     let text =
         "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func(s: borrow<r>) -> stream<u8>;\n}\n";
     let dir = tempdir();
@@ -724,8 +753,9 @@ fn 流函数含句柄时仅客户端生成失败() {
         side: Side::Client,
         ..opts(file.clone())
     })
-    .unwrap_err();
-    assert_err(&client, "svc.f", "句柄");
+    .unwrap_or_else(|e| panic!("客户端应生成带句柄的打开请求：{e}"));
+    assert!(client.contains("::zpf_sdk::contract::open::<"), "{client}");
+    assert!(client.contains("Borrowed"), "{client}");
     let server = generate(&Options {
         side: Side::Server,
         ..opts(file)
@@ -733,4 +763,117 @@ fn 流函数含句柄时仅客户端生成失败() {
     .unwrap();
     assert!(server.contains("pub const INTERFACE:"));
     assert!(!server.contains("zpf_sdk"));
+}
+
+#[test]
+fn 本地对象的流方法直接调用_trait() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource r {\n\
+             watch: func(n: u32) -> stream<u8>;\n\
+             watch-result: func() -> result<stream<string>, string>;\n\
+             upload: func(input: stream<u8>) -> u32;\n\
+             chat: func(input: stream<u8>) -> stream<string>;\n\
+             chat-result: func(input: stream<u8>) -> result<stream<string>, string>;\n\
+           }\n\
+         }\n",
+    );
+    assert!(
+        out.contains("object.watch("),
+        "本地流方法应调用 trait：\n{out}"
+    );
+    assert!(out.contains("object.watch_result("), "{out}");
+    assert!(out.contains("object.upload("), "{out}");
+    assert!(out.contains("object.chat("), "{out}");
+    assert!(out.contains("object.chat_result("), "{out}");
+    assert!(!out.contains("本地对象的流方法不能从代理发起"), "{out}");
+    // 双向 result<stream> 的客户端返回值仍是 PendingReceiver，不改签名。
+    assert!(
+        out.contains("::zpf_sdk::contract::PendingReceiver<"),
+        "{out}"
+    );
+    assert!(
+        out.contains("::zpf_sdk::contract::open_duplex_result::<"),
+        "{out}"
+    );
+}
+
+#[test]
+fn 本地对象的_borrow_参数直接调用_trait() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource r {\n\
+             peek: func(s: borrow<r>) -> u32;\n\
+             nested: func(items: list<borrow<r>>, boxed: box);\n\
+           }\n\
+           record box { item: borrow<r> }\n\
+         }\n",
+    );
+    assert!(
+        out.contains("borrowed_proxy"),
+        "borrow 应建成不释放调用方句柄的代理：\n{out}"
+    );
+    assert!(out.contains("object.peek("), "{out}");
+    assert!(out.contains("object.nested("), "{out}");
+    assert!(!out.contains("引用还原不成拥有的资源"), "{out}");
+}
+
+fn 注入名冲突(wit_body: &str, path: &str, rust_name: &str) {
+    let e = gen_err(&format!(
+        "package t:p@1.0.0;\ninterface svc {{\n{wit_body}\n}}\n"
+    ));
+    assert_err(&e, path, rust_name);
+    assert!(
+        e.message.contains("重名") || e.message.contains("冲突") || e.message.contains("已有"),
+        "应为中文的重名原因：{e}"
+    );
+}
+
+#[test]
+fn 函数名_lookup_与客户端方法冲突() {
+    注入名冲突("lookup: func();", "svc.lookup", "lookup");
+}
+
+#[test]
+fn 函数名_with_service_与客户端方法冲突() {
+    注入名冲突("with-service: func();", "svc.with-service", "with_service");
+}
+
+#[test]
+fn 资源方法名_service_与代理方法冲突() {
+    注入名冲突(
+        "resource r { service: func(); }",
+        "svc.r.service",
+        "service",
+    );
+}
+
+#[test]
+fn 资源方法名_local_与代理方法冲突() {
+    注入名冲突("resource r { local: func(); }", "svc.r.local", "local");
+}
+
+#[test]
+fn 资源方法名_handle_与代理方法冲突() {
+    注入名冲突("resource r { handle: func(); }", "svc.r.handle", "handle");
+}
+
+#[test]
+fn 资源方法名_on_release_与_trait_方法冲突() {
+    注入名冲突(
+        "resource r { on-release: func(); }",
+        "svc.r.on-release",
+        "on_release",
+    );
+}
+
+#[test]
+fn 资源方法名_borrowed_proxy_与代理方法冲突() {
+    注入名冲突(
+        "resource r { borrowed-proxy: func(); }",
+        "svc.r.borrowed-proxy",
+        "borrowed_proxy",
+    );
 }

@@ -184,6 +184,16 @@ impl Handle {
     pub(crate) fn alias(&self) -> Handle {
         Handle::adopt(self.host.clone(), self.id)
     }
+
+    /// 同一编号的观察句柄：丢弃时不释放。调用方的那一份仍负责释放。
+    #[cfg(feature = "contract")]
+    pub(crate) fn view(&self) -> Handle {
+        Handle {
+            host: self.host.clone(),
+            id: self.id,
+            armed: false,
+        }
+    }
 }
 
 impl Drop for Handle {

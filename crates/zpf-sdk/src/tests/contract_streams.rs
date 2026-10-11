@@ -15,8 +15,9 @@ use zpf_codec::WitResult;
 use super::fake_kernel::{wait_until, CallSpec, FrameRec, Harness};
 use super::fixture::{env, PEER};
 use crate::contract::{
-    decode_args, finish_with_value, open, open_client_stream, open_duplex, open_duplex_result,
-    open_result, result_stream, ClientStream, OwnSlot, TypedReceiver, TypedSender,
+    decode_args, finish_with_value, in_process, open, open_client_stream, open_duplex,
+    open_duplex_result, open_result, result_stream, ClientStream, OwnSlot, TypedReceiver,
+    TypedSender,
 };
 use crate::entry::create;
 use crate::{Call, ErrorCode, HostContext, InvokeOpts, LogLevel, Plugin, Reply, Result, StreamEnd};
@@ -816,31 +817,43 @@ fn 服务端双向_result_流_读完输入后再决定首帧() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 流的参数与帧里不能有句柄() {
-    let (h, ctx) = client("t.cs-no-handles@1.0.0");
+fn 流的打开请求可以带句柄但数据帧不行() {
+    let (h, ctx) = client("t.cs-open-handles@1.0.0");
     let rt = runtime();
-    let slot = || OwnSlot::new(ctx.register_anonymous(1).unwrap());
-    let err = rt
-        .block_on(open::<_, Event>(
-            &ctx,
-            PEER,
-            "watch",
-            &HandleArgs { r: slot() },
-            InvokeOpts::default(),
-        ))
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidArgument);
-    assert!(
-        err.message.contains("句柄只能在调用的编码/解码过程中使用"),
-        "{}",
-        err.message
-    );
-    assert!(h.kernel.outbound_calls().is_empty());
+    let slot = OwnSlot::new(ctx.register_anonymous(1).unwrap());
+    let id = slot.handle().expect("句柄还在").id();
+    rt.block_on(open::<_, Event>(
+        &ctx,
+        PEER,
+        "watch",
+        &HandleArgs { r: slot },
+        InvokeOpts::default(),
+    ))
+    .unwrap();
+    let calls = h.kernel.outbound_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "watch");
+    assert_eq!(calls[0].handles, vec![id], "打开请求应转移句柄");
+    assert_eq!(h.kernel.release_count(id), 0, "转移不是释放");
 
     let (tx, _rx): (TypedSender<OwnSlot>, TypedReceiver<Event>) = rt
         .block_on(open_duplex(&ctx, PEER, "chat", &(), InvokeOpts::default()))
         .unwrap();
-    let err = rt.block_on(tx.send(&slot())).unwrap_err();
+    let err = rt
+        .block_on(tx.send(&OwnSlot::new(ctx.register_anonymous(2).unwrap())))
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
     assert!(err.message.contains("句柄"), "{}", err.message);
+}
+
+#[test]
+fn 进程内流端点发送后丢弃会结束() {
+    let rt = runtime();
+    rt.block_on(async {
+        let (tx, mut rx) = in_process::<Event>("watch");
+        tx.send(&ev(1)).await.unwrap();
+        drop(tx);
+        assert_eq!(rx.recv().await.unwrap().unwrap(), ev(1));
+        assert!(rx.recv().await.is_none());
+    });
 }

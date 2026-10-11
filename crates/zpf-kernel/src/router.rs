@@ -68,7 +68,7 @@ pub struct InvokeOpts {
     /// 调用方正在处理的入站调用的 `origin` 链，由 SDK 在发起出站调用时带上。
     /// M1 不校验其真实性。
     pub origin: Vec<PluginId>,
-    /// 随请求传递的句柄（调用方名下的编号）。`open_stream` 不接受句柄。
+    /// 随请求传递的句柄（调用方名下的编号）。打开流的请求同样可以携带；数据帧不行。
     pub handles: Vec<HandleArg>,
 }
 
@@ -576,18 +576,12 @@ impl Router {
         codec: Codec,
         opts: InvokeOpts,
     ) -> Result<StreamEnd> {
-        if !opts.handles.is_empty() {
-            return Err(ZpfError::new(
-                ErrorCode::InvalidArgument,
-                format!("打开流 `{method}` 时不能携带句柄"),
-            ));
-        }
         let Prepared {
             slot,
             guard,
             call,
             deadline,
-            lease: _,
+            lease,
             object,
         } = self.prepare(caller, handle, method, payload, codec, opts)?;
         let Some(instance) = slot.instance() else {
@@ -612,6 +606,8 @@ impl Router {
             )),
             _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
+        // borrow 临时条目活到提供者的 open_stream 返回，与一元调用活到 invoke 返回相同。
+        drop(lease);
         match opened {
             Ok(()) => Ok(consumer),
             Err(e) => {
@@ -1799,27 +1795,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_stream_with_handles_is_rejected() {
+    async fn open_stream_passes_request_handles() {
         let h = harness();
         let (m1, s1) = publish(&h, MockInstance::new("p1"));
         let c = caller("c");
         let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
-        let x = h.router.bind(&c, query(), BindMode::Sticky).unwrap();
-        for args in [vec![HandleArg::Own(x)], vec![HandleArg::Borrow(x)]] {
-            let opts = InvokeOpts {
-                handles: args,
-                ..Default::default()
-            };
-            let err = open(&h, &c, target, "count", "1", opts)
-                .await
-                .err()
-                .expect("流不带句柄");
-            assert_eq!(err.code, ErrorCode::InvalidArgument);
-        }
-        assert!(m1.last_call.lock().unwrap().is_none());
+        let owned = h.router.bind(&c, query(), BindMode::Sticky).unwrap();
+        let borrowed = h.router.bind(&c, query(), BindMode::Sticky).unwrap();
+
+        let opts = InvokeOpts {
+            handles: vec![HandleArg::Own(owned)],
+            ..Default::default()
+        };
+        open(&h, &c, target, "count", "1", opts).await.unwrap();
+        assert_eq!(m1.last_handles(), vec![owned], "own 传递的是原编号");
+        assert_eq!(
+            call(&h, &c, owned, "echo", "").await.unwrap_err().code,
+            ErrorCode::NotFound,
+            "own 转移后调用方不能再用"
+        );
+
+        let opts = InvokeOpts {
+            handles: vec![HandleArg::Borrow(borrowed)],
+            ..Default::default()
+        };
+        open(&h, &c, target, "count", "1", opts).await.unwrap();
+        let temps = m1.last_handles();
+        assert_eq!(temps.len(), 1);
+        assert_ne!(temps[0], borrowed, "borrow 交给提供者的是临时编号");
+        assert_eq!(
+            text(&call(&h, &c, borrowed, "echo", "").await.unwrap()),
+            "p1:",
+            "borrow 不转移调用方的句柄"
+        );
+        assert_eq!(h.router.handle_count(), 3, "打开返回后临时条目已删除");
+        // 消费者端点已经丢弃；等提供者侧的后台任务退出后，在途数归零
+        settle().await;
         assert_eq!(s1.inflight(), 0);
-        assert_eq!(h.router.handle_count(), 2);
-        assert_eq!(text(&call(&h, &c, x, "echo", "").await.unwrap()), "p1:");
     }
 
     #[tokio::test]

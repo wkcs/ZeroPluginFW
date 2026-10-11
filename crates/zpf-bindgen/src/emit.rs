@@ -534,6 +534,23 @@ impl<'a> Gen<'a> {
                     }
                 }
             };
+            if matches!(
+                rust.as_str(),
+                "lookup"
+                    | "with_service"
+                    | "service"
+                    | "local"
+                    | "handle"
+                    | "on_release"
+                    | "borrowed_proxy"
+            ) {
+                return Err(self.err(
+                    fpath.as_str(),
+                    format!(
+                        "{what}生成的 Rust 名字 `{rust}` 与绑定自带的方法重名，不能再定义同名方法"
+                    ),
+                ));
+            }
             scope.insert(&rust, &what).map_err(|prev| {
                 self.err(
                     fpath.as_str(),

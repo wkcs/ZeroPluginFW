@@ -89,6 +89,11 @@ pub mod zpf_session {
             pub fn service(&self) -> ::std::option::Option<::zpf_sdk::ServiceRef> {
                 self.inner.service()
             }
+
+            /// 不取得所有权的代理。远端句柄丢弃时不释放，本地对象不登记匿名服务。
+            pub fn borrowed_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {
+                ::zpf_sdk::contract::Resource::borrowed_proxy(src.as_resource()).map(|inner| Self { inner })
+            }
         }
 
         impl ::zpf_sdk::contract::AsResource for Session {
@@ -143,7 +148,10 @@ pub mod zpf_session {
                     };
                     return ::zpf_sdk::contract::open::<_, ::std::string::String>(remote.ctx(), svc, "session.send", &args, opts).await;
                 }
-                Err(::zpf_sdk::Error::internal("本地对象的流方法不能从代理发起：运行时没有进程内的流端点"))
+                let object = self.inner.as_local().expect("资源要么是远端代理，要么是本地对象");
+                let (__tx, __rx) = ::zpf_sdk::contract::in_process::<::std::string::String>("session.send");
+                object.send(msg, __tx).await?;
+                Ok(__rx)
             }
 
             pub async fn close(&self, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<()> {
