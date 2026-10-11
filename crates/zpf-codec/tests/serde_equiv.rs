@@ -32,8 +32,9 @@
 //!    非 `f32` 精度的值会被静默截断。
 //! 9. **整数**：用 Rust 的同宽整数（`u8`…`u64`、`i8`…`i64`），不要用 `usize`。范围检查由
 //!    `ciborium` 完成，与动态路径一致。`char` 用 `char`。
-//! 10. **句柄**：`own<R>`、`borrow<R>` 的线上形式是 `HandleIndex`（生成的 `Own<R>`、`Borrow<R>`
-//!     内部必须委托给它）。
+//! 10. **句柄**：`own<R>`、`borrow<R>` 的线上形式是 `HandleIndex`。生成的资源类型经由
+//!     `zpf_codec::handle_scope`（`serialize` / `deserialize`，内部委托给 `HandleIndex`）
+//!     编解码，见 `tests/handle_scope.rs`。
 //! 11. **编解码入口**：只通过 `to_vec`、`from_slice`（不要直接用 `ciborium::ser::into_writer`，
 //!     否则 NaN 不会被规范化，也不会检查尾随字节）。
 //! 12. **不得**使用 `#[serde(flatten)]`、`#[serde(tag = ...)]`、`#[serde(untagged)]`、

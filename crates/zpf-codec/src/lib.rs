@@ -4,6 +4,7 @@
 //!
 //! - **serde 路径**（[`serde_support`]，总是可用）：bindgen 生成的类型经 `ciborium` 编解码，
 //!   配套 [`HandleIndex`]、[`WitResult`]、`F32`/`F64` 等辅助类型与 `to_vec`/`from_slice` 入口；
+//!   句柄出现在嵌套位置时经由 [`handle_scope`] 收集与还原；
 //! - **动态路径**（`dynamic` 特性，默认开启）：`Value` 值模型与由 `zpf_contract::XType` 驱动的
 //!   编解码——确定性 CBOR（`cbor`，RFC 8949 第 4.2 节）与 JSON（`json`），
 //!   并由顶层的 `encode`、`decode` 按 `Format` 分发。
@@ -14,6 +15,7 @@
 #[cfg(feature = "dynamic")]
 pub mod cbor;
 pub mod error;
+pub mod handle_scope;
 #[cfg(feature = "dynamic")]
 pub mod json;
 pub mod serde_support;
