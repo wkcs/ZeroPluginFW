@@ -6,6 +6,7 @@
 pub mod error;
 pub mod graph;
 pub mod ids;
+pub mod instance;
 pub mod manifest;
 pub mod profile;
 pub mod resolve;
