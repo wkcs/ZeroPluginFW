@@ -717,11 +717,39 @@ impl Gen<'_> {
     }
 
     fn emit_local_rebind(&self, out: &mut Writer, f: &PreparedFn) {
-        for p in &f.params {
-            if let Some(expr) = &p.local {
+        let locals: Vec<&PreparedParam> = f.params.iter().filter(|p| p.local.is_some()).collect();
+        if locals.is_empty() {
+            return;
+        }
+        let transactional = locals.iter().any(|p| {
+            p.local
+                .as_deref()
+                .is_some_and(|expr| expr.contains("LocalTransfer::stage"))
+        });
+        if !transactional {
+            for p in locals {
+                let expr = p.local.as_deref().expect("上面已经滤出带本地表达式的参数");
                 out.line(format!("let {} = {expr}?;", p.rust));
             }
+            return;
         }
+        // 整棵树放进同一次事务：某个 `?` 失败时，前面预备的 own 还没武装，也不会被释放。
+        let binds = locals
+            .iter()
+            .map(|p| {
+                let expr = p.local.as_deref().expect("上面已经滤出带本地表达式的参数");
+                format!("let {} = {expr}?;", p.rust)
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let names: Vec<&str> = locals.iter().map(|p| p.rust.as_str()).collect();
+        let pack = match names.as_slice() {
+            [one] => (*one).to_string(),
+            many => format!("({})", many.join(", ")),
+        };
+        out.line(format!(
+            "let {pack} = ::zpf_sdk::contract::LocalTransfer::build(|__tx| {{ {binds} Ok({pack}) }})?;"
+        ));
     }
 
     fn emit_local_call(&self, out: &mut Writer, f: &PreparedFn) {
@@ -1201,12 +1229,13 @@ impl Gen<'_> {
         }
         if matches!(form, LocalForm::Ref) {
             if let Some((name, own)) = self.proxy_ctor(ty) {
-                let method = if own {
-                    "transferred_proxy"
-                } else {
-                    "borrowed_proxy"
-                };
-                return format!("{name}::{method}({place})");
+                if own {
+                    // 不调用 transferred_proxy：那会在后面的字段 `?` 失败前就武装句柄。
+                    return format!(
+                        "::zpf_sdk::contract::LocalTransfer::stage(__tx, <::zpf_sdk::contract::AsResource>::as_resource({place})).map(|inner| {name} {{ inner }})"
+                    );
+                }
+                return format!("{name}::borrowed_proxy({place})");
             }
             if !self.has_handle(ty) {
                 return format!("::zpf_sdk::Result::Ok(({place}).clone())");

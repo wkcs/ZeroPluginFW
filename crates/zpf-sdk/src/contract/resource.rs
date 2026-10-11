@@ -16,8 +16,11 @@
 //!
 //! 序列化只往作用域里放 `Arc` 引用，**不改变**任何槽。编码整体成功、本地对象全部登记成功之后，
 //! 框架才把 `own` 槽标记为已转移（[`prepare`]）。所以编码失败、登记失败时调用方的对象原样可用。
+//! 本地转发把 `own` 收成代理时同样推迟提交（[`LocalTransfer`]）：整棵参数树构造成功之后，
+//! 才武装返回的句柄并标记调用方的槽。中途失败时调用方的对象保持可用，句柄也不会被释放。
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,13 +59,15 @@ pub(crate) struct Inbound {
 pub(crate) struct HandleCell {
     handle: Handle,
     transferred: AtomicBool,
+    /// 本地参数树还没提交：这份别名先不负责释放。提交后清掉，丢弃时才释放。
+    pending: AtomicBool,
     /// 借出的观察句柄：编号与调用方相同，但丢弃时不释放。不能再序列化，否则会把调用方的句柄交出去。
     view: bool,
 }
 
 impl Drop for HandleCell {
     fn drop(&mut self) {
-        if *self.transferred.get_mut() {
+        if *self.transferred.get_mut() || *self.pending.get_mut() {
             self.handle.disarm();
         }
     }
@@ -96,6 +101,7 @@ impl OwnSlot {
             cell: Arc::new(HandleCell {
                 handle,
                 transferred: AtomicBool::new(false),
+                pending: AtomicBool::new(false),
                 view,
             }),
         }
@@ -162,6 +168,8 @@ impl HandleCell {
     fn unmovable_reason(&self) -> Option<&'static str> {
         if self.view {
             Some("借来的代理不能转移或再次借出，否则会释放调用方的句柄")
+        } else if self.pending.load(Ordering::Acquire) {
+            Some("句柄还在本地参数的构造事务里，不能再转移")
         } else if self.transferred.load(Ordering::Acquire) {
             Some(TRANSFERRED)
         } else {
@@ -237,6 +245,13 @@ impl RemoteObject {
         Self {
             ctx,
             slot: OwnSlot::viewing(handle),
+        }
+    }
+
+    fn from_cell(ctx: HostContext, cell: Arc<HandleCell>) -> Self {
+        Self {
+            ctx,
+            slot: OwnSlot { cell },
         }
     }
 }
@@ -338,6 +353,9 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
     /// 远端句柄从调用方转移走：原代理变为已转移，返回的代理负责释放，也可以再序列化。
     /// 本地对象只是多一个 `Arc` 引用，不登记匿名服务，调用方的本地对象仍可使用。
     /// 句柄已经转移，或这是借来的观察代理时，返回 `InvalidArgument`。
+    ///
+    /// 构造一整棵本地参数时不要直接调用它：后面的字段失败会把已经武装的句柄释放掉，
+    /// 而调用方的槽仍标着已转移。那种路径用 [`LocalTransfer`]。
     pub fn transferred_proxy(&self) -> Result<Self> {
         match self {
             Resource::Remote(remote) => {
@@ -413,6 +431,93 @@ impl<T: ?Sized + Send + Sync + 'static> AsResource for Resource<T> {
     type Object = T;
     fn as_resource(&self) -> &Resource<T> {
         self
+    }
+}
+
+struct PendingOwn {
+    source: Arc<HandleCell>,
+    dest: Arc<HandleCell>,
+}
+
+/// 本地参数树的 own 转移事务。
+///
+/// [`Resource::transferred_proxy`] 立刻标记源槽并返回已武装的代理。本地转发不能这么做：
+/// 参数树按字段用 `?` 构造，后面的字段失败时，前面的代理会被丢弃并释放句柄，调用方的槽却
+/// 已经标成已转移，被调用方也拿不到这份句柄。
+///
+/// [`stage`](Self::stage) 只克隆一份尚未负责释放的别名，源槽保持原样。[`build`](Self::build)
+/// 在闭包成功返回后才把源槽标成已转移，并让返回的代理开始负责释放。闭包失败时什么都不提交。
+pub struct LocalTransfer {
+    pending: RefCell<Vec<PendingOwn>>,
+}
+
+impl LocalTransfer {
+    /// 构造 `body`。成功后才提交里面预备的 own；失败则源句柄保持未转移，也未被释放。
+    pub fn build<T>(body: impl FnOnce(&LocalTransfer) -> Result<T>) -> Result<T> {
+        let tx = LocalTransfer {
+            pending: RefCell::new(Vec::new()),
+        };
+        let value = body(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// 预备一份 own 代理。远端句柄先不标记已转移，返回的代理在提交前丢弃不会释放。
+    ///
+    /// 本地对象只增加一个 `Arc` 引用，不登记匿名服务。观察代理或已经转移的句柄返回
+    /// `InvalidArgument`。
+    pub fn stage<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        src: &Resource<T>,
+    ) -> Result<Resource<T>> {
+        match src {
+            Resource::Remote(remote) => {
+                if let Some(reason) = remote.slot.cell.unmovable_reason() {
+                    return Err(Error::invalid_argument(reason));
+                }
+                let dest = Arc::new(HandleCell {
+                    handle: remote.slot.cell.handle.alias(),
+                    transferred: AtomicBool::new(false),
+                    pending: AtomicBool::new(true),
+                    view: false,
+                });
+                self.pending.borrow_mut().push(PendingOwn {
+                    source: Arc::clone(&remote.slot.cell),
+                    dest: Arc::clone(&dest),
+                });
+                Ok(Resource::Remote(RemoteObject::from_cell(
+                    remote.ctx().clone(),
+                    dest,
+                )))
+            }
+            Resource::Local { resource, object } => {
+                Ok(Resource::local(resource, Arc::clone(object)))
+            }
+        }
+    }
+
+    /// 整棵树已经造好：源槽标成已转移，预备的代理开始负责释放。
+    fn commit(self) -> Result<()> {
+        let pending = self.pending.into_inner();
+        let mut committed: Vec<Arc<HandleCell>> = Vec::new();
+        for item in &pending {
+            if item
+                .source
+                .transferred
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                for cell in &committed {
+                    cell.transferred.store(false, Ordering::Release);
+                }
+                return Err(Error::invalid_argument(TRANSFERRED));
+            }
+            committed.push(Arc::clone(&item.source));
+        }
+        for item in &pending {
+            item.dest.pending.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 }
 

@@ -24,7 +24,7 @@ use super::fake_kernel::{wait_until, CallSpec, Harness, Outcome};
 use super::fixture::{env, TestEnv, PEER};
 use crate::contract::{
     call, call_with_registrar, decode_args, reply, reply_with, AsResource, Borrowed, LocalObject,
-    LocalRegistrar, ObjectTable, Resource,
+    LocalRegistrar, LocalTransfer, ObjectTable, Resource,
 };
 use crate::entry::create;
 use crate::wire::lock;
@@ -1145,6 +1145,52 @@ fn 观察代理不能再转移_再次转移失败_本地转移代理不登记() 
         lock(&h.kernel.anonymous).is_empty(),
         "本地转移代理不登记匿名服务"
     );
+}
+
+#[test]
+fn 本地参数后一字段失败时先前的_own_不释放也不标成已转移() {
+    let (h, ctx) = client("t.local-transfer-rollback@1.0.0");
+    let original = remote(&ctx, 11);
+    let kept = id(&original);
+    let other = remote(&ctx, 12);
+    let view = Counter(Resource::borrowed_proxy(other.as_resource()).unwrap());
+
+    let err = LocalTransfer::build(|tx| {
+        let _first = Counter(LocalTransfer::stage(tx, original.as_resource())?);
+        let _second = Counter(LocalTransfer::stage(tx, view.as_resource())?);
+        Ok((_first, _second))
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(
+        err.message.contains("借来的代理"),
+        "后一字段应因观察代理失败：{err}"
+    );
+    assert_eq!(
+        h.kernel.release_count(kept),
+        0,
+        "前面的 own 在失败时被释放了"
+    );
+    assert!(
+        original.handle().is_some(),
+        "前面的 own 被标成已转移，调用方不能再使用"
+    );
+
+    let taken =
+        LocalTransfer::build(|tx| LocalTransfer::stage(tx, original.as_resource()).map(Counter))
+            .unwrap();
+    assert!(
+        original.handle().is_none(),
+        "整棵参数树成功后原句柄才标成已转移"
+    );
+    drop(original);
+    assert_eq!(h.kernel.release_count(kept), 0, "原句柄丢弃不释放");
+    drop(taken);
+    wait_until("转移后的句柄被释放", || {
+        h.kernel.release_count(kept) == 1
+    });
+    drop(view);
+    drop(other);
 }
 
 // ---------------------------------------------------------------------------

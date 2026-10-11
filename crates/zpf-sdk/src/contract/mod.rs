@@ -29,8 +29,8 @@ mod resource;
 mod stream;
 
 pub use resource::{
-    AsResource, BorrowSlot, Borrowed, LocalObject, LocalRegistrar, ObjectTable, OwnSlot,
-    RemoteObject, Resource,
+    AsResource, BorrowSlot, Borrowed, LocalObject, LocalRegistrar, LocalTransfer, ObjectTable,
+    OwnSlot, RemoteObject, Resource,
 };
 pub use stream::{
     finish_local_value, finish_with_value, in_process, in_process_gated, local_result_stream, open,

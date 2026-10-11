@@ -865,12 +865,54 @@ fn 同一记录里的_own_与_borrow_在本地路径上所有权不同() {
         "borrow 字段应是观察代理：\n{out}"
     );
     assert!(
-        out.contains("Session::transferred_proxy(&(p).owned)"),
-        "own 字段应是转移代理：\n{out}"
+        out.contains(
+            "::zpf_sdk::contract::LocalTransfer::stage(__tx, <::zpf_sdk::contract::AsResource>::as_resource(&(p).owned))"
+        ),
+        "own 字段应预备转移，提交留给事务：\n{out}"
+    );
+    assert!(
+        !out.contains("transferred_proxy(&(p).owned)"),
+        "own 字段不能在 ? 链里调用 transferred_proxy：\n{out}"
     );
     assert!(
         !out.contains("Session::borrowed_proxy(&(p).owned)"),
         "own 字段不能建成不释放的观察代理：\n{out}"
+    );
+}
+
+#[test]
+fn 本地重建用事务提交_own_而不是在问号链里调用_transferred_proxy() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource session {\n\
+             take: func(p: pack);\n\
+           }\n\
+           record pack {\n\
+             kept: borrow<session>,\n\
+             first: own<session>,\n\
+             second: own<session>,\n\
+           }\n\
+         }\n",
+    );
+    let call = out.find("object.take(").expect("本地调用 object.take");
+    let start = out[..call].rfind("as_local").expect("本地分支");
+    let local = &out[start..call];
+    assert!(
+        local.contains("::zpf_sdk::contract::LocalTransfer::build"),
+        "整棵本地参数树应包在事务里：\n{local}"
+    );
+    assert!(
+        local.contains("::zpf_sdk::contract::LocalTransfer::stage"),
+        "own 字段应预备转移，而不是立刻提交：\n{local}"
+    );
+    assert!(
+        local.contains("Session::borrowed_proxy(&(p).kept)"),
+        "borrow 字段仍是观察代理：\n{local}"
+    );
+    assert!(
+        !local.contains("transferred_proxy"),
+        "本地重建不能在 ? 链里调用 transferred_proxy：\n{local}"
     );
 }
 
@@ -938,5 +980,14 @@ fn 资源方法名_transferred_proxy_与代理方法冲突() {
         "resource r { transferred-proxy: func(); }",
         "svc.r.transferred-proxy",
         "transferred_proxy",
+    );
+}
+
+#[test]
+fn 资源方法名_as_resource_与代理方法冲突() {
+    注入名冲突(
+        "resource r { as-resource: func(); }",
+        "svc.r.as-resource",
+        "as_resource",
     );
 }
