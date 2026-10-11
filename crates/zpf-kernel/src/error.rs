@@ -140,6 +140,29 @@ mod tests {
         assert_eq!(ErrorCode::from_u32(11), None);
     }
 
+    /// 数值是跨 ABI 的固定约定（01 章第 9 节）：逐个钉住“名字 -> 数值”，并与 `zpf_abi::status` 对照。
+    #[test]
+    fn error_code_values_match_the_abi_status_constants() {
+        use zpf_abi::status;
+        let table = [
+            (ErrorCode::NotFound, 1, status::NOT_FOUND),
+            (ErrorCode::Unavailable, 2, status::UNAVAILABLE),
+            (ErrorCode::PermissionDenied, 3, status::PERMISSION_DENIED),
+            (ErrorCode::InvalidArgument, 4, status::INVALID_ARGUMENT),
+            (ErrorCode::Incompatible, 5, status::INCOMPATIBLE),
+            (ErrorCode::DeadlineExceeded, 6, status::DEADLINE_EXCEEDED),
+            (ErrorCode::Cancelled, 7, status::CANCELLED),
+            (ErrorCode::ResourceExhausted, 8, status::RESOURCE_EXHAUSTED),
+            (ErrorCode::PluginFault, 9, status::PLUGIN_FAULT),
+            (ErrorCode::Internal, 10, status::INTERNAL),
+        ];
+        for (code, documented, abi) in table {
+            assert_eq!(code.as_u32(), documented, "{code:?}");
+            assert_eq!(abi, documented, "{code:?} 与 zpf_abi::status 不一致");
+        }
+        assert_eq!(status::OK, 0);
+    }
+
     #[test]
     fn plugin_fault_is_numbered_nine() {
         assert_eq!(ErrorCode::PluginFault.as_u32(), 9);
