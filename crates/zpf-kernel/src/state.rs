@@ -93,6 +93,25 @@ impl StateMachine {
         }
     }
 
+    pub fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
+    /// 清单校验失败等“还没成为 Discovered 就失败”的插件（状态图中的 `[*] -> Failed`）。
+    ///
+    /// 事件仍然写成 `Discovered -> Failed`：`LifecycleEvent` 的 `from` 不是可选的，
+    /// 订阅者只需要知道这个插件失败了以及原因。
+    pub fn failed_on_arrival(
+        plugin: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> (Self, LifecycleEvent) {
+        let mut machine = Self::new(plugin);
+        let event = machine
+            .transition(PluginState::Failed, Some(reason.into()))
+            .expect("Discovered -> Failed 是合法迁移");
+        (machine, event)
+    }
+
     pub fn state(&self) -> PluginState {
         self.state
     }
@@ -215,5 +234,22 @@ mod tests {
         for to in PluginState::ALL {
             assert!(!Unloaded.can_transition_to(to));
         }
+    }
+
+    #[test]
+    fn failed_on_arrival_starts_in_failed_with_reason() {
+        let (machine, event) = StateMachine::failed_on_arrival("zero.bad", "清单校验失败");
+        assert_eq!(machine.state(), Failed);
+        assert_eq!(machine.plugin(), "zero.bad");
+        assert_eq!(event.plugin, "zero.bad");
+        assert_eq!((event.from, event.to), (Discovered, Failed));
+        assert_eq!(event.reason.as_deref(), Some("清单校验失败"));
+    }
+
+    #[test]
+    fn failed_on_arrival_can_only_be_unloaded_afterwards() {
+        let (mut machine, _) = StateMachine::failed_on_arrival("zero.bad", "x");
+        assert!(machine.transition(Resolved, None).is_err());
+        assert!(machine.transition(Unloaded, None).is_ok());
     }
 }
