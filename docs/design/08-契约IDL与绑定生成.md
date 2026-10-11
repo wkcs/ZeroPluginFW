@@ -131,7 +131,7 @@ interface chat {
 | `enum` | 文本 `"case"` | 无 |
 | `flags` | 文本数组，元素按 WIT 中的声明顺序排列 | 无 |
 | `result<T, E>` | `{"ok": T}` 或 `{"err": E}`；`T` 或 `E` 为空时值为 null | 无 |
-| `own<R>`、`borrow<R>` | 标签 40101 包裹的整数，整数是请求或响应 `handles` 列表中的下标 | `{"$handle": 下标}` |
+| `own<R>`、`borrow<R>` | 标签 40101 包裹的整数，整数是请求或响应 `handles` 列表中的下标。标签号是固定的，不向 IANA 注册（ADR-006） | `{"$handle": 下标}` |
 
 **兼容性解码规则**，这是 minor 版本兼容的基础：
 
