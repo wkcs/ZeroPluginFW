@@ -156,6 +156,16 @@ impl FrameSender {
     pub fn abort(&self, err: ZpfError) {
         self.guard.shared.abort(err);
     }
+
+    /// 等待整条流被终止（内核取消、deadline、任一方 `abort` 或对端离开），返回终止原因。
+    ///
+    /// 持有发送半的任务借此在“没有数据要发”时也能得知流已经结束，不必等到下一次发送才发现。
+    /// 流被正常结束（双方都发送了 `End`）不会触发它。
+    pub async fn aborted(&self) -> ZpfError {
+        let shared = &self.guard.shared;
+        shared.cancel.cancelled().await;
+        shared.reason()
+    }
 }
 
 pub struct FrameReceiver {
@@ -169,8 +179,15 @@ pub struct FrameReceiver {
 impl FrameReceiver {
     /// 授予对端 `n` 帧的发送额度。累计额度饱和在信号量的上限（32 位平台上有可能触顶），不会 panic。
     pub fn grant(&self, n: u32) {
-        let room = Semaphore::MAX_PERMITS.saturating_sub(self.credit.available_permits());
-        self.credit.add_permits((n as usize).min(room));
+        grant_credit(&self.credit, n);
+    }
+
+    /// 取得一个可克隆的额度句柄。接收半通常被一个任务独占（要 `&mut` 调用 `recv`），
+    /// 而授予额度的请求来自别的线程（例如 C ABI 回调），所以需要把授予额度的能力单独拿出来。
+    pub fn credit_handle(&self) -> CreditHandle {
+        CreditHandle {
+            credit: self.credit.clone(),
+        }
     }
 
     /// 接收下一帧。收到 `End` 或 `Error` 之后返回 `None`。
@@ -195,6 +212,27 @@ impl FrameReceiver {
             self.done = true;
         }
         Some(frame)
+    }
+}
+
+/// 在信号量上饱和地增加额度：累计额度不会超过信号量上限，也不会 panic。
+fn grant_credit(credit: &Semaphore, n: u32) {
+    let room = Semaphore::MAX_PERMITS.saturating_sub(credit.available_permits());
+    credit.add_permits((n as usize).min(room));
+}
+
+/// [`FrameReceiver`] 授予额度能力的独立句柄，可以克隆并跨线程使用。
+///
+/// 接收半被丢弃后信号量已经关闭，此时 `grant` 仍然无害（没有等待者，额度也不会被使用）。
+#[derive(Clone)]
+pub struct CreditHandle {
+    credit: Arc<Semaphore>,
+}
+
+impl CreditHandle {
+    /// 与 [`FrameReceiver::grant`] 行为一致。
+    pub fn grant(&self, n: u32) {
+        grant_credit(&self.credit, n);
     }
 }
 
@@ -505,6 +543,52 @@ mod tests {
             }
             other => panic!("期望 PluginFault，实际是 {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credit_handle_grants_like_the_receiver_and_outlives_it() {
+        let (mut a, b, _c) = new_pair(limits(1, 1024));
+        let handle = b.rx.credit_handle();
+        let clone = handle.clone();
+        a.tx.send(data("1")).await.unwrap();
+        let blocked = tokio::time::timeout(Duration::from_millis(50), a.tx.send(data("2"))).await;
+        assert!(blocked.is_err(), "额度用完后应当挂起");
+
+        // 句柄授予的额度与 `FrameReceiver::grant` 等价；克隆出来的句柄共享同一个信号量
+        clone.grant(1);
+        tokio::time::timeout(Duration::from_millis(50), a.tx.send(data("2")))
+            .await
+            .expect("授予额度后可以发送")
+            .unwrap();
+
+        // 饱和：反复授予巨量额度不会 panic
+        for _ in 0..4 {
+            handle.grant(u32::MAX);
+            b.rx.grant(u32::MAX);
+        }
+
+        // 接收半被丢弃、信号量已关闭之后，授予额度仍然无害，发送方得到取消
+        let StreamEnd { tx, rx } = b;
+        drop(rx);
+        handle.grant(5);
+        let err = a.tx.send(data("3")).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn aborted_resolves_with_the_termination_reason() {
+        let (a, b, _c) = new_pair(limits(4, 1024));
+        let pending = tokio::time::timeout(Duration::from_millis(50), b.tx.aborted()).await;
+        assert!(pending.is_err(), "流还正常时 aborted 不会完成");
+        a.tx.abort(ZpfError::new(ErrorCode::PluginFault, "提供者崩溃"));
+        let err = b.tx.aborted().await;
+        assert_eq!(err.code, ErrorCode::PluginFault);
+
+        // 对端没有发送 End 就离开，同样会让它完成
+        let (a, b, _c) = new_pair(limits(4, 1024));
+        drop(a);
+        assert_eq!(b.tx.aborted().await.code, ErrorCode::Cancelled);
     }
 
     struct CountDrop(Arc<AtomicUsize>);

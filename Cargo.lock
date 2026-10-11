@@ -680,4 +680,5 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "zpf-abi",
 ]

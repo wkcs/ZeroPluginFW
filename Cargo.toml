@@ -22,3 +22,4 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
+zpf-abi = { path = "crates/zpf-abi" }

@@ -19,7 +19,7 @@ use crate::registry::{Entry, Query, RegistrationId, Registry, ServiceSet};
 use crate::router::{BindMode, Caller, InvokeOpts, Router};
 use crate::selector::Selector;
 use crate::slot::InstanceId;
-use crate::stream::StreamEnd;
+use crate::stream::{StreamEnd, StreamLimits};
 
 /// 一个 ServiceRef 句柄。编号只在创建它的插件实例内有意义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +64,20 @@ impl HostCtx {
 
     pub fn instance_id(&self) -> InstanceId {
         self.caller.instance
+    }
+
+    /// 内核配置的流参数（初始额度、单帧上限），`native` 模块用它告知插件。
+    pub(crate) fn stream_limits(&self) -> StreamLimits {
+        self.router.limits()
+    }
+
+    /// 清单里 `[runtime.native] worker_threads` 的值，没有配置时为 0（由 SDK 取默认值）。
+    pub(crate) fn worker_threads(&self) -> u32 {
+        self.manifest
+            .runtime
+            .native
+            .worker_threads
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
     /// 在 `init` 阶段注册一项能力。

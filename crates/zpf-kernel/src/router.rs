@@ -105,6 +105,11 @@ impl Router {
         }
     }
 
+    /// 内核配置的流参数。`NativeInstance` 把它作为 `stream_open` 的参数告知插件。
+    pub(crate) fn limits(&self) -> StreamLimits {
+        self.limits
+    }
+
     /// 为 `caller` 创建一个 ServiceRef。当前没有任何匹配的提供者时返回 `NotFound`。
     pub(crate) fn bind(&self, caller: &Caller, query: Query, mode: BindMode) -> Result<u64> {
         let entry = self.registry.lookup_one(&query).ok_or_else(|| {
