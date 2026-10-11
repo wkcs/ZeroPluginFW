@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zpf-abi", "crates/zpf-kernel"]
+members = ["crates/zpf-abi", "crates/zpf-kernel", "crates/zpf-sdk"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ rust-version = "1.80"
 arc-swap = "1"
 async-trait = "0.1"
 bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 humantime-serde = "1"
 proptest = "1"
 semver = { version = "1", features = ["serde"] }

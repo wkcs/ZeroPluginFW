@@ -1,0 +1,18 @@
+[package]
+name = "zpf-sdk"
+description = "zpf 插件侧 SDK：用 async Rust 实现 C ABI 插件（只依赖 zpf-abi，不依赖内核）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+# SDK 自建运行时需要多线程调度器；同时启用 sync、time、macros 供插件代码使用
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+zpf-abi.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

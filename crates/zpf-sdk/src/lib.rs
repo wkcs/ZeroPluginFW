@@ -1,0 +1,67 @@
+//! zpf 插件侧 SDK：用 async Rust 写插件，SDK 负责 C ABI 的全部细节。
+//!
+//! 只依赖 [`zpf_abi`]，**不依赖 `zpf-kernel`**：两边靠 C ABI 通信，
+//! 各自有自己的 `ErrorCode`、`Codec` 等类型，数值与内核一致。
+//!
+//! # 用法
+//!
+//! 实现 [`Plugin`]，然后用 [`static_plugin`]（静态链接）或 [`entry_v1`]（动态库导出）暴露入口：
+//!
+//! ```ignore
+//! use zpf_sdk::prelude::*;
+//!
+//! struct Echo;
+//!
+//! #[async_trait::async_trait]
+//! impl Plugin for Echo {
+//!     async fn init(_ctx: &HostContext) -> Result<Self> { Ok(Echo) }
+//!     async fn invoke(&self, call: Call) -> Result<Reply> {
+//!         Ok(Reply::new(call.payload, call.codec))
+//!     }
+//! }
+//!
+//! pub static PLUGIN: StaticPlugin = static_plugin::<Echo>(include_str!("../zpf.toml"));
+//! ```
+//!
+//! # SDK 保证的行为
+//!
+//! - **完成守卫**：内核交来的每个 `ZCompletion` 恰好调用一次；任务以任何方式结束而没有完成时，
+//!   以 `INTERNAL`（“插件没有完成这次调用”）兜底；
+//! - **panic 隔离**：每个 `extern "C"` 入口都 `catch_unwind`，处理函数的 Future 也被 `catch_unwind` 包裹；
+//!   panic 以 `PLUGIN_FAULT` 完成该次调用（消息带 panic 文本），其余调用不受影响；
+//! - **取消**：内核的 `cancel` 会中止处理函数的 Future，并以 `CANCELLED` 完成；
+//! - **origin 传播**：入站调用的 `origin`、`traceparent`、deadline 通过 `tokio::task_local!`
+//!   在处理函数的 Future 里传播，`HostContext::invoke` 自动带上；
+//! - **运行时**：能复用宿主运行时就复用，否则自建；`destroy` 返回之后不再调用内核
+//!   （共享宿主运行时时的限制见 [`entry`] 模块文档）。
+
+mod completion;
+pub mod entry;
+mod error;
+mod host;
+mod plugin;
+mod stream;
+mod types;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use entry::{entry_v1, static_plugin};
+pub use error::{Error, ErrorCode, Result};
+pub use host::HostContext;
+pub use plugin::Plugin;
+pub use stream::{StreamEnd, StreamReceiver, StreamSender};
+pub use types::{
+    BindMode, Call, Codec, Frame, InvokeOpts, LogLevel, Metadata, OriginEntry, Reply, ServiceRef,
+};
+pub use zpf_abi::StaticPlugin;
+
+/// 常用类型的集合，`use zpf_sdk::prelude::*;` 即可。
+pub mod prelude {
+    pub use crate::{
+        entry_v1, static_plugin, BindMode, Call, Codec, Error, ErrorCode, Frame, HostContext,
+        InvokeOpts, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ServiceRef,
+        StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
+    };
+}
