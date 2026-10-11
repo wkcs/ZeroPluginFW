@@ -1,0 +1,277 @@
+//! 实例槽位：路由眼中的“一个运行中的插件实例”。
+//!
+//! 槽位负责三件事：持有实例、维护**在途数**（正在执行的调用和流）、实现**排空**。
+//! 在途计数与“是否还接受新调用”放在同一个 `watch` 通道里原子地修改，
+//! 所以“停止接受”和“数在途数”之间不存在竞态。
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{ErrorCode, Result, ZpfError};
+use crate::ids::PluginId;
+use crate::instance::Instance;
+
+/// 实例编号，进程内唯一。插件被重新加载会得到新的编号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InstanceId(pub u64);
+
+impl InstanceId {
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl fmt::Display for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    accepting: bool,
+    inflight: usize,
+}
+
+/// 排空结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// 在 `drain_timeout` 内自然排空
+    Clean,
+    /// 超时后发送了取消，并在宽限期内结束；`cancelled` 是发送取消时的在途数
+    Forced { cancelled: usize },
+    /// 宽限期结束仍有未结束的在途调用
+    Stuck { remaining: usize },
+}
+
+pub struct InstanceSlot {
+    id: InstanceId,
+    plugin: PluginId,
+    instance: Arc<dyn Instance>,
+    load: watch::Sender<Load>,
+    cancel: CancellationToken,
+}
+
+impl fmt::Debug for InstanceSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstanceSlot")
+            .field("id", &self.id)
+            .field("plugin", &self.plugin.to_string())
+            .field("inflight", &self.inflight())
+            .field("accepting", &self.is_accepting())
+            .finish()
+    }
+}
+
+impl InstanceSlot {
+    pub fn new(id: InstanceId, plugin: PluginId, instance: Arc<dyn Instance>) -> Arc<Self> {
+        let (load, _) = watch::channel(Load {
+            accepting: true,
+            inflight: 0,
+        });
+        Arc::new(Self {
+            id,
+            plugin,
+            instance,
+            load,
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    pub fn id(&self) -> InstanceId {
+        self.id
+    }
+
+    pub fn plugin(&self) -> &PluginId {
+        &self.plugin
+    }
+
+    pub fn instance(&self) -> &Arc<dyn Instance> {
+        &self.instance
+    }
+
+    /// 排空超时后用来取消全部在途调用和流的令牌。
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn is_accepting(&self) -> bool {
+        self.load.borrow().accepting
+    }
+
+    pub fn inflight(&self) -> usize {
+        self.load.borrow().inflight
+    }
+
+    /// 登记一次调用或一条流。槽位已停止接受时返回 `Unavailable`。
+    pub fn enter(self: &Arc<Self>) -> Result<InFlightGuard> {
+        let admitted = self.load.send_if_modified(|load| {
+            if load.accepting {
+                load.inflight += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if admitted {
+            Ok(InFlightGuard { slot: self.clone() })
+        } else {
+            Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("插件 {} 正在停止或已离开", self.plugin),
+            ))
+        }
+    }
+
+    /// 不再接受新调用。这个状态不可逆。
+    pub fn close(&self) {
+        self.load.send_modify(|load| load.accepting = false);
+    }
+
+    /// 等待在途数归零，最多等 `timeout`。归零返回 `true`。
+    pub async fn wait_idle(&self, timeout: Duration) -> bool {
+        let mut rx = self.load.subscribe();
+        let waited = tokio::time::timeout(timeout, rx.wait_for(|load| load.inflight == 0)).await;
+        matches!(waited, Ok(Ok(_)))
+    }
+
+    /// 04 章 4.3 节的排空流程：停止接受新调用，等待在途数归零（最长 `drain_timeout`）；
+    /// 超时则取消剩余的调用和流，再给 `grace` 的宽限期。
+    pub async fn drain(&self, drain_timeout: Duration, grace: Duration) -> DrainOutcome {
+        self.close();
+        if self.wait_idle(drain_timeout).await {
+            return DrainOutcome::Clean;
+        }
+        let cancelled = self.inflight();
+        self.cancel.cancel();
+        if self.wait_idle(grace).await {
+            DrainOutcome::Forced { cancelled }
+        } else {
+            DrainOutcome::Stuck {
+                remaining: self.inflight(),
+            }
+        }
+    }
+}
+
+/// 在途计数守卫。丢弃时在途数减 1。
+pub struct InFlightGuard {
+    slot: Arc<InstanceSlot>,
+}
+
+impl InFlightGuard {
+    pub fn slot(&self) -> &Arc<InstanceSlot> {
+        &self.slot
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.slot.load.send_modify(|load| load.inflight -= 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::mock_slot;
+
+    #[tokio::test]
+    async fn enter_counts_and_guard_drop_releases() {
+        let (_mock, slot) = mock_slot("a");
+        assert_eq!(slot.inflight(), 0);
+        let g1 = slot.enter().unwrap();
+        let g2 = slot.enter().unwrap();
+        assert_eq!(slot.inflight(), 2);
+        drop(g1);
+        assert_eq!(slot.inflight(), 1);
+        drop(g2);
+        assert_eq!(slot.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_slot_rejects_new_calls_with_unavailable() {
+        let (_mock, slot) = mock_slot("a");
+        slot.close();
+        assert!(!slot.is_accepting());
+        let err = slot.enter().err().expect("应当被拒绝");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(err.retryable);
+    }
+
+    #[tokio::test]
+    async fn close_does_not_affect_calls_already_inside() {
+        let (_mock, slot) = mock_slot("a");
+        let guard = slot.enter().unwrap();
+        slot.close();
+        assert_eq!(slot.inflight(), 1);
+        drop(guard);
+        assert_eq!(slot.inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_of_an_idle_slot_is_clean_and_immediate() {
+        let (_mock, slot) = mock_slot("a");
+        let outcome = slot
+            .drain(Duration::from_secs(10), Duration::from_secs(2))
+            .await;
+        assert_eq!(outcome, DrainOutcome::Clean);
+        assert!(!slot.is_accepting());
+        assert!(!slot.cancel_token().is_cancelled(), "自然排空不应触发取消");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_inflight_calls_to_finish() {
+        let (_mock, slot) = mock_slot("a");
+        let guard = slot.enter().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(guard);
+        });
+        let outcome = slot
+            .drain(Duration::from_secs(10), Duration::from_secs(2))
+            .await;
+        assert_eq!(outcome, DrainOutcome::Clean);
+        assert_eq!(slot.inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_timeout_cancels_remaining_work() {
+        let (_mock, slot) = mock_slot("a");
+        let guard = slot.enter().unwrap();
+        let token = slot.cancel_token().clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            drop(guard);
+        });
+        let outcome = slot
+            .drain(Duration::from_secs(10), Duration::from_secs(2))
+            .await;
+        assert_eq!(outcome, DrainOutcome::Forced { cancelled: 1 });
+        assert!(slot.cancel_token().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_reports_stuck_work_after_grace() {
+        let (_mock, slot) = mock_slot("a");
+        let _guard = slot.enter().unwrap();
+        let outcome = slot
+            .drain(Duration::from_secs(10), Duration::from_secs(2))
+            .await;
+        assert_eq!(outcome, DrainOutcome::Stuck { remaining: 1 });
+    }
+
+    #[test]
+    fn instance_ids_are_unique_and_increasing() {
+        let a = InstanceId::next();
+        let b = InstanceId::next();
+        assert!(b > a);
+        assert_eq!(a.to_string(), format!("#{}", a.0));
+    }
+}

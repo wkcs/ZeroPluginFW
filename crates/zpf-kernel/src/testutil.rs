@@ -1,7 +1,22 @@
 //! 仅供单元测试使用的辅助函数。
 
+// 辅助函数按需使用，部分只在后续模块的测试里才会用到。
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+
+use crate::error::{ErrorCode, Result, ZpfError};
+use crate::ids::PluginId;
+use crate::instance::{Call, Instance, Reply};
+use crate::slot::{InstanceId, InstanceSlot};
+use crate::stream::{Frame, StreamEnd};
 
 /// 测试用发布者指纹 1，短指纹是 `7q3kx2ab`
 pub fn fp() -> String {
@@ -26,4 +41,198 @@ pub fn write_plugin(dir: &Path, folder: &str, name: &str, version: &str, extra: 
     let root = dir.join(folder);
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("zpf.toml"), manifest_toml(name, version, extra)).unwrap();
+}
+
+/// 测试用的插件身份：版本 1.0.0，发布者为 [`fp`]。
+pub fn plugin_id(name: &str) -> PluginId {
+    PluginId {
+        name: name.to_string(),
+        version: semver::Version::new(1, 0, 0),
+        publisher: fp(),
+    }
+}
+
+/// 可配置行为的纯 Rust 测试实例。
+///
+/// - `invoke`：方法 `echo`（默认）返回 `"<name>:<payload>"`；`sleep` 睡眠 `delay`；
+///   `fail` 返回 `fail_code`。
+/// - `open_stream`：方法 `count` 按载荷中的数字 n 依次发送 n 个数据帧再 `End`；
+///   `echo` 把收到的数据帧原样回送，直到收到 `End`。
+/// - 生命周期回调把 `"<回调>:<name>"` 追加到共享日志，便于断言启停顺序。
+pub struct MockInstance {
+    pub name: String,
+    pub log: Arc<Mutex<Vec<String>>>,
+    pub delay: Duration,
+    pub fail_code: ErrorCode,
+    pub fail_init: bool,
+    pub fail_start: bool,
+    pub hang_start: bool,
+    /// 进入过 `invoke` 的次数
+    pub invoked: AtomicUsize,
+    /// `invoke` 的 Future 在完成前被丢弃（即被取消）的次数
+    pub cancelled: AtomicUsize,
+    /// 最近一次收到的调用，用于断言元数据
+    pub last_call: Mutex<Option<Call>>,
+}
+
+impl MockInstance {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            log: Arc::new(Mutex::new(Vec::new())),
+            delay: Duration::from_secs(3600),
+            fail_code: ErrorCode::Internal,
+            fail_init: false,
+            fail_start: false,
+            hang_start: false,
+            invoked: AtomicUsize::new(0),
+            cancelled: AtomicUsize::new(0),
+            last_call: Mutex::new(None),
+        }
+    }
+
+    /// 与其他实例共用一份日志。
+    pub fn with_log(mut self, log: &Arc<Mutex<Vec<String>>>) -> Self {
+        self.log = log.clone();
+        self
+    }
+
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    pub fn with_fail_code(mut self, code: ErrorCode) -> Self {
+        self.fail_code = code;
+        self
+    }
+
+    fn record(&self, what: &str) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{what}:{}", self.name));
+    }
+}
+
+struct CancelGuard<'a> {
+    counter: &'a AtomicUsize,
+    armed: bool,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl Instance for MockInstance {
+    async fn init(&self, _config: Bytes) -> Result<()> {
+        self.record("init");
+        if self.fail_init {
+            return Err(ZpfError::new(ErrorCode::Internal, "init 失败（测试注入）"));
+        }
+        Ok(())
+    }
+
+    async fn start(&self) -> Result<()> {
+        self.record("start");
+        if self.hang_start {
+            std::future::pending::<()>().await;
+        }
+        if self.fail_start {
+            return Err(ZpfError::new(ErrorCode::Internal, "start 失败（测试注入）"));
+        }
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        self.record("stop");
+        Ok(())
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        self.invoked.fetch_add(1, Ordering::SeqCst);
+        *self.last_call.lock().unwrap() = Some(call.clone());
+        let mut guard = CancelGuard {
+            counter: &self.cancelled,
+            armed: true,
+        };
+        match call.method.as_str() {
+            "sleep" => tokio::time::sleep(self.delay).await,
+            "fail" => {
+                guard.armed = false;
+                return Err(ZpfError::new(self.fail_code, "调用失败（测试注入）"));
+            }
+            _ => {}
+        }
+        guard.armed = false;
+        let mut payload = format!("{}:", self.name).into_bytes();
+        payload.extend_from_slice(&call.payload);
+        Ok(Reply {
+            payload: Bytes::from(payload),
+            codec: call.codec,
+        })
+    }
+
+    async fn open_stream(&self, call: Call, mut end: StreamEnd) -> Result<()> {
+        match call.method.as_str() {
+            "count" => {
+                let n: usize = std::str::from_utf8(&call.payload)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| {
+                        ZpfError::new(ErrorCode::InvalidArgument, "count 需要数字载荷")
+                    })?;
+                tokio::spawn(async move {
+                    for i in 0..n {
+                        let frame = Frame::Data(Bytes::from(i.to_string()));
+                        if end.tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = end.tx.send(Frame::End).await;
+                });
+                Ok(())
+            }
+            "echo" => {
+                tokio::spawn(async move {
+                    while let Some(frame) = end.rx.recv().await {
+                        end.rx.grant(1);
+                        match frame {
+                            Frame::Data(bytes) => {
+                                if end.tx.send(Frame::Data(bytes)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Frame::End => {
+                                let _ = end.tx.send(Frame::End).await;
+                                return;
+                            }
+                            Frame::Error(_) => return,
+                        }
+                    }
+                });
+                Ok(())
+            }
+            other => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("未知的流方法 `{other}`"),
+            )),
+        }
+    }
+}
+
+/// 为一个 [`MockInstance`] 创建槽位，返回（实例，槽位）。
+pub fn mock_slot(name: &str) -> (Arc<MockInstance>, Arc<InstanceSlot>) {
+    mock_slot_from(MockInstance::new(name))
+}
+
+pub fn mock_slot_from(mock: MockInstance) -> (Arc<MockInstance>, Arc<InstanceSlot>) {
+    let mock = Arc::new(mock);
+    let slot = InstanceSlot::new(InstanceId::next(), plugin_id(&mock.name), mock.clone());
+    (mock, slot)
 }
