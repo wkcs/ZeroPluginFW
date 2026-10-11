@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1222,4 +1222,114 @@ fn object_table_登记失败不留表项() {
     assert_eq!(table.get(2).unwrap().resource(), "counter");
     table.unregister(2);
     assert!(table.get(2).is_none());
+}
+
+/// 声明在“接口 A”上、由“接口 B”返回的资源。释放回调不靠 A 的分发代码。
+struct Widget {
+    hits: AtomicU32,
+    released: AtomicBool,
+}
+
+impl Widget {
+    fn new() -> Self {
+        Self {
+            hits: AtomicU32::new(0),
+            released: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+trait WidgetResource: Send + Sync + 'static {
+    async fn ping(&self) -> u32;
+    async fn on_release(&self) {}
+}
+
+#[async_trait]
+impl WidgetResource for Widget {
+    async fn ping(&self) -> u32 {
+        self.hits.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    async fn on_release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn 同一上下文的两个对象表token不重复且能互相找到() {
+    let id_ = "t.contract-h-shared-table@1.0.0";
+    let (h, ctx) = client(id_);
+    let e = env(id_);
+    // 两个 serve_* 各自取表，必须是同一张。
+    let alpha = ctx.object_table();
+    let beta = ObjectTable::new(&ctx);
+
+    let tally = Arc::new(Tally::new(11, &e));
+    let item_obj: Arc<dyn CounterResource> = Arc::clone(&tally) as _;
+    let hooked = Arc::clone(&item_obj);
+    let item = Resource::local_with_release("item", item_obj, move || {
+        let hooked = Arc::clone(&hooked);
+        async move { hooked.on_release().await }
+    });
+    let _reply_a = reply_with(&item, &alpha).unwrap();
+
+    let widget = Arc::new(Widget::new());
+    let widget_obj: Arc<dyn WidgetResource> = Arc::clone(&widget) as _;
+    let hooked = Arc::clone(&widget_obj);
+    let foreign = Resource::local_with_release("widget", widget_obj, move || {
+        let hooked = Arc::clone(&hooked);
+        async move { hooked.on_release().await }
+    });
+    let _reply_b = reply_with(&foreign, &beta).unwrap();
+
+    assert_eq!(
+        *lock(&h.kernel.anonymous),
+        [(1, 1000), (2, 1001)],
+        "两个接口的第一个对象应是 token 1 和 2，不能都是 1"
+    );
+    assert_eq!(alpha.get(1).unwrap().resource(), "item");
+    assert_eq!(beta.get(2).unwrap().resource(), "widget");
+
+    // own<widget> 由 beta 登记，alpha 的表（同一张）要能调用它。
+    let got = alpha.get(2).unwrap();
+    let called = got.downcast::<dyn WidgetResource>().unwrap();
+    assert_eq!(block_on(called.ping()), 1);
+
+    // 登记失败只回滚这一次应答，不能拆掉已经在共享表里的 1 和 2。
+    lock(&h.kernel.anonymous_fail).insert(4);
+    let extra = vec![
+        Resource::<dyn WidgetResource>::local("widget", Arc::new(Widget::new())),
+        Resource::<dyn WidgetResource>::local("widget", Arc::new(Widget::new())),
+    ];
+    let err = reply_with(&extra, &alpha).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(err.message.contains("登记失败"), "{err}");
+    assert_eq!(alpha.len(), 2);
+    assert_eq!(beta.len(), 2);
+    assert!(alpha.get(3).is_none(), "失败的应答不能留下表项");
+    assert!(beta.get(1).is_some());
+
+    // $release(1) 只跑第一个对象的 on_release，哪怕是从 beta 这张句柄上移除的。
+    let gone = beta.remove(1).unwrap();
+    block_on(gone.release());
+    assert!(
+        e.events().contains(&"on_release:11".to_string()),
+        "应调用 item 的 on_release：{:?}",
+        e.events()
+    );
+    assert!(
+        !widget.released.load(Ordering::SeqCst),
+        "释放 token 1 不能跑 widget 的 on_release"
+    );
+    assert!(alpha.get(2).is_some());
+
+    let gone = alpha.remove(2).unwrap();
+    block_on(gone.release());
+    assert!(
+        widget.released.load(Ordering::SeqCst),
+        "别的接口返回的 own 也要跑到自己的 on_release"
+    );
+    assert!(alpha.is_empty());
+    assert!(beta.is_empty());
 }

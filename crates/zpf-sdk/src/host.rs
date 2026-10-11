@@ -8,6 +8,7 @@
 //! 取得闸门的读锁；`destroy` 在最后取写锁，等正在进行的调用返回后把闸门永久关闭。
 //! 这样不论还有多少任务在运行，`destroy` 返回之后都不会再碰内核。
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -239,6 +240,9 @@ pub(crate) struct HostInner {
     /// 插件分配奇数 sid：1、3、5……
     next_sid: AtomicU64,
     streams: Mutex<HashMap<u64, Arc<StreamShared>>>,
+    /// 契约特性下的对象表。同一个实例只有这一张，token 从 1 递增。
+    #[cfg(feature = "contract")]
+    object_table: OnceLock<Arc<dyn Any + Send + Sync>>,
 }
 
 impl HostInner {
@@ -257,6 +261,8 @@ impl HostInner {
             next_call_id: AtomicU64::new(1),
             next_sid: AtomicU64::new(1),
             streams: Mutex::new(HashMap::new()),
+            #[cfg(feature = "contract")]
+            object_table: OnceLock::new(),
         })
     }
 
@@ -589,6 +595,20 @@ impl HostContext {
     /// （或作为 `own` 参数转移）就被丢弃，会被释放。
     pub fn register_anonymous(&self, token: u64) -> Result<Handle> {
         self.inner.register_anonymous(token)
+    }
+
+    /// 本插件实例的对象表。克隆出去的上下文、以及这个实例上的每个 `serve_*`，拿到的是同一张表。
+    ///
+    /// token 从 1 递增，在实例内唯一。`$release` 和对象方法都按这张表查找，包括别的接口返回的 `own<R>`。
+    #[cfg(feature = "contract")]
+    pub fn object_table(&self) -> crate::contract::ObjectTable {
+        crate::contract::ObjectTable::new(self)
+    }
+
+    /// [`crate::contract::ObjectTable`] 用来取出（或创建）实例唯一的表状态。
+    #[cfg(feature = "contract")]
+    pub(crate) fn object_table_slot(&self) -> &OnceLock<Arc<dyn Any + Send + Sync>> {
+        &self.inner.object_table
     }
 
     /// 通过句柄发起一元调用。

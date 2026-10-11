@@ -411,3 +411,122 @@ fn 生成的服务端能通过_cargo_check() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+#[test]
+fn 两个接口在同一插件里能一起编译() {
+    match cargo().arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            return skip(&format!(
+                "`cargo --version` 失败：{}",
+                String::from_utf8_lossy(&o.stderr)
+            ))
+        }
+        Err(e) => return skip(&format!("找不到 cargo：{e}")),
+    }
+
+    let root = workspace_root();
+    let wit = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zpf-bindgen-two-ifaces.wit");
+    std::fs::write(
+        &wit,
+        "package t:two@1.0.0;\n\
+         interface alpha {\n\
+           resource item {\n\
+             ping: func() -> u32;\n\
+           }\n\
+           make: func() -> own<item>;\n\
+         }\n\
+         interface beta {\n\
+           use alpha.{item};\n\
+           mint: func() -> own<item>;\n\
+         }\n",
+    )
+    .unwrap();
+    let generated = generate(&Options {
+        contract: wit,
+        package: None,
+        side: Side::Server,
+    })
+    .unwrap();
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zpf-bindgen-two-servers");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let codec = root.join("crates/zpf-codec");
+    let sdk = root.join("crates/zpf-sdk");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"zpf-bindgen-two-servers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+             # 独立于本仓库的工作区\n[workspace]\n\n\
+             [dependencies]\n\
+             zpf-sdk = {{ path = {:?}, features = [\"contract\"] }}\n\
+             zpf-codec = {{ path = {:?}, default-features = false }}\n",
+            sdk.display().to_string(),
+            codec.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "#![deny(warnings)]\n\n\
+         pub mod bindings {\n    include!(\"bindings.rs\");\n}\n\n\
+         use bindings::t_two::alpha::{\n    \
+             serve_alpha, Alpha, AlphaServer, Item, ItemResource,\n\
+         };\n\
+         use bindings::t_two::beta::{serve_beta, Beta, BetaServer};\n\
+         use ::zpf_sdk::{Call, HostContext, Reply, Result};\n\n\
+         struct Obj;\n\n\
+         #[::zpf_sdk::async_trait]\n\
+         impl ItemResource for Obj {\n    \
+             async fn ping(&self) -> Result<u32> { Ok(1) }\n\
+         }\n\n\
+         pub struct Make;\n\n\
+         #[::zpf_sdk::async_trait]\n\
+         impl Alpha for Make {\n    \
+             async fn make(&self) -> Result<Item> { Ok(Item::local(Obj)) }\n\
+         }\n\n\
+         pub struct Mint;\n\n\
+         #[::zpf_sdk::async_trait]\n\
+         impl Beta for Mint {\n    \
+             async fn mint(&self) -> Result<Item> { Ok(Item::local(Obj)) }\n\
+         }\n\n\
+         /// 同一个上下文上的两个服务端。beta 返回 alpha 声明的 `item`。\n\
+         pub fn install(ctx: &HostContext) -> (AlphaServer<Make>, BetaServer<Mint>) {\n    \
+             (serve_alpha(ctx, Make), serve_beta(ctx, Mint))\n\
+         }\n\n\
+         pub async fn on_alpha(server: &AlphaServer<Make>, call: Call) -> Result<Reply> {\n    \
+             server.dispatch(call).await\n\
+         }\n\n\
+         pub async fn on_beta(server: &BetaServer<Mint>, call: Call) -> Result<Reply> {\n    \
+             server.dispatch(call).await\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/bindings.rs"), &generated).unwrap();
+    std::fs::copy(root.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
+
+    let target = dir.join("target");
+    let fetch = cargo()
+        .args(["fetch", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    if !fetch.status.success() {
+        return skip(&format!(
+            "离线状态下依赖不全（`cargo fetch --offline` 失败）：{}",
+            String::from_utf8_lossy(&fetch.stderr)
+        ));
+    }
+
+    let check = cargo()
+        .args(["check", "--offline", "--quiet"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "两个接口的服务端一起编译失败：\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

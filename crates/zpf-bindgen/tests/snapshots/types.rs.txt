@@ -310,7 +310,7 @@ pub mod zpf_demo {
             async fn put(&self, entry: Entry, perms: Perms) -> ::zpf_sdk::Result<::zpf_codec::WitResult<(), ::std::string::String>>;
         }
 
-        /// `Catalog` 的服务端对象。持有实现、宿主上下文，以及 token 从 1 递增的对象表。
+        /// `Catalog` 的服务端对象。持有实现与宿主上下文。对象表是这个插件实例共用的那一张，token 从 1 递增。
         pub struct CatalogServer<T> {
             ctx: ::zpf_sdk::HostContext,
             imp: T,
@@ -322,7 +322,7 @@ pub mod zpf_demo {
             CatalogServer {
                 ctx: ctx.clone(),
                 imp,
-                objects: ::zpf_sdk::contract::ObjectTable::new(ctx),
+                objects: ctx.object_table(),
             }
         }
 
@@ -332,7 +332,7 @@ pub mod zpf_demo {
                 if call.method == "$release" && call.object_id != 0 {
                     match self.objects.remove(call.object_id) {
                         ::std::option::Option::Some(obj) => {
-                            ::std::mem::drop(obj);
+                            obj.release().await;
                         }
                         ::std::option::Option::None => {
                             self.ctx.log(::zpf_sdk::LogLevel::Debug, &format!("忽略不存在的对象释放：{}", call.object_id));

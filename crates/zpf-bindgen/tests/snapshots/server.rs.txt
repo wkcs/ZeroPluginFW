@@ -77,7 +77,11 @@ pub mod zpf_session {
             /// 把本地对象包成资源。服务端把它放进返回值，由框架登记为匿名服务。
             pub fn local(obj: impl SessionResource) -> Self {
                 let object: ::std::sync::Arc<dyn SessionResource> = ::std::sync::Arc::new(obj);
-                Self { inner: ::zpf_sdk::contract::Resource::local("session", object) }
+                let __on_release = ::std::sync::Arc::clone(&object);
+                Self { inner: ::zpf_sdk::contract::Resource::local_with_release("session", object, move || {
+                    let __on_release = ::std::sync::Arc::clone(&__on_release);
+                    async move { __on_release.on_release().await }
+                }) }
             }
 
             /// 远端句柄。本地对象或句柄已经转移时为 `None`。
@@ -318,7 +322,7 @@ pub mod zpf_session {
             async fn keyed(&self, a_key_of_exactly_24_char: u8, an_exactly_23_chars_key: u8, id: u32) -> ::zpf_sdk::Result<()>;
         }
 
-        /// `Chat` 的服务端对象。持有实现、宿主上下文，以及 token 从 1 递增的对象表。
+        /// `Chat` 的服务端对象。持有实现与宿主上下文。对象表是这个插件实例共用的那一张，token 从 1 递增。
         pub struct ChatServer<T> {
             ctx: ::zpf_sdk::HostContext,
             imp: T,
@@ -330,7 +334,7 @@ pub mod zpf_session {
             ChatServer {
                 ctx: ctx.clone(),
                 imp,
-                objects: ::zpf_sdk::contract::ObjectTable::new(ctx),
+                objects: ctx.object_table(),
             }
         }
 
@@ -340,7 +344,7 @@ pub mod zpf_session {
                 if call.method == "$release" && call.object_id != 0 {
                     match self.objects.remove(call.object_id) {
                         ::std::option::Option::Some(obj) => {
-                            self.release_object(obj).await;
+                            obj.release().await;
                         }
                         ::std::option::Option::None => {
                             self.ctx.log(::zpf_sdk::LogLevel::Debug, &format!("忽略不存在的对象释放：{}", call.object_id));
@@ -482,18 +486,6 @@ pub mod zpf_session {
                             ::zpf_sdk::Result::Err(::zpf_sdk::Error::invalid_argument(format!("方法不存在: {method}")))
                         }
                     }
-                }
-            }
-
-            /// 按资源名还原对象并调用 `on_release`。锁已经放开，这里只持有克隆出的 `Arc`。
-            async fn release_object(&self, obj: ::zpf_sdk::contract::LocalObject) {
-                match obj.resource() {
-                    "session" => {
-                        if let ::std::option::Option::Some(obj) = obj.downcast::<dyn SessionResource>() {
-                            obj.on_release().await;
-                        }
-                    }
-                    _ => {}
                 }
             }
         }

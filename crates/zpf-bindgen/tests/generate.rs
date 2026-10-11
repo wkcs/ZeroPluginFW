@@ -591,7 +591,11 @@ fn 客户端生成资源代理_构造函数_静态函数与五种流() {
     assert!(chat.contains("pub struct Session {"));
     assert!(chat.contains("::zpf_sdk::contract::Resource<dyn SessionResource>"));
     assert!(chat.contains("pub fn local("));
-    assert!(chat.contains("Resource::local(\"session\""));
+    assert!(chat.contains("Resource::local_with_release(\"session\""));
+    assert!(
+        chat.contains("__on_release.on_release().await"),
+        "本地对象要把资源的 on_release 带进对象表：\n{chat}"
+    );
     assert!(chat.contains("fn handle(&self) -> ::std::option::Option<&::zpf_sdk::Handle>"));
     assert!(chat.contains("fn service(&self) -> ::std::option::Option<::zpf_sdk::ServiceRef>"));
     assert!(chat.contains("trait SessionResource"));
@@ -1228,7 +1232,61 @@ fn assert_server_dispatch(out: &str) {
         "解码失败应由 decode_args 映射为 InvalidArgument：\n{out}"
     );
     assert!(
-        out.contains("::zpf_sdk::contract::ObjectTable::new("),
+        out.contains("ctx.object_table()"),
+        "服务端应使用宿主上下文上的那一张对象表：\n{out}"
+    );
+    assert!(
+        !out.contains("ObjectTable::new("),
+        "不能每个 serve_* 各自 new 一张从 1 编号的表：\n{out}"
+    );
+    assert!(
+        out.contains("obj.release().await"),
+        "$release 应调用对象自己的 on_release，而不是只认识本接口的资源：\n{out}"
+    );
+    assert!(
+        !out.contains("fn release_object"),
+        "按本接口资源名匹配会漏掉别的接口返回的 own：\n{out}"
+    );
+}
+
+#[test]
+fn 两个接口的服务端共用一张对象表() {
+    let out = gen_ok(
+        "package t:two@1.0.0;\n\
+         interface alpha {\n\
+           resource item {\n\
+             ping: func() -> u32;\n\
+           }\n\
+           make: func() -> own<item>;\n\
+         }\n\
+         interface beta {\n\
+           use alpha.{item};\n\
+           mint: func() -> own<item>;\n\
+         }\n",
+    );
+    let alpha = out.matches("ctx.object_table()").count();
+    assert!(
+        alpha >= 2,
+        "alpha 与 beta 的 serve_* 都应取宿主上的同一张表：\n{out}"
+    );
+    assert!(
+        !out.contains("ObjectTable::new("),
+        "不能各自从 1 编号：\n{out}"
+    );
+    assert!(
+        out.contains("fn serve_alpha") && out.contains("fn serve_beta"),
         "{out}"
+    );
+    assert!(
+        out.contains("obj.release().await"),
+        "没有声明 item 的 beta 也要能跑 item 的 on_release：\n{out}"
+    );
+    assert!(
+        out.contains("\"item.ping\""),
+        "item 的方法仍按共享表里的对象分发：\n{out}"
+    );
+    assert!(
+        out.contains("Resource::local_with_release(\"item\""),
+        "item 的 on_release 要在 local 时放进回调，beta 返回它时也能释放：\n{out}"
     );
 }

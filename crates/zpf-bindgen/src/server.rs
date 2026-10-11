@@ -85,7 +85,7 @@ impl Gen<'_> {
 
         out.sep();
         out.line(format!(
-            "/// `{trait_name}` 的服务端对象。持有实现、宿主上下文，以及 token 从 1 递增的对象表。"
+            "/// `{trait_name}` 的服务端对象。持有实现与宿主上下文。对象表是这个插件实例共用的那一张，token 从 1 递增。"
         ));
         out.open(format!("pub struct {server}<T> {{"));
         out.line("ctx: ::zpf_sdk::HostContext,");
@@ -103,7 +103,7 @@ impl Gen<'_> {
         out.open(format!("{server} {{"));
         out.line("ctx: ctx.clone(),");
         out.line("imp,");
-        out.line("objects: ::zpf_sdk::contract::ObjectTable::new(ctx),");
+        out.line("objects: ctx.object_table(),");
         out.close("}");
         out.close("}");
 
@@ -112,10 +112,6 @@ impl Gen<'_> {
         self.emit_dispatch(out, &interface, &methods)?;
         out.sep();
         self.emit_dispatch_stream(out, &interface, &methods)?;
-        if !iface.resources.is_empty() {
-            out.sep();
-            self.emit_release_object(out, cx);
-        }
         out.close("}");
         Ok(())
     }
@@ -170,7 +166,7 @@ impl Gen<'_> {
         out.open(format!(
             "pub async fn dispatch(&self, {mutable}call: ::zpf_sdk::Call) -> ::zpf_sdk::Result<::zpf_sdk::Reply> {{"
         ));
-        self.emit_release_arm(out, !methods.is_empty());
+        self.emit_release_arm(out);
         out.line("let method = call.method.clone();");
         out.open("if call.object_id == 0 {");
         self.emit_name_match(out, &unary, "self.imp", false);
@@ -206,16 +202,13 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// `$release` 且 `object_id != 0`：移出对象表并调用 `on_release`。不存在的 token 忽略并记 debug。
-    fn emit_release_arm(&self, out: &mut Writer, has_resources: bool) {
+    /// `$release` 且 `object_id != 0`：从实例唯一的对象表移除，并调用登记时附上的 `on_release`。
+    /// 不存在的 token 忽略并记 debug。资源可以是别的接口声明的，回调不靠本接口的资源名单。
+    fn emit_release_arm(&self, out: &mut Writer) {
         out.open("if call.method == \"$release\" && call.object_id != 0 {");
         out.open("match self.objects.remove(call.object_id) {");
         out.open("::std::option::Option::Some(obj) => {");
-        if has_resources {
-            out.line("self.release_object(obj).await;");
-        } else {
-            out.line("::std::mem::drop(obj);");
-        }
+        out.line("obj.release().await;");
         out.close("}");
         out.open("::std::option::Option::None => {");
         out.line(
@@ -224,25 +217,6 @@ impl Gen<'_> {
         out.close("}");
         out.close("}");
         out.line("return ::zpf_sdk::contract::reply(&());");
-        out.close("}");
-    }
-
-    fn emit_release_object(&self, out: &mut Writer, cx: &Cx<'_>) {
-        out.line("/// 按资源名还原对象并调用 `on_release`。锁已经放开，这里只持有克隆出的 `Arc`。");
-        out.open("async fn release_object(&self, obj: ::zpf_sdk::contract::LocalObject) {");
-        out.open("match obj.resource() {");
-        for resource in &cx.iface.resources {
-            let trait_name = format!("{}Resource", pascal(resource));
-            out.open(format!("\"{resource}\" => {{"));
-            out.open(format!(
-                "if let ::std::option::Option::Some(obj) = obj.downcast::<dyn {trait_name}>() {{"
-            ));
-            out.line("obj.on_release().await;");
-            out.close("}");
-            out.close("}");
-        }
-        out.line("_ => {}");
-        out.close("}");
         out.close("}");
     }
 

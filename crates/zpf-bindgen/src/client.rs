@@ -419,9 +419,13 @@ impl Gen<'_> {
         out.line(format!(
             "let object: ::std::sync::Arc<dyn {trait_name}> = ::std::sync::Arc::new(obj);"
         ));
+        out.line("let __on_release = ::std::sync::Arc::clone(&object);");
         out.line(format!(
-            "Self {{ inner: ::zpf_sdk::contract::Resource::local(\"{resource}\", object) }}"
+            "Self {{ inner: ::zpf_sdk::contract::Resource::local_with_release(\"{resource}\", object, move || {{"
         ));
+        out.line("    let __on_release = ::std::sync::Arc::clone(&__on_release);");
+        out.line("    async move { __on_release.on_release().await }");
+        out.line("}) }");
         out.close("}");
         out.sep();
         out.line("/// 远端句柄。本地对象或句柄已经转移时为 `None`。");

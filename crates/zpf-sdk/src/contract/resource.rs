@@ -7,10 +7,11 @@
 //! - [`BorrowSlot`]：`&OwnSlot` 的 `borrow` 序列化形式（调用期间借出，原句柄不受影响）。
 //! - [`RemoteObject`]：`HostContext` + [`OwnSlot`]，即远端对象的代理。
 //! - [`Resource<T>`]：生成的 `R` 的内部表示，`Remote(RemoteObject)` 或 `Local { resource, object: Arc<T> }`
-//!   （`T` 是资源 trait 对象，例如 `dyn SessionResource`）。序列化为 `own`，反序列化总是得到 `Remote`。
+//!   （`T` 是资源 trait 对象，例如 `dyn SessionResource`）。本地对象还可以带上 `on_release` 回调。
+//!   序列化为 `own`，反序列化总是得到 `Remote`。
 //! - [`Borrowed<'a, R>`]：`&'a R` 的 `borrow` 序列化包装，`R` 通过 [`AsResource`] 暴露内部的 [`Resource`]。
-//! - [`LocalObject`]：类型擦除后的本地对象（资源名 + `Arc<T>`），[`LocalRegistrar`] 把它登记为匿名服务；
-//!   [`ObjectTable`] 是现成的登记器兼对象表（服务端用它按 token 找回对象）。
+//! - [`LocalObject`]：类型擦除后的本地对象（资源名 + `Arc<T>` + 可选的释放回调），[`LocalRegistrar`] 把它登记为匿名服务；
+//!   [`ObjectTable`] 是这个 [`HostContext`] 唯一的登记器兼对象表（服务端用它按 token 找回对象）。
 //!
 //! # 转移是事务性的
 //!
@@ -22,6 +23,8 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -286,13 +289,35 @@ pub enum Resource<T: ?Sized> {
         resource: &'static str,
         /// 对象本身
         object: Arc<T>,
+        /// `$release` 时调用。跟资源名无关，所以别的接口返回的 `own<R>` 也能跑到 `on_release`。
+        release: Option<ReleaseHook>,
     },
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
-    /// 包装一个本地对象。
+    /// 包装一个本地对象。释放时没有回调。
     pub fn local(resource: &'static str, object: Arc<T>) -> Self {
-        Resource::Local { resource, object }
+        Resource::Local {
+            resource,
+            object,
+            release: None,
+        }
+    }
+
+    /// 包装一个本地对象，并在 `$release` 时调用 `release`。
+    ///
+    /// 生成的 `R::local` 把资源 trait 的 `on_release` 放进这个回调。回调随对象进入实例唯一的
+    /// [`ObjectTable`]，所以收到释放的可以是另一个接口的 `serve_*`。
+    pub fn local_with_release<F, Fut>(resource: &'static str, object: Arc<T>, release: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Resource::Local {
+            resource,
+            object,
+            release: Some(ReleaseHook::from_fn(release)),
+        }
     }
 
     /// 包装一个远端句柄。
@@ -342,9 +367,15 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
                     handle,
                 )))
             }
-            Resource::Local { resource, object } => {
-                Ok(Resource::local(resource, Arc::clone(object)))
-            }
+            Resource::Local {
+                resource,
+                object,
+                release,
+            } => Ok(Resource::Local {
+                resource,
+                object: Arc::clone(object),
+                release: release.clone(),
+            }),
         }
     }
 
@@ -365,9 +396,15 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
                     handle,
                 )))
             }
-            Resource::Local { resource, object } => {
-                Ok(Resource::local(resource, Arc::clone(object)))
-            }
+            Resource::Local {
+                resource,
+                object,
+                release,
+            } => Ok(Resource::Local {
+                resource,
+                object: Arc::clone(object),
+                release: release.clone(),
+            }),
         }
     }
 
@@ -375,9 +412,13 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
     pub fn serialize_borrowed<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Resource::Remote(r) => r.slot().borrow().serialize(s),
-            Resource::Local { resource, object } => handle_scope::serialize(
+            Resource::Local {
+                resource,
+                object,
+                release,
+            } => handle_scope::serialize(
                 OutEntry::Local {
-                    object: LocalObject::new(resource, object.clone()),
+                    object: LocalObject::new(resource, object.clone()).with_hook(release.clone()),
                     borrow: true,
                 },
                 s,
@@ -402,9 +443,13 @@ impl<T: ?Sized + Send + Sync + 'static> Serialize for Resource<T> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Resource::Remote(r) => r.serialize(s),
-            Resource::Local { resource, object } => handle_scope::serialize(
+            Resource::Local {
+                resource,
+                object,
+                release,
+            } => handle_scope::serialize(
                 OutEntry::Local {
-                    object: LocalObject::new(resource, object.clone()),
+                    object: LocalObject::new(resource, object.clone()).with_hook(release.clone()),
                     borrow: false,
                 },
                 s,
@@ -490,9 +535,15 @@ impl LocalTransfer {
                     dest,
                 )))
             }
-            Resource::Local { resource, object } => {
-                Ok(Resource::local(resource, Arc::clone(object)))
-            }
+            Resource::Local {
+                resource,
+                object,
+                release,
+            } => Ok(Resource::Local {
+                resource,
+                object: Arc::clone(object),
+                release: release.clone(),
+            }),
         }
     }
 
@@ -554,20 +605,52 @@ impl<R: AsResource + ?Sized> Serialize for Borrowed<'_, R> {
 // 本地对象与登记
 // ---------------------------------------------------------------------------
 
-/// 类型擦除后的本地对象：资源名与 `Arc<T>`（`T` 是资源 trait 对象）。克隆只复制引用。
+/// `$release` 时调用的回调。不依赖资源 trait，所以任何 `serve_*` 都能跑到原来的 `on_release`。
+///
+/// 由 [`Resource::local_with_release`] 装上。外面只需要能随 [`Resource`] 一起克隆，不必自己构造。
+#[derive(Clone)]
+pub struct ReleaseHook {
+    call: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
+}
+
+impl ReleaseHook {
+    fn from_fn<F, Fut>(release: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            call: Arc::new(move || Box::pin(release()) as Pin<Box<dyn Future<Output = ()> + Send>>),
+        }
+    }
+
+    async fn call(&self) {
+        (self.call)().await;
+    }
+}
+
+/// 类型擦除后的本地对象：资源名、`Arc<T>`（`T` 是资源 trait 对象），以及可选的释放回调。
+/// 克隆只复制引用。
 #[derive(Clone)]
 pub struct LocalObject {
     resource: &'static str,
     object: Arc<dyn Any + Send + Sync>,
+    release: Option<ReleaseHook>,
 }
 
 impl LocalObject {
-    /// 擦除 `object` 的类型。
+    /// 擦除 `object` 的类型。没有释放回调。
     pub fn new<T: ?Sized + Send + Sync + 'static>(resource: &'static str, object: Arc<T>) -> Self {
         Self {
             resource,
             object: Arc::new(object),
+            release: None,
         }
+    }
+
+    pub(crate) fn with_hook(mut self, release: Option<ReleaseHook>) -> Self {
+        self.release = release;
+        self
     }
 
     /// 资源名。
@@ -578,6 +661,15 @@ impl LocalObject {
     /// 还原为 `Arc<T>`；`T` 与构造时不同则为 `None`。
     pub fn downcast<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.object.downcast_ref::<Arc<T>>().cloned()
+    }
+
+    /// 调用登记时附上的 `on_release`。没有回调时什么也不做。
+    ///
+    /// 调用方应当已经把对象从表里移出，这里不再持有表的锁。
+    pub async fn release(self) {
+        if let Some(hook) = self.release {
+            hook.call().await;
+        }
     }
 }
 
@@ -597,39 +689,55 @@ pub trait LocalRegistrar: Send + Sync {
     fn unregister(&self, token: u64);
 }
 
-/// 服务端的对象表：token 从 1 递增，登记时调用 [`HostContext::register_anonymous`]。
-///
-/// 生成的 `XxxServer` 持有它：编码应答时作为 [`LocalRegistrar`]，分派对象方法时按 `object_id`
-/// （即 token）找回对象，收到 `$release` 时移除。
-pub struct ObjectTable {
-    ctx: HostContext,
+/// 一个插件实例里那张对象表的状态。挂在 [`HostContext`] 上，不随 `ObjectTable` 句柄复制。
+struct TableState {
     next: AtomicU64,
     objects: Mutex<HashMap<u64, LocalObject>>,
 }
 
+/// 服务端的对象表：同一个 [`HostContext`]（插件实例）只有一张，token 从 1 递增。
+///
+/// 生成的 `XxxServer` 通过 [`HostContext::object_table`] 拿到它：编码应答时作为 [`LocalRegistrar`]，
+/// 分派对象方法时按 `object_id`（即 token）找回对象，收到 `$release` 时移除。两个 `serve_*` 不会各自从 1 编号。
+pub struct ObjectTable {
+    ctx: HostContext,
+    state: Arc<TableState>,
+}
+
 impl ObjectTable {
-    /// 空表。
+    /// 这个插件实例的对象表。同一个上下文上再次调用得到的是同一张表，不是从 1 重新编号的空表。
     pub fn new(ctx: &HostContext) -> Self {
+        let state = ctx
+            .object_table_slot()
+            .get_or_init(|| {
+                Arc::new(TableState {
+                    next: AtomicU64::new(1),
+                    objects: Mutex::new(HashMap::new()),
+                }) as Arc<dyn Any + Send + Sync>
+            })
+            .clone();
+        let state = state
+            .downcast::<TableState>()
+            .expect("插件实例的对象表状态类型不符");
         Self {
             ctx: ctx.clone(),
-            next: AtomicU64::new(1),
-            objects: Mutex::new(HashMap::new()),
+            state,
         }
     }
 
     /// 按 token 找对象（克隆引用，不持有表的锁）。
     pub fn get(&self, token: u64) -> Option<LocalObject> {
-        lock(&self.objects).get(&token).cloned()
+        lock(&self.state.objects).get(&token).cloned()
     }
 
     /// 移除并返回对象（`$release` 时调用）。
     pub fn remove(&self, token: u64) -> Option<LocalObject> {
-        lock(&self.objects).remove(&token)
+        lock(&self.state.objects).remove(&token)
     }
 
     /// 表里的对象个数。
     pub fn len(&self) -> usize {
-        lock(&self.objects).len()
+        lock(&self.state.objects).len()
     }
 
     /// 表是否为空。
@@ -648,16 +756,17 @@ impl std::fmt::Debug for ObjectTable {
 
 impl LocalRegistrar for ObjectTable {
     fn register(&self, object: LocalObject) -> Result<(u64, Handle)> {
-        let token = self.next.fetch_add(1, Ordering::Relaxed);
-        // 句柄交出去之前没有人能在它上面发起调用，所以先登记、成功后再放进表
+        let token = self.state.next.fetch_add(1, Ordering::Relaxed);
+        // 句柄交出去之前没有人能在它上面发起调用，所以先登记、成功后再放进表。
+        // 登记失败时 token 已经消耗，但表里没有这一条。
         let handle = self.ctx.register_anonymous(token)?;
-        lock(&self.objects).insert(token, object);
+        lock(&self.state.objects).insert(token, object);
         Ok((token, handle))
     }
 
     fn unregister(&self, token: u64) {
         // 对象在锁外丢弃
-        let removed = lock(&self.objects).remove(&token);
+        let removed = lock(&self.state.objects).remove(&token);
         drop(removed);
     }
 }

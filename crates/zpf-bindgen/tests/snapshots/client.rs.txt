@@ -77,7 +77,11 @@ pub mod zpf_session {
             /// 把本地对象包成资源。服务端把它放进返回值，由框架登记为匿名服务。
             pub fn local(obj: impl SessionResource) -> Self {
                 let object: ::std::sync::Arc<dyn SessionResource> = ::std::sync::Arc::new(obj);
-                Self { inner: ::zpf_sdk::contract::Resource::local("session", object) }
+                let __on_release = ::std::sync::Arc::clone(&object);
+                Self { inner: ::zpf_sdk::contract::Resource::local_with_release("session", object, move || {
+                    let __on_release = ::std::sync::Arc::clone(&__on_release);
+                    async move { __on_release.on_release().await }
+                }) }
             }
 
             /// 远端句柄。本地对象或句柄已经转移时为 `None`。
