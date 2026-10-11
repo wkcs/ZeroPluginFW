@@ -1,0 +1,8 @@
+package zpf:notes@0.4.0;
+
+/// 跨包共享的便笺
+interface item {
+  record note {
+    body: string,
+  }
+}

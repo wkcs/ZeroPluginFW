@@ -1,0 +1,9 @@
+package zpf:shared@0.3.1;
+
+/// 跨包共享的类型
+interface types {
+  /// 平面上的点
+  record point { x: f64, y: f64 }
+
+  enum level { low, mid, high }
+}

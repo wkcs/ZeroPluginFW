@@ -136,16 +136,16 @@ pub mod zpf_session {
             async fn on_release(&self) {}
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __SessionSendArgs {
+        pub struct __SessionSendArgs {
             #[serde(rename = "msg")]
             msg: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __SessionCloseArgs {}
+        pub struct __SessionCloseArgs {}
 
         impl Session {
             /// 向会话发送一条消息，并持续接收回复。
@@ -180,73 +180,73 @@ pub mod zpf_session {
             svc: ::zpf_sdk::ServiceRef,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatSessionNewArgs {
+        pub struct __ChatSessionNewArgs {
             #[serde(rename = "options")]
             options: SessionOptions,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatSessionOpenDefaultArgs {}
+        pub struct __ChatSessionOpenDefaultArgs {}
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatCompleteArgs {
+        pub struct __ChatCompleteArgs {
             #[serde(rename = "req")]
             req: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatPingArgs {}
+        pub struct __ChatPingArgs {}
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatWatchArgs {
+        pub struct __ChatWatchArgs {
             #[serde(rename = "filter")]
             filter: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatWatchResultArgs {
+        pub struct __ChatWatchResultArgs {
             #[serde(rename = "filter")]
             filter: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatUploadArgs {
+        pub struct __ChatUploadArgs {
             #[serde(rename = "name")]
             name: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatUploadResultArgs {
+        pub struct __ChatUploadResultArgs {
             #[serde(rename = "name")]
             name: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatDuplexArgs {
+        pub struct __ChatDuplexArgs {
             #[serde(rename = "name")]
             name: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatDuplexResultArgs {
+        pub struct __ChatDuplexResultArgs {
             #[serde(rename = "name")]
             name: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatTakeArgs {
+        pub struct __ChatTakeArgs {
             #[serde(rename = "s")]
             s: Session,
         }
@@ -258,9 +258,9 @@ pub mod zpf_session {
             s: ::zpf_sdk::contract::Borrowed<'a, Session>,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatNestedOwnArgs {
+        pub struct __ChatNestedOwnArgs {
             #[serde(rename = "h")]
             h: Holder,
         }
@@ -280,9 +280,9 @@ pub mod zpf_session {
             outcome: ::zpf_codec::WitResult<::zpf_sdk::contract::Borrowed<'a, Session>, ::std::string::String>,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __ChatKeyedArgs {
+        pub struct __ChatKeyedArgs {
             #[serde(rename = "id")]
             id: u32,
             #[serde(rename = "an-exactly-23-chars-key")]

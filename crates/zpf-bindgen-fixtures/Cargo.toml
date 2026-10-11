@@ -1,0 +1,20 @@
+[package]
+name = "zpf-bindgen-fixtures"
+description = "zpf-bindgen 的编译夹具：types-only 与 session 契约以 Side::Both 生成，并做字节一致性与兼容性解码测试"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+zpf-codec = { workspace = true, default-features = false }
+zpf-sdk = { workspace = true }
+
+[build-dependencies]
+zpf-bindgen = { path = "../zpf-bindgen" }
+
+[dev-dependencies]
+proptest.workspace = true
+zpf-codec = { workspace = true, features = ["dynamic", "testing"] }
+zpf-contract.workspace = true

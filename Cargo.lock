@@ -2065,6 +2065,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-bindgen-fixtures"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-contract",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "zpf-cli"
 version = "0.1.0"
 dependencies = [

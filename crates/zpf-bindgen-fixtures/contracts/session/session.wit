@@ -1,0 +1,83 @@
+package zpf:session@1.2.0;
+
+/// 同包共享类型，引用跨包的 note
+interface types {
+  use zpf:notes/item@0.4.0.{note};
+
+  record preface {
+    title: string,
+    note: note,
+  }
+}
+
+/// 会话：资源、五种流形态、嵌套句柄、跨接口与跨包 use
+interface chat {
+  use types.{preface};
+  use zpf:notes/item@0.4.0.{note};
+
+  resource session {
+    constructor(options: session-options);
+    /// 向会话发送一条消息，并持续接收回复。
+    send: func(msg: string) -> stream<string>;
+    close: func();
+    open-default: static func() -> session;
+  }
+
+  record session-options {
+    topic: string,
+  }
+
+  /// 声明顺序故意与键序不同，用来核对参数与字段的排序。
+  record holder {
+    item: own<session>,
+    maybe: option<session>,
+    many: list<session>,
+    res: result<session, string>,
+  }
+
+  record borrow-box {
+    item: borrow<session>,
+  }
+
+  variant slot {
+    filled(session),
+    empty,
+  }
+
+  /// 完成一轮对话。
+  /// @idempotent
+  complete: func(req: string) -> result<string, string>;
+
+  ping: func();
+
+  watch: func(filter: string) -> stream<string>;
+
+  watch-result: func(filter: string) -> result<stream<string>, string>;
+
+  upload: func(name: string, input: stream<u8>) -> string;
+
+  upload-result: func(name: string, input: stream<u8>) -> result<u32, string>;
+
+  duplex: func(name: string, input: stream<u8>) -> stream<string>;
+
+  duplex-result: func(name: string, input: stream<u8>) -> result<stream<string>, string>;
+
+  take: func(s: own<session>) -> own<session>;
+
+  peek: func(s: borrow<session>) -> u32;
+
+  nested-own: func(h: holder) -> list<session>;
+
+  nested-borrow: func(
+    items: list<borrow<session>>,
+    maybe: option<borrow<session>>,
+    pair: tuple<borrow<session>, u32>,
+    outcome: result<borrow<session>, string>,
+    boxed: borrow-box,
+  );
+
+  keyed: func(a-key-of-exactly-24-char: u8, an-exactly-23-chars-key: u8, id: u32);
+
+  /// 跨接口的 preface 与跨包的 note。
+  greet: func(p: preface, n: note) -> string;
+}

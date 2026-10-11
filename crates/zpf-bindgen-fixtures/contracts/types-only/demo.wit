@@ -1,0 +1,79 @@
+package zpf:demo@1.2.0;
+
+/// 共享类型：覆盖全部类型映射
+interface types {
+  use zpf:shared/types@0.3.1.{point, level};
+
+  /// 权限
+  flags perms { read, write, exec }
+
+  enum color { red, green, blue-ish }
+
+  /// 字节别名
+  type blob = list<u8>;
+  type ratio = f32;
+  type maybe-name = option<string>;
+
+  /// 一个样本，字段覆盖字段位置的全部映射
+  record sample {
+    id: u64,
+    small: s8,
+    name: string,
+    letter: char,
+    flag: bool,
+    ratio: f32,
+    weight: f64,
+    data: list<u8>,
+    tags: list<string>,
+    scores: list<f32>,
+    weights: list<f64>,
+    chunks: list<list<u8>>,
+    maybe-data: option<list<u8>>,
+    maybe-ratio: option<f64>,
+    nick: maybe-name,
+    blob: blob,
+    scale: ratio,
+    pair: tuple<u8, f32>,
+    origin: point,
+    level: level,
+    perms: perms,
+    color: color,
+    outcome: result<u32, string>,
+    status: result<_, color>,
+    measured: result<f32>,
+    done: result,
+    %type: s32,
+    a-2b: u16,
+    an-exactly-23-chars-key: u8,
+    a-key-of-exactly-24-char: u8,
+  }
+
+  variant shape {
+    circle(f32),
+    rect(tuple<f64, f64>),
+    path(list<point>),
+    raw(list<u8>),
+    labeled(option<string>),
+    tinted(color),
+    nothing,
+  }
+}
+
+/// 目录：跨接口与跨包引用
+interface catalog {
+  use types.{sample, shape, perms, blob};
+  use zpf:shared/types@0.3.1.{point};
+
+  record entry {
+    sample: sample,
+    shapes: list<shape>,
+    at: option<point>,
+    extra: option<tuple<blob, f64>>,
+  }
+
+  type entries = list<entry>;
+
+  /// @idempotent
+  find: func(id: u64) -> option<entry>;
+  put: func(entry: entry, perms: perms) -> result<_, string>;
+}

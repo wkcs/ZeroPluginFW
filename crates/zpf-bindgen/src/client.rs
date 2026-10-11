@@ -703,16 +703,24 @@ impl Gen<'_> {
 
     fn emit_args_struct(&self, out: &mut Writer, f: &PreparedFn) {
         let lt = if f.lifetime { "<'a>" } else { "" };
-        out.line("#[derive(Debug, __serde::Serialize)]");
+        // 没有生命周期的参数结构体公开，并同时派生 Deserialize：字节一致性测试要
+        // `from_slice` 再 `to_vec`。含 `borrow` 的结构体带 `'a`，`Borrowed` 不能反序列化。
+        let vis = if f.lifetime {
+            out.line("#[derive(Debug, __serde::Serialize)]");
+            ""
+        } else {
+            out.line("#[derive(Debug, __serde::Serialize, __serde::Deserialize)]");
+            "pub "
+        };
         out.line(SERDE_CRATE);
         if f.params.is_empty() {
-            out.line(format!("struct {}{lt} {{}}", f.args_name));
+            out.line(format!("{vis}struct {}{lt} {{}}", f.args_name));
             return;
         }
         let mut params = f.params.iter().collect::<Vec<_>>();
         params
             .sort_by(|a, b| (a.wit.len(), a.wit.as_bytes()).cmp(&(b.wit.len(), b.wit.as_bytes())));
-        out.open(format!("struct {}{lt} {{", f.args_name));
+        out.open(format!("{vis}struct {}{lt} {{", f.args_name));
         for p in params {
             out.line(format!("#[serde({})]", self.param_attr(p)));
             out.line(format!("{}: {},", p.rust, p.field_ty));

@@ -136,16 +136,16 @@ pub mod zpf_session {
             async fn on_release(&self) {}
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __SessionSendArgs {
+        pub struct __SessionSendArgs {
             #[serde(rename = "msg")]
             msg: ::std::string::String,
         }
 
-        #[derive(Debug, __serde::Serialize)]
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
         #[serde(crate = "::zpf_codec::serde")]
-        struct __SessionCloseArgs {}
+        pub struct __SessionCloseArgs {}
 
         impl Session {
             /// 向会话发送一条消息，并持续接收回复。

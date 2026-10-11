@@ -13,6 +13,8 @@ default = ["dynamic"]
 # 关闭后只剩 serde 路径（`serde_support`），依赖闭包里没有 `zpf-contract` 与 `wit-parser`，
 # 供 bindgen 生成的代码使用。
 dynamic = ["dep:zpf-contract", "dep:base64", "dep:half", "dep:serde_json"]
+# 属性测试用的 `Value` 生成器。`zpf-bindgen-fixtures` 的字节一致性测试复用它。
+testing = ["dynamic", "dep:proptest"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -22,6 +24,7 @@ serde.workspace = true
 serde_bytes.workspace = true
 # float_roundtrip：保证 JSON 浮点解析与输出严格往返（默认解析器可能差 1 ulp）。
 serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
+proptest = { workspace = true, optional = true }
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 zpf-contract = { workspace = true, optional = true }

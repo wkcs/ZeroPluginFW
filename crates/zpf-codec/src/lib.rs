@@ -19,6 +19,9 @@ pub mod handle_scope;
 #[cfg(feature = "dynamic")]
 pub mod json;
 pub mod serde_support;
+/// 按 `XType` 生成合法 [`Value`] 的策略，供字节一致性等属性测试复用。
+#[cfg(feature = "testing")]
+pub mod testing;
 #[cfg(feature = "dynamic")]
 pub mod value;
 

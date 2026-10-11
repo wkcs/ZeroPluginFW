@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/zpf-abi",
     "crates/zpf-bindgen",
+    "crates/zpf-bindgen-fixtures",
     "crates/zpf-cli",
     "crates/zpf-codec",
     "crates/zpf-conformance",
