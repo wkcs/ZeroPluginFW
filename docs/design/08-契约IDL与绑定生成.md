@@ -99,17 +99,37 @@ interface chat {
 
 ## 3. 方法到内核调用的映射
 
+一个函数的参数里至多一个 `stream`。`stream` 参数不进入打开载荷；其余参数编码成下面的命名 map。
+
 | WIT 形式 | 内核原语 | 内核的方法字符串 |
 | --- | --- | --- |
 | `f: func(a: A) -> R` | 一元调用 | `f` |
 | `f: func(a: A) -> result<R, E>` | 一元调用。`E` 是业务错误，编码在载荷中 | `f` |
-| `f: func(a: A) -> stream<T>` | 流。首个参数作为打开流时的载荷，之后由提供者逐帧发送 `T` | `f` |
-| `f: func(a: A) -> result<stream<T>, E>` | 流。打开阶段可能直接以业务错误结束：第一帧为 `{"err": E}`，紧接着是 End | `f` |
-| `f: func(input: stream<T>) -> R` | 流。由消费者逐帧发送 `T`，最后一帧由提供者返回 `R` | `f` |
+| `f: func(a: A) -> stream<T>` | 流。提供者逐帧发送 `T`，方法返回后框架补 `End` | `f` |
+| `f: func(a: A) -> result<stream<T>, E>` | 流。第一帧永远是 `result<_, E>`，见下文 | `f` |
+| `f: func(a: A, input: stream<I>) -> R` | 客户端流。消费者逐帧发送 `I`；提供者把 `R` 作为唯一的数据帧，框架再补 `End` | `f` |
+| `f: func(a: A, input: stream<I>) -> stream<T>` | 双向流。输入方向是 `I` 帧，输出方向是 `T` 帧，方法返回后框架给输出方向补 `End` | `f` |
+| `f: func(a: A, input: stream<I>) -> result<stream<T>, E>` | 双向流。输出方向的首帧规则与 `result<stream<T>, E>` 相同 | `f` |
 | resource 的方法 `[method]session.send` | 在能力对象上发起的一元调用或流 | `session.send` |
-| resource 的构造函数或静态函数 | 在接口上发起调用，返回能力对象的句柄 | `session.new` 等 |
+| resource 的构造函数 | 在接口上发起调用，返回能力对象的句柄。内核方法名固定为 `<resource>.new` | `session.new` |
+| resource 的静态函数 | 在接口上发起调用。内核方法名是 `<resource>.<函数名>` | `session.<函数名>` |
 
 参数按照 WIT 函数的参数列表编码为一个**命名参数 map**，例如 `{"req": {...}}`。按名称而不是按位置编码，是为了让 minor 版本可以追加 option 参数。
+
+返回 `result<stream<T>, E>` 时，无论是只读流还是双向流的输出方向，第一帧永远是 `result<_, E>`，不是 `T`：
+
+- 成功是 `{"ok": null}`，之后才是 `T` 帧，方法返回后框架补 `End`。
+- 失败是 `{"err": E}`，之后是 `End`，没有 `T` 帧。
+
+服务端第一次 `send` 时由框架先补发 `{"ok": null}`。方法在任何数据帧之前返回 `Ok(Err(e))` 时，框架改为发送 `{"err": e}`。已经发送过数据帧再返回业务错误是协议违规，流以 `Internal` 终止。
+
+客户端流 `f(a, input: stream<I>) -> R`：消费者经发送端逐帧写出 `I`，并结束输入方向；提供者把返回值 `R` 编码成唯一的数据帧，框架再补 `End`。没有数据帧就结束，或返回值之后还有数据帧，都是协议违规。
+
+双向流 `f(a, input: stream<I>) -> stream<T>` 的客户端类型是 `Result<(TypedSender<I>, TypedReceiver<T>)>`。输出方向的每一帧是一个 `T`。
+
+双向且返回 `result<stream<T>, E>` 的客户端类型是 `Result<(TypedSender<I>, PendingReceiver<T, E>)>`。调用一返回就交出发送端；调用方再对 `PendingReceiver` 调用 `ready` 读取首帧。提供者可能要先读完输入才决定首帧，因此首帧要在发送端已经交出之后再读。只读的 `-> result<stream<T>, E>` 不同：客户端类型是 `Result<Result<TypedReceiver<T>, E>>`，返回给调用方之前已经读完首帧。
+
+resource 的构造函数占用内核方法名 `<resource>.new`。resource 的方法或静态函数不得命名为 `new`，生成阶段报错。
 
 ## 4. CBOR 规范映射
 
@@ -202,48 +222,118 @@ fingerprint(interface) = BLAKE3(规范化 JSON(interface 的类型树))
 
 ## 8. `zpf-bindgen`
 
-### 8.1 输入与输出
+M2 只生成 Rust。生成代码依赖 `zpf-sdk` 与 `zpf-codec`（`default-features = false`）。命令行：
 
 ```
-zpf bindgen --contract <包路径、zpk 或 "名称@范围"> --lang rust|ts --side client|server|both --out <目录>
+zpf bindgen --contract <目录或 .wit 文件> [--package ns:name] --side client|server|both --out <目录> [--lang rust]
 ```
 
-| 目标 | 生成内容 |
-| --- | --- |
-| Rust（native 与 wasm 共用） | 类型定义（serde 加 CBOR）；每个接口一个异步客户端 `XxxClient`（封装 ServiceRef 或 ServiceSet）；一个服务端 trait `Xxx`，再加上分发函数 `serve_xxx(impl Xxx)`；结构指纹常量 |
-| TypeScript | 类型定义；客户端（返回 `Promise` 和 `AsyncIterable`）；`implementXxx({...})` 帮助函数；结构指纹常量 |
+输出是 `<目录>/bindings.rs` 一个文件。`--package` 形如 `ns:name`，不含版本；省略时生成该路径下的全部包，仍写进同一个文件。`--lang ts` 向 stderr 打印「TypeScript 绑定在 M3 提供」，退出码 2。构建脚本里调用 `zpf_bindgen::generate`，把结果写到 `OUT_DIR` 再 `include!`。
 
-wasm guest 使用的 Rust 代码与 native 完全相同，区别只在于 SDK 后端：一个是 `zpf-sdk`，另一个是 `zpf-sdk-wasm`。
+每个包一个模块（`zero:llm` → `zero_llm`），其下每个接口一个模块（`chat`）。名为 `types` 的接口只生成类型，不生成下面的常量、客户端与服务端。可调用接口还生成 `INTERFACE`、`REQUIREMENT`、`FINGERPRINT`、`CONTRACT_TREE` 与 `register_attributes()`。`Side::Client` 生成客户端、资源代理与资源 trait；`Side::Server` 生成资源代理、接口 trait、资源 trait 与 `serve_xxx` / `dispatch`；`Side::Both` 两侧都生成。
 
-### 8.2 生成代码示意（Rust 客户端）
+### 8.1 接口常量与登记
+
+以包 `zero:llm@1.2.0` 的接口 `chat` 为例，常量写在接口模块里，不在客户端结构体上：
 
 ```rust
-pub struct ChatClient { inner: ServiceRef }
+pub const INTERFACE: &str = "zero.llm/chat@1.2.0";
+pub const REQUIREMENT: &str = "zero.llm/chat@^1.2";
+pub const FINGERPRINT: &str = "…";
+pub const CONTRACT_TREE: &str = "…";
 
-impl ChatClient {
-    pub const INTERFACE: &'static str = "zero.llm/chat@^1.2";
-
-    pub async fn lookup(ctx: &HostContext) -> Result<Self> {
-        Ok(Self { inner: ctx.lookup_one(Self::INTERFACE, None).await? })
-    }
-
-    pub async fn complete(&self, req: ChatRequest) -> Result<Result<ChatResponse, LlmError>> {
-        let payload = cbor::to_vec(&Args { req })?;
-        let resp = self.inner.invoke("complete", payload, Codec::Cbor).await?;
-        cbor::from_slice(&resp.payload)
-    }
-
-    pub async fn complete_stream(&self, req: ChatRequest)
-        -> Result<Result<impl Stream<Item = Result<ChatChunk>>, LlmError>> { /* ... */ }
+pub fn register_attributes() -> [(&'static str, &'static str); 2] {
+    [("zpf.fingerprint", FINGERPRINT), ("zpf.contract-tree", CONTRACT_TREE)]
 }
 ```
 
-返回类型 `Result<Result<T, E>>` 是**有意**写成两层的：
+| 名字 | 实际形状 |
+| --- | --- |
+| `INTERFACE` | 注册用的精确版本。包名里的 `:` 写成 `.`，版本是契约包版本 |
+| `REQUIREMENT` | 查找用的版本要求。主版本 ≥ 1 时是 `^MAJOR.MINOR`；`0.x` 时是 `^0.MINOR`；预发布版本写成完整的 `^版本` |
+| `FINGERPRINT` | 第 7 节结构指纹，64 位小写十六进制 |
+| `CONTRACT_TREE` | 同一棵规范化契约树的 JSON |
+| `register_attributes` | 上面两项组成的定长数组。登记写法是 `ctx.register(INTERFACE, &register_attributes())` |
 
-- 外层是传输错误 `ZpfError`，比如提供者不可用、超时。
-- 内层是契约定义的业务错误，比如 `rate-limited`。
+### 8.2 客户端、资源与服务端
 
-两类错误的处理策略不同，所以不合并。
+客户端是同步的 `lookup`，持有 `HostContext` 与 `ServiceRef`。每个方法的最后一个参数是 `InvokeOpts`。一元调用走 `zpf_sdk::contract::call`：参数编成命名结构体，应答在解码作用域里解回 Rust 值。
+
+```rust
+pub struct ChatClient {
+    ctx: ::zpf_sdk::HostContext,
+    svc: ::zpf_sdk::ServiceRef,
+}
+
+impl ChatClient {
+    pub fn lookup(
+        ctx: &::zpf_sdk::HostContext,
+        selector: Option<&str>,
+    ) -> ::zpf_sdk::Result<Self> { /* lookup_one(REQUIREMENT, …, BindMode::Rebindable) */ }
+}
+```
+
+客户端返回值按 WIT 形态生成（外层 `Result` 是传输错误）：
+
+| WIT | 客户端返回值 |
+| --- | --- |
+| `-> R` | `Result<R>` |
+| `-> result<R, E>` | `Result<Result<R, E>>` |
+| `-> stream<T>` | `Result<TypedReceiver<T>>` |
+| `-> result<stream<T>, E>` | `Result<Result<TypedReceiver<T>, E>>`，返回前已读首帧 |
+| `(input: stream<I>) -> R` | `Result<ClientStream<I, R>>`，`sender()` 发送，`finish()` 取 `R` |
+| `(input: stream<I>) -> stream<T>` | `Result<(TypedSender<I>, TypedReceiver<T>)>` |
+| `(input: stream<I>) -> result<stream<T>, E>` | `Result<(TypedSender<I>, PendingReceiver<T, E>)>`，先交出发送端，再 `PendingReceiver::ready` |
+
+`Result<Result<T, E>>` 的两层是有意的：外层是传输错误（提供者不可用、超时），内层是契约里的业务错误。两类错误的处理策略不同，所以不合并。
+
+资源类型同时有远端与本地两种形态，内部是 `Resource<dyn XxxResource>`：
+
+```rust
+pub struct Session {
+    inner: ::zpf_sdk::contract::Resource<dyn SessionResource>,
+}
+```
+
+- **远端**：反序列化得到的总是 `Remote`（`HostContext` 加句柄槽）。丢弃尚未转移的句柄时释放它；已经转移时 `handle()` 为 `None`，`service()` 与再次序列化失败。
+- **本地**：`Session::local(obj)` 把实现包进 `Arc`，并装上 `on_release`。放进返回值时，框架在编码结束后把它登记成匿名服务，不在 `local` 当时登记。
+
+序列化写成 `own`。顶层参数上的 `borrow<R>` 在客户端是 `Borrowed<'_, R>`，只在本次调用期间借出。
+
+资源 trait 带默认的 `on_release`。流方法的端点由框架传入，不出现在 WIT 参数列表里：
+
+```rust
+#[::zpf_sdk::async_trait]
+pub trait SessionResource: Send + Sync + 'static {
+    async fn send(&self, msg: String, out: ::zpf_sdk::contract::TypedSender<String>) -> ::zpf_sdk::Result<()>;
+    async fn on_release(&self) {}
+}
+```
+
+构造函数的 Rust 方法名是 `<resource>_new`（内核方法名仍是 `<resource>.new`）。静态函数是 `<resource>_<函数名>`。
+
+服务端是接口 trait、`serve_xxx` 与 `XxxServer<T>`。`serve_xxx` 只保存实现并返回服务器，由插件在一元入口调用 `dispatch`、在打开流时调用 `dispatch_stream`。`dispatch_stream` 返回 `Ok` 后，SDK 补发 `End`。
+
+```rust
+pub struct ChatServer<T> {
+    ctx: ::zpf_sdk::HostContext,
+    imp: T,
+    objects: ::zpf_sdk::contract::ObjectTable,
+}
+
+pub fn serve_chat<T: Chat>(ctx: &::zpf_sdk::HostContext, imp: T) -> ChatServer<T> { /* … */ }
+
+impl<T: Chat> ChatServer<T> {
+    pub async fn dispatch(&self, mut call: ::zpf_sdk::Call) -> ::zpf_sdk::Result<::zpf_sdk::Reply> { /* … */ }
+    pub async fn dispatch_stream(&self, mut call: ::zpf_sdk::Call, end: ::zpf_sdk::StreamEnd) -> ::zpf_sdk::Result<()> { /* … */ }
+}
+```
+
+需要解码参数时，`call` 是 `mut`。`object_id == 0` 走接口方法（`self.imp`）；否则按 token 从对象表取出对象，再按 `(资源裸名字, 内核方法名)` 分派。`$release` 只在 `dispatch` 里处理：从表中移除对象，并调用登记时附上的 `on_release`。表里没有这个 token 时记一条 debug 日志，应答仍是 `()`。
+
+同一个 `HostContext`（同一个插件实例）只有一张对象表。`serve_*` 经 `ctx.object_table()` 拿到它，token 从 1 递增，在该实例内唯一。两个 `serve_*` 不会各自从 1 编号。对象按资源的裸名字索引（WIT 原名，不含接口名）。两个接口声明了同名 resource 时，调用若进入另一个接口的同名分支，`downcast` 到那个接口的 trait 对象会失败，返回 `InvalidArgument`，消息是「对象不存在」。
+
+句柄可以出现在参数与返回值的任意嵌套位置。编码和解码期间，`zpf_codec::handle_scope` 用线程局部变量收集和还原下标，因此这两步必须在同步代码里做完，不能跨 `.await`。流的数据帧不建立这个作用域，帧里不能带句柄。线上形式仍是标签 40101 加 `handles` 下标。
 
 ### 8.3 绑定如何分发
 
