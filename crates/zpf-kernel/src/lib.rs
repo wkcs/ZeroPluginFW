@@ -3,6 +3,7 @@
 //! 内核只负责“发现、解析、加载、启停、卸载插件，并在插件之间路由调用”。
 //! 本 crate 不依赖任何运行时实现（wasmtime、JS 引擎等）。
 
+pub mod acl;
 pub mod error;
 pub mod graph;
 pub mod ids;
