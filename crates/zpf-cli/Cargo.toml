@@ -1,0 +1,29 @@
+[package]
+name = "zpf-cli"
+description = "zpf 命令行：目前只有 `zpf run <app.toml>`，加载应用配置、启动插件、等待退出信号并逆序停止"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "zpf_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zpf"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zpf-kernel = { path = "../zpf-kernel" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

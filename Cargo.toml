@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/zpf-abi",
+    "crates/zpf-cli",
     "crates/zpf-conformance",
     "crates/zpf-conformance/plugins/bad-abi",
     "crates/zpf-conformance/plugins/echo-consumer",
@@ -23,8 +24,10 @@ rust-version = "1.80"
 arc-swap = "1"
 async-trait = "0.1"
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 humantime-serde = "1"
+libc = "0.2"
 libloading = "0.8"
 proc-macro2 = "1"
 proptest = "1"
@@ -38,6 +41,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 trybuild = "1"
 zpf-abi = { path = "crates/zpf-abi" }
 zpf-sdk = { path = "crates/zpf-sdk" }

@@ -1,0 +1,398 @@
+//! `zpf` 命令行（库部分）：目前只有 `zpf run <app.toml>`。
+//!
+//! 流程：`Boot` 读取应用配置并构建内核 -> 订阅生命周期事件并逐行打印到 stdout -> `start`
+//! -> 等待 Ctrl-C（SIGINT）或 SIGTERM -> `shutdown` -> 打印每个插件的最终状态。
+//!
+//! 日志（`tracing`）输出到 stderr，stdout 只有格式固定的事件行与状态行（见 [`format`]）。
+//!
+//! 退出码：0 正常；1 停止之后有插件处于 `Failed`；2 引导失败（应用配置无法读取或无效等）或命令行用法错误。
+//!
+//! `main` 只是调用 [`run`]；事件格式化与退出码计算在 [`format`] 里，是不做 I/O 的纯函数。
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use clap::{Args, Parser, Subcommand};
+use tokio::sync::{broadcast, oneshot};
+use zpf_kernel::boot::{Boot, BootError};
+
+pub mod format;
+
+use format::{
+    format_error_chain, format_event, format_status, outcome_of, Outcome, EXIT_BOOT_FAILED,
+};
+
+/// 命令行参数。
+#[derive(Debug, Parser)]
+#[command(name = "zpf", version, about = "zpf 插件框架命令行")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// 加载应用配置，启动全部插件，等待 Ctrl-C 或 SIGTERM，然后按启动的逆序停止
+    Run(RunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// 应用配置文件（zpf.app.toml）的路径
+    #[arg(value_name = "app.toml")]
+    pub app: PathBuf,
+}
+
+/// 命令行入口：解析参数、运行、返回退出码。
+///
+/// 参数解析失败或请求帮助/版本时，由 clap 打印信息；用法错误的退出码是 2，帮助与版本是 0。
+pub fn run<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let code = e.exit_code();
+            // 打印失败（例如 stderr 已关闭）时也没有更好的办法，忽略
+            let _ = e.print();
+            return ExitCode::from(u8::try_from(code).unwrap_or(EXIT_BOOT_FAILED));
+        }
+    };
+    init_tracing();
+    match cli.command {
+        Command::Run(args) => run_app(args),
+    }
+}
+
+/// 日志写到 stderr。级别由 `RUST_LOG` 控制，默认 `info`。重复初始化（测试里）不是错误。
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .try_init();
+}
+
+fn run_app(args: RunArgs) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("错误: 无法创建 tokio 运行时: {e}");
+            return ExitCode::from(format::EXIT_PLUGIN_FAILED);
+        }
+    };
+    let code = runtime.block_on(async {
+        // 信号处理必须在启动之前登记，否则启动期间收到的信号会按默认行为直接终止进程
+        let mut signals = match Signals::install() {
+            Ok(signals) => signals,
+            Err(e) => {
+                eprintln!("错误: 无法登记退出信号处理: {e}");
+                return format::EXIT_PLUGIN_FAILED;
+            }
+        };
+        let boot = Boot::new().profile(&args.app);
+        let out: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
+        let shutdown = async move {
+            let name = signals.recv().await;
+            tracing::info!("收到 {name}，开始停止");
+        };
+        match execute(boot, out, shutdown).await {
+            Ok(outcome) => outcome.exit_code(),
+            Err(e) => {
+                eprintln!("{}", format_error_chain(&e));
+                EXIT_BOOT_FAILED
+            }
+        }
+    });
+    ExitCode::from(code)
+}
+
+/// 事件行与状态行的输出目的地。真正运行时是 stdout，单元测试里是内存缓冲区。
+pub type SharedWriter = Arc<Mutex<dyn Write + Send>>;
+
+/// 写一行并立刻刷新（stdout 被管道读取时，调用方希望一有事件就能看到）。
+/// 写失败（例如读端已关闭）不应该让内核停不下来，所以忽略错误。
+fn write_line(out: &SharedWriter, line: &str) {
+    let mut guard: MutexGuard<'_, dyn Write + Send> =
+        out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = writeln!(guard, "{line}");
+    let _ = guard.flush();
+}
+
+/// 运行一个应用：构建、启动、等待 `shutdown` 完成、停止、打印最终状态。
+///
+/// - 引导失败返回 [`BootError`]，不打印任何事件；
+/// - `shutdown` 在 `start` 进行期间完成时，等待启动编排结束后立刻停止
+///   （`start` 的 Future 不会被丢弃：丢弃它并不会中断内核里的启动编排，
+///   而停止与启动共用同一把锁，所以先等启动结束才能保证“启动 -> 停止”的顺序确定）；
+/// - 事件在 `start` 之前订阅，所以启动期的全部事件（包括被拒绝插件的 `Failed`）都会输出，
+///   并且全部在最终状态之前输出。
+pub async fn execute(
+    boot: Boot,
+    out: SharedWriter,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Outcome, BootError> {
+    let kernel = boot.build()?;
+
+    let (flush_tx, flush_rx) = oneshot::channel::<()>();
+    let printer = tokio::spawn(print_events(kernel.subscribe(), out.clone(), flush_rx));
+
+    tokio::pin!(shutdown);
+    let mut signaled = false;
+    let start_future = kernel.start();
+    tokio::pin!(start_future);
+    let start_result = tokio::select! {
+        // 先轮询 start：保证它至少被轮询过一次，启动编排任务已经创建
+        biased;
+        result = &mut start_future => result,
+        _ = &mut shutdown => {
+            signaled = true;
+            tracing::info!("启动期间收到退出信号，等待启动结束后停止");
+            start_future.await
+        }
+    };
+    let start_failed = match &start_result {
+        Ok(()) => false,
+        Err(e) => {
+            tracing::error!("启动失败: {e}");
+            true
+        }
+    };
+    if !signaled && !start_failed {
+        tracing::info!("应用已启动，按 Ctrl-C 或发送 SIGTERM 停止");
+        shutdown.await;
+    }
+
+    kernel.shutdown().await;
+
+    // 通知打印任务：把已经发出的事件打印完再结束，保证事件行都排在状态行之前
+    let _ = flush_tx.send(());
+    if let Err(e) = printer.await {
+        tracing::error!("事件打印任务异常: {e}");
+    }
+
+    let statuses = kernel.status();
+    for status in &statuses {
+        write_line(&out, &format_status(status));
+    }
+    Ok(outcome_of(&statuses, start_failed))
+}
+
+/// 打印事件，直到收到 `flush` 信号（再排空缓冲里剩下的）或者发送端关闭。
+async fn print_events(
+    mut events: broadcast::Receiver<zpf_kernel::state::LifecycleEvent>,
+    out: SharedWriter,
+    mut flush: oneshot::Receiver<()>,
+) {
+    use broadcast::error::{RecvError, TryRecvError};
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut flush => {
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => write_line(&out, &format_event(&event)),
+                        Err(TryRecvError::Lagged(n)) => {
+                            tracing::warn!("事件消费太慢，丢失了 {n} 条事件");
+                        }
+                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                    }
+                }
+                return;
+            }
+            received = events.recv() => match received {
+                Ok(event) => write_line(&out, &format_event(&event)),
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!("事件消费太慢，丢失了 {n} 条事件");
+                }
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
+}
+
+/// 退出信号：unix 下是 SIGINT 与 SIGTERM，其余平台只有 Ctrl-C。
+///
+/// 创建（登记）与等待分开，调用方可以在启动内核之前就登记好。
+pub struct Signals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    /// 登记 SIGINT 与 SIGTERM。必须在 tokio 运行时内调用。
+    pub fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// 等到收到其中一个信号，返回它的名字。
+    pub async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => "SIGTERM",
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Signals {
+    /// 非 unix 平台只支持 Ctrl-C，由 `tokio::signal::ctrl_c` 在等待时登记。
+    pub fn install() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// 等到收到 Ctrl-C。
+    pub async fn recv(&mut self) -> &'static str {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => "Ctrl-C",
+            // 登记失败时无法等待信号；与其立刻退出，不如永远等下去由外部终止进程
+            Err(e) => {
+                tracing::error!("无法监听 Ctrl-C: {e}");
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::future::ready;
+
+    use super::*;
+
+    /// 可以共享给 `SharedWriter` 的内存缓冲区。
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buffer {
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// 任意格式合法的发布者指纹（只做格式校验）。
+    const PUBLISHER: &str = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k";
+
+    /// 写一个 `plugins/` 为空的应用目录；`plugins` 是 `[plugins]` 表的内容。
+    fn write_app(plugins: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("plugins")).unwrap();
+        let profile = dir.path().join("zpf.app.toml");
+        fs::write(
+            &profile,
+            format!(
+                "schema = 1\n\n[app]\nname = \"cli-test\"\n\n[publishers]\nzero = {{ key = \"{PUBLISHER}\" }}\n\n[sources]\ncatalogs = [\"dir:./plugins\"]\n\n[plugins]\n{plugins}"
+            ),
+        )
+        .unwrap();
+        (dir, profile)
+    }
+
+    #[tokio::test]
+    async fn empty_app_exits_cleanly_with_no_output() {
+        let (_dir, profile) = write_app("");
+        let buffer = Buffer::default();
+        let outcome = execute(
+            Boot::new().profile(&profile),
+            Arc::new(Mutex::new(buffer.clone())),
+            ready(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Clean);
+        assert!(buffer.lines().is_empty(), "{:?}", buffer.lines());
+    }
+
+    #[tokio::test]
+    async fn missing_plugin_is_reported_as_failed_and_gives_exit_code_one() {
+        let (_dir, profile) = write_app("\"test.missing\" = { version = \"^1\" }\n");
+        let buffer = Buffer::default();
+        // 信号在启动期间就已经到达：同样要走完 start -> shutdown -> 打印最终状态
+        let outcome = execute(
+            Boot::new().profile(&profile),
+            Arc::new(Mutex::new(buffer.clone())),
+            ready(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::PluginFailed);
+        assert_eq!(outcome.exit_code(), 1);
+
+        let lines = buffer.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("event plugin=test.missing from=Discovered to=Failed reason=\""),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("status plugin=test.missing state=Failed reason=\""),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_profile_is_a_boot_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = execute(
+            Boot::new().profile(dir.path().join("不存在.toml")),
+            Arc::new(Mutex::new(Buffer::default())),
+            ready(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BootError::ProfileRead { .. }), "{err}");
+    }
+
+    #[test]
+    fn run_returns_2_for_a_missing_profile_and_for_bad_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("不存在.toml");
+        assert_eq!(
+            run(["zpf".into(), "run".into(), missing.into_os_string()]),
+            ExitCode::from(2)
+        );
+        assert_eq!(run(["zpf", "run"]), ExitCode::from(2));
+        assert_eq!(run(["zpf", "bogus"]), ExitCode::from(2));
+    }
+
+    #[test]
+    fn cli_parses_run_with_the_app_path() {
+        let cli = Cli::try_parse_from(["zpf", "run", "a/b.toml"]).unwrap();
+        let Command::Run(args) = cli.command;
+        assert_eq!(args.app, PathBuf::from("a/b.toml"));
+    }
+}
