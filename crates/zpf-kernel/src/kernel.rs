@@ -426,7 +426,11 @@ impl Inner {
         self.registry.withdraw(self.nodes[node].instance_id);
         if let Some(slot) = slot {
             slot.close();
-            slot.cancel_token().cancel();
+            // 仍在执行的调用以 PluginFault 结束（04 章第 8 节），消费者可以按可重试处理
+            slot.cancel_with(ZpfError::new(
+                ErrorCode::PluginFault,
+                format!("插件 {} 已失败: {reason}", slot.plugin()),
+            ));
         }
         self.transition(node, PluginState::Failed, Some(reason.clone()));
         reason
@@ -514,13 +518,14 @@ impl Inner {
             }
         }
         let slot = instance
+            .clone()
             .map(|instance| InstanceSlot::new(n.instance_id, n.manifest.identity(), instance));
         n.runtime.lock().unwrap().slot = slot.clone();
         self.transition(node, PluginState::Loaded, None);
 
-        if let Some(slot) = &slot {
+        if let Some(instance) = &instance {
             let result = self
-                .run_callback("init", slot.instance().init(n.config.clone()))
+                .run_callback("init", instance.init(n.config.clone()))
                 .await;
             if let Err(reason) = result {
                 return Err(self.fail(node, reason));
@@ -528,8 +533,8 @@ impl Inner {
         }
         self.transition(node, PluginState::Initialized, None);
 
-        if let Some(slot) = &slot {
-            if let Err(reason) = self.run_callback("start", slot.instance().start()).await {
+        if let (Some(instance), Some(slot)) = (&instance, &slot) {
+            if let Err(reason) = self.run_callback("start", instance.start()).await {
                 return Err(self.fail(node, reason));
             }
             self.registry.publish(slot);
@@ -563,21 +568,31 @@ impl Inner {
                     slot.plugin()
                 ),
             }
-            if let Err(reason) = self.run_callback("stop", slot.instance().stop()).await {
-                tracing::warn!("插件 {}: {reason}", slot.plugin());
+            if let Some(instance) = slot.instance() {
+                if let Err(reason) = self.run_callback("stop", instance.stop()).await {
+                    tracing::warn!("插件 {}: {reason}", slot.plugin());
+                }
             }
         }
         self.transition(node, PluginState::Stopped, None);
         self.transition(node, PluginState::Unloaded, None);
         self.router.release_owner(n.instance_id);
-        n.runtime.lock().unwrap().slot = None;
+        self.release_slot(node);
     }
 
     fn unload_failed(&self, node: usize) {
         let n = &self.nodes[node];
         self.transition(node, PluginState::Unloaded, None);
         self.router.release_owner(n.instance_id);
-        n.runtime.lock().unwrap().slot = None;
+        self.release_slot(node);
+    }
+
+    /// 卸载收尾：让槽位放掉实例（槽位可能还被 sticky 句柄、注册表条目引用），并清掉节点上的引用。
+    fn release_slot(&self, node: usize) {
+        let slot = self.nodes[node].runtime.lock().unwrap().slot.take();
+        if let Some(slot) = slot {
+            slot.release_instance();
+        }
     }
 
     /// 路由报告某个实例返回了 `PluginFault`：`Active -> Failed`。

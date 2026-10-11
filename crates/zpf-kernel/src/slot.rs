@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -16,7 +16,8 @@ use crate::error::{ErrorCode, Result, ZpfError};
 use crate::ids::PluginId;
 use crate::instance::Instance;
 
-/// 实例编号，进程内唯一。插件被重新加载会得到新的编号。
+/// 实例编号，进程内唯一。M1 中每个插件只有一个实例，编号在构建内核时分配；
+/// M5 的重启与热升级会为每个新实例分配新的编号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InstanceId(pub u64);
 
@@ -53,9 +54,12 @@ pub enum DrainOutcome {
 pub struct InstanceSlot {
     id: InstanceId,
     plugin: PluginId,
-    instance: Arc<dyn Instance>,
+    /// 卸载时由内核取走（[`InstanceSlot::release_instance`]）。槽位本身会被注册表条目、
+    /// sticky 句柄等继续持有，但实例不应该因此活得比 `Unloaded` 更久。
+    instance: Mutex<Option<Arc<dyn Instance>>>,
     load: watch::Sender<Load>,
     cancel: CancellationToken,
+    cancel_reason: Mutex<Option<ZpfError>>,
 }
 
 impl fmt::Debug for InstanceSlot {
@@ -78,9 +82,10 @@ impl InstanceSlot {
         Arc::new(Self {
             id,
             plugin,
-            instance,
+            instance: Mutex::new(Some(instance)),
             load,
             cancel: CancellationToken::new(),
+            cancel_reason: Mutex::new(None),
         })
     }
 
@@ -92,13 +97,46 @@ impl InstanceSlot {
         &self.plugin
     }
 
-    pub fn instance(&self) -> &Arc<dyn Instance> {
-        &self.instance
+    /// 取得实例。实例已经被 [`InstanceSlot::release_instance`] 释放后返回 `None`。
+    pub fn instance(&self) -> Option<Arc<dyn Instance>> {
+        self.instance.lock().unwrap().clone()
     }
 
-    /// 排空超时后用来取消全部在途调用和流的令牌。
+    /// 卸载：丢弃槽位持有的实例引用。仍在执行中的调用持有各自的引用，会自然结束。
+    pub fn release_instance(&self) {
+        let released = self.instance.lock().unwrap().take();
+        // 在锁外丢弃，避免实例的 Drop 里重入槽位
+        drop(released);
+    }
+
+    /// 取消全部在途调用和流用的令牌。
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
+    }
+
+    /// 取消全部在途调用和流，并记录它们应当收到的错误（只有第一次的原因生效）。
+    pub fn cancel_with(&self, err: ZpfError) {
+        {
+            let mut reason = self.cancel_reason.lock().unwrap();
+            if reason.is_none() {
+                *reason = Some(err);
+            }
+        }
+        self.cancel.cancel();
+    }
+
+    /// 被取消的调用和流收到的错误：[`InstanceSlot::cancel_with`] 记录的原因，没有则是 `Cancelled`。
+    pub fn cancel_error(&self) -> ZpfError {
+        self.cancel_reason
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                ZpfError::new(
+                    ErrorCode::Cancelled,
+                    format!("插件 {} 的调用被取消", self.plugin),
+                )
+            })
     }
 
     pub fn is_accepting(&self) -> bool {
@@ -149,7 +187,10 @@ impl InstanceSlot {
             return DrainOutcome::Clean;
         }
         let cancelled = self.inflight();
-        self.cancel.cancel();
+        self.cancel_with(ZpfError::new(
+            ErrorCode::Cancelled,
+            format!("插件 {} 排空超时，调用被取消", self.plugin),
+        ));
         if self.wait_idle(grace).await {
             DrainOutcome::Forced { cancelled }
         } else {
@@ -265,6 +306,40 @@ mod tests {
             .drain(Duration::from_secs(10), Duration::from_secs(2))
             .await;
         assert_eq!(outcome, DrainOutcome::Stuck { remaining: 1 });
+    }
+
+    #[tokio::test]
+    async fn cancel_with_records_the_first_reason_only() {
+        let (_mock, slot) = mock_slot("a");
+        assert_eq!(slot.cancel_error().code, ErrorCode::Cancelled, "默认原因");
+        slot.cancel_with(ZpfError::new(ErrorCode::PluginFault, "崩溃"));
+        slot.cancel_with(ZpfError::new(ErrorCode::Cancelled, "后来的原因被忽略"));
+        assert!(slot.cancel_token().is_cancelled());
+        let err = slot.cancel_error();
+        assert_eq!(err.code, ErrorCode::PluginFault);
+        assert_eq!(err.message, "崩溃");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_drain_records_a_cancelled_reason() {
+        let (_mock, slot) = mock_slot("a");
+        let _guard = slot.enter().unwrap();
+        slot.drain(Duration::from_secs(1), Duration::from_secs(1))
+            .await;
+        let err = slot.cancel_error();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        assert!(err.message.contains("排空超时"));
+    }
+
+    #[tokio::test]
+    async fn release_instance_drops_the_slots_reference() {
+        let (mock, slot) = mock_slot("a");
+        assert!(slot.instance().is_some());
+        assert_eq!(Arc::strong_count(&mock), 2, "测试持有一份，槽位持有一份");
+        slot.release_instance();
+        assert!(slot.instance().is_none());
+        assert_eq!(Arc::strong_count(&mock), 1);
+        slot.release_instance(); // 可以重复调用
     }
 
     #[test]

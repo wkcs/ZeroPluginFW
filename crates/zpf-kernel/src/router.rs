@@ -171,17 +171,16 @@ impl Router {
             call,
             deadline,
         } = self.prepare(caller, handle, method, payload, codec, opts)?;
-        let instance = slot.instance().clone();
+        let Some(instance) = slot.instance() else {
+            return Err(unavailable_released(&slot));
+        };
         let result = tokio::select! {
             result = instance.invoke(call) => result,
             _ = sleep_until_opt(deadline) => Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
                 format!("调用 `{method}` 超过 deadline"),
             )),
-            _ = slot.cancel_token().cancelled() => Err(ZpfError::new(
-                ErrorCode::Cancelled,
-                format!("插件 {} 正在停止，调用被取消", slot.plugin()),
-            )),
+            _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
         // 先让上面被丢弃的 Future 通知提供者取消，再释放在途数
         drop(guard);
@@ -207,21 +206,25 @@ impl Router {
             call,
             deadline,
         } = self.prepare(caller, handle, method, payload, codec, opts)?;
-        let (consumer, provider, control) = stream::pair(self.limits, slot.cancel_token(), guard);
+        let Some(instance) = slot.instance() else {
+            return Err(unavailable_released(&slot));
+        };
+        let fallback = {
+            let slot = slot.clone();
+            Arc::new(move || slot.cancel_error())
+        };
+        let (consumer, provider, control) =
+            stream::pair_with_fallback(self.limits, slot.cancel_token(), fallback, guard);
         if let Some(deadline) = deadline {
             control.abort_at(deadline);
         }
-        let instance = slot.instance().clone();
         let opened = tokio::select! {
             opened = instance.open_stream(call, provider) => opened,
             _ = sleep_until_opt(deadline) => Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
                 format!("打开流 `{method}` 超过 deadline"),
             )),
-            _ = slot.cancel_token().cancelled() => Err(ZpfError::new(
-                ErrorCode::Cancelled,
-                format!("插件 {} 正在停止，打开流被取消", slot.plugin()),
-            )),
+            _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
         match opened {
             Ok(()) => Ok(consumer),
@@ -323,6 +326,13 @@ impl Router {
             }
         }
     }
+}
+
+fn unavailable_released(slot: &InstanceSlot) -> ZpfError {
+    ZpfError::new(
+        ErrorCode::Unavailable,
+        format!("插件 {} 已经卸载", slot.plugin()),
+    )
 }
 
 fn invalid_handle(handle: u64) -> ZpfError {
