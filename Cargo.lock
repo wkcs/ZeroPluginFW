@@ -2047,6 +2047,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-codec"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "half",
+ "thiserror",
+ "zpf-contract",
+]
+
+[[package]]
 name = "zpf-conformance"
 version = "0.1.0"
 dependencies = [

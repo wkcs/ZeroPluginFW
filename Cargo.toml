@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/zpf-abi",
     "crates/zpf-cli",
+    "crates/zpf-codec",
     "crates/zpf-conformance",
     "crates/zpf-conformance/plugins/bad-abi",
     "crates/zpf-conformance/plugins/echo-consumer",

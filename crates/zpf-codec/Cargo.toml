@@ -1,0 +1,14 @@
+[package]
+name = "zpf-codec"
+description = "zpf 契约载荷的编解码：值模型与确定性 CBOR 的动态编解码"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ciborium.workspace = true
+half.workspace = true
+thiserror.workspace = true
+zpf-contract.workspace = true
