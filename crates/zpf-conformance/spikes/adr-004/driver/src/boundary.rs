@@ -46,6 +46,7 @@ fn take_outcome(mut result: ZResult) -> Outcome {
         };
         result.payload.release();
         result.details.release();
+        result.handles.release();
         outcome
     }
 }
@@ -88,7 +89,7 @@ unsafe extern "C" fn stub_register(
     ZResult::ok(ZBytes::borrowed(&ZERO_HANDLE), codec::RAW)
 }
 
-unsafe extern "C" fn stub_register_anonymous(_: *mut c_void) -> ZResult {
+unsafe extern "C" fn stub_register_anonymous(_: *mut c_void, _: u64) -> ZResult {
     unavailable()
 }
 
@@ -242,7 +243,9 @@ impl RawPlugin {
             origin: ZBytes::EMPTY,
             traceparent: ZBytes::EMPTY,
             headers: ZBytes::EMPTY,
+            handles: ZBytes::EMPTY,
             deadline_ms: 0,
+            object_id: 0,
         }
     }
 

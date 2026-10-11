@@ -341,7 +341,7 @@ unsafe extern "C" fn host_register(host: *mut c_void, interface: ZBytes, attrs: 
     })
 }
 
-unsafe extern "C" fn host_register_anonymous(_host: *mut c_void) -> ZResult {
+unsafe extern "C" fn host_register_anonymous(_host: *mut c_void, _token: u64) -> ZResult {
     guard_result("register_anonymous", || {
         Err(ZpfError::new(ErrorCode::Unavailable, "M1 不支持匿名注册"))
     })

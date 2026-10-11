@@ -321,6 +321,7 @@ fn take_call(mut call: ZCall) -> SeenCall {
         call.origin.release();
         call.traceparent.release();
         call.headers.release();
+        call.handles.release();
         seen
     }
 }
@@ -821,7 +822,9 @@ impl CallSpec {
             origin: ZBytes::borrowed(&self.origin),
             traceparent: ZBytes::borrowed(self.traceparent.as_bytes()),
             headers: ZBytes::borrowed(&self.headers),
+            handles: ZBytes::EMPTY,
             deadline_ms: self.deadline_ms,
+            object_id: 0,
         }
     }
 
@@ -837,7 +840,9 @@ impl CallSpec {
             origin: counted(&self.origin, counter),
             traceparent: counted(self.traceparent.as_bytes(), counter),
             headers: counted(&self.headers, counter),
+            handles: ZBytes::EMPTY,
             deadline_ms: self.deadline_ms,
+            object_id: 0,
         }
     }
 }
@@ -929,7 +934,7 @@ impl FakeHost {
     pub(crate) fn register_anonymous(&self) -> NativeResult {
         let api = self.ptr.api();
         // SAFETY: 同上。
-        NativeResult::from_raw(unsafe { (api.register_anonymous)(api.host) })
+        NativeResult::from_raw(unsafe { (api.register_anonymous)(api.host, 0) })
     }
 
     pub(crate) fn lookup_one(&self, req: &str, selector: &str, mode: u8) -> NativeResult {

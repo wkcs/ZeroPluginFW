@@ -12,6 +12,11 @@
 //! - 动态库只导出一个符号 [`ENTRY_SYMBOL`]，其签名为 [`EntryFn`]。
 //! - 字符串列表（`origin`、`headers`、`attrs`）的编码由 kernel 和 SDK 各自实现（需要堆分配），
 //!   本 crate 只提供无堆分配的遍历器 [`StrList`]。
+//! - 能力对象句柄通过 [`ZCall::handles`] 与 [`ZResult::handles`] 传递，编码是 `u64` 小端数组；
+//!   请求里最高位（[`handle::BORROW_FLAG`]）置位表示 `borrow`，否则为 `own`；应答里的句柄一律是 `own`。
+//!   本 crate 只提供无堆分配的遍历器 [`HandleList`]。
+//! - ABI 次版本 1 起 [`ZCall`]、[`ZResult`] 增加了 `handles` 等字段、`register_anonymous` 多了 `token` 参数，
+//!   与次版本 0 的结构布局不兼容，所以内核会拒绝 `abi_minor < 1` 的动态库（需要重新构建插件）。
 
 #![no_std]
 
@@ -20,7 +25,11 @@ use core::ffi::c_void;
 /// ABI 主版本号。主版本不一致时拒绝加载。
 pub const ABI_MAJOR: u16 = 1;
 /// ABI 次版本号。新增字段只升次版本，靠各结构体的 `size` 字段兼容。
-pub const ABI_MINOR: u16 = 0;
+///
+/// 次版本 1：`ZCall` 增加 `handles`、`object_id`，`ZResult` 增加 `handles`，
+/// `ZHostApi.register_anonymous` 增加 `token` 参数。这些改动改变了既有结构的布局，
+/// 因此内核拒绝 `abi_minor < 1` 的动态库。
+pub const ABI_MINOR: u16 = 1;
 /// 动态库必须导出的唯一符号（以 NUL 结尾，便于传给 `dlsym`）。
 pub const ENTRY_SYMBOL: &[u8] = b"zpf_plugin_entry_v1\0";
 
@@ -157,10 +166,13 @@ pub struct ZResult {
     pub payload: ZBytes,
     /// 失败时可选的附加信息（M2 之前总是空）。
     pub details: ZBytes,
+    /// 应答携带的句柄：`u64` 小端数组（见 [`HandleList`]），空表示没有；
+    /// 应答里的句柄都是 `own`，不允许置位 [`handle::BORROW_FLAG`]。
+    pub handles: ZBytes,
 }
 
 impl ZResult {
-    /// 构造成功结果：`code = OK`，`payload` 为应答载荷，`details` 为空。
+    /// 构造成功结果：`code = OK`，`payload` 为应答载荷，`details` 与 `handles` 为空。
     pub fn ok(payload: ZBytes, codec: u8) -> ZResult {
         ZResult {
             code: status::OK,
@@ -169,10 +181,11 @@ impl ZResult {
             _pad: [0; 2],
             payload,
             details: ZBytes::EMPTY,
+            handles: ZBytes::EMPTY,
         }
     }
 
-    /// 构造失败结果：`message` 为 UTF-8 错误消息，`details` 为空，`codec` 为 [`codec::RAW`]。
+    /// 构造失败结果：`message` 为 UTF-8 错误消息，`details` 与 `handles` 为空，`codec` 为 [`codec::RAW`]。
     pub fn err(code: u32, retryable: bool, message: ZBytes) -> ZResult {
         ZResult {
             code,
@@ -181,6 +194,7 @@ impl ZResult {
             _pad: [0; 2],
             payload: message,
             details: ZBytes::EMPTY,
+            handles: ZBytes::EMPTY,
         }
     }
 }
@@ -222,8 +236,15 @@ pub struct ZCall {
     pub traceparent: ZBytes,
     /// 请求头，字符串列表：k1, v1, k2, v2, ...
     pub headers: ZBytes,
+    /// 请求携带的句柄：`u64` 小端数组（见 [`HandleList`]），空表示没有；
+    /// 最高位（[`handle::BORROW_FLAG`]）置位表示 `borrow`，否则为 `own`。
+    /// 载荷里标签 40101 包裹的整数是本数组的下标。
+    pub handles: ZBytes,
     /// 剩余毫秒数；0 表示没有 deadline。
     pub deadline_ms: u64,
+    /// 调用目标对象：0 表示调用接口本身；非 0 表示调用匿名服务，
+    /// 值是提供者 `register_anonymous` 时传入的 token（提供者自己的编号空间，内核不解释）。
+    pub object_id: u64,
 }
 
 /// 流帧，两个方向相同。按值传递并转移 `data` 的所有权。
@@ -338,12 +359,13 @@ pub struct ZHostApi {
     /// 注册能力。`attrs` 是字符串列表 k1, v1, ...；成功时 payload 是 8 字节小端的注册号。
     pub register:
         unsafe extern "C" fn(host: *mut c_void, interface: ZBytes, attrs: ZBytes) -> ZResult,
-    /// M1 占位：总是返回 `UNAVAILABLE`。
-    pub register_anonymous: unsafe extern "C" fn(host: *mut c_void) -> ZResult,
+    /// 注册一个匿名服务（能力对象）。`token` 是提供者自己的编号，之后对该对象的调用会通过
+    /// [`ZCall::object_id`] 原样带回，内核不解释它。成功时 `payload` 是 8 字节小端的句柄编号。
+    pub register_anonymous: unsafe extern "C" fn(host: *mut c_void, token: u64) -> ZResult,
     /// 查找一个提供者。`mode`：0 = rebindable，1 = sticky。成功时 payload 是 8 字节小端的句柄。
     pub lookup_one:
         unsafe extern "C" fn(host: *mut c_void, req: ZBytes, selector: ZBytes, mode: u8) -> ZResult,
-    /// M1：返回当前成员的 sticky 句柄快照，payload 是若干个 8 字节小端句柄；不支持 watch（M2）。
+    /// M1：返回当前成员的 sticky 句柄快照，payload 是若干个 8 字节小端句柄；不支持 watch（M5）。
     pub lookup_all:
         unsafe extern "C" fn(host: *mut c_void, req: ZBytes, selector: ZBytes) -> ZResult,
     /// 通过句柄发起一元调用，结果经 `done` 返回（即使同步拒绝也通过 `done`）。
@@ -444,6 +466,69 @@ impl<'a> Iterator for StrList<'a> {
         let (item, rest) = body.split_at(len);
         self.rest = rest;
         Some(Ok(item))
+    }
+}
+
+/// 能力对象句柄的约定，对应 [`ZCall::handles`] 与 [`ZResult::handles`]。
+pub mod handle {
+    /// 请求里句柄的最高位：置位表示 `borrow`（调用期间借用），否则为 `own`（转移所有权）。
+    ///
+    /// 句柄编号从 1 递增，最高位永远空闲；应答里的句柄都是 `own`，不允许置位。
+    pub const BORROW_FLAG: u64 = 1 << 63;
+}
+
+/// 句柄列表解码错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleListError {
+    /// 字节数不是 8 的倍数，末尾有不足一个句柄的残余字节。
+    Truncated,
+}
+
+/// 句柄列表的无堆分配遍历器。
+///
+/// 编码格式：`u64` 小端数组，每个句柄 8 字节，空列表为空字节串。
+/// 条目是 `(编号, 是否 borrow)`：编号已去掉 [`handle::BORROW_FLAG`]，`borrow` 即该位是否置位。
+///
+/// 字节数不是 8 的倍数时，先正常产出所有完整条目，再返回一次 `Err`，之后迭代终止。
+#[derive(Clone, Debug)]
+pub struct HandleList<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> HandleList<'a> {
+    /// 从编码后的字节创建遍历器。
+    pub fn new(bytes: &'a [u8]) -> Self {
+        HandleList { rest: bytes }
+    }
+
+    /// 剩余的完整条目数（不含末尾不足 8 字节的残余）。
+    pub fn len(&self) -> usize {
+        self.rest.len() / 8
+    }
+
+    /// 是否没有剩余的完整条目。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<'a> Iterator for HandleList<'a> {
+    type Item = Result<(u64, bool), HandleListError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let Some((head, rest)) = self.rest.split_first_chunk::<8>() else {
+            self.rest = &[];
+            return Some(Err(HandleListError::Truncated));
+        };
+        self.rest = rest;
+        let raw = u64::from_le_bytes(*head);
+        Some(Ok((
+            raw & !handle::BORROW_FLAG,
+            raw & handle::BORROW_FLAG != 0,
+        )))
     }
 }
 
@@ -645,6 +730,8 @@ mod tests {
         assert_eq!(unsafe { r.payload.as_slice() }, data);
         assert_eq!(r.details.len, 0);
         assert!(r.details.release.is_none());
+        assert_eq!(r.handles.len, 0);
+        assert!(r.handles.release.is_none());
     }
 
     #[test]
@@ -656,6 +743,7 @@ mod tests {
         assert_eq!(r.codec, codec::RAW);
         assert_eq!(unsafe { r.payload.as_slice() }, msg);
         assert_eq!(r.details.len, 0);
+        assert_eq!(r.handles.len, 0);
 
         let r = ZResult::err(status::INTERNAL, false, ZBytes::EMPTY);
         assert_eq!(r.retryable, 0);
@@ -697,6 +785,46 @@ mod tests {
         assert_eq!(status::INTERNAL, 10);
         assert_eq!(codec::RAW, 2);
         assert_eq!(frame_kind::ERROR, 2);
+        assert_eq!(ABI_MAJOR, 1);
+        assert_eq!(ABI_MINOR, 1);
+        assert_eq!(handle::BORROW_FLAG, 1 << 63);
+    }
+
+    /// 编码 helper：每个句柄 8 字节小端。
+    fn encode_handles(items: &[u64]) -> Vec<u8> {
+        items.iter().flat_map(|h| h.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn handlelist_往返并区分_own_与_borrow() {
+        let items = [1u64, 7 | handle::BORROW_FLAG, 42, handle::BORROW_FLAG | 1];
+        let enc = encode_handles(&items);
+        let got: Vec<(u64, bool)> = HandleList::new(&enc).map(|r| r.unwrap()).collect();
+        assert_eq!(got, [(1, false), (7, true), (42, false), (1, true)]);
+        assert_eq!(HandleList::new(&enc).len(), 4);
+    }
+
+    #[test]
+    fn handlelist_空列表() {
+        assert_eq!(HandleList::new(&[]).count(), 0);
+        assert_eq!(HandleList::new(&[]).len(), 0);
+    }
+
+    #[test]
+    fn handlelist_长度不是_8_的倍数时报一次错后终止() {
+        let mut enc = encode_handles(&[5, 6]);
+        enc.extend_from_slice(&[1, 2, 3]);
+        let mut it = HandleList::new(&enc);
+        assert_eq!(it.next(), Some(Ok((5, false))));
+        assert_eq!(it.next(), Some(Ok((6, false))));
+        assert_eq!(it.next(), Some(Err(HandleListError::Truncated)));
+        assert_eq!(it.next(), None);
+        assert_eq!(it.next(), None);
+
+        // 整体不足 8 字节
+        let mut it = HandleList::new(&[1, 2, 3]);
+        assert_eq!(it.next(), Some(Err(HandleListError::Truncated)));
+        assert_eq!(it.next(), None);
     }
 
     /// 锁定 64 位平台上每个 `repr(C)` 结构体的布局，防止无意改动 ABI。
@@ -711,8 +839,8 @@ mod tests {
         assert_eq!(offset_of!(ZBytes, owner), 16);
         assert_eq!(offset_of!(ZBytes, release), 24);
 
-        // ZResult: code(4) retryable(1) codec(1) pad(2) payload(32) details(32)
-        assert_eq!(size_of::<ZResult>(), 72);
+        // ZResult: code(4) retryable(1) codec(1) pad(2) payload(32) details(32) handles(32)
+        assert_eq!(size_of::<ZResult>(), 104);
         assert_eq!(align_of::<ZResult>(), 8);
         assert_eq!(offset_of!(ZResult, code), 0);
         assert_eq!(offset_of!(ZResult, retryable), 4);
@@ -720,13 +848,14 @@ mod tests {
         assert_eq!(offset_of!(ZResult, _pad), 6);
         assert_eq!(offset_of!(ZResult, payload), 8);
         assert_eq!(offset_of!(ZResult, details), 40);
+        assert_eq!(offset_of!(ZResult, handles), 72);
 
         // ZCompletion: ctx + complete
         assert_eq!(size_of::<ZCompletion>(), 16);
         assert_eq!(align_of::<ZCompletion>(), 8);
 
         // ZCall
-        assert_eq!(size_of::<ZCall>(), 216);
+        assert_eq!(size_of::<ZCall>(), 256);
         assert_eq!(align_of::<ZCall>(), 8);
         assert_eq!(offset_of!(ZCall, call_id), 0);
         assert_eq!(offset_of!(ZCall, method), 8);
@@ -736,7 +865,9 @@ mod tests {
         assert_eq!(offset_of!(ZCall, origin), 112);
         assert_eq!(offset_of!(ZCall, traceparent), 144);
         assert_eq!(offset_of!(ZCall, headers), 176);
-        assert_eq!(offset_of!(ZCall, deadline_ms), 208);
+        assert_eq!(offset_of!(ZCall, handles), 208);
+        assert_eq!(offset_of!(ZCall, deadline_ms), 240);
+        assert_eq!(offset_of!(ZCall, object_id), 248);
 
         // ZFrame: kind(4) code(4) retryable(1) pad(7) data(32)
         assert_eq!(size_of::<ZFrame>(), 48);
@@ -768,6 +899,7 @@ mod tests {
         assert_eq!(offset_of!(ZHostApi, plugin_id), 16);
         assert_eq!(offset_of!(ZHostApi, worker_threads), 48);
         assert_eq!(offset_of!(ZHostApi, register), 56);
+        assert_eq!(offset_of!(ZHostApi, register_anonymous), 64);
         assert_eq!(offset_of!(ZHostApi, log), 136);
 
         // ZPluginEntry: size + major(2) minor(2) pad(4) + create

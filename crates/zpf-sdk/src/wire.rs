@@ -74,6 +74,7 @@ impl Drop for RawCall {
             self.0.origin.release();
             self.0.traceparent.release();
             self.0.headers.release();
+            self.0.handles.release();
         }
     }
 }
@@ -241,6 +242,8 @@ pub(crate) fn frame_to_z(frame: &Frame) -> ZFrame {
 pub(crate) fn take_result(mut raw: ZResult) -> Result<(Bytes, u8)> {
     let payload = take_bytes(&mut raw.payload);
     let details = take_bytes(&mut raw.details);
+    // 句柄的 SDK 封装在后续任务里实现；这里先释放缓冲，避免内核交来的句柄数组泄漏
+    let _ = take_bytes(&mut raw.handles);
     if raw.code == status::OK {
         return Ok((payload, raw.codec));
     }

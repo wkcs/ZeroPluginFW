@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use libloading::Library;
+#[cfg(test)]
+use zpf_abi::ABI_MINOR;
 use zpf_abi::{check_entry, status, EntryFn, ZHostApi, ZInstance, ZPluginEntry, ENTRY_SYMBOL};
 
 use crate::error::{ErrorCode, Result, ZpfError};
@@ -54,6 +56,26 @@ pub fn artifact_path(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(root.join(path))
 }
 
+/// 动态库必须达到的最低 ABI 次版本。
+///
+/// 次版本 1 改变了 `ZCall`、`ZResult` 与 `ZHostApi.register_anonymous` 的布局，旧构建（次版本 0）
+/// 与新内核的 `abi_major` 相同，不拒绝就会读错内存，所以动态加载时必须在这里挡住。
+const MIN_ABI_MINOR: u16 = 1;
+
+/// 动态库入口的版本协商：先过 [`check_entry`]（主版本、`size`），再要求 `abi_minor >= MIN_ABI_MINOR`。
+///
+/// 返回应当以 `Incompatible` 拒绝加载的原因。静态插件与内核同源编译，不走这条路径。
+fn check_dynamic_entry(entry: &ZPluginEntry) -> std::result::Result<(), String> {
+    check_entry(entry).map_err(str::to_string)?;
+    if entry.abi_minor < MIN_ABI_MINOR {
+        return Err(format!(
+            "插件构建时使用的 ABI 次版本是 {}，低于内核要求的 {MIN_ABI_MINOR}（结构布局不兼容），需要用当前版本的 zpf-sdk 重新构建插件",
+            entry.abi_minor
+        ));
+    }
+    Ok(())
+}
+
 /// 占位的入口函数：只用来给 `ZPluginEntry` 一个合法的初始值，库没有填写入口时 `check_entry` 会拒绝。
 unsafe extern "C" fn unfilled_create(_host: *const ZHostApi, _out: *mut ZInstance) -> u32 {
     status::INTERNAL
@@ -74,7 +96,7 @@ impl DynamicFactory {
     /// 错误映射（消息里都带路径和原因）：
     ///
     /// - 文件不存在：`NotFound`；
-    /// - 不是文件、`dlopen` 失败、缺少 [`ENTRY_SYMBOL`]、入口函数返回非零、`check_entry` 拒绝：`Incompatible`
+    /// - 不是文件、`dlopen` 失败、缺少 [`ENTRY_SYMBOL`]、入口函数返回非零、`check_entry` 拒绝、`abi_minor` 低于 1（旧构建，需要重新构建插件）：`Incompatible`
     ///   （入口函数返回的状态码能映射成 `ErrorCode` 时用它自己的码）。
     ///
     /// **库句柄永不 `dlclose`**：成功 `dlopen` 之后库就被泄漏（包括之后的各个失败分支）。
@@ -135,7 +157,7 @@ impl DynamicFactory {
             let mapped = ErrorCode::from_u32(code).unwrap_or(ErrorCode::Internal);
             return Err(fail(mapped, format!("入口函数返回状态码 {code}")));
         }
-        check_entry(&entry).map_err(|reason| fail(ErrorCode::Incompatible, reason.to_string()))?;
+        check_dynamic_entry(&entry).map_err(|reason| fail(ErrorCode::Incompatible, reason))?;
 
         Ok(Self {
             path: abs,
@@ -210,6 +232,41 @@ mod tests {
         ] {
             assert!(artifact_path(root, bad).is_err(), "路径 `{bad}`");
         }
+    }
+
+    fn entry_with_minor(abi_minor: u16) -> ZPluginEntry {
+        ZPluginEntry {
+            size: std::mem::size_of::<ZPluginEntry>(),
+            abi_major: zpf_abi::ABI_MAJOR,
+            abi_minor,
+            _pad: 0,
+            create: unfilled_create,
+        }
+    }
+
+    #[test]
+    fn dynamic_entry_with_abi_minor_0_is_rejected_asking_for_a_rebuild() {
+        let reason = check_dynamic_entry(&entry_with_minor(0)).unwrap_err();
+        assert!(reason.contains("重新构建"), "{reason}");
+        assert!(reason.contains("次版本"), "{reason}");
+    }
+
+    #[test]
+    fn dynamic_entry_with_abi_minor_1_or_newer_is_accepted() {
+        assert_eq!(check_dynamic_entry(&entry_with_minor(1)), Ok(()));
+        assert_eq!(check_dynamic_entry(&entry_with_minor(ABI_MINOR)), Ok(()));
+        // 比内核更新的次版本靠 size 字段兼容，不拒绝
+        assert_eq!(
+            check_dynamic_entry(&entry_with_minor(ABI_MINOR + 1)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn dynamic_entry_still_rejects_a_mismatched_major() {
+        let mut entry = entry_with_minor(ABI_MINOR);
+        entry.abi_major += 1;
+        assert!(check_dynamic_entry(&entry).unwrap_err().contains("主版本"));
     }
 
     #[test]

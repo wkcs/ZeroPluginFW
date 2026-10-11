@@ -269,6 +269,7 @@ async fn expired_deadline_is_sent_as_one_millisecond_not_as_no_deadline() {
         zcall.origin.release();
         zcall.traceparent.release();
         zcall.headers.release();
+        zcall.handles.release();
     }
 }
 

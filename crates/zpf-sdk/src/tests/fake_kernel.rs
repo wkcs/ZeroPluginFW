@@ -151,6 +151,7 @@ unsafe extern "C" fn probe_complete(ctx: *mut c_void, mut result: ZResult) {
         let d = result.details.as_slice().to_vec();
         result.payload.release();
         result.details.release();
+        result.handles.release();
         (p, d)
     };
     lock(&probe.results).push(Outcome {
@@ -322,6 +323,7 @@ fn take_out_call(mut call: ZCall) -> OutCall {
         call.origin.release();
         call.traceparent.release();
         call.headers.release();
+        call.handles.release();
         out
     }
 }
@@ -339,7 +341,7 @@ unsafe extern "C" fn k_register(host: *mut c_void, interface: ZBytes, attrs: ZBy
     ok_result(7u64.to_le_bytes().to_vec())
 }
 
-unsafe extern "C" fn k_register_anonymous(host: *mut c_void) -> ZResult {
+unsafe extern "C" fn k_register_anonymous(host: *mut c_void, _token: u64) -> ZResult {
     state(host).touch();
     ZResult::err(
         status::UNAVAILABLE,
@@ -541,7 +543,9 @@ impl CallSpec {
             ),
             traceparent: owned_counted(self.traceparent.clone().into_bytes(), released),
             headers: owned_counted(encode(&headers), released),
+            handles: ZBytes::EMPTY,
             deadline_ms: self.deadline_ms,
+            object_id: 0,
         }
     }
 

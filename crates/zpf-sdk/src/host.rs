@@ -111,7 +111,9 @@ impl OutMeta {
             origin: ZBytes::borrowed(&self.origin),
             traceparent: ZBytes::borrowed(self.traceparent.as_bytes()),
             headers: ZBytes::borrowed(&self.headers),
+            handles: ZBytes::EMPTY,
             deadline_ms: self.deadline_ms,
+            object_id: 0,
         }
     }
 }

@@ -160,6 +160,8 @@ impl NativeResult {
             let details = copy_of(&raw.details);
             raw.payload.release();
             raw.details.release();
+            // 句柄的接线在后续任务里完成；这里先释放缓冲，避免插件交来的句柄数组泄漏
+            raw.handles.release();
             (payload, details)
         };
         Self {
@@ -229,6 +231,7 @@ impl Drop for RawCall {
             self.0.origin.release();
             self.0.traceparent.release();
             self.0.headers.release();
+            self.0.handles.release();
         }
     }
 }
@@ -370,7 +373,9 @@ pub(crate) fn build_zcall(call_id: u64, call: Call) -> ZCall {
         origin: owned_bytes(origin),
         traceparent: owned_string(meta.traceparent.as_deref().unwrap_or("")),
         headers: owned_bytes(headers),
+        handles: ZBytes::EMPTY,
         deadline_ms,
+        object_id: 0,
     }
 }
 
