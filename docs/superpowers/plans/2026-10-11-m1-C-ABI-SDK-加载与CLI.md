@@ -113,7 +113,7 @@ pub struct ZCall {
     pub codec: u8,
     pub _pad: [u8; 7],
     pub caller: ZBytes,       // UTF-8，`PluginId` 的 Display 形式；没有则为空
-    pub origin: ZBytes,       // 字符串列表（见下）
+    pub origin: ZBytes,       // 字符串列表；每个插件占连续三项：名称、版本、发布者完整指纹（Display 形式只有短指纹，无法还原）
     pub traceparent: ZBytes,  // UTF-8；为空表示没有（发起时由内核生成）
     pub headers: ZBytes,      // 字符串列表：k1, v1, k2, v2, ...
     /// 剩余毫秒数；0 表示没有 deadline

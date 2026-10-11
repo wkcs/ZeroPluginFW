@@ -201,6 +201,7 @@ unsafe impl Send for ZCompletion {}
 ///
 /// 内核 -> 插件（`invoke`、`stream_open`）与插件 -> 内核（`ZHostApi.invoke`、`open_stream`）共用。
 /// 插件发起时 `caller` 被内核忽略，`origin` 填入口调用的链（SDK 自动处理）。
+/// `origin` 是字符串列表，每个插件占连续三项：名称、版本、发布者完整指纹。
 #[repr(C)]
 pub struct ZCall {
     /// 在发起方范围内唯一，用于 `cancel`。
