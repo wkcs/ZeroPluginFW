@@ -122,6 +122,16 @@ impl HostCtx {
         self.router.bind_entry(&self.caller, entry).map(ServiceRef)
     }
 
+    /// 登记一个匿名服务（能力对象），返回本实例名下的句柄。
+    ///
+    /// `token` 由提供者自己解释，不能为 0；之后在这个句柄上的调用抵达本实例时 `Call.object_id = token`。
+    /// 句柄的最后一份引用消失时，本实例会收到一次 `$release`。
+    pub fn register_anonymous(&self, token: u64) -> Result<ServiceRef> {
+        self.router
+            .register_anonymous(&self.caller, token)
+            .map(ServiceRef)
+    }
+
     pub async fn invoke(
         &self,
         target: ServiceRef,

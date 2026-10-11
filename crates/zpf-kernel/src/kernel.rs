@@ -619,6 +619,9 @@ impl Inner {
         let slot = instance
             .clone()
             .map(|instance| InstanceSlot::new(n.instance_id, n.manifest.identity(), instance));
+        if let Some(slot) = &slot {
+            self.router.attach_slot(slot);
+        }
         n.runtime.lock().unwrap().slot = slot.clone();
         self.transition(node, PluginState::Loaded, None);
 
@@ -1517,6 +1520,57 @@ mod tests {
         let err = call.await.unwrap().unwrap_err();
         assert_eq!(err.code, ErrorCode::PluginFault, "{}", err.message);
         assert!(err.retryable);
+    }
+
+    #[tokio::test]
+    async fn anonymous_objects_route_through_the_kernel_and_are_released_on_shutdown() {
+        let provider = Arc::new(
+            MockFactory::new(MockInstance::new("test.echo"))
+                .with_init(registers("test.echo/echo@1.0.0")),
+        );
+        let consumer = Arc::new(MockFactory::new(MockInstance::new("test.consumer")));
+        let kernel = Kernel::builder()
+            .plugin(spec("test.consumer", REQUIRES_ECHO, &consumer))
+            .plugin(spec("test.echo", PROVIDES_ECHO, &provider))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let object = provider.host().register_anonymous(7).unwrap();
+        provider.mock.reply_handles.lock().unwrap().push(object.0);
+        let host = consumer.host();
+        let target = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+        let reply = host
+            .invoke(
+                target,
+                "echo",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.handles, vec![object.0]);
+        let reply = host
+            .invoke(
+                object,
+                "echo",
+                Bytes::from_static(b"obj"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&reply.payload[..], b"test.echo:obj");
+        let seen = provider.mock.last_call.lock().unwrap().clone().unwrap();
+        assert_eq!(seen.object_id, 7);
+
+        // 消费者先卸载，回收句柄时提供者还在接受调用；`$release` 计入在途数，提供者排空前一定送达
+        kernel.shutdown().await;
+        assert_eq!(provider.mock.releases(), vec![7]);
+        assert_eq!(kernel.inner.router.handle_count(), 0);
     }
 
     #[tokio::test]

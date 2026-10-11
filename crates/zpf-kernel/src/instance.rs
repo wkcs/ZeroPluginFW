@@ -46,12 +46,20 @@ pub struct Call {
     pub payload: Bytes,
     pub codec: Codec,
     pub meta: Metadata,
+    /// 随请求传来的句柄，已经是被调用方名下的编号，顺序与调用方给出的一致。
+    /// `own` 是转移过来的原编号；`borrow` 是本次调用期间有效的临时编号，只能使用，不能转移。
+    pub handles: Vec<u64>,
+    /// 0 表示调用接口本身；非 0 表示调用匿名服务，值是提供者登记时给出的 token。
+    pub object_id: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub payload: Bytes,
     pub codec: Codec,
+    /// 随应答转移给调用方的句柄：提供者给出的是它名下的编号，
+    /// 路由转移之后调用方拿到的是同一个编号（所有者已经变成调用方）。
+    pub handles: Vec<u64>,
 }
 
 /// 一个已装入的插件实例。

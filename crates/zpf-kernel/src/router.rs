@@ -9,13 +9,23 @@
 //!    **丢弃 `invoke` 的 Future 就是向提供者发送取消**。
 //!
 //! 句柄编号全局递增，但每个句柄记录了所有者，别的插件拿到同一个整数也无法使用。
+//!
+//! 能力对象（01 章第 7 节）：匿名服务是绑定表里的一种目标 [`Target::Anonymous`]。
+//! - `own` 的转移就是把条目的所有者改成接收方，编号不变；
+//! - `borrow` 在被调用方名下插入一个临时条目（目标的克隆），调用结束时由 [`BorrowLease`] 删除；
+//! - 一个匿名对象的全部引用（持有者的条目、borrow 临时条目、对象上进行中的调用和流）共享一个
+//!   [`AnonGuard`]，最后一份引用消失时向提供者发送一次 `$release`。
+//!
+//! 绑定表的锁里只做查找和修改，从不丢弃条目：条目里的槽位与匿名对象守卫在 `Drop` 时
+//! 可能释放实例或发起 `$release`，所以被删除的条目总是先搬出临界区再丢弃。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -29,6 +39,10 @@ use crate::stream::{self, StreamEnd, StreamLimits};
 
 /// `Rebindable` 句柄在槽位恰好停止时重新挑选提供者的最大次数。
 const REBIND_ATTEMPTS: usize = 3;
+
+/// 内核保留的方法名：匿名服务的最后一份引用消失时，内核以它通知提供者（`object_id = token`）。
+/// 以 `$` 开头的方法名都归内核保留，插件不能发起。
+pub const RELEASE_METHOD: &str = "$release";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindMode {
@@ -54,24 +68,131 @@ pub struct InvokeOpts {
     /// 调用方正在处理的入站调用的 `origin` 链，由 SDK 在发起出站调用时带上。
     /// M1 不校验其真实性。
     pub origin: Vec<PluginId>,
+    /// 随请求传递的句柄（调用方名下的编号）。`open_stream` 不接受句柄。
+    pub handles: Vec<HandleArg>,
 }
 
+/// 请求里的一个句柄参数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleArg {
+    /// 转移所有权：调用开始后句柄归被调用方，调用方的编号随即不可用
+    Own(u64),
+    /// 借出：被调用方得到一个只在本次调用期间有效的临时编号，调用方的句柄不受影响
+    Borrow(u64),
+}
+
+impl HandleArg {
+    pub fn id(self) -> u64 {
+        match self {
+            Self::Own(id) | Self::Borrow(id) => id,
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Target {
     Rebindable(Query),
     Sticky(Arc<InstanceSlot>),
+    /// 匿名服务。同一个对象的所有条目（含 borrow 临时条目）共享同一个守卫。
+    Anonymous(Arc<AnonGuard>),
 }
 
 struct Binding {
     owner: InstanceId,
     target: Target,
+    /// borrow 临时条目：只能使用，不能转移，也不能放进应答；调用结束时由内核删除
+    borrowed: bool,
 }
 
 #[derive(Default)]
 struct Bindings {
     map: HashMap<u64, Binding>,
     /// 已经卸载的所有者。它们不能再创建句柄，否则卸载之后创建的句柄没有人回收，
-    /// 还会让 sticky 句柄一直持有提供者槽位。
+    /// 还会让 sticky 句柄一直持有提供者槽位。句柄也不能再转移给它们。
     closed_owners: HashSet<InstanceId>,
+    /// 实例的槽位，`register_anonymous` 用它找到提供者自己
+    slots: HashMap<InstanceId, Weak<InstanceSlot>>,
+}
+
+/// 匿名对象的生命周期守卫。
+///
+/// 最后一份引用消失时（`Drop`），如果提供者还在接受调用，就在内核的运行时上发送一次
+/// `$release`（一元调用，`object_id = token`，空载荷，`Raw`，没有 deadline）。
+/// `$release` 在丢弃守卫的那一刻就登记了在途数，所以提供者排空时会等它送达。
+/// `Drop` 可能发生在任意线程上，只做登记与 spawn，不碰绑定表。
+struct AnonGuard {
+    slot: Arc<InstanceSlot>,
+    token: u64,
+    runtime: Option<Handle>,
+}
+
+impl Drop for AnonGuard {
+    fn drop(&mut self) {
+        // 提供者已经停止接受调用（排空、失败或卸载）：对象随提供者消失，不发送
+        let Ok(inflight) = self.slot.enter() else {
+            return;
+        };
+        let Some(instance) = self.slot.instance() else {
+            return;
+        };
+        let Some(runtime) = &self.runtime else {
+            tracing::debug!(
+                "内核不在 tokio 运行时内创建，跳过插件 {} 对象 {} 的 {RELEASE_METHOD}",
+                self.slot.plugin(),
+                self.token
+            );
+            return;
+        };
+        let call = Call {
+            method: RELEASE_METHOD.to_string(),
+            payload: Bytes::new(),
+            codec: Codec::Raw,
+            meta: Metadata {
+                traceparent: Some(new_traceparent()),
+                ..Metadata::default()
+            },
+            handles: Vec::new(),
+            object_id: self.token,
+        };
+        let slot = self.slot.clone();
+        let token = self.token;
+        runtime.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                result = instance.invoke(call) => result.map(drop),
+                _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
+            };
+            drop(inflight);
+            if let Err(e) = result {
+                tracing::debug!(
+                    "插件 {} 处理对象 {token} 的 {RELEASE_METHOD} 失败: {e}",
+                    slot.plugin()
+                );
+            }
+        });
+    }
+}
+
+/// 一次调用借出的临时条目。丢弃时（调用正常结束、失败、超时、被取消或 Future 被丢弃）删除它们。
+struct BorrowLease<'a> {
+    router: &'a Router,
+    temps: Vec<u64>,
+}
+
+impl Drop for BorrowLease<'_> {
+    fn drop(&mut self) {
+        if self.temps.is_empty() {
+            return;
+        }
+        let removed: Vec<Binding> = {
+            let mut bindings = self.router.lock_bindings();
+            self.temps
+                .iter()
+                .filter_map(|h| bindings.map.remove(h))
+                .collect()
+        };
+        drop(removed);
+    }
 }
 
 pub struct Router {
@@ -81,13 +202,25 @@ pub struct Router {
     next_handle: AtomicU64,
     /// 提供者返回 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
+    /// 创建路由时所在的运行时，`$release` 在它上面发送
+    runtime: Option<Handle>,
 }
 
-struct Prepared {
+struct Prepared<'a> {
     slot: Arc<InstanceSlot>,
     guard: InFlightGuard,
     call: Call,
     deadline: Option<Instant>,
+    lease: BorrowLease<'a>,
+    /// 目标是匿名对象时持有它，调用（或流）进行期间对象不会被释放
+    object: Option<Arc<AnonGuard>>,
+}
+
+/// 解析好的调用目标：已登记在途数的槽位，以及目标为匿名对象时的守卫。
+struct Admitted {
+    slot: Arc<InstanceSlot>,
+    guard: InFlightGuard,
+    object: Option<Arc<AnonGuard>>,
 }
 
 impl Router {
@@ -102,12 +235,64 @@ impl Router {
             bindings: Mutex::new(Bindings::default()),
             next_handle: AtomicU64::new(1),
             faults,
+            runtime: Handle::try_current().ok(),
         }
     }
 
     /// 内核配置的流参数。`NativeInstance` 把它作为 `stream_open` 的参数告知插件。
     pub(crate) fn limits(&self) -> StreamLimits {
         self.limits
+    }
+
+    /// `Drop` 路径（借出的回收）也会加锁，不能因为别处 panic 留下的中毒状态再 panic。
+    fn lock_bindings(&self) -> MutexGuard<'_, Bindings> {
+        self.bindings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 登记实例的槽位，之后这个实例才能 [`Router::register_anonymous`]。
+    pub(crate) fn attach_slot(&self, slot: &Arc<InstanceSlot>) {
+        let mut bindings = self.lock_bindings();
+        if !bindings.closed_owners.contains(&slot.id()) {
+            bindings.slots.insert(slot.id(), Arc::downgrade(slot));
+        }
+    }
+
+    /// 提供者（`caller`）登记一个匿名服务，返回新句柄（所有者是 `caller` 的实例）。
+    ///
+    /// `token` 由提供者自己解释，不能为 0（`object_id = 0` 表示调用接口本身）。
+    /// 实例没有登记槽位或已经卸载时返回 `Unavailable`。
+    pub(crate) fn register_anonymous(&self, caller: &Caller, token: u64) -> Result<u64> {
+        if token == 0 {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "匿名服务的 token 不能为 0",
+            ));
+        }
+        let mut bindings = self.lock_bindings();
+        if bindings.closed_owners.contains(&caller.instance) {
+            return Err(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"));
+        }
+        let Some(slot) = bindings.slots.get(&caller.instance).and_then(Weak::upgrade) else {
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                "调用方实例没有运行中的槽位，不能登记匿名服务",
+            ));
+        };
+        let object = Arc::new(AnonGuard {
+            slot,
+            token,
+            runtime: self.runtime.clone(),
+        });
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        bindings.map.insert(
+            handle,
+            Binding {
+                owner: caller.instance,
+                target: Target::Anonymous(object),
+                borrowed: false,
+            },
+        );
+        Ok(handle)
     }
 
     /// 为 `caller` 创建一个 ServiceRef。当前没有任何匹配的提供者时返回 `NotFound`。
@@ -131,34 +316,48 @@ impl Router {
     }
 
     fn insert(&self, owner: InstanceId, target: Target) -> Result<u64> {
-        let mut bindings = self.bindings.lock().unwrap();
+        let mut bindings = self.lock_bindings();
         if bindings.closed_owners.contains(&owner) {
+            // 先放锁再丢弃：目标可能持有槽位的最后一份引用
+            drop(bindings);
+            drop(target);
             return Err(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"));
         }
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        bindings.map.insert(handle, Binding { owner, target });
+        bindings.map.insert(
+            handle,
+            Binding {
+                owner,
+                target,
+                borrowed: false,
+            },
+        );
         Ok(handle)
     }
 
     /// 释放一个句柄。句柄不存在或不属于该实例时返回 `NotFound`。
+    ///
+    /// borrow 临时条目也可以由被调用方提前释放；调用结束时内核会删除剩下的。
     pub(crate) fn release(&self, owner: InstanceId, handle: u64) -> Result<()> {
         let removed = {
-            let mut bindings = self.bindings.lock().unwrap();
+            let mut bindings = self.lock_bindings();
             match bindings.map.get(&handle) {
                 Some(b) if b.owner == owner => bindings.map.remove(&handle),
                 _ => None,
             }
         };
-        // 在锁外丢弃：sticky 句柄持有槽位，槽位的最后一份引用会触发实例的 Drop
+        // 在锁外丢弃：sticky 句柄持有槽位，槽位的最后一份引用会触发实例的 Drop；
+        // 匿名对象的最后一份引用会发送 `$release`
         removed.map(drop).ok_or_else(|| invalid_handle(handle))
     }
 
     /// 实例卸载（或失败）时回收它持有的全部句柄，返回回收的个数，
-    /// 并禁止这个所有者之后再创建句柄。可以重复调用。
+    /// 并禁止这个所有者之后再创建句柄、接收句柄。可以重复调用。
     pub(crate) fn release_owner(&self, owner: InstanceId) -> usize {
         let removed: Vec<Binding> = {
-            let mut bindings = self.bindings.lock().unwrap();
+            let mut bindings = self.lock_bindings();
             bindings.closed_owners.insert(owner);
+            bindings.slots.remove(&owner);
             let handles: Vec<u64> = bindings
                 .map
                 .iter()
@@ -170,13 +369,158 @@ impl Router {
                 .filter_map(|h| bindings.map.remove(&h))
                 .collect()
         };
-        removed.len()
+        let count = removed.len();
+        drop(removed);
+        count
     }
 
     /// 当前存活的句柄总数，用于泄漏测试。
     #[cfg(test)]
     pub(crate) fn handle_count(&self) -> usize {
-        self.bindings.lock().unwrap().map.len()
+        self.lock_bindings().map.len()
+    }
+
+    /// 在同一个临界区里校验并传递请求携带的句柄，返回被调用方名下的编号（顺序与 `args` 一致）。
+    ///
+    /// 全部句柄都存在、属于调用方、互不重复（`own` 的还不能是 borrow 临时条目）才会传递；
+    /// 任何一个不满足就返回 `InvalidArgument`，什么也不改。被调用方已经卸载时返回 `Unavailable`。
+    /// 校验与转移在同一把锁内完成，所以并发地 `own` 同一个句柄只有一次成功。
+    fn pass_handles(
+        &self,
+        caller: &Caller,
+        callee: InstanceId,
+        args: &[HandleArg],
+    ) -> Result<(Vec<u64>, BorrowLease<'_>)> {
+        let mut lease = BorrowLease {
+            router: self,
+            temps: Vec::new(),
+        };
+        if args.is_empty() {
+            return Ok((Vec::new(), lease));
+        }
+        let mut passed = Vec::with_capacity(args.len());
+        {
+            let mut bindings = self.lock_bindings();
+            let mut seen = HashSet::with_capacity(args.len());
+            for arg in args {
+                let id = arg.id();
+                if !seen.insert(id) {
+                    return Err(ZpfError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("同一个句柄 {id} 在一次调用里出现了多次"),
+                    ));
+                }
+                match bindings.map.get(&id) {
+                    Some(b) if b.owner == caller.instance => {
+                        if b.borrowed && matches!(arg, HandleArg::Own(_)) {
+                            return Err(ZpfError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("句柄 {id} 是借来的，不能转移"),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(ZpfError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("句柄参数 {id} 不存在或不属于调用方"),
+                        ))
+                    }
+                }
+            }
+            if bindings.closed_owners.contains(&callee) {
+                return Err(ZpfError::new(
+                    ErrorCode::Unavailable,
+                    "被调用方实例已经卸载，不能接收句柄",
+                ));
+            }
+            for arg in args {
+                match *arg {
+                    HandleArg::Own(id) => {
+                        if let Some(b) = bindings.map.get_mut(&id) {
+                            b.owner = callee;
+                        }
+                        passed.push(id);
+                    }
+                    HandleArg::Borrow(id) => {
+                        let target = bindings.map[&id].target.clone();
+                        let temp = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                        bindings.map.insert(
+                            temp,
+                            Binding {
+                                owner: callee,
+                                target,
+                                borrowed: true,
+                            },
+                        );
+                        lease.temps.push(temp);
+                        passed.push(temp);
+                    }
+                }
+            }
+        }
+        Ok((passed, lease))
+    }
+
+    /// 把应答携带的句柄从被调用方转移给调用方（编号不变）。
+    ///
+    /// 任何一个不归被调用方所有（或是 borrow 临时条目、或重复）→ `PluginFault`；
+    /// 调用方或被调用方已经卸载 → `Unavailable`。出错时应答里被调用方名下的句柄全部丢弃。
+    fn adopt_reply(&self, caller: &Caller, callee: &InstanceSlot, reply: Reply) -> Result<Reply> {
+        if reply.handles.is_empty() {
+            return Ok(reply);
+        }
+        let callee_id = callee.id();
+        let (outcome, dropped) = {
+            let mut bindings = self.lock_bindings();
+            let movable =
+                |b: Option<&Binding>| b.is_some_and(|b| b.owner == callee_id && !b.borrowed);
+            let mut seen = HashSet::with_capacity(reply.handles.len());
+            let bad = reply
+                .handles
+                .iter()
+                .copied()
+                .find(|id| !seen.insert(*id) || !movable(bindings.map.get(id)));
+            let err = if bindings.closed_owners.contains(&callee_id) {
+                Some(ZpfError::new(
+                    ErrorCode::Unavailable,
+                    format!("插件 {} 已经卸载", callee.plugin()),
+                ))
+            } else if let Some(id) = bad {
+                Some(ZpfError::new(
+                    ErrorCode::PluginFault,
+                    format!("插件 {} 的应答携带了不属于它的句柄 {id}", callee.plugin()),
+                ))
+            } else if bindings.closed_owners.contains(&caller.instance) {
+                Some(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"))
+            } else {
+                None
+            };
+            match err {
+                None => {
+                    for id in &reply.handles {
+                        if let Some(b) = bindings.map.get_mut(id) {
+                            b.owner = caller.instance;
+                        }
+                    }
+                    (Ok(()), Vec::new())
+                }
+                Some(e) => {
+                    let ids: Vec<u64> = reply
+                        .handles
+                        .iter()
+                        .copied()
+                        .filter(|id| movable(bindings.map.get(id)))
+                        .collect();
+                    let dropped: Vec<Binding> = ids
+                        .into_iter()
+                        .filter_map(|id| bindings.map.remove(&id))
+                        .collect();
+                    (Err(e), dropped)
+                }
+            }
+        };
+        drop(dropped);
+        outcome.map(|()| reply)
     }
 
     /// 一元调用。
@@ -194,6 +538,8 @@ impl Router {
             guard,
             call,
             deadline,
+            lease,
+            object,
         } = self.prepare(caller, handle, method, payload, codec, opts)?;
         let Some(instance) = slot.instance() else {
             return Err(unavailable_released(&slot));
@@ -208,8 +554,12 @@ impl Router {
             )),
             _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
+        // 仍然持有在途数时转移应答里的句柄：提供者排空结束之前它名下的条目不会被回收
+        let result = result.and_then(|reply| self.adopt_reply(caller, &slot, reply));
+        drop(lease);
         // 先让上面被丢弃的 Future 通知提供者取消，再释放在途数
         drop(guard);
+        drop(object);
         self.report_fault(&slot, &result);
         result
     }
@@ -226,11 +576,19 @@ impl Router {
         codec: Codec,
         opts: InvokeOpts,
     ) -> Result<StreamEnd> {
+        if !opts.handles.is_empty() {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("打开流 `{method}` 时不能携带句柄"),
+            ));
+        }
         let Prepared {
             slot,
             guard,
             call,
             deadline,
+            lease: _,
+            object,
         } = self.prepare(caller, handle, method, payload, codec, opts)?;
         let Some(instance) = slot.instance() else {
             return Err(unavailable_released(&slot));
@@ -239,8 +597,9 @@ impl Router {
             let slot = slot.clone();
             Arc::new(move || slot.cancel_error())
         };
+        // 在途数与匿名对象都跟随整条流，两个端点都释放后才放开
         let (consumer, provider, control) =
-            stream::pair_with_fallback(self.limits, slot.cancel_token(), fallback, guard);
+            stream::pair_with_fallback(self.limits, slot.cancel_token(), fallback, (guard, object));
         if let Some(deadline) = deadline {
             control.abort_at(deadline);
         }
@@ -270,7 +629,13 @@ impl Router {
         payload: Bytes,
         codec: Codec,
         opts: InvokeOpts,
-    ) -> Result<Prepared> {
+    ) -> Result<Prepared<'_>> {
+        if method.starts_with('$') {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("方法名 `{method}` 以 `$` 开头，由内核保留"),
+            ));
+        }
         validate_headers(&opts.headers)?;
         if let Some(tp) = &opts.traceparent {
             validate_traceparent(tp)?;
@@ -282,7 +647,13 @@ impl Router {
                 "发起调用时 deadline 已经过期",
             ));
         }
-        let (slot, guard) = self.admit(caller, handle)?;
+        let Admitted {
+            slot,
+            guard,
+            object,
+        } = self.admit(caller, handle)?;
+        // 拿到在途数之后才传递句柄：提供者排空结束之前，转给它的句柄不会无人回收
+        let (handles, lease) = self.pass_handles(caller, slot.id(), &opts.handles)?;
         let mut origin = opts.origin;
         origin.push(caller.plugin.clone());
         let call = Call {
@@ -296,44 +667,59 @@ impl Router {
                 deadline: opts.deadline,
                 headers: opts.headers,
             },
+            handles,
+            object_id: object.as_ref().map_or(0, |o| o.token),
         };
         Ok(Prepared {
             slot,
             guard,
             call,
             deadline: opts.deadline,
+            lease,
+            object,
         })
     }
 
     /// 解析句柄并在目标槽位登记在途数。
-    fn admit(&self, caller: &Caller, handle: u64) -> Result<(Arc<InstanceSlot>, InFlightGuard)> {
-        enum Resolved {
-            Rebindable(Query),
-            Sticky(Arc<InstanceSlot>),
-        }
-        let resolved = {
-            let bindings = self.bindings.lock().unwrap();
+    fn admit(&self, caller: &Caller, handle: u64) -> Result<Admitted> {
+        let target = {
+            let bindings = self.lock_bindings();
             match bindings.map.get(&handle) {
-                Some(b) if b.owner == caller.instance => match &b.target {
-                    Target::Rebindable(q) => Resolved::Rebindable(q.clone()),
-                    Target::Sticky(slot) => Resolved::Sticky(slot.clone()),
-                },
+                Some(b) if b.owner == caller.instance => b.target.clone(),
                 _ => return Err(invalid_handle(handle)),
             }
         };
-        match resolved {
-            Resolved::Sticky(slot) => {
+        match target {
+            Target::Sticky(slot) => {
                 let guard = slot.enter()?;
-                Ok((slot, guard))
+                Ok(Admitted {
+                    slot,
+                    guard,
+                    object: None,
+                })
             }
-            Resolved::Rebindable(query) => {
+            Target::Anonymous(object) => {
+                let guard = object.slot.enter()?;
+                Ok(Admitted {
+                    slot: object.slot.clone(),
+                    guard,
+                    object: Some(object),
+                })
+            }
+            Target::Rebindable(query) => {
                 let mut last = None;
                 for _ in 0..REBIND_ATTEMPTS {
                     let Some(entry) = self.registry.lookup_one(&query) else {
                         break;
                     };
                     match entry.slot.enter() {
-                        Ok(guard) => return Ok((entry.slot.clone(), guard)),
+                        Ok(guard) => {
+                            return Ok(Admitted {
+                                slot: entry.slot.clone(),
+                                guard,
+                                object: None,
+                            })
+                        }
                         Err(e) => last = Some(e),
                     }
                 }
@@ -470,7 +856,88 @@ mod tests {
             )
             .unwrap();
         h.registry.publish(&slot);
+        h.router.attach_slot(&slot);
         (mock, slot)
+    }
+
+    /// 以某个提供者实例的身份发起调用。
+    fn as_caller(slot: &InstanceSlot) -> Caller {
+        Caller {
+            plugin: slot.plugin().clone(),
+            instance: slot.id(),
+        }
+    }
+
+    /// 注册表里属于 `slot` 的那个条目，用于创建直接指向它的 sticky 句柄。
+    fn member(h: &Harness, slot: &InstanceSlot) -> Arc<Entry> {
+        h.registry
+            .lookup_all(&query())
+            .into_iter()
+            .find(|e| e.instance_id() == slot.id())
+            .expect("提供者已发布")
+    }
+
+    async fn call_with(
+        h: &Harness,
+        c: &Caller,
+        handle: u64,
+        method: &str,
+        handles: Vec<HandleArg>,
+    ) -> Result<Reply> {
+        let opts = InvokeOpts {
+            handles,
+            ..Default::default()
+        };
+        h.router
+            .invoke(c, handle, method, Bytes::new(), Codec::Raw, opts)
+            .await
+    }
+
+    /// 提供者登记一个 `token` 的匿名服务，并在一次 `echo` 应答里交给 `c`，返回 `c` 名下的编号。
+    async fn hand_out(
+        h: &Harness,
+        mock: &MockInstance,
+        slot: &InstanceSlot,
+        c: &Caller,
+        token: u64,
+    ) -> u64 {
+        let object = h
+            .router
+            .register_anonymous(&as_caller(slot), token)
+            .unwrap();
+        mock.reply_handles.lock().unwrap().push(object);
+        let target = h.router.bind_entry(c, &member(h, slot)).unwrap();
+        let reply = call_with(h, c, target, "echo", vec![]).await.unwrap();
+        assert_eq!(reply.handles, vec![object], "编号不变，所有者变成调用方");
+        h.router.release(c.instance, target).unwrap();
+        object
+    }
+
+    fn last_object_id(mock: &MockInstance) -> u64 {
+        mock.last_call.lock().unwrap().as_ref().unwrap().object_id
+    }
+
+    /// 让出若干次，让后台任务（`$release`）有机会执行。不推进时间，暂停时钟的测试里也可以用。
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// 等到提供者收到 `n` 次 `$release`，再确认没有多余的，返回收到的 `object_id`（已排序）。
+    async fn wait_releases(mock: &MockInstance, n: usize) -> Vec<u64> {
+        for _ in 0..2000 {
+            if mock.releases().len() >= n {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        settle().await;
+        let mut seen = mock.releases();
+        seen.sort_unstable();
+        assert_eq!(seen.len(), n, "期望恰好 {n} 次 $release，实际是 {seen:?}");
+        seen
     }
 
     /// 与 Kernel 停止一个插件时相同的顺序：先从注册表移除，再关闭槽位。
@@ -1101,6 +1568,695 @@ mod tests {
             .expect("应当失败");
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert_eq!(slot.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn own_argument_moves_the_handle_to_the_callee() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let (_m2, s2) = publish(&h, MockInstance::new("p2"));
+        let c = caller("c");
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let x = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+
+        let reply = call_with(&h, &c, target, "echo", vec![HandleArg::Own(x)])
+            .await
+            .unwrap();
+        assert!(reply.handles.is_empty());
+        assert_eq!(m1.last_handles(), vec![x], "own 传递的是原编号");
+        assert_eq!(last_object_id(&m1), 0, "普通目标的 object_id 是 0");
+        assert_eq!(h.router.handle_count(), 2, "转移不增减条目");
+
+        // 调用方的编号随即不可用
+        assert_eq!(
+            call(&h, &c, x, "echo", "").await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            call_with(&h, &c, target, "echo", vec![HandleArg::Own(x)])
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            h.router.release(c.instance, x).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        // 被调用方可以使用、也可以释放
+        let p1 = as_caller(&s1);
+        assert_eq!(text(&call(&h, &p1, x, "echo", "y").await.unwrap()), "p2:y");
+        h.router.release(p1.instance, x).unwrap();
+        assert_eq!(h.router.handle_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_handle_arguments_reject_the_call_without_transferring_anything() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let (c, other) = (caller("c"), caller("other"));
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let x = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let foreign = h.router.bind_entry(&other, &member(&h, &s1)).unwrap();
+        use HandleArg::{Borrow, Own};
+        for args in [
+            vec![Own(x), Own(foreign)],
+            vec![Own(x), Borrow(foreign)],
+            vec![Own(x), Own(9_999_999)],
+            vec![Own(x), Own(x)],
+            vec![Borrow(x), Own(x)],
+            vec![Own(x), Borrow(x)],
+            vec![Borrow(x), Borrow(x)],
+        ] {
+            let err = call_with(&h, &c, target, "echo", args.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{args:?}");
+        }
+        assert_eq!(m1.invoked.load(SeqCst), 0, "请求不会抵达提供者");
+        assert_eq!(s1.inflight(), 0);
+        assert_eq!(h.router.handle_count(), 3, "没有转移，也没有临时条目");
+        assert_eq!(text(&call(&h, &c, x, "echo", "").await.unwrap()), "p1:");
+        assert_eq!(
+            text(&call(&h, &other, foreign, "echo", "").await.unwrap()),
+            "p1:"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn borrow_gives_the_callee_a_temporary_handle_for_the_duration_of_the_call() {
+        let h = harness();
+        let (m1, s1) = publish(
+            &h,
+            MockInstance::new("p1").with_delay(Duration::from_secs(5)),
+        );
+        let (_m2, s2) = publish(&h, MockInstance::new("p2"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let x = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+
+        let (result, temp) = tokio::join!(
+            call_with(&h, &c, target, "sleep", vec![HandleArg::Borrow(x)]),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let got = m1.last_handles();
+                assert_eq!(got.len(), 1);
+                let temp = got[0];
+                assert_ne!(temp, x, "borrow 得到新的临时编号");
+                assert_eq!(h.router.handle_count(), 3);
+                assert_eq!(
+                    text(&call(&h, &p1, temp, "echo", "b").await.unwrap()),
+                    "p2:b",
+                    "调用期间被调用方可以使用借来的句柄"
+                );
+                assert_eq!(
+                    text(&call(&h, &c, x, "echo", "a").await.unwrap()),
+                    "p2:a",
+                    "借出方的句柄不受影响"
+                );
+                temp
+            }
+        );
+        result.unwrap();
+        assert_eq!(h.router.handle_count(), 2, "调用结束后临时条目被删除");
+        assert_eq!(
+            call(&h, &p1, temp, "echo", "").await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(text(&call(&h, &c, x, "echo", "").await.unwrap()), "p2:");
+    }
+
+    /// 最近一次调用借到的临时句柄已经被内核删除，条目数回到 `base`。
+    async fn assert_borrow_reclaimed(
+        h: &Harness,
+        mock: &MockInstance,
+        callee: &Caller,
+        base: usize,
+    ) {
+        assert_eq!(h.router.handle_count(), base);
+        let temp = mock.last_handles()[0];
+        assert_eq!(
+            call(h, callee, temp, "echo", "").await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn borrow_is_reclaimed_when_the_call_fails_times_out_or_is_cancelled() {
+        let h = Arc::new(harness());
+        let (m1, s1) = publish(
+            &h,
+            MockInstance::new("p1").with_delay(Duration::from_secs(60)),
+        );
+        let (_m2, s2) = publish(&h, MockInstance::new("p2"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let x = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+        let base = h.router.handle_count();
+        let borrow = || vec![HandleArg::Borrow(x)];
+
+        let err = call_with(&h, &c, target, "fail", borrow())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert_borrow_reclaimed(&h, &m1, &p1, base).await;
+
+        let opts = InvokeOpts {
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            handles: borrow(),
+            ..Default::default()
+        };
+        let err = h
+            .router
+            .invoke(&c, target, "sleep", Bytes::new(), Codec::Raw, opts)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        assert_borrow_reclaimed(&h, &m1, &p1, base).await;
+
+        let task = {
+            let (h, c) = (h.clone(), c.clone());
+            let args = borrow();
+            tokio::spawn(async move { call_with(&h, &c, target, "sleep", args).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.router.handle_count(), base + 1);
+        task.abort();
+        let _ = task.await;
+        assert_borrow_reclaimed(&h, &m1, &p1, base).await;
+
+        // 不经过任务，直接丢弃调用的 Future
+        let dropped = tokio::time::timeout(
+            Duration::from_secs(1),
+            call_with(&h, &c, target, "sleep", borrow()),
+        )
+        .await;
+        assert!(dropped.is_err());
+        assert_borrow_reclaimed(&h, &m1, &p1, base).await;
+
+        assert_eq!(m1.cancelled.load(SeqCst), 3);
+        assert_eq!(s1.inflight(), 0);
+        assert_eq!(text(&call(&h, &c, x, "echo", "").await.unwrap()), "p2:");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_callee_cannot_transfer_or_return_a_borrowed_handle() {
+        let mut h = harness();
+        let (m1, s1) = publish(
+            &h,
+            MockInstance::new("p1").with_delay(Duration::from_secs(5)),
+        );
+        let (_m2, s2) = publish(&h, MockInstance::new("p2"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let x = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+        let onward = h.router.bind_entry(&p1, &member(&h, &s2)).unwrap();
+
+        let (result, ()) = tokio::join!(
+            call_with(&h, &c, target, "sleep", vec![HandleArg::Borrow(x)]),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let temp = m1.last_handles()[0];
+                let err = call_with(&h, &p1, onward, "echo", vec![HandleArg::Own(temp)])
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::InvalidArgument, "借来的句柄不能转移");
+                call_with(&h, &p1, onward, "echo", vec![HandleArg::Borrow(temp)])
+                    .await
+                    .expect("借来的句柄可以再借出");
+                // 提供者试图把借来的句柄放进应答
+                m1.reply_handles.lock().unwrap().push(temp);
+            }
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault, "{}", err.message);
+        assert_eq!(h.faults.try_recv().unwrap(), s1.id());
+        assert_eq!(h.router.handle_count(), 3, "临时条目照常删除");
+        assert_eq!(text(&call(&h, &c, x, "echo", "").await.unwrap()), "p2:");
+    }
+
+    #[tokio::test]
+    async fn open_stream_with_handles_is_rejected() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
+        let x = h.router.bind(&c, query(), BindMode::Sticky).unwrap();
+        for args in [vec![HandleArg::Own(x)], vec![HandleArg::Borrow(x)]] {
+            let opts = InvokeOpts {
+                handles: args,
+                ..Default::default()
+            };
+            let err = open(&h, &c, target, "count", "1", opts)
+                .await
+                .err()
+                .expect("流不带句柄");
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+        }
+        assert!(m1.last_call.lock().unwrap().is_none());
+        assert_eq!(s1.inflight(), 0);
+        assert_eq!(h.router.handle_count(), 2);
+        assert_eq!(text(&call(&h, &c, x, "echo", "").await.unwrap()), "p1:");
+    }
+
+    #[tokio::test]
+    async fn anonymous_service_is_handed_out_in_a_reply_and_routed_with_its_token() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let object = h.router.register_anonymous(&p1, 7).unwrap();
+        assert_eq!(
+            text(&call(&h, &p1, object, "echo", "self").await.unwrap()),
+            "p1:self",
+            "提供者自己也可以调用"
+        );
+        assert_eq!(last_object_id(&m1), 7);
+
+        m1.reply_handles.lock().unwrap().push(object);
+        let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
+        let reply = call(&h, &c, target, "echo", "").await.unwrap();
+        assert_eq!(reply.handles, vec![object]);
+        assert_eq!(last_object_id(&m1), 0);
+        assert_eq!(
+            call(&h, &p1, object, "echo", "").await.unwrap_err().code,
+            ErrorCode::NotFound,
+            "提供者交出之后不再持有"
+        );
+
+        assert_eq!(
+            text(&call(&h, &c, object, "echo", "obj").await.unwrap()),
+            "p1:obj"
+        );
+        assert_eq!(last_object_id(&m1), 7);
+        // 流方法也可以打在匿名服务上
+        let mut end = open(&h, &c, object, "count", "1", InvokeOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(last_object_id(&m1), 7);
+        assert_eq!(data_text(end.rx.recv().await), "0");
+        assert_eq!(end.rx.recv().await, Some(Frame::End));
+        drop(end);
+        settle().await;
+        assert!(m1.releases().is_empty());
+        assert_eq!(h.router.handle_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn reply_carrying_a_handle_the_provider_does_not_own_is_a_plugin_fault() {
+        let mut h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let (c, other) = (caller("c"), caller("other"));
+        let p1 = as_caller(&s1);
+        let object = h.router.register_anonymous(&p1, 7).unwrap();
+        let mine = h.router.bind_entry(&p1, &member(&h, &s1)).unwrap();
+        let foreign = h
+            .router
+            .bind(&other, query(), BindMode::Rebindable)
+            .unwrap();
+        let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
+
+        m1.reply_handles
+            .lock()
+            .unwrap()
+            .extend([object, mine, foreign]);
+        let err = call(&h, &c, target, "echo", "").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault, "{}", err.message);
+        assert_eq!(h.faults.try_recv().unwrap(), s1.id());
+        assert_eq!(h.router.handle_count(), 2, "应答里提供者名下的句柄全部丢弃");
+        for (who, handle) in [(&p1, object), (&p1, mine), (&c, object)] {
+            assert_eq!(
+                call(&h, who, handle, "echo", "").await.unwrap_err().code,
+                ErrorCode::NotFound
+            );
+        }
+        assert_eq!(
+            text(&call(&h, &other, foreign, "echo", "").await.unwrap()),
+            "p1:",
+            "别人的句柄不受影响"
+        );
+        assert_eq!(
+            wait_releases(&m1, 1).await,
+            vec![7],
+            "被丢弃的对象照常收到 $release"
+        );
+
+        // 应答里重复的编号同样是 PluginFault
+        let twice = h.router.register_anonymous(&p1, 8).unwrap();
+        m1.reply_handles.lock().unwrap().extend([twice, twice]);
+        let err = call(&h, &c, target, "echo", "").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault);
+        assert_eq!(h.faults.try_recv().unwrap(), s1.id());
+        assert_eq!(h.router.handle_count(), 2);
+        assert_eq!(wait_releases(&m1, 2).await, vec![7, 8]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_is_sent_once_after_the_last_reference_including_borrows_is_gone() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let (m2, s2) = publish(
+            &h,
+            MockInstance::new("p2").with_delay(Duration::from_secs(5)),
+        );
+        let c = caller("c");
+        let object = hand_out(&h, &m1, &s1, &c, 7).await;
+        let target = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+
+        let (result, ()) = tokio::join!(
+            call_with(&h, &c, target, "sleep", vec![HandleArg::Borrow(object)]),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                h.router.release(c.instance, object).unwrap();
+                settle().await;
+                assert!(m1.releases().is_empty(), "borrow 临时条目还在，不发送");
+                let temp = m2.last_handles()[0];
+                call(&h, &as_caller(&s2), temp, "echo", "")
+                    .await
+                    .expect("借来的句柄在调用期间仍然有效");
+                assert_eq!(last_object_id(&m1), 7);
+            }
+        );
+        result.unwrap();
+        assert_eq!(wait_releases(&m1, 1).await, vec![7]);
+        assert_eq!(h.router.handle_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn release_owner_of_the_holder_sends_release_for_each_object() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        hand_out(&h, &m1, &s1, &c, 7).await;
+        hand_out(&h, &m1, &s1, &c, 8).await;
+        assert_eq!(h.router.release_owner(c.instance), 2);
+        assert_eq!(wait_releases(&m1, 2).await, vec![7, 8]);
+        assert_eq!(h.router.handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ownership_follows_own_transfers_and_the_final_holder_triggers_release() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let (m2, s2) = publish(&h, MockInstance::new("p2"));
+        let c = caller("c");
+        let p2 = as_caller(&s2);
+        let object = hand_out(&h, &m1, &s1, &c, 7).await;
+        let target = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+
+        call_with(&h, &c, target, "echo", vec![HandleArg::Own(object)])
+            .await
+            .unwrap();
+        assert_eq!(m2.last_handles(), vec![object]);
+        settle().await;
+        assert!(m1.releases().is_empty(), "转移不是释放");
+        assert_eq!(
+            h.router.release(c.instance, object).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+
+        assert_eq!(
+            text(&call(&h, &p2, object, "echo", "z").await.unwrap()),
+            "p1:z"
+        );
+        assert_eq!(last_object_id(&m1), 7);
+        h.router.release(p2.instance, object).unwrap();
+        assert_eq!(wait_releases(&m1, 1).await, vec![7]);
+    }
+
+    #[tokio::test]
+    async fn unloaded_provider_makes_its_objects_unavailable_and_gets_no_release() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let a = hand_out(&h, &m1, &s1, &c, 7).await;
+        let b = hand_out(&h, &m1, &s1, &c, 8).await;
+        h.router.register_anonymous(&p1, 9).unwrap();
+
+        // 停止接受调用（排空开始）之后释放：不发送
+        leave(&h, &s1);
+        h.router.release(c.instance, b).unwrap();
+        // 卸载：回收提供者名下的条目，同样不发送
+        assert_eq!(h.router.release_owner(s1.id()), 1);
+        s1.release_instance();
+
+        assert_eq!(
+            call(&h, &c, a, "echo", "").await.unwrap_err().code,
+            ErrorCode::Unavailable
+        );
+        let err = open(&h, &c, a, "count", "1", InvokeOpts::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        h.router
+            .release(c.instance, a)
+            .expect("持有者释放失效的对象不报错");
+        settle().await;
+        assert!(m1.releases().is_empty());
+        assert_eq!(
+            h.router.register_anonymous(&p1, 10).unwrap_err().code,
+            ErrorCode::Unavailable,
+            "卸载之后不能再登记"
+        );
+        assert_eq!(h.router.handle_count(), 0);
+        assert_eq!(s1.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn register_anonymous_needs_an_attached_instance_and_a_nonzero_token() {
+        let h = harness();
+        let err = h
+            .router
+            .register_anonymous(&caller("stranger"), 1)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable, "没有槽位的实例不能登记");
+        let (_m, s1) = publish(&h, MockInstance::new("p1"));
+        let err = h.router.register_anonymous(&as_caller(&s1), 0).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument, "0 表示接口本身");
+        assert_eq!(h.router.handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn methods_starting_with_a_dollar_are_reserved_for_the_kernel() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let object = hand_out(&h, &m1, &s1, &c, 7).await;
+        for method in [RELEASE_METHOD, "$other"] {
+            let err = call(&h, &c, object, method, "").await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{method}");
+            let err = open(&h, &c, object, method, "", InvokeOpts::default())
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{method}");
+        }
+        settle().await;
+        assert!(m1.releases().is_empty());
+        assert_eq!(s1.inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handle_count_returns_to_baseline_after_a_mix_of_calls() {
+        let h = harness();
+        let (m1, s1) = publish(
+            &h,
+            MockInstance::new("p1").with_delay(Duration::from_secs(60)),
+        );
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let base = h.router.handle_count();
+        for round in 0..4u64 {
+            let object = hand_out(&h, &m1, &s1, &c, 100 + round).await;
+            let x = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+            let args = vec![HandleArg::Borrow(object), HandleArg::Own(x)];
+            match round {
+                0 => {
+                    call_with(&h, &c, target, "echo", args).await.unwrap();
+                }
+                1 => {
+                    let err = call_with(&h, &c, target, "fail", args).await.unwrap_err();
+                    assert_eq!(err.code, ErrorCode::Internal);
+                }
+                2 => {
+                    let opts = InvokeOpts {
+                        deadline: Some(Instant::now() + Duration::from_secs(1)),
+                        handles: args,
+                        ..Default::default()
+                    };
+                    let err = h
+                        .router
+                        .invoke(&c, target, "sleep", Bytes::new(), Codec::Raw, opts)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+                }
+                _ => {
+                    let dropped = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        call_with(&h, &c, target, "sleep", args),
+                    )
+                    .await;
+                    assert!(dropped.is_err());
+                }
+            }
+            let got = m1.last_handles();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[1], x, "own 已经归提供者，不论调用的结局");
+            assert_eq!(
+                h.router.release(p1.instance, got[0]).unwrap_err().code,
+                ErrorCode::NotFound,
+                "borrow 临时条目已被内核删除"
+            );
+            h.router.release(p1.instance, x).unwrap();
+            h.router.release(c.instance, object).unwrap();
+            assert_eq!(h.router.handle_count(), base, "第 {round} 轮");
+        }
+        assert_eq!(wait_releases(&m1, 4).await, vec![100, 101, 102, 103]);
+        assert_eq!(s1.inflight(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_calls_transferring_the_same_own_handle_succeed_exactly_once() {
+        let h = Arc::new(harness());
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        const ROUNDS: u64 = 200;
+        for round in 0..ROUNDS {
+            let object = hand_out(&h, &m1, &s1, &c, round + 1).await;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let tasks: Vec<_> = (0..2)
+                .map(|_| {
+                    let (h, c, barrier) = (h.clone(), c.clone(), barrier.clone());
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        call_with(&h, &c, target, "echo", vec![HandleArg::Own(object)]).await
+                    })
+                })
+                .collect();
+            let (mut ok, mut rejected) = (0, 0);
+            for task in tasks {
+                match task.await.unwrap() {
+                    Ok(_) => ok += 1,
+                    Err(e) => {
+                        assert_eq!(e.code, ErrorCode::InvalidArgument, "{}", e.message);
+                        rejected += 1;
+                    }
+                }
+            }
+            assert_eq!((ok, rejected), (1, 1), "第 {round} 轮");
+            h.router.release(p1.instance, object).unwrap();
+            assert_eq!(h.router.handle_count(), 1);
+        }
+        let seen = wait_releases(&m1, ROUNDS as usize).await;
+        assert_eq!(seen, (1..=ROUNDS).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_release_and_transfer_release_the_object_exactly_once() {
+        let h = Arc::new(harness());
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        const ROUNDS: u64 = 200;
+        for round in 0..ROUNDS {
+            let object = hand_out(&h, &m1, &s1, &c, round + 1).await;
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let releaser = {
+                let (h, c, barrier) = (h.clone(), c.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    h.router.release(c.instance, object).is_ok()
+                })
+            };
+            barrier.wait();
+            let transferred = call_with(&h, &c, target, "echo", vec![HandleArg::Own(object)])
+                .await
+                .is_ok();
+            let released = releaser.join().unwrap();
+            assert!(transferred ^ released, "第 {round} 轮：两者恰好一个成功");
+            if transferred {
+                h.router.release(p1.instance, object).unwrap();
+            }
+            assert_eq!(h.router.handle_count(), 1);
+        }
+        let seen = wait_releases(&m1, ROUNDS as usize).await;
+        assert_eq!(seen, (1..=ROUNDS).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn holder_unloaded_during_a_call_on_its_object_releases_after_the_call() {
+        let h = harness();
+        let (m1, s1) = publish(
+            &h,
+            MockInstance::new("p1").with_delay(Duration::from_secs(5)),
+        );
+        let c = caller("c");
+        let object = hand_out(&h, &m1, &s1, &c, 7).await;
+        let (result, ()) = tokio::join!(call(&h, &c, object, "sleep", ""), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(h.router.release_owner(c.instance), 1);
+            settle().await;
+            assert!(m1.releases().is_empty(), "对象上还有进行中的调用");
+        });
+        result.expect("持有者卸载不打断已经开始的调用");
+        assert_eq!(wait_releases(&m1, 1).await, vec![7]);
+        assert_eq!(h.router.handle_count(), 0);
+        assert_eq!(s1.inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_handles_for_a_caller_unloaded_during_the_call_are_dropped() {
+        let h = harness();
+        let (m1, s1) = publish(
+            &h,
+            MockInstance::new("p1").with_delay(Duration::from_secs(5)),
+        );
+        let c = caller("c");
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let object = h.router.register_anonymous(&as_caller(&s1), 7).unwrap();
+        m1.reply_handles.lock().unwrap().push(object);
+        let (result, ()) = tokio::join!(call(&h, &c, target, "sleep", ""), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(h.router.release_owner(c.instance), 1);
+        });
+        assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+        assert_eq!(wait_releases(&m1, 1).await, vec![7]);
+        assert_eq!(h.router.handle_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_counts_as_inflight_so_draining_waits_for_it() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let object = hand_out(&h, &m1, &s1, &c, 7).await;
+        h.router.release(c.instance, object).unwrap();
+        // `$release` 已经登记在途数，排空必须等它送达
+        let outcome = s1
+            .drain(Duration::from_secs(10), Duration::from_secs(1))
+            .await;
+        assert_eq!(outcome, DrainOutcome::Clean);
+        assert_eq!(m1.releases(), vec![7]);
+    }
+
+    #[test]
+    fn without_a_runtime_release_is_skipped_quietly() {
+        let h = harness();
+        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let object = h.router.register_anonymous(&as_caller(&s1), 7).unwrap();
+        h.router.release(s1.id(), object).unwrap();
+        assert!(m1.releases().is_empty());
+        assert_eq!(s1.inflight(), 0, "没有发送，也不残留在途数");
     }
 
     #[tokio::test]

@@ -34,6 +34,8 @@ fn mk_call(method: &str, payload: &[u8]) -> Call {
         payload: Bytes::copy_from_slice(payload),
         codec: Codec::Raw,
         meta: Metadata::default(),
+        handles: Vec::new(),
+        object_id: 0,
     }
 }
 
@@ -194,6 +196,8 @@ async fn unary_call_round_trips_payload_and_metadata() {
             .into_iter()
             .collect(),
         },
+        handles: Vec::new(),
+        object_id: 0,
     };
     let reply = within(run.instance.invoke(call)).await.unwrap();
     assert_eq!(text(&reply.payload), "fake:hello");

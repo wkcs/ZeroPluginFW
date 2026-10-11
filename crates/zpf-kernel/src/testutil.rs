@@ -15,7 +15,7 @@ use bytes::Bytes;
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::host::{HostCtx, PluginFactory};
 use crate::ids::PluginId;
-use crate::instance::{Call, Instance, Reply};
+use crate::instance::{Call, Codec, Instance, Reply};
 use crate::router::BindMode;
 use crate::slot::{InstanceId, InstanceSlot};
 use crate::stream::{Frame, StreamEnd};
@@ -61,6 +61,8 @@ pub fn plugin_id(name: &str) -> PluginId {
 /// - `open_stream`：方法 `count` 按载荷中的数字 n 依次发送 n 个数据帧再 `End`；
 ///   `echo` 把收到的数据帧原样回送，直到收到 `End`。
 /// - 生命周期回调把 `"<回调>:<name>"` 追加到共享日志，便于断言启停顺序。
+/// - 能力对象：成功的应答带上 `reply_handles` 里预先放好的句柄（取走一次即清空）；
+///   `$release` 不计入 `invoked`、不覆盖 `last_call`，只把 `object_id` 记入 `releases`。
 pub struct MockInstance {
     pub name: String,
     pub log: Arc<Mutex<Vec<String>>>,
@@ -78,8 +80,12 @@ pub struct MockInstance {
     pub invoked: AtomicUsize,
     /// `invoke` 的 Future 在完成前被丢弃（即被取消）的次数
     pub cancelled: AtomicUsize,
-    /// 最近一次收到的调用，用于断言元数据
+    /// 最近一次收到的调用（含流），用于断言元数据、句柄与 `object_id`
     pub last_call: Mutex<Option<Call>>,
+    /// 下一次成功应答携带的句柄（提供者名下的编号）
+    pub reply_handles: Mutex<Vec<u64>>,
+    /// 收到的每一次 `$release` 的 `object_id`，按到达顺序
+    pub releases: Mutex<Vec<u64>>,
 }
 
 impl MockInstance {
@@ -99,7 +105,24 @@ impl MockInstance {
             invoked: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
             last_call: Mutex::new(None),
+            reply_handles: Mutex::new(Vec::new()),
+            releases: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 最近一次调用收到的句柄。还没有收到过调用时 panic。
+    pub fn last_handles(&self) -> Vec<u64> {
+        self.last_call
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("还没有收到调用")
+            .handles
+            .clone()
+    }
+
+    pub fn releases(&self) -> Vec<u64> {
+        self.releases.lock().unwrap().clone()
     }
 
     /// 与其他实例共用一份日志。
@@ -178,6 +201,14 @@ impl Instance for MockInstance {
     }
 
     async fn invoke(&self, call: Call) -> Result<Reply> {
+        if call.method == crate::router::RELEASE_METHOD {
+            self.releases.lock().unwrap().push(call.object_id);
+            return Ok(Reply {
+                payload: Bytes::new(),
+                codec: Codec::Raw,
+                handles: Vec::new(),
+            });
+        }
         self.invoked.fetch_add(1, Ordering::SeqCst);
         *self.last_call.lock().unwrap() = Some(call.clone());
         let mut guard = CancelGuard {
@@ -198,10 +229,12 @@ impl Instance for MockInstance {
         Ok(Reply {
             payload: Bytes::from(payload),
             codec: call.codec,
+            handles: std::mem::take(&mut *self.reply_handles.lock().unwrap()),
         })
     }
 
     async fn open_stream(&self, call: Call, mut end: StreamEnd) -> Result<()> {
+        *self.last_call.lock().unwrap() = Some(call.clone());
         match call.method.as_str() {
             "count" => {
                 let n: usize = std::str::from_utf8(&call.payload)

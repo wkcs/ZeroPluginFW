@@ -303,6 +303,7 @@ impl RawCall {
                 headers,
                 traceparent,
                 origin: parse_origin(origin)?,
+                handles: Vec::new(),
             },
         })
     }
@@ -340,6 +341,8 @@ pub(crate) fn build_zcall(call_id: u64, call: Call) -> ZCall {
         payload,
         codec,
         meta,
+        handles: _,
+        object_id: _,
     } = call;
     let caller = meta
         .caller

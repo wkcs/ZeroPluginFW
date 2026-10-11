@@ -263,6 +263,7 @@ impl Instance for NativeInstance {
             codec: codec_from_u8(codec).map_err(|e| {
                 ZpfError::new(ErrorCode::Internal, format!("插件应答无效: {}", e.message))
             })?,
+            handles: Vec::new(),
         })
     }
 
