@@ -10,11 +10,13 @@
 
 pub mod canonical;
 pub mod error;
+pub mod evolve;
 pub mod expand;
 pub mod model;
 pub mod parse;
 
 pub use error::{ContractError, Result};
+pub use evolve::{classify, is_minor_compatible_subset, Change};
 pub use expand::{ExpandedFunction, ExpandedInterface, ExpandedTypeDef, XDef, XType};
 pub use model::{
     Case, Contract, Field, FuncKind, Function, Interface, Package, Param, Type, TypeDef,
