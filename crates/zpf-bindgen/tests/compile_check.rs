@@ -1,8 +1,8 @@
 //! 可编译性：把生成的代码放进一个独立的临时 crate，用 `cargo check --offline` 编译，并以
 //! `#![deny(warnings)]` 确认模块级 `#[allow(...)]` 足以压住生成代码的告警。
 //!
-//! 类型侧只依赖 `zpf-codec`（`default-features = false`）。客户端侧再依赖 `zpf-sdk`
-//! （`contract` 特性，默认开启），`zpf-codec` 同样 `default-features = false`。
+//! 类型侧依赖 `zpf-codec`（`default-features = false`）与 `zpf-sdk`（catalog 的服务端）。
+//! 客户端与服务端侧同样依赖这两样，`zpf-codec` 保持 `default-features = false`。
 //!
 //! 临时 crate 放在 `CARGO_TARGET_TMPDIR` 下（跨次运行复用编译缓存），复制工作区的 `Cargo.lock`
 //! 以固定依赖版本。找不到 cargo、或离线状态下依赖不全时**明确跳过**并打印原因；编译失败则测试失败。
@@ -49,7 +49,7 @@ fn 生成的类型在只开_serde_路径时能编译() {
     }
 
     let root = workspace_root();
-    // 只编译类型与常量。客户端由 `生成的客户端能通过_cargo_check` 编译。
+    // 只编译类型、常量，以及 catalog 的服务端（不含客户端）。
     let generated = generate(&Options {
         contract: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contracts/types-only"),
         package: None,
@@ -60,12 +60,16 @@ fn 生成的类型在只开_serde_路径时能编译() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zpf-bindgen-compile-check");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let codec = root.join("crates/zpf-codec");
+    let sdk = root.join("crates/zpf-sdk");
     std::fs::write(
         dir.join("Cargo.toml"),
         format!(
             "[package]\nname = \"zpf-bindgen-compile-check\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
              # 独立于本仓库的工作区\n[workspace]\n\n\
-             [dependencies]\nzpf-codec = {{ path = {:?}, default-features = false }}\n",
+             [dependencies]\n\
+             zpf-sdk = {{ path = {:?}, features = [\"contract\"] }}\n\
+             zpf-codec = {{ path = {:?}, default-features = false }}\n",
+            sdk.display().to_string(),
             codec.display().to_string()
         ),
     )
@@ -105,7 +109,7 @@ fn 生成的类型在只开_serde_路径时能编译() {
         .unwrap();
     assert!(
         check.status.success(),
-        "生成的代码在只依赖 zpf-codec（default-features = false）时编译失败：\n{}",
+        "生成的类型与 catalog 服务端在依赖 zpf-sdk 与 zpf-codec（default-features = false）时编译失败：\n{}",
         String::from_utf8_lossy(&check.stderr)
     );
 
@@ -221,6 +225,189 @@ fn 生成的客户端能通过_cargo_check() {
     assert!(
         check.status.success(),
         "生成的客户端在依赖 zpf-sdk 与 zpf-codec（default-features = false）时编译失败：\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn 生成的服务端能通过_cargo_check() {
+    match cargo().arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            return skip(&format!(
+                "`cargo --version` 失败：{}",
+                String::from_utf8_lossy(&o.stderr)
+            ))
+        }
+        Err(e) => return skip(&format!("找不到 cargo：{e}")),
+    }
+
+    let root = workspace_root();
+    let contract = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contracts/client");
+    let server = generate(&Options {
+        contract: contract.clone(),
+        package: None,
+        side: Side::Server,
+    })
+    .unwrap();
+    let both = generate(&Options {
+        contract,
+        package: None,
+        side: Side::Both,
+    })
+    .unwrap();
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zpf-bindgen-server-compile");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let codec = root.join("crates/zpf-codec");
+    let sdk = root.join("crates/zpf-sdk");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"zpf-bindgen-server-compile\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+             # 独立于本仓库的工作区\n[workspace]\n\n\
+             [dependencies]\n\
+             zpf-sdk = {{ path = {:?}, features = [\"contract\"] }}\n\
+             zpf-codec = {{ path = {:?}, default-features = false }}\n",
+            sdk.display().to_string(),
+            codec.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "#![deny(warnings)]\n\n\
+         pub mod server_bindings {\n    include!(\"server.rs\");\n}\n\n\
+         pub mod both_bindings {\n    include!(\"both.rs\");\n}\n\n\
+         use server_bindings::zpf_session::chat::{\n    \
+             serve_chat, BorrowBox, Chat, ChatServer, Holder, Session, SessionOptions, SessionResource,\n\
+         };\n\
+         use ::zpf_codec::WitResult;\n\
+         use ::zpf_sdk::contract::{TypedReceiver, TypedSender};\n\
+         use ::zpf_sdk::{Call, HostContext, Reply, Result, StreamEnd};\n\n\
+         struct Sess;\n\n\
+         #[::zpf_sdk::async_trait]\n\
+         impl SessionResource for Sess {\n    \
+             async fn send(&self, _msg: ::std::string::String, _out: TypedSender<::std::string::String>) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n    \
+             async fn close(&self) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n\
+         }\n\n\
+         pub struct Imp;\n\n\
+         #[::zpf_sdk::async_trait]\n\
+         impl Chat for Imp {\n    \
+             async fn session_new(&self, _options: SessionOptions) -> Result<Session> {\n        \
+                 Ok(Session::local(Sess))\n    \
+             }\n    \
+             async fn session_open_default(&self) -> Result<Session> {\n        \
+                 Ok(Session::local(Sess))\n    \
+             }\n    \
+             async fn complete(&self, req: ::std::string::String) -> Result<WitResult<::std::string::String, ::std::string::String>> {\n        \
+                 Ok(WitResult::Ok(req))\n    \
+             }\n    \
+             async fn ping(&self) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n    \
+             async fn watch(&self, _filter: ::std::string::String, _out: TypedSender<::std::string::String>) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n    \
+             async fn watch_result(\n        \
+                 &self,\n        \
+                 _filter: ::std::string::String,\n        \
+                 _out: TypedSender<::std::string::String>,\n    \
+             ) -> Result<::std::result::Result<(), ::std::string::String>> {\n        \
+                 Ok(Ok(()))\n    \
+             }\n    \
+             async fn upload(&self, name: ::std::string::String, _input: TypedReceiver<u8>) -> Result<::std::string::String> {\n        \
+                 Ok(name)\n    \
+             }\n    \
+             async fn upload_result(\n        \
+                 &self,\n        \
+                 _name: ::std::string::String,\n        \
+                 _input: TypedReceiver<u8>,\n    \
+             ) -> Result<WitResult<u32, ::std::string::String>> {\n        \
+                 Ok(WitResult::Ok(1))\n    \
+             }\n    \
+             async fn duplex(\n        \
+                 &self,\n        \
+                 _name: ::std::string::String,\n        \
+                 _input: TypedReceiver<u8>,\n        \
+                 _out: TypedSender<::std::string::String>,\n    \
+             ) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n    \
+             async fn duplex_result(\n        \
+                 &self,\n        \
+                 _name: ::std::string::String,\n        \
+                 _input: TypedReceiver<u8>,\n        \
+                 _out: TypedSender<::std::string::String>,\n    \
+             ) -> Result<::std::result::Result<(), ::std::string::String>> {\n        \
+                 Ok(Ok(()))\n    \
+             }\n    \
+             async fn take(&self, s: Session) -> Result<Session> {\n        \
+                 Ok(s)\n    \
+             }\n    \
+             async fn peek(&self, _s: Session) -> Result<u32> {\n        \
+                 Ok(0)\n    \
+             }\n    \
+             async fn nested_own(&self, _h: Holder) -> Result<::std::vec::Vec<Session>> {\n        \
+                 Ok(::std::vec::Vec::new())\n    \
+             }\n    \
+             async fn nested_borrow(\n        \
+                 &self,\n        \
+                 _items: ::std::vec::Vec<Session>,\n        \
+                 _maybe: ::std::option::Option<Session>,\n        \
+                 _pair: (Session, u32),\n        \
+                 _outcome: WitResult<Session, ::std::string::String>,\n        \
+                 _boxed: BorrowBox,\n    \
+             ) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n    \
+             async fn keyed(&self, _a_key_of_exactly_24_char: u8, _an_exactly_23_chars_key: u8, _id: u32) -> Result<()> {\n        \
+                 Ok(())\n    \
+             }\n\
+         }\n\n\
+         /// 提供者在 `init` 里登记，在 `invoke` / `open_stream` 里转发。\n\
+         pub fn install(ctx: &HostContext) -> ChatServer<Imp> {\n    \
+             let _attrs = server_bindings::zpf_session::chat::register_attributes();\n    \
+             serve_chat(ctx, Imp)\n\
+         }\n\n\
+         pub async fn on_invoke(server: &ChatServer<Imp>, call: Call) -> Result<Reply> {\n    \
+             server.dispatch(call).await\n\
+         }\n\n\
+         pub async fn on_stream(server: &ChatServer<Imp>, call: Call, end: StreamEnd) -> Result<()> {\n    \
+             server.dispatch_stream(call, end).await\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/server.rs"), &server).unwrap();
+    std::fs::write(dir.join("src/both.rs"), &both).unwrap();
+    std::fs::copy(root.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
+
+    let target = dir.join("target");
+    let fetch = cargo()
+        .args(["fetch", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    if !fetch.status.success() {
+        return skip(&format!(
+            "离线状态下依赖不全（`cargo fetch --offline` 失败）：{}",
+            String::from_utf8_lossy(&fetch.stderr)
+        ));
+    }
+
+    let check = cargo()
+        .args(["check", "--offline", "--quiet"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "生成的服务端在依赖 zpf-sdk 与 zpf-codec（default-features = false）时编译失败：\n{}",
         String::from_utf8_lossy(&check.stderr)
     );
 }

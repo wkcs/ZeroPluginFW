@@ -1,7 +1,7 @@
 //! 客户端与资源代理。
 //!
 //! 调用形状一律走 `zpf_sdk::contract`（`call` / `open_*` / `Resource`），不在生成代码里重写
-//! 句柄作用域。服务端 trait、`serve_xxx` 与 `dispatch` 留给后续任务。
+//! 句柄作用域。服务端 trait 与 `dispatch` 在 `server` 模块，复用这里的调用形状与资源类型。
 //!
 //! 本地对象直接调用资源 trait：流端点用 `zpf_sdk::contract` 的进程内辅助。`borrow` 收成
 //! 不释放调用方句柄的观察代理；与 `borrow` 同处一个容器的 `own` 收成转移代理。
@@ -23,7 +23,7 @@ const F64_WITH: &str = "::zpf_codec::serde_support::f64_shortest";
 const BYTES_WITH: &str = "::zpf_codec::serde_support::serde_bytes";
 
 /// 一次调用在运行时里的形状。
-enum CallShape {
+pub(crate) enum CallShape {
     /// 一元调用，`ret` 是应答的 Rust 类型（无返回值是 `()`）。
     Unary { ret: String },
     /// `-> stream<T>`
@@ -60,35 +60,71 @@ struct PreparedParam {
     local: Option<String>,
 }
 
-struct PreparedFn {
-    rust_name: String,
-    kernel: String,
+pub(crate) struct PreparedFn {
+    pub(crate) rust_name: String,
+    pub(crate) kernel: String,
     args_name: String,
     params: Vec<PreparedParam>,
-    shape: CallShape,
+    pub(crate) shape: CallShape,
     lifetime: bool,
 }
 
 impl Gen<'_> {
     /// 生成资源代理与（非 `types` 接口的）客户端。没有可生成的内容时什么也不写。
     pub(crate) fn emit_runtime(&self, out: &mut Writer, cx: &Cx<'_>) -> Result<(), BindgenError> {
+        self.emit_runtime_inner(out, cx, true)
+    }
+
+    /// 只生成资源代理与资源 trait，不生成 `XxxClient`。服务端单独生成时用。
+    pub(crate) fn emit_server_resources(
+        &self,
+        out: &mut Writer,
+        cx: &Cx<'_>,
+    ) -> Result<(), BindgenError> {
+        self.emit_runtime_inner(out, cx, false)
+    }
+
+    fn emit_runtime_inner(
+        &self,
+        out: &mut Writer,
+        cx: &Cx<'_>,
+        include_client: bool,
+    ) -> Result<(), BindgenError> {
         let iface = cx.iface;
-        let emit_client = iface.name != super::emit::TYPES_INTERFACE;
+        let emit_client = include_client && iface.name != super::emit::TYPES_INTERFACE;
         let emit_resources = !iface.resources.is_empty();
-        if !emit_client && !emit_resources {
+        // 服务端单独生成、且这个接口没有资源时，仍然要检查接口 trait 的名字。
+        let check_names = emit_client || emit_resources || !include_client;
+        if iface.name == super::emit::TYPES_INTERFACE && !emit_resources {
             return Ok(());
         }
-        self.check_runtime_names(cx, emit_client)?;
+        if !emit_client && !emit_resources && include_client {
+            return Ok(());
+        }
+        if check_names {
+            self.check_runtime_names(cx, emit_client)?;
+        }
+        if !emit_client && !emit_resources {
+            // 没有资源代理可生成，但服务端仍会分发这些函数，帧里的句柄照样要拒绝。
+            if !include_client {
+                for f in &iface.functions {
+                    self.reject_stream_handles(cx, f)?;
+                }
+            }
+            return Ok(());
+        }
         for f in &iface.functions {
             let on_client = matches!(
                 f.kind,
                 FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_)
             );
-            if on_client && !emit_client {
-                continue;
-            }
-            if matches!(f.kind, FuncKind::Method(_)) && !emit_resources {
-                continue;
+            if include_client {
+                if on_client && !emit_client {
+                    continue;
+                }
+                if matches!(f.kind, FuncKind::Method(_)) && !emit_resources {
+                    continue;
+                }
             }
             self.reject_stream_handles(cx, f)?;
         }
@@ -150,6 +186,24 @@ impl Gen<'_> {
                 self.err(
                     iface.name.as_str(),
                     format!("客户端 `{client}` 与 `{prev}` 生成的 Rust 名字冲突"),
+                )
+            })?;
+        }
+        if matches!(self.side, crate::Side::Server | crate::Side::Both)
+            && iface.name != super::emit::TYPES_INTERFACE
+        {
+            let trait_name = pascal(&iface.name);
+            names.insert(&trait_name, &iface.name).map_err(|prev| {
+                self.err(
+                    iface.name.as_str(),
+                    format!("接口 trait `{trait_name}` 与 `{prev}` 生成的 Rust 名字冲突"),
+                )
+            })?;
+            let server = format!("{trait_name}Server");
+            names.insert(&server, &iface.name).map_err(|prev| {
+                self.err(
+                    iface.name.as_str(),
+                    format!("服务端 `{server}` 与 `{prev}` 生成的 Rust 名字冲突"),
                 )
             })?;
         }
@@ -522,7 +576,7 @@ impl Gen<'_> {
         Ok(())
     }
 
-    fn prepare_fn(&self, cx: &Cx<'_>, f: &Function) -> Result<PreparedFn, BindgenError> {
+    pub(crate) fn prepare_fn(&self, cx: &Cx<'_>, f: &Function) -> Result<PreparedFn, BindgenError> {
         let shape = self.call_shape(f);
         let params: Vec<PreparedParam> = f
             .params
@@ -910,7 +964,7 @@ impl Gen<'_> {
         }
     }
 
-    fn trait_sig(&self, f: &Function, prep: &PreparedFn) -> String {
+    pub(crate) fn trait_sig(&self, f: &Function, prep: &PreparedFn) -> String {
         let mut parts: Vec<String> = f
             .params
             .iter()
@@ -947,7 +1001,7 @@ impl Gen<'_> {
         self.field_type(ty).0
     }
 
-    fn emit_docs(&self, out: &mut Writer, f: &Function, extra: Option<&str>) {
+    pub(crate) fn emit_docs(&self, out: &mut Writer, f: &Function, extra: Option<&str>) {
         let has = !f.docs.trim().is_empty();
         if has {
             out.docs(&f.docs);
@@ -1472,7 +1526,7 @@ fn kernel_method(f: &Function) -> String {
     }
 }
 
-fn args_struct_name(iface: &str, f: &Function) -> String {
+pub(crate) fn args_struct_name(iface: &str, f: &Function) -> String {
     match &f.kind {
         FuncKind::Free => format!("__{}{}Args", pascal(iface), pascal(&f.name)),
         FuncKind::Constructor(r) => format!("__{}{}NewArgs", pascal(iface), pascal(r)),
@@ -1523,7 +1577,7 @@ fn call_extra(shape: &CallShape) -> Option<&'static str> {
     }
 }
 
-fn trait_extra(shape: &CallShape) -> Option<&'static str> {
+pub(crate) fn trait_extra(shape: &CallShape) -> Option<&'static str> {
     match shape {
         CallShape::OpenResult { .. } | CallShape::DuplexResult { .. } => Some(
             "第一次 `send` 前由框架补发首帧 `{\"ok\": null}`；尚未发送就返回 `Ok(Err(e))` 时框架发 `{\"err\": e}`。",

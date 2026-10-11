@@ -2061,6 +2061,7 @@ dependencies = [
  "semver",
  "zpf-codec",
  "zpf-contract",
+ "zpf-sdk",
 ]
 
 [[package]]

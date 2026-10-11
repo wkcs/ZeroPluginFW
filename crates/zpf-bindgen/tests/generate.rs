@@ -110,7 +110,7 @@ fn 包模块带模块级_allow() {
 }
 
 #[test]
-fn side_只决定是否生成客户端_类型与常量始终在() {
+fn side_决定客户端与服务端_类型与常量始终在() {
     let server = generate(&Options {
         side: Side::Server,
         ..opts(fixture("types-only"))
@@ -129,14 +129,29 @@ fn side_只决定是否生成客户端_类型与常量始终在() {
         assert!(out.contains("pub const FINGERPRINT: &str"), "{out}");
         assert!(out.contains("fn register_attributes()"), "{out}");
     }
-    assert!(!server.contains("zpf_sdk"), "服务端这一侧还不应生成客户端");
+    assert!(
+        server.contains("pub trait Catalog:"),
+        "可调用接口应生成服务端 trait：\n{server}"
+    );
+    assert!(server.contains("fn serve_catalog"));
+    assert!(server.contains("fn dispatch"));
+    assert!(
+        !server.contains("CatalogClient"),
+        "服务端不应生成客户端：\n{server}"
+    );
     assert!(client.contains("struct CatalogClient"));
+    assert!(
+        !client.contains("fn serve_catalog"),
+        "客户端不应生成 serve：\n{client}"
+    );
     assert!(both.contains("struct CatalogClient"));
+    assert!(both.contains("fn serve_catalog"));
     assert!(
         client.contains("不会自动重试"),
         "catalog.find 标了 @idempotent，应生成说明而不是自动重试"
     );
-    assert_eq!(client, both);
+    assert_ne!(client, both);
+    assert_ne!(server, both);
 }
 
 #[test]
@@ -652,7 +667,7 @@ fn 参数结构体按键序声明而非源码顺序() {
 }
 
 #[test]
-fn 服务端一侧不生成客户端() {
+fn 服务端一侧生成分发但不生成客户端() {
     let out = generate(&Options {
         contract: fixture("client"),
         package: None,
@@ -661,8 +676,12 @@ fn 服务端一侧不生成客户端() {
     .unwrap();
     assert!(out.contains("pub struct Holder {"));
     assert!(out.contains("pub const INTERFACE:"));
-    assert!(!out.contains("ChatClient"));
-    assert!(!out.contains("zpf_sdk"));
+    assert!(!out.contains("ChatClient"), "服务端不应生成客户端：\n{out}");
+    assert!(
+        !out.contains("fn lookup"),
+        "服务端不应生成客户端查找：\n{out}"
+    );
+    assert_server_dispatch(&out);
 }
 
 #[test]
@@ -762,7 +781,15 @@ fn 流函数的非流参数带句柄时客户端照常生成() {
     })
     .unwrap();
     assert!(server.contains("pub const INTERFACE:"));
-    assert!(!server.contains("zpf_sdk"));
+    assert!(
+        server.contains("fn dispatch_stream"),
+        "带句柄的非流参数仍应生成服务端流分发：\n{server}"
+    );
+    assert!(
+        server.contains("::zpf_sdk::contract::decode_args"),
+        "入站句柄走 decode_args：\n{server}"
+    );
+    assert!(!server.contains("SvcClient"));
 }
 
 #[test]
@@ -989,5 +1016,219 @@ fn 资源方法名_as_resource_与代理方法冲突() {
         "resource r { as-resource: func(); }",
         "svc.r.as-resource",
         "as_resource",
+    );
+}
+
+#[test]
+fn 函数名_dispatch_与服务端方法冲突() {
+    注入名冲突("dispatch: func();", "svc.dispatch", "dispatch");
+}
+
+#[test]
+fn 函数名_dispatch_stream_与服务端方法冲突() {
+    注入名冲突(
+        "dispatch-stream: func();",
+        "svc.dispatch-stream",
+        "dispatch_stream",
+    );
+}
+
+#[test]
+fn 函数名_serve_svc_与_serve_函数冲突() {
+    注入名冲突("serve-svc: func();", "svc.serve-svc", "serve_svc");
+}
+
+#[test]
+fn 接口_trait_与同名类型冲突_客户端仍可生成() {
+    let text = "package t:p@1.0.0;\ninterface svc {\n  record svc { n: u32 }\n  ping: func();\n}\n";
+    let e = gen_err(text);
+    assert_err(&e, "svc", "Svc");
+    assert!(
+        e.message.contains("冲突") || e.message.contains("重名"),
+        "{e}"
+    );
+    let dir = tempdir();
+    let file = dir.join("contract.wit");
+    std::fs::write(&file, text).unwrap();
+    let client = generate(&Options {
+        side: Side::Client,
+        ..opts(file)
+    })
+    .unwrap_or_else(|err| panic!("客户端不生成接口 trait，同名类型应仍可生成：{err}"));
+    assert!(client.contains("struct SvcClient"));
+    assert!(!client.contains("trait Svc:"));
+}
+
+#[test]
+fn 服务端生成接口_trait_资源_trait_与全部分发() {
+    let out = generate(&Options {
+        contract: fixture("client"),
+        package: None,
+        side: Side::Server,
+    })
+    .unwrap();
+    assert_server_dispatch(&out);
+    let chat = section_after(&out, "pub mod chat {");
+    assert!(
+        chat.contains("async fn session_new(&self, options: SessionOptions)"),
+        "构造函数在接口 trait 上：\n{chat}"
+    );
+    assert!(
+        chat.contains("async fn session_open_default(&self)"),
+        "静态函数在接口 trait 上：\n{chat}"
+    );
+    assert!(
+        chat.contains(
+            "async fn watch(&self, filter: ::std::string::String, out: ::zpf_sdk::contract::TypedSender<::std::string::String>)"
+        ),
+        "返回 stream 的方法带 TypedSender：\n{chat}"
+    );
+    assert!(
+        chat.contains(
+            "async fn watch_result(&self, filter: ::std::string::String, out: ::zpf_sdk::contract::TypedSender<::std::string::String>) -> ::zpf_sdk::Result<::std::result::Result<(), ::std::string::String>>"
+        ),
+        "result<stream> 返回 Result<Result<(), E>>：\n{chat}"
+    );
+    assert!(
+        chat.contains(
+            "async fn upload(&self, name: ::std::string::String, input: ::zpf_sdk::contract::TypedReceiver<u8>) -> ::zpf_sdk::Result<::std::string::String>"
+        ),
+        "客户端流的返回值是最后一帧的类型：\n{chat}"
+    );
+    assert!(
+        chat.contains(
+            "async fn upload_result(&self, name: ::std::string::String, input: ::zpf_sdk::contract::TypedReceiver<u8>) -> ::zpf_sdk::Result<::zpf_codec::WitResult<u32, ::std::string::String>>"
+        ),
+        "{chat}"
+    );
+    assert!(
+        chat.contains(
+            "async fn duplex(&self, name: ::std::string::String, input: ::zpf_sdk::contract::TypedReceiver<u8>, out: ::zpf_sdk::contract::TypedSender<::std::string::String>)"
+        ),
+        "{chat}"
+    );
+    assert!(chat.contains("async fn duplex_result("), "{chat}");
+    assert!(
+        chat.contains("::zpf_sdk::contract::result_stream::<"),
+        "result<stream> 走首帧收尾器：\n{chat}"
+    );
+    assert!(
+        chat.contains("::zpf_sdk::contract::finish_with_value("),
+        "客户端流的返回值作为最后一帧：\n{chat}"
+    );
+    assert!(
+        chat.contains("objects.get("),
+        "对象方法应按 token 取对象：\n{chat}"
+    );
+    assert!(
+        chat.contains("downcast::<dyn SessionResource>"),
+        "调用期间使用克隆出的 Arc：\n{chat}"
+    );
+    assert!(
+        chat.contains("\"session.send\""),
+        "对象方法的内核名是 resource.method：\n{chat}"
+    );
+    assert!(
+        chat.contains("\"session.new\""),
+        "构造函数打在接口上：\n{chat}"
+    );
+    assert!(
+        !chat.contains("register_anonymous"),
+        "本地对象登记走 ObjectTable / reply_with，不在生成代码里再写一套：\n{chat}"
+    );
+}
+
+#[test]
+fn 两侧都生成时客户端与服务端同时存在() {
+    let out = generate(&Options {
+        contract: fixture("client"),
+        package: None,
+        side: Side::Both,
+    })
+    .unwrap();
+    assert!(out.contains("pub struct ChatClient"));
+    assert_server_dispatch(&out);
+    let client = generate(&Options {
+        contract: fixture("client"),
+        package: None,
+        side: Side::Client,
+    })
+    .unwrap();
+    assert!(!client.contains("fn serve_chat"));
+    assert!(!client.contains("struct ChatServer"));
+    assert!(!client.contains("trait Chat:"));
+}
+
+#[test]
+fn types_接口不生成服务端() {
+    let out = generate(&Options {
+        side: Side::Server,
+        ..opts(fixture("types-only"))
+    })
+    .unwrap();
+    let types = section_after(&out, "pub mod types {");
+    let catalog_at = types.find("pub mod catalog").unwrap_or(types.len());
+    let types = &types[..catalog_at];
+    assert!(
+        !types.contains("fn serve_"),
+        "types 接口只生成类型：\n{types}"
+    );
+    assert!(!types.contains("trait Types"));
+}
+
+/// 服务端输出里必须出现的分发形状。
+fn assert_server_dispatch(out: &str) {
+    assert!(out.contains("pub trait Chat:"), "应生成接口 trait：\n{out}");
+    assert!(
+        out.contains("pub trait SessionResource:"),
+        "应生成资源 trait：\n{out}"
+    );
+    assert!(
+        out.contains("async fn on_release(&self) {}"),
+        "资源 trait 含 on_release：\n{out}"
+    );
+    assert!(
+        out.contains("pub fn serve_chat<T: Chat>"),
+        "应生成 serve_chat：\n{out}"
+    );
+    assert!(
+        out.contains("pub struct ChatServer<T>"),
+        "应生成 ChatServer：\n{out}"
+    );
+    assert!(
+        out.contains("objects: ::zpf_sdk::contract::ObjectTable"),
+        "对象表使用 SDK 的 ObjectTable：\n{out}"
+    );
+    assert!(
+        out.contains("pub async fn dispatch(&self, mut call: ::zpf_sdk::Call)"),
+        "应生成一元分发：\n{out}"
+    );
+    assert!(
+        out.contains(
+            "pub async fn dispatch_stream(&self, mut call: ::zpf_sdk::Call, end: ::zpf_sdk::StreamEnd)"
+        ),
+        "应生成流分发：\n{out}"
+    );
+    assert!(
+        out.contains("\"$release\"") && out.contains("object_id != 0"),
+        "$release 只处理非零 object_id：\n{out}"
+    );
+    assert!(out.contains("对象不存在"), "{out}");
+    assert!(out.contains("方法不存在:"), "{out}");
+    assert!(
+        out.contains("LogLevel::Debug"),
+        "不存在的 token 应记 debug：\n{out}"
+    );
+    assert!(
+        out.contains("::zpf_sdk::contract::reply_with("),
+        "应答里的本地对象经 reply_with 登记，失败由运行时回滚：\n{out}"
+    );
+    assert!(
+        out.contains("::zpf_sdk::contract::decode_args"),
+        "解码失败应由 decode_args 映射为 InvalidArgument：\n{out}"
+    );
+    assert!(
+        out.contains("::zpf_sdk::contract::ObjectTable::new("),
+        "{out}"
     );
 }

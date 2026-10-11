@@ -12,5 +12,7 @@ semver.workspace = true
 zpf-contract.workspace = true
 
 [dev-dependencies]
-# 往返测试把生成的类型与动态路径逐字节比较，需要 `dynamic` 特性
+# 往返测试把生成的类型与动态路径逐字节比较，需要 `dynamic` 特性。
+# 类型快照含 catalog 的服务端，include! 时还要能解析 `zpf_sdk`。
 zpf-codec = { workspace = true, features = ["dynamic"] }
+zpf-sdk = { workspace = true, features = ["contract"] }

@@ -53,11 +53,8 @@ pub(crate) fn generate(options: &Options) -> Result<String, BindgenError> {
 
     let mut out = Writer::new();
     out.line("// 由 zpf-bindgen 生成，请勿手工修改。");
-    if matches!(options.side, Side::Client | Side::Both) {
-        out.line("// 依赖 `zpf-codec`（`default-features = false` 即可）与 `zpf-sdk`。");
-    } else {
-        out.line("// 依赖 `zpf-codec`（`default-features = false` 即可）。");
-    }
+    // 服务端同样引用 zpf-sdk（trait、ObjectTable、流辅助）。
+    out.line("// 依赖 `zpf-codec`（`default-features = false` 即可）与 `zpf-sdk`。");
     for pkg in &selected {
         out.sep();
         gen.package(&mut out, pkg)?;
@@ -196,7 +193,7 @@ impl<'a> Gen<'a> {
             .types
             .iter()
             .any(|t| !matches!(t.kind, TypeDefKind::Alias(_)));
-        let runtime = matches!(self.side, Side::Client | Side::Both);
+        let runtime = matches!(self.side, Side::Client | Side::Server | Side::Both);
         // 参数结构体与资源代理的 Serialize 要用到 serde；只有类型别名时原来不会引入。
         let needs_serde = derives
             || (runtime && !iface.resources.is_empty())
@@ -252,6 +249,9 @@ impl<'a> Gen<'a> {
         }
         if matches!(self.side, Side::Client | Side::Both) {
             self.emit_runtime(out, cx)?;
+        }
+        if matches!(self.side, Side::Server | Side::Both) {
+            self.emit_server(out, cx)?;
         }
         out.close("}");
         Ok(())
@@ -545,6 +545,8 @@ impl<'a> Gen<'a> {
                     | "borrowed_proxy"
                     | "transferred_proxy"
                     | "as_resource"
+                    | "dispatch"
+                    | "dispatch_stream"
             ) {
                 return Err(self.err(
                     fpath.as_str(),
@@ -552,6 +554,24 @@ impl<'a> Gen<'a> {
                         "{what}生成的 Rust 名字 `{rust}` 与绑定自带的方法重名，不能再定义同名方法"
                     ),
                 ));
+            }
+            let on_interface = matches!(
+                f.kind,
+                FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_)
+            );
+            if on_interface
+                && matches!(self.side, Side::Server | Side::Both)
+                && iface.name != TYPES_INTERFACE
+            {
+                let serve = escape(format!("serve_{}", snake_raw(&iface.name)));
+                if rust == serve {
+                    return Err(self.err(
+                        fpath.as_str(),
+                        format!(
+                            "{what}生成的 Rust 名字 `{rust}` 与绑定自带的函数重名，不能再定义同名函数"
+                        ),
+                    ));
+                }
             }
             scope.insert(&rust, &what).map_err(|prev| {
                 self.err(

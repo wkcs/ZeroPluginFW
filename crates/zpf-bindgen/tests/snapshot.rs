@@ -1,7 +1,8 @@
 //! 快照测试：生成输出与 `tests/snapshots/*.rs.txt` 逐字节比较。
 //!
 //! 修改生成器之后用 `ZPF_UPDATE_SNAPSHOTS=1 cargo test -p zpf-bindgen --test snapshot` 重写快照，
-//! 再人工检查 diff。`types.rs.txt` 同时被 `tests/roundtrip.rs` 以 `include!` 编译并做往返测试。
+//! 再人工检查 diff。`types.rs.txt` 同时被 `tests/roundtrip.rs` 以 `include!` 编译并做往返测试
+//! （`Side::Server` 会带上 catalog 的服务端，所以往返测试还依赖 `zpf-sdk`）。
 
 use std::path::{Path, PathBuf};
 
@@ -42,8 +43,8 @@ fn check_snapshot(name: &str, actual: &str) {
 
 #[test]
 fn 全部类型映射的快照() {
-    // 类型快照固定用服务端：不含客户端，才能被 roundtrip 在只依赖 zpf-codec 时 include!。
-    // 客户端代码见 `客户端与资源代理的快照`，并由 `compile_check` 做真实编译。
+    // 类型快照用服务端：不含客户端。catalog 会带上服务端分发。
+    // 客户端代码见 `客户端与资源代理的快照`，服务端见 `服务端_trait_与分发的快照`。
     let out = generate(&Options {
         contract: manifest_dir().join("tests/contracts/types-only"),
         package: None,
@@ -62,4 +63,26 @@ fn 客户端与资源代理的快照() {
     })
     .unwrap();
     check_snapshot("client.rs.txt", &out);
+}
+
+#[test]
+fn 服务端_trait_与分发的快照() {
+    let out = generate(&Options {
+        contract: manifest_dir().join("tests/contracts/client"),
+        package: None,
+        side: Side::Server,
+    })
+    .unwrap();
+    check_snapshot("server.rs.txt", &out);
+}
+
+#[test]
+fn 客户端与服务端都生成的快照() {
+    let out = generate(&Options {
+        contract: manifest_dir().join("tests/contracts/client"),
+        package: None,
+        side: Side::Both,
+    })
+    .unwrap();
+    check_snapshot("both.rs.txt", &out);
 }

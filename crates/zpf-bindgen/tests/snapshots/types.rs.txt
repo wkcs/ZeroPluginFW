@@ -1,5 +1,5 @@
 // 由 zpf-bindgen 生成，请勿手工修改。
-// 依赖 `zpf-codec`（`default-features = false` 即可）。
+// 依赖 `zpf-codec`（`default-features = false` 即可）与 `zpf-sdk`。
 
 /// 契约包 `zpf:shared@0.3.1`。
 #[allow(dead_code, missing_docs, unused_imports, unused_qualifications, clippy::all, clippy::pedantic, clippy::nursery)]
@@ -283,5 +283,107 @@ pub mod zpf_demo {
         }
 
         pub type Entries = ::std::vec::Vec<Entry>;
+
+        #[derive(Debug, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __DecCatalogFindArgs {
+            #[serde(rename = "id")]
+            id: u64,
+        }
+
+        #[derive(Debug, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __DecCatalogPutArgs {
+            #[serde(rename = "entry")]
+            entry: Entry,
+            #[serde(rename = "perms")]
+            perms: Perms,
+        }
+
+        /// 接口 `catalog` 的服务端。
+        #[::zpf_sdk::async_trait]
+        pub trait Catalog: ::std::marker::Send + ::std::marker::Sync + 'static {
+            /// @idempotent
+            ///
+            /// 标注了 `@idempotent`：重复调用与调用一次的效果相同。本绑定不会自动重试。
+            async fn find(&self, id: u64) -> ::zpf_sdk::Result<::std::option::Option<Entry>>;
+            async fn put(&self, entry: Entry, perms: Perms) -> ::zpf_sdk::Result<::zpf_codec::WitResult<(), ::std::string::String>>;
+        }
+
+        /// `Catalog` 的服务端对象。持有实现、宿主上下文，以及 token 从 1 递增的对象表。
+        pub struct CatalogServer<T> {
+            ctx: ::zpf_sdk::HostContext,
+            imp: T,
+            objects: ::zpf_sdk::contract::ObjectTable,
+        }
+
+        /// 用 `imp` 提供接口 `Catalog`。返回值里的本地对象在应答编码时登记进对象表。
+        pub fn serve_catalog<T: Catalog>(ctx: &::zpf_sdk::HostContext, imp: T) -> CatalogServer<T> {
+            CatalogServer {
+                ctx: ctx.clone(),
+                imp,
+                objects: ::zpf_sdk::contract::ObjectTable::new(ctx),
+            }
+        }
+
+        impl<T: Catalog> CatalogServer<T> {
+            /// 分发一元调用，包括 `$release`。
+            pub async fn dispatch(&self, mut call: ::zpf_sdk::Call) -> ::zpf_sdk::Result<::zpf_sdk::Reply> {
+                if call.method == "$release" && call.object_id != 0 {
+                    match self.objects.remove(call.object_id) {
+                        ::std::option::Option::Some(obj) => {
+                            ::std::mem::drop(obj);
+                        }
+                        ::std::option::Option::None => {
+                            self.ctx.log(::zpf_sdk::LogLevel::Debug, &format!("忽略不存在的对象释放：{}", call.object_id));
+                        }
+                    }
+                    return ::zpf_sdk::contract::reply(&());
+                }
+                let method = call.method.clone();
+                if call.object_id == 0 {
+                    match method.as_str() {
+                        "find" => {
+                            let args: __DecCatalogFindArgs = ::zpf_sdk::contract::decode_args(&self.ctx, &mut call)?;
+                            let __value = self.imp.find(args.id).await?;
+                            ::zpf_sdk::contract::reply_with(&__value, &self.objects)
+                        }
+                        "put" => {
+                            let args: __DecCatalogPutArgs = ::zpf_sdk::contract::decode_args(&self.ctx, &mut call)?;
+                            let __value = self.imp.put(args.entry, args.perms).await?;
+                            ::zpf_sdk::contract::reply_with(&__value, &self.objects)
+                        }
+                        other => ::zpf_sdk::Result::Err(::zpf_sdk::Error::invalid_argument(format!("方法不存在: {other}"))),
+                    }
+                }
+                else {
+                    let obj = self.objects.get(call.object_id).ok_or_else(|| ::zpf_sdk::Error::invalid_argument("对象不存在"))?;
+                    ::std::mem::drop(obj);
+                    ::zpf_sdk::Result::Err(::zpf_sdk::Error::invalid_argument(format!("方法不存在: {method}")))
+                }
+            }
+
+            /// 分发流打开请求。返回 `Ok` 后由 SDK 补发 `End`。
+            pub async fn dispatch_stream(&self, call: ::zpf_sdk::Call, end: ::zpf_sdk::StreamEnd) -> ::zpf_sdk::Result<()> {
+                let method = call.method.clone();
+                let ::zpf_sdk::StreamEnd { tx, rx } = end;
+                if call.object_id == 0 {
+                    match method.as_str() {
+                        other => {
+                            ::std::mem::drop(tx);
+                            ::std::mem::drop(rx);
+                            ::zpf_sdk::Result::Err(::zpf_sdk::Error::invalid_argument(format!("方法不存在: {other}")))
+                        }
+                    }
+                }
+                else {
+                    let obj = self.objects.get(call.object_id).ok_or_else(|| ::zpf_sdk::Error::invalid_argument("对象不存在"))?;
+                    ::std::mem::drop(obj);
+                    ::std::mem::drop(tx);
+                    ::std::mem::drop(rx);
+                    ::zpf_sdk::Result::Err(::zpf_sdk::Error::invalid_argument(format!("方法不存在: {method}")))
+                }
+            }
+        }
     }
 }
