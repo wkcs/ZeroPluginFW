@@ -267,6 +267,8 @@ fn split_call(parsed: ParsedCall) -> (u64, Call, Arc<CallScope>) {
         traceparent,
         headers,
         deadline,
+        handles,
+        object_id,
     } = parsed;
     let scope = Arc::new(CallScope {
         origin_raw,
@@ -284,6 +286,8 @@ fn split_call(parsed: ParsedCall) -> (u64, Call, Arc<CallScope>) {
             deadline,
             headers,
         },
+        handles,
+        object_id,
     };
     (call_id, call, scope)
 }
@@ -350,7 +354,7 @@ impl<P: Plugin> Shared<P> {
     }
 
     fn invoke(self: &Arc<Self>, raw: RawCall, cell: Arc<CompletionCell>) {
-        let parsed = match raw.parse() {
+        let parsed = match raw.parse(&self.host) {
             Ok(parsed) => parsed,
             Err(err) => {
                 cell.complete_err(&err);
@@ -372,7 +376,7 @@ impl<P: Plugin> Shared<P> {
             guard,
             async move {
                 let result = run_guarded(CALL_SCOPE.scope(scope, plugin.invoke(call))).await;
-                cell.complete_reply(&result);
+                cell.complete_reply(result);
             },
         );
     }
@@ -384,7 +388,7 @@ impl<P: Plugin> Shared<P> {
         params: ZStreamParams,
         cell: Arc<CompletionCell>,
     ) {
-        let parsed = match raw.parse() {
+        let parsed = match raw.parse(&self.host) {
             Ok(parsed) => parsed,
             Err(err) => {
                 cell.complete_err(&err);

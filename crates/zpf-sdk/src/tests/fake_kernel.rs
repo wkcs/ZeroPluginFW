@@ -6,18 +6,20 @@
 //!   `Probe` 记录每一次完成，所以“恰好一次”可以直接断言；
 //! - 内核收到的 `ZCall`/`ZFrame` 都是借用的缓冲：返回前复制；
 //! - 内核交给插件的 `ZCall` 是带所有者的缓冲，插件必须 `release`：用计数器验证没有泄漏；
-//! - `ZHostApi.invoke`/`open_stream` 的 `done` 可以在函数返回前就被调用（默认就是这样做的）。
+//! - `ZHostApi.invoke`/`open_stream` 的 `done` 可以在函数返回前就被调用（默认就是这样做的）；
+//! - 句柄：`register_anonymous` 分配从 1000 起的编号；`release_handle` 记录每次释放，
+//!   对 [`KernelState::release_fail`] 里的编号返回 `NOT_FOUND`（模拟已被内核删除的 borrow 临时条目）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zpf_abi::{
-    codec, frame_kind, status, StrList, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZInstance,
-    ZInstanceVTable, ZResult, ZStreamParams,
+    codec, frame_kind, status, HandleList, StrList, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi,
+    ZInstance, ZInstanceVTable, ZResult, ZStreamParams,
 };
 
 use crate::entry::create;
@@ -93,6 +95,25 @@ fn decode(bytes: &ZBytes) -> Vec<String> {
         .collect()
 }
 
+/// 句柄数组的编码：`u64` 小端数组，原样保留最高位。
+pub(crate) fn encode_handles(handles: &[u64]) -> Vec<u8> {
+    handles.iter().flat_map(|h| h.to_le_bytes()).collect()
+}
+
+/// 解码句柄数组，**保留** borrow 标志位（测试据此断言 own/borrow 的编码）。
+fn decode_handles(bytes: &[u8]) -> Vec<u64> {
+    HandleList::new(bytes)
+        .map(|item| {
+            let (id, borrow) = item.expect("句柄数组长度是 8 的倍数");
+            if borrow {
+                id | zpf_abi::handle::BORROW_FLAG
+            } else {
+                id
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // 完成记录
 // ---------------------------------------------------------------------------
@@ -103,6 +124,8 @@ pub(crate) struct Outcome {
     pub retryable: bool,
     pub codec: u8,
     pub payload: Vec<u8>,
+    /// 结果携带的句柄（插件的应答交给内核的）
+    pub handles: Vec<u64>,
 }
 
 impl Outcome {
@@ -146,19 +169,21 @@ unsafe extern "C" fn probe_complete(ctx: *mut c_void, mut result: ZResult) {
     // SAFETY: `ctx` 来自 `Probe::completion`，`Harness` 保证 `Probe` 活到实例销毁之后。
     let probe = unsafe { &*(ctx as *const Probe) };
     // SAFETY: 缓冲按值转移给我们，复制后释放。
-    let (payload, _details) = unsafe {
+    let (payload, _details, handles) = unsafe {
         let p = result.payload.as_slice().to_vec();
         let d = result.details.as_slice().to_vec();
+        let h = decode_handles(result.handles.as_slice());
         result.payload.release();
         result.details.release();
         result.handles.release();
-        (p, d)
+        (p, d, h)
     };
     lock(&probe.results).push(Outcome {
         code: result.code,
         retryable: result.retryable != 0,
         codec: result.codec,
         payload,
+        handles,
     });
 }
 
@@ -167,7 +192,13 @@ pub(crate) struct Completer(pub ZCompletion);
 
 impl Completer {
     pub(crate) fn ok(&self, payload: &[u8], codec: u8) {
-        let result = ZResult::ok(owned_plain(payload.to_vec()), codec);
+        self.ok_with_handles(payload, codec, &[]);
+    }
+
+    /// 成功完成，应答携带句柄（内核分配的缓冲，插件负责释放）。
+    pub(crate) fn ok_with_handles(&self, payload: &[u8], codec: u8, handles: &[u64]) {
+        let mut result = ZResult::ok(owned_plain(payload.to_vec()), codec);
+        result.handles = owned_plain(encode_handles(handles));
         // SAFETY: `done` 来自插件，按 ABI 约定可以在任意线程调用一次。
         unsafe { (self.0.complete)(self.0.ctx, result) }
     }
@@ -201,6 +232,9 @@ pub(crate) struct OutCall {
     pub traceparent: String,
     pub headers: Vec<String>,
     pub deadline_ms: u64,
+    /// 请求携带的句柄，保留 borrow 标志位
+    pub handles: Vec<u64>,
+    pub object_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +270,13 @@ pub(crate) struct KernelState {
     /// 插件超出额度发送的次数（必须为 0）
     pub credit_violations: AtomicUsize,
     pub max_outstanding: AtomicUsize,
+    /// `register_anonymous` 的记录：（token，分配的句柄）
+    pub anonymous: Mutex<Vec<(u64, u64)>>,
+    next_anonymous: AtomicU64,
+    /// 对这些编号的 `release_handle` 返回 `NOT_FOUND`（仍然记进 `released`）
+    pub release_fail: Mutex<HashSet<u64>>,
+    /// 设置后 `cancel` 只记录、不完成挂起的调用，测试自己决定何时（以何结果）完成
+    pub quiet_cancel: AtomicBool,
 }
 
 impl KernelState {
@@ -294,6 +335,14 @@ impl KernelState {
     pub(crate) fn log_texts(&self) -> Vec<String> {
         lock(&self.logs).iter().map(|(_, m)| m.clone()).collect()
     }
+
+    /// `handle` 被释放的次数。
+    pub(crate) fn release_count(&self, handle: u64) -> usize {
+        lock(&self.released)
+            .iter()
+            .filter(|h| **h == handle)
+            .count()
+    }
 }
 
 fn state<'a>(host: *mut c_void) -> &'a KernelState {
@@ -315,6 +364,8 @@ fn take_out_call(mut call: ZCall) -> OutCall {
             traceparent: String::from_utf8(call.traceparent.as_slice().to_vec()).unwrap(),
             headers: decode(&call.headers),
             deadline_ms: call.deadline_ms,
+            handles: decode_handles(call.handles.as_slice()),
+            object_id: call.object_id,
             ..Default::default()
         };
         call.method.release();
@@ -341,13 +392,19 @@ unsafe extern "C" fn k_register(host: *mut c_void, interface: ZBytes, attrs: ZBy
     ok_result(7u64.to_le_bytes().to_vec())
 }
 
-unsafe extern "C" fn k_register_anonymous(host: *mut c_void, _token: u64) -> ZResult {
-    state(host).touch();
-    ZResult::err(
-        status::UNAVAILABLE,
-        true,
-        owned_plain("M1 不支持匿名注册".as_bytes().to_vec()),
-    )
+unsafe extern "C" fn k_register_anonymous(host: *mut c_void, token: u64) -> ZResult {
+    let st = state(host);
+    st.touch();
+    if token == 0 {
+        return ZResult::err(
+            status::INVALID_ARGUMENT,
+            false,
+            owned_plain("匿名服务的 token 不能为 0".as_bytes().to_vec()),
+        );
+    }
+    let handle = 1000 + st.next_anonymous.fetch_add(1, Ordering::SeqCst);
+    lock(&st.anonymous).push((token, handle));
+    ok_result(handle.to_le_bytes().to_vec())
 }
 
 unsafe extern "C" fn k_lookup_one(
@@ -388,6 +445,13 @@ unsafe extern "C" fn k_release_handle(host: *mut c_void, handle: u64) -> ZResult
     let st = state(host);
     st.touch();
     lock(&st.released).push(handle);
+    if lock(&st.release_fail).contains(&handle) {
+        return ZResult::err(
+            status::NOT_FOUND,
+            false,
+            owned_plain(format!("无效的句柄 {handle}").into_bytes()),
+        );
+    }
     ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
@@ -422,6 +486,9 @@ unsafe extern "C" fn k_cancel(host: *mut c_void, call_id: u64) {
     let st = state(host);
     st.touch();
     lock(&st.cancels).push(call_id);
+    if st.quiet_cancel.load(Ordering::SeqCst) {
+        return;
+    }
     let held = lock(&st.held).remove(&call_id);
     if let Some(done) = held {
         done.err(status::CANCELLED, "调用被取消");
@@ -505,6 +572,11 @@ pub(crate) struct CallSpec {
     pub traceparent: String,
     pub headers: Vec<(String, String)>,
     pub deadline_ms: u64,
+    /// 随请求交给插件的句柄（被调用方名下的编号）
+    pub handles: Vec<u64>,
+    /// 设置后直接作为 `handles` 的原始编码（用来构造非法输入）
+    pub handles_raw: Option<Vec<u8>>,
+    pub object_id: u64,
 }
 
 impl CallSpec {
@@ -518,7 +590,7 @@ impl CallSpec {
         }
     }
 
-    /// 转成带所有者的 `ZCall`。六个缓冲里非空的每个都会在插件释放时给计数器加一。
+    /// 转成带所有者的 `ZCall`。七个缓冲里非空的每个都会在插件释放时给计数器加一。
     pub(crate) fn to_z(&self, released: &Arc<AtomicUsize>) -> ZCall {
         let origin: Vec<&[u8]> = self
             .origin
@@ -543,9 +615,14 @@ impl CallSpec {
             ),
             traceparent: owned_counted(self.traceparent.clone().into_bytes(), released),
             headers: owned_counted(encode(&headers), released),
-            handles: ZBytes::EMPTY,
+            handles: owned_counted(
+                self.handles_raw
+                    .clone()
+                    .unwrap_or_else(|| encode_handles(&self.handles)),
+                released,
+            ),
             deadline_ms: self.deadline_ms,
-            object_id: 0,
+            object_id: self.object_id,
         }
     }
 
@@ -557,6 +634,11 @@ impl CallSpec {
             + usize::from(!self.origin.is_empty() || self.origin_raw.is_some())
             + usize::from(!self.traceparent.is_empty())
             + usize::from(!self.headers.is_empty())
+            + usize::from(
+                self.handles_raw
+                    .as_ref()
+                    .map_or(!self.handles.is_empty(), |raw| !raw.is_empty()),
+            )
     }
 }
 

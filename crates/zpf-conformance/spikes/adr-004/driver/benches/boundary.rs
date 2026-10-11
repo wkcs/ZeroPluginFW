@@ -254,14 +254,18 @@ impl Bench {
             return;
         }
         let plugin = SpikeEcho;
-        let template = Call {
+        let payload = self.payload.clone();
+        // `Call` 持有句柄、不能 `Clone`，每次迭代按同样的字段新建（与原先克隆模板的开销相当）
+        let template = || Call {
             method: "echo".to_string(),
-            payload: self.payload.clone(),
+            payload: payload.clone(),
             codec: Codec::Raw,
             meta: Metadata::default(),
+            handles: Vec::new(),
+            object_id: 0,
         };
         self.run("base_a_direct", || async {
-            let reply = plugin.invoke(template.clone()).await.unwrap();
+            let reply = plugin.invoke(template()).await.unwrap();
             assert_eq!(black_box(reply.payload.len()), 1024);
         });
     }

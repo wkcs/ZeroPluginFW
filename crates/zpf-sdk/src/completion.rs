@@ -11,8 +11,8 @@ use zpf_abi::{ZBytes, ZCompletion, ZResult};
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::host::HostInner;
-use crate::types::{Codec, Reply};
-use crate::wire::lock;
+use crate::types::{Codec, Handle, Reply};
+use crate::wire::{encode_handles, lock};
 
 /// 一个待完成的 `ZCompletion`。
 pub(crate) struct CompletionCell {
@@ -65,11 +65,30 @@ impl CompletionCell {
     }
 
     /// 按处理函数的返回值完成。
-    pub(crate) fn complete_reply(&self, reply: &Result<Reply>) -> bool {
-        match reply {
-            Ok(reply) => self.complete_ok(&reply.payload, reply.codec),
-            Err(err) => self.complete_err(err),
+    ///
+    /// 应答里的句柄：取到完成权就随结果交给内核（解除 `Drop` 释放；闸门已关时由内核在卸载时回收）；
+    /// 完成权已被别人取走（调用被取消、实例销毁）时没有人接手，随 `reply` 一起丢弃并释放。
+    pub(crate) fn complete_reply(&self, reply: Result<Reply>) -> bool {
+        let Reply {
+            payload,
+            codec,
+            handles,
+        } = match reply {
+            Ok(reply) => reply,
+            Err(err) => return self.complete_err(&err),
+        };
+        let wire = encode_handles(handles.iter().map(Handle::id));
+        let taken = self.complete_with(|| {
+            let mut result = ZResult::ok(ZBytes::borrowed(&payload), codec.to_u8());
+            result.handles = ZBytes::borrowed(&wire);
+            result
+        });
+        if taken {
+            for handle in handles {
+                handle.into_wire();
+            }
         }
+        taken
     }
 }
 

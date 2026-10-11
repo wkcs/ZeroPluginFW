@@ -12,17 +12,18 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use zpf_abi::handle::BORROW_FLAG;
 use zpf_abi::{ZBytes, ZCall, ZCompletion, ZHostApi, ZResult};
 
 use crate::error::{Error, Result};
 use crate::stream::{StreamEnd, StreamShared};
-use crate::types::{BindMode, Codec, InvokeOpts, LogLevel, Reply, ServiceRef};
-use crate::wire::{encode_list, le_u64, lock, take_result};
+use crate::types::{Arg, BindMode, Codec, Handle, InvokeOpts, LogLevel, Reply, ServiceRef};
+use crate::wire::{encode_handles, encode_list, le_u64, lock, take_reply, take_result};
 
 // ---------------------------------------------------------------------------
 // 入站调用的上下文（task_local）
@@ -93,12 +94,14 @@ impl OutMeta {
     }
 
     /// 构造借用形式的 `ZCall`。借用的缓冲必须活过随后对内核的调用（内核在返回前就复制了）。
+    /// `handles` 是已编码的句柄参数（见 [`encode_args`]）。
     pub(crate) fn zcall<'a>(
         &'a self,
         call_id: u64,
         method: &'a str,
         payload: &'a Bytes,
         codec: Codec,
+        handles: &'a [u8],
     ) -> ZCall {
         ZCall {
             call_id,
@@ -111,21 +114,44 @@ impl OutMeta {
             origin: ZBytes::borrowed(&self.origin),
             traceparent: ZBytes::borrowed(self.traceparent.as_bytes()),
             headers: ZBytes::borrowed(&self.headers),
-            handles: ZBytes::EMPTY,
+            handles: ZBytes::borrowed(handles),
             deadline_ms: self.deadline_ms,
+            // 目标由句柄决定，内核忽略插件填写的值
             object_id: 0,
         }
     }
+}
+
+/// 把出站调用的句柄参数编码成 `ZCall.handles`：`own` 解除 `Drop` 释放（所有权交给内核），
+/// `borrow` 置位最高位。
+fn encode_args(args: Vec<Arg<'_>>) -> Vec<u8> {
+    encode_handles(args.into_iter().map(|arg| match arg {
+        Arg::Own(handle) => handle.into_wire(),
+        Arg::Borrow(handle) => handle.id() | BORROW_FLAG,
+    }))
 }
 
 // ---------------------------------------------------------------------------
 // 出站完成表
 // ---------------------------------------------------------------------------
 
-type OutcomeTx = oneshot::Sender<Result<(Bytes, u8)>>;
+/// 出站调用（或打开流）的成功结果。句柄已经收养，没有人接手时随之释放。
+pub(crate) struct Outbound {
+    pub(crate) payload: Bytes,
+    pub(crate) codec: u8,
+    pub(crate) handles: Vec<Handle>,
+}
 
-fn outbound_table() -> &'static Mutex<HashMap<usize, OutcomeTx>> {
-    static TABLE: OnceLock<Mutex<HashMap<usize, OutcomeTx>>> = OnceLock::new();
+type OutcomeTx = oneshot::Sender<Result<Outbound>>;
+
+struct OutboundEntry {
+    tx: OutcomeTx,
+    /// 收养应答里的句柄用；实例已经不在时句柄由内核在卸载时回收
+    host: Weak<HostInner>,
+}
+
+fn outbound_table() -> &'static Mutex<HashMap<usize, OutboundEntry>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, OutboundEntry>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -135,10 +161,18 @@ static NEXT_OUTBOUND_KEY: AtomicUsize = AtomicUsize::new(1);
 ///
 /// `ZCompletion.ctx` 放的是这个键而不是指针：即使内核有 bug 重复完成，也只是查不到表项，
 /// 不会造成释放后使用。键单调递增，不复用。
-pub(crate) fn outbound_register() -> (usize, oneshot::Receiver<Result<(Bytes, u8)>>) {
+pub(crate) fn outbound_register(
+    host: &Arc<HostInner>,
+) -> (usize, oneshot::Receiver<Result<Outbound>>) {
     let (tx, rx) = oneshot::channel();
     let key = NEXT_OUTBOUND_KEY.fetch_add(1, Ordering::Relaxed);
-    lock(outbound_table()).insert(key, tx);
+    lock(outbound_table()).insert(
+        key,
+        OutboundEntry {
+            tx,
+            host: Arc::downgrade(host),
+        },
+    );
     (key, rx)
 }
 
@@ -151,14 +185,27 @@ pub(crate) fn outbound_unregister(key: usize) {
 /// 交给内核的完成回调。
 unsafe extern "C" fn outbound_complete(ctx: *mut c_void, result: ZResult) {
     // 无论如何先接管结果缓冲：复制并释放，重复完成也不会泄漏内核的内存
-    let outcome = take_result(result);
+    let (outcome, ids) = take_reply(result);
     // panic 不能穿过 FFI 边界回到内核里
     let _ = catch_unwind(AssertUnwindSafe(move || {
-        let tx = lock(outbound_table()).remove(&(ctx as usize));
-        if let Some(tx) = tx {
-            // 等待方已经离开（调用被取消）时发送失败，丢弃结果即可
-            let _ = tx.send(outcome);
-        }
+        let entry = lock(outbound_table()).remove(&(ctx as usize));
+        let Some(entry) = entry else {
+            // 重复完成：内核的 bug，句柄不是这次交给我们的，不能碰
+            return;
+        };
+        let handles: Vec<Handle> = match entry.host.upgrade() {
+            Some(host) => ids
+                .into_iter()
+                .map(|id| Handle::adopt(host.clone(), id))
+                .collect(),
+            None => Vec::new(),
+        };
+        // 失败结果里的句柄、等待方已经离开（调用被取消）时送不出去的句柄，都在这里随丢弃而释放
+        let _ = entry.tx.send(outcome.map(|(payload, codec)| Outbound {
+            payload,
+            codec,
+            handles,
+        }));
     }));
 }
 
@@ -331,12 +378,27 @@ impl HostInner {
             .collect()
     }
 
+    fn register_anonymous(self: &Arc<Self>, token: u64) -> Result<Handle> {
+        let (payload, _) = self.call_sync(|api| {
+            // SAFETY: 同 `register`。
+            unsafe { (api.register_anonymous)(api.host, token) }
+        })?;
+        let id = le_u64(&payload, "句柄")?;
+        Ok(Handle::adopt(self.clone(), id))
+    }
+
     fn release(&self, service: ServiceRef) -> Result<()> {
         self.call_sync(|api| {
             // SAFETY: 同 `register`。
             unsafe { (api.release_handle)(api.host, service.0) }
         })
         .map(|_| ())
+    }
+
+    /// [`Handle`] 的 `Drop` 用：尽力释放，忽略一切错误（实例已关闭、句柄已被内核删除）。
+    /// 不阻塞：闸门用 `try_read`，内核的 `release_handle` 是同步的表操作。
+    pub(crate) fn release_quietly(&self, handle: u64) {
+        let _ = self.release(ServiceRef(handle));
     }
 
     pub(crate) fn log(&self, level: LogLevel, message: &str) {
@@ -364,6 +426,7 @@ impl HostInner {
         });
     }
 
+    /// `handles` 是已编码的句柄参数：`own` 已经交给内核，之后无论成败都不回收。
     async fn invoke(
         self: &Arc<Self>,
         service: ServiceRef,
@@ -371,12 +434,13 @@ impl HostInner {
         payload: Bytes,
         codec: Codec,
         opts: InvokeOpts,
+        handles: Vec<u8>,
     ) -> Result<Reply> {
         let meta = OutMeta::new(&opts);
         let call_id = self.next_call_id();
-        let (key, rx) = outbound_register();
+        let (key, rx) = outbound_register(self);
         let sent = self.with_api(|api| {
-            let call = meta.zcall(call_id, method, &payload, codec);
+            let call = meta.zcall(call_id, method, &payload, codec, &handles);
             // SAFETY: 同 `register`；`call` 的缓冲都是借用的，活到本次调用返回；
             // `ZCompletion.ctx` 是完成表的键，内核恰好调用一次，重复调用查不到表项而被忽略。
             unsafe { (api.invoke)(api.host, service.0, call, outbound_completion(key)) }
@@ -389,12 +453,16 @@ impl HostInner {
         let mut guard = OutboundCancel::new(self.clone(), call_id);
         let outcome = rx.await;
         guard.disarm();
-        let (payload, codec) =
-            outcome.map_err(|_| Error::internal("完成回调在交出结果之前被丢弃"))??;
+        let Outbound {
+            payload,
+            codec,
+            handles,
+        } = outcome.map_err(|_| Error::internal("完成回调在交出结果之前被丢弃"))??;
         Ok(Reply {
             payload,
             codec: Codec::from_u8(codec)
                 .map_err(|e| Error::internal(format!("内核应答无效: {}", e.message)))?,
+            handles,
         })
     }
 
@@ -514,6 +582,15 @@ impl HostContext {
         self.inner.lookup_all(req, selector)
     }
 
+    /// 登记一个匿名服务（能力对象），`token` 由提供者自己解释，不能为 0。
+    ///
+    /// 之后在这个句柄上的调用抵达本插件时 [`Call::object_id`](crate::Call::object_id) 等于 `token`；
+    /// 句柄的最后一份引用消失时本插件收到一次 `$release`。返回的 [`Handle`] 若没有放进应答
+    /// （或作为 `own` 参数转移）就被丢弃，会被释放。
+    pub fn register_anonymous(&self, token: u64) -> Result<Handle> {
+        self.inner.register_anonymous(token)
+    }
+
     /// 通过句柄发起一元调用。
     ///
     /// 在处理函数的 Future 里调用时，自动带上入站调用的 `origin`、`traceparent` 与 deadline
@@ -530,7 +607,29 @@ impl HostContext {
         opts: InvokeOpts,
     ) -> Result<Reply> {
         self.inner
-            .invoke(service, method, payload, codec, opts)
+            .invoke(service, method, payload, codec, opts, Vec::new())
+            .await
+    }
+
+    /// 带句柄参数的一元调用，其余同 [`HostContext::invoke`]。
+    ///
+    /// - [`Arg::Own`]：句柄随调用转移给被调用方。调用失败时**不归还**：内核可能已经完成了转移，
+    ///   SDK 无法区分，所以统一视为已经交出；
+    /// - [`Arg::Borrow`]：被调用方只在本次调用期间能使用，调用结束后原句柄照常可用。
+    ///
+    /// 应答里的句柄（[`Reply::handles`]）已经由 SDK 收养。
+    pub async fn invoke_with_handles(
+        &self,
+        service: ServiceRef,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+        handles: Vec<Arg<'_>>,
+    ) -> Result<Reply> {
+        let handles = encode_args(handles);
+        self.inner
+            .invoke(service, method, payload, codec, opts, handles)
             .await
     }
 

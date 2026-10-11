@@ -466,9 +466,10 @@ pub(crate) async fn open_stream(
         shared: shared.clone(),
         armed: true,
     };
-    let (key, done_rx) = outbound_register();
+    let (key, done_rx) = outbound_register(host);
     let sent = host.with_api(|api| {
-        let call = meta.zcall(call_id, method, &payload, codec);
+        // 流不带句柄
+        let call = meta.zcall(call_id, method, &payload, codec, &[]);
         // SAFETY: `api.host` 与函数表在闸门内有效；`call` 的缓冲借用局部变量，内核在返回前复制；
         // `ZCompletion.ctx` 是完成表的键，重复完成只会查不到表项。
         unsafe { (api.open_stream)(api.host, service.0, call, sid, outbound_completion(key)) }
@@ -480,8 +481,9 @@ pub(crate) async fn open_stream(
     let mut cancel = OutboundCancel::new(host.clone(), call_id);
     let outcome = done_rx.await;
     cancel.disarm();
-    let (params, _) = outcome.map_err(|_| Error::internal("完成回调在交出结果之前被丢弃"))??;
-    let params = ZStreamParams::from_le_bytes(&params)
+    // 打开流的结果不携带句柄；内核真的塞了也只是随 `Outbound` 一起被释放
+    let opened = outcome.map_err(|_| Error::internal("完成回调在交出结果之前被丢弃"))??;
+    let params = ZStreamParams::from_le_bytes(&opened.payload)
         .ok_or_else(|| Error::internal("内核返回的流参数长度不是 8 字节"))?;
     shared.set_params(params);
     cleanup.armed = false;

@@ -11,9 +11,12 @@ use bytes::Bytes;
 
 use crate::wire::lock;
 use crate::{
-    BindMode, Call, Codec, Error, ErrorCode, Frame, HostContext, InvokeOpts, LogLevel, Plugin,
-    Reply, Result, ServiceRef, StreamEnd,
+    Arg, BindMode, Call, Codec, Error, ErrorCode, Frame, Handle, HostContext, InvokeOpts, LogLevel,
+    Plugin, Reply, Result, ServiceRef, StreamEnd,
 };
+
+/// 出站调用携带句柄的测试统一打到这个编号上（假内核不校验句柄）。
+pub(crate) const PEER: ServiceRef = ServiceRef(9);
 
 /// 一个测试实例的可观测状态。
 #[derive(Default)]
@@ -27,6 +30,8 @@ pub(crate) struct TestEnv {
     pub parked: AtomicUsize,
     /// `count` 流已经发出的数据帧数
     pub sent: AtomicUsize,
+    /// 处理函数留下的句柄（测试控制它们何时被丢弃）
+    pub stash: Mutex<Vec<Handle>>,
 }
 
 impl TestEnv {
@@ -252,6 +257,111 @@ impl Plugin for TestPlugin {
                     .expect("假内核让打开失败");
                 Err(err)
             }
+            // ----- 句柄 -----
+            "anon" => {
+                let handle = self
+                    .ctx
+                    .register_anonymous(parse_usize(&call.payload) as u64)?;
+                Ok(Reply::with_handles(
+                    handle.id().to_string(),
+                    Codec::Raw,
+                    vec![handle],
+                ))
+            }
+            "anon-drop" => {
+                let handle = self
+                    .ctx
+                    .register_anonymous(parse_usize(&call.payload) as u64)?;
+                let id = handle.id();
+                drop(handle);
+                Ok(Reply::new(id.to_string(), Codec::Raw))
+            }
+            "object" => {
+                let ids: Vec<String> = call.handles.iter().map(|h| h.id().to_string()).collect();
+                Ok(Reply::new(
+                    format!("object={};handles={}", call.object_id, ids.join(",")),
+                    Codec::Raw,
+                ))
+            }
+            "take-first" => {
+                let mut call = call;
+                let first = call.handles.remove(0);
+                Ok(Reply::with_handles(Bytes::new(), Codec::Raw, vec![first]))
+            }
+            "$release" => {
+                env.event(&format!("$release:{}", call.object_id));
+                Ok(Reply::new(Bytes::new(), Codec::Raw))
+            }
+            "pass-own" => {
+                let handle = self.ctx.register_anonymous(5)?;
+                let id = handle.id();
+                let outcome = self
+                    .ctx
+                    .invoke_with_handles(
+                        PEER,
+                        "m",
+                        Bytes::new(),
+                        Codec::Raw,
+                        InvokeOpts::default(),
+                        vec![Arg::Own(handle)],
+                    )
+                    .await;
+                let tag = match outcome {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => format!("{:?}", e.code),
+                };
+                Ok(Reply::new(format!("{tag}:{id}"), Codec::Raw))
+            }
+            "pass-borrow" => {
+                let handle = self.ctx.register_anonymous(6)?;
+                self.ctx
+                    .invoke_with_handles(
+                        PEER,
+                        "m",
+                        Bytes::new(),
+                        Codec::Raw,
+                        InvokeOpts::default(),
+                        vec![Arg::Borrow(&handle)],
+                    )
+                    .await?;
+                // 借出之后原句柄仍然可以使用
+                self.ctx
+                    .invoke(
+                        handle.service(),
+                        "after",
+                        Bytes::new(),
+                        Codec::Raw,
+                        InvokeOpts::default(),
+                    )
+                    .await?;
+                Ok(Reply::new(handle.id().to_string(), Codec::Raw))
+            }
+            "recv-obj" => {
+                let reply = self
+                    .ctx
+                    .invoke(PEER, "m", Bytes::new(), Codec::Raw, InvokeOpts::default())
+                    .await?;
+                let mut ids = Vec::new();
+                for handle in &reply.handles {
+                    self.ctx
+                        .invoke(
+                            handle.service(),
+                            "use",
+                            Bytes::new(),
+                            Codec::Raw,
+                            InvokeOpts::default(),
+                        )
+                        .await?;
+                    ids.push(handle.id().to_string());
+                }
+                Ok(Reply::new(ids.join(","), Codec::Raw))
+            }
+            "stash" => {
+                let handle = self.ctx.register_anonymous(8)?;
+                let id = handle.id();
+                lock(&env.stash).push(handle);
+                Ok(Reply::new(id.to_string(), Codec::Raw))
+            }
             other => Err(Error::invalid_argument(format!("未知方法 {other}"))),
         }
     }
@@ -287,6 +397,10 @@ impl Plugin for TestPlugin {
                 }
             }
             "reject" => Err(Error::invalid_argument("拒绝这条流")),
+            "object" => {
+                end.tx.send(format!("object={}", call.object_id)).await?;
+                Ok(())
+            }
             "fail-after" => {
                 end.tx.send("first").await?;
                 Err(Error::not_found("后来失败"))

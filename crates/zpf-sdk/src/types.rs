@@ -1,6 +1,8 @@
 //! 插件代码打交道的数据类型：调用、应答、元数据、编码、句柄与调用选项。
 
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,6 +10,7 @@ use tokio::time::Instant;
 use zpf_abi::codec;
 
 use crate::error::{Error, Result};
+use crate::host::HostInner;
 
 /// 载荷编码标记。载荷对内核是不透明字节，编码只是给两端看的标签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,7 +70,9 @@ pub struct Metadata {
 }
 
 /// 入站的一元调用或流打开请求。
-#[derive(Debug, Clone)]
+///
+/// 不能 `Clone`：`handles` 里的每个 [`Handle`] 都代表一份内核里的所有权，复制会导致重复释放。
+#[derive(Debug)]
 pub struct Call {
     /// 方法名
     pub method: String,
@@ -77,23 +82,48 @@ pub struct Call {
     pub codec: Codec,
     /// 元数据
     pub meta: Metadata,
+    /// 随请求传来的句柄，顺序与调用方给出的一致，已经由 SDK 收养：没有被取走的在 `Call` 丢弃时释放。
+    ///
+    /// SDK 不区分 `own` 与 `borrow`：`borrow` 是内核在本次调用期间借出的临时编号，调用结束后由内核删除
+    /// （之后再用会失败，释放它时内核的错误被忽略）。是否可以转移由契约决定（bindgen 生成的代码负责）。
+    pub handles: Vec<Handle>,
+    /// 0 表示调用接口本身；非 0 表示调用匿名服务，值是本插件 [`HostContext::register_anonymous`] 时给出的 token。
+    ///
+    /// 匿名服务的最后一份引用消失时，内核以方法名 `$release` 发来一次一元调用（`object_id` 是 token、
+    /// 载荷为空），SDK 不做特殊处理，照常交给 [`Plugin::invoke`](crate::Plugin::invoke)。
+    ///
+    /// [`HostContext::register_anonymous`]: crate::HostContext::register_anonymous
+    pub object_id: u64,
 }
 
 /// 一元调用的应答。
-#[derive(Debug, Clone)]
+///
+/// 不能 `Clone`，理由同 [`Call`]。
+#[derive(Debug)]
 pub struct Reply {
     /// 应答载荷
     pub payload: Bytes,
     /// 载荷编码
     pub codec: Codec,
+    /// 随应答转移给调用方的句柄。
+    ///
+    /// 处理函数返回的应答：应答交给内核时句柄的所有权随之转移；没能交出（调用已被取消）时在这里释放。
+    /// 出站调用得到的应答：已经由 SDK 收养，丢弃时释放。
+    pub handles: Vec<Handle>,
 }
 
 impl Reply {
     /// 构造应答。
     pub fn new(payload: impl Into<Bytes>, codec: Codec) -> Self {
+        Self::with_handles(payload, codec, Vec::new())
+    }
+
+    /// 构造携带句柄的应答。
+    pub fn with_handles(payload: impl Into<Bytes>, codec: Codec, handles: Vec<Handle>) -> Self {
         Self {
             payload: payload.into(),
             codec,
+            handles,
         }
     }
 }
@@ -101,6 +131,70 @@ impl Reply {
 /// 内核发放的服务句柄，编号只在创建它的插件实例内有意义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceRef(pub u64);
+
+/// 一个被插件持有的内核句柄（匿名服务或普通 [`ServiceRef`] 都可以）。`Drop` 时释放。
+///
+/// 来源：[`HostContext::register_anonymous`](crate::HostContext::register_anonymous)、
+/// 入站调用的 [`Call::handles`]、出站调用应答的 [`Reply::handles`]。
+/// 交出所有权的方式：放进应答（[`Reply::with_handles`]），或作为 [`Arg::Own`] 参数随出站调用转移。
+///
+/// 释放是尽力而为的：实例已经关闭时什么也不做（内核在卸载时回收），内核返回的错误
+/// （例如 borrow 临时条目已经被删除）被忽略；`Drop` 不会 panic，也不会阻塞。
+pub struct Handle {
+    host: Arc<HostInner>,
+    id: u64,
+    armed: bool,
+}
+
+impl Handle {
+    /// 收养一个内核交来的编号：之后由这个 `Handle` 负责释放。
+    pub(crate) fn adopt(host: Arc<HostInner>, id: u64) -> Self {
+        Self {
+            host,
+            id,
+            armed: true,
+        }
+    }
+
+    /// 用它发起 `invoke` / `open_stream`。
+    pub fn service(&self) -> ServiceRef {
+        ServiceRef(self.id)
+    }
+
+    /// 内核里的句柄编号。
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// 解除 `Drop` 时的释放（所有权转移给内核），返回编号。用于 `own` 参数与应答。
+    pub(crate) fn into_wire(mut self) -> u64 {
+        self.armed = false;
+        self.id
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.host.release_quietly(self.id)));
+        }
+    }
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Handle").field(&self.id).finish()
+    }
+}
+
+/// 出站调用参数里的一个句柄。
+#[derive(Debug)]
+pub enum Arg<'a> {
+    /// 转移所有权：调用发出后句柄归被调用方。即使调用失败也不归还（内核可能已经完成转移）。
+    Own(Handle),
+    /// 借出：被调用方只在本次调用期间能使用它，调用方的句柄不受影响。
+    Borrow(&'a Handle),
+}
 
 /// 查找时的绑定模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

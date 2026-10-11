@@ -62,7 +62,8 @@ pub use host::HostContext;
 pub use plugin::Plugin;
 pub use stream::{StreamEnd, StreamReceiver, StreamSender};
 pub use types::{
-    BindMode, Call, Codec, Frame, InvokeOpts, LogLevel, Metadata, OriginEntry, Reply, ServiceRef,
+    Arg, BindMode, Call, Codec, Frame, Handle, InvokeOpts, LogLevel, Metadata, OriginEntry, Reply,
+    ServiceRef,
 };
 pub use zpf_abi::StaticPlugin;
 pub use zpf_sdk_macros::zpf_plugin;
@@ -74,9 +75,9 @@ pub use zpf_abi as abi;
 /// 常用类型的集合，`use zpf_sdk::prelude::*;` 即可。
 pub mod prelude {
     pub use crate::{
-        entry_v1, static_plugin, BindMode, Call, Codec, Error, ErrorCode, Frame, HostContext,
-        InvokeOpts, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ServiceRef,
-        StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
+        entry_v1, static_plugin, Arg, BindMode, Call, Codec, Error, ErrorCode, Frame, Handle,
+        HostContext, InvokeOpts, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result,
+        ServiceRef, StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
     };
     pub use zpf_sdk_macros::zpf_plugin;
 }

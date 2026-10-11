@@ -7,14 +7,15 @@
 //! - **交出的** `ZBytes`：一律用借用形式（`release == None`）。ABI 规定借用只在本次函数调用期间有效，
 //!   而内核的 `ZHostApi` 各函数和 `ZCompletion.complete` 都在返回前就复制了内容，所以不需要额外的释放函数。
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use tokio::time::Instant;
-use zpf_abi::{frame_kind, status, StrList, ZBytes, ZCall, ZFrame, ZResult};
+use zpf_abi::{frame_kind, status, HandleList, StrList, ZBytes, ZCall, ZFrame, ZResult};
 
 use crate::error::{Error, ErrorCode, Result};
-use crate::types::{Codec, Frame, OriginEntry};
+use crate::host::HostInner;
+use crate::types::{Codec, Frame, Handle, OriginEntry};
 
 /// 加锁并忽略中毒。本 crate 的锁只保护简单的表，持锁期间不执行用户代码；
 /// 某处 panic 留下的中毒标记不应该把故障扩散到别的调用上。
@@ -56,6 +57,33 @@ pub(crate) fn decode_list<'a>(bytes: &'a [u8], what: &str) -> Result<Vec<&'a str
         .collect()
 }
 
+/// 句柄数组编码：每个编号 8 字节小端（与 `zpf_abi::HandleList` 配对）。
+pub(crate) fn encode_handles(ids: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    ids.into_iter().flat_map(u64::to_le_bytes).collect()
+}
+
+/// 解码内核交来的句柄数组，返回其中合法的编号与（如果有）格式错误。
+///
+/// `allow_borrow` 为 `true`（入站请求）时最高位被去掉、照常收下：SDK 不区分 `own` 与 `borrow`。
+/// 为 `false`（应答）时置位最高位的条目不属于我们，跳过并报告错误。
+/// 长度不是 8 的倍数时，前面完整的编号照常返回，以便调用方收养后释放。
+pub(crate) fn decode_handles(bytes: &[u8], allow_borrow: bool) -> (Vec<u64>, Option<Error>) {
+    let mut ids = Vec::with_capacity(bytes.len() / 8);
+    let mut problem = None;
+    for item in HandleList::new(bytes) {
+        match item {
+            Ok((id, borrow)) if allow_borrow || !borrow => ids.push(id),
+            Ok((id, _)) => {
+                problem.get_or_insert_with(|| format!("句柄 {id} 置位了 borrow 标志"));
+            }
+            Err(_) => {
+                problem.get_or_insert_with(|| "handles 的长度不是 8 的倍数".to_string());
+            }
+        }
+    }
+    (ids, problem.map(Error::invalid_argument))
+}
+
 // ---------------------------------------------------------------------------
 // 入站调用
 // ---------------------------------------------------------------------------
@@ -92,6 +120,8 @@ pub(crate) struct ParsedCall {
     pub(crate) traceparent: Option<String>,
     pub(crate) headers: std::collections::BTreeMap<String, String>,
     pub(crate) deadline: Option<Instant>,
+    pub(crate) handles: Vec<Handle>,
+    pub(crate) object_id: u64,
 }
 
 fn utf8(bytes: &[u8], what: &str) -> Result<String> {
@@ -102,8 +132,20 @@ fn utf8(bytes: &[u8], what: &str) -> Result<String> {
 
 impl RawCall {
     /// 解析入站调用。任何字段不合法都返回 `InvalidArgument`，由调用方以此完成 `done`。
-    pub(crate) fn parse(&self) -> Result<ParsedCall> {
+    ///
+    /// 句柄最先收养：它们从 `ZCall` 交给插件起就归插件所有，之后任何字段解析失败，
+    /// 已收养的 [`Handle`] 随返回的错误一起被丢弃，从而被释放。
+    pub(crate) fn parse(&self, host: &Arc<HostInner>) -> Result<ParsedCall> {
         let call = &self.0;
+        // SAFETY: 缓冲在 `RawCall` 存活期间有效（释放发生在 Drop 里），这里只读取。
+        let (ids, problem) = decode_handles(unsafe { call.handles.as_slice() }, true);
+        let handles: Vec<Handle> = ids
+            .into_iter()
+            .map(|id| Handle::adopt(host.clone(), id))
+            .collect();
+        if let Some(err) = problem {
+            return Err(err);
+        }
         // SAFETY: 缓冲在 `RawCall` 存活期间有效（释放发生在 Drop 里），这里只读取并复制。
         let (method, payload, caller, origin, traceparent, headers) = unsafe {
             (
@@ -170,6 +212,8 @@ impl RawCall {
             traceparent,
             headers,
             deadline,
+            handles,
+            object_id: call.object_id,
         })
     }
 }
@@ -239,20 +283,36 @@ pub(crate) fn frame_to_z(frame: &Frame) -> ZFrame {
 
 /// 接管内核交来的 `ZResult`：复制载荷与详情并释放原缓冲。
 /// 成功返回（载荷，编码），失败转成 [`Error`]（错误码原样保留，不做任何改写）。
-pub(crate) fn take_result(mut raw: ZResult) -> Result<(Bytes, u8)> {
+///
+/// 用于同步的 `ZHostApi` 函数：它们的结果不携带句柄，句柄数组的缓冲（如果有）只是被释放。
+/// 出站调用的结果用 [`take_reply`]。
+pub(crate) fn take_result(raw: ZResult) -> Result<(Bytes, u8)> {
+    take_reply(raw).0
+}
+
+/// 接管出站调用的 `ZResult`，另外返回应答携带的句柄编号（调用方负责收养）。
+///
+/// 无论成功与否都返回能解析出的编号：失败结果里的句柄同样归我们，收养后丢弃即可释放。
+/// 句柄数组格式错误时，原本成功的结果变成 `Internal`。
+pub(crate) fn take_reply(mut raw: ZResult) -> (Result<(Bytes, u8)>, Vec<u64>) {
     let payload = take_bytes(&mut raw.payload);
     let details = take_bytes(&mut raw.details);
-    // 句柄的 SDK 封装在后续任务里实现；这里先释放缓冲，避免内核交来的句柄数组泄漏
-    let _ = take_bytes(&mut raw.handles);
-    if raw.code == status::OK {
-        return Ok((payload, raw.codec));
-    }
-    Err(Error::from_wire(
-        raw.code,
-        raw.retryable != 0,
-        String::from_utf8_lossy(&payload).into_owned(),
-        (!details.is_empty()).then_some(details),
-    ))
+    let handles = take_bytes(&mut raw.handles);
+    let (ids, problem) = decode_handles(&handles, false);
+    let outcome = if raw.code == status::OK {
+        match problem {
+            None => Ok((payload, raw.codec)),
+            Some(e) => Err(Error::internal(format!("内核应答无效: {}", e.message))),
+        }
+    } else {
+        Err(Error::from_wire(
+            raw.code,
+            raw.retryable != 0,
+            String::from_utf8_lossy(&payload).into_owned(),
+            (!details.is_empty()).then_some(details),
+        ))
+    };
+    (outcome, ids)
 }
 
 /// 从内核返回的 8 字节小端整数。
@@ -343,6 +403,51 @@ mod tests {
         assert_eq!(err.code, ErrorCode::NotFound);
         assert_eq!(err.message, "没有");
         assert!(!err.retryable);
+    }
+
+    #[test]
+    fn 句柄数组往返与非法输入() {
+        use zpf_abi::handle::BORROW_FLAG;
+
+        let enc = encode_handles([1, 2 | BORROW_FLAG]);
+        assert_eq!(enc.len(), 16);
+        // 入站请求：去掉 borrow 标志照常收下
+        assert_eq!(decode_handles(&enc, true), (vec![1, 2], None));
+        // 应答：置位最高位的条目不属于我们
+        let (ids, problem) = decode_handles(&enc, false);
+        assert_eq!(ids, [1]);
+        assert!(problem.unwrap().message.contains("borrow"));
+        // 长度不是 8 的倍数：完整的编号照常返回
+        let mut bad = encode_handles([7]);
+        bad.push(0);
+        let (ids, problem) = decode_handles(&bad, true);
+        assert_eq!(ids, [7]);
+        assert_eq!(problem.unwrap().code, ErrorCode::InvalidArgument);
+        assert_eq!(decode_handles(&[], false), (vec![], None));
+    }
+
+    #[test]
+    fn take_reply_返回句柄且格式错误时成功变成_internal() {
+        let enc = encode_handles([5, 6]);
+        let mut ok = ZResult::ok(ZBytes::borrowed(b"x"), zpf_abi::codec::RAW);
+        ok.handles = ZBytes::borrowed(&enc);
+        let (outcome, ids) = take_reply(ok);
+        assert_eq!(&outcome.unwrap().0[..], b"x");
+        assert_eq!(ids, [5, 6]);
+
+        // 失败结果里的句柄同样返回，由调用方收养后释放
+        let mut err = ZResult::err(status::NOT_FOUND, false, ZBytes::EMPTY);
+        err.handles = ZBytes::borrowed(&enc);
+        let (outcome, ids) = take_reply(err);
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(ids, [5, 6]);
+
+        let bad = [1u8, 2, 3];
+        let mut ok = ZResult::ok(ZBytes::EMPTY, zpf_abi::codec::RAW);
+        ok.handles = ZBytes::borrowed(&bad);
+        let (outcome, ids) = take_reply(ok);
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::Internal);
+        assert!(ids.is_empty());
     }
 
     #[test]
