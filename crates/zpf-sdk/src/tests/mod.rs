@@ -4,6 +4,8 @@ pub(crate) mod fake_kernel;
 pub(crate) mod fixture;
 
 mod calls;
+#[cfg(feature = "contract")]
+mod contract;
 mod handles;
 mod host_api;
 mod lifecycle;

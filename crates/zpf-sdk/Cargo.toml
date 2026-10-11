@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["contract"]
+# `zpf_sdk::contract`：bindgen 生成代码使用的运行时辅助（类型化的调用、应答与流）。
+# 只依赖 zpf-codec 的 serde 路径（不含 dynamic 特性），不会拖入 zpf-contract 与 wit-parser。
+contract = ["dep:zpf-codec"]
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
@@ -13,6 +19,7 @@ futures-util.workspace = true
 # SDK 自建运行时需要多线程调度器；同时启用 sync、time、macros 供插件代码使用
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 zpf-abi.workspace = true
+zpf-codec = { workspace = true, optional = true }
 zpf-sdk-macros.workspace = true
 
 [dev-dependencies]

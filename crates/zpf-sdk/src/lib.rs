@@ -45,6 +45,8 @@
 //!   （共享宿主运行时时的限制见 [`entry`] 模块文档）。
 
 mod completion;
+#[cfg(feature = "contract")]
+pub mod contract;
 pub mod entry;
 mod error;
 mod host;
@@ -71,6 +73,10 @@ pub use zpf_sdk_macros::zpf_plugin;
 /// 重新导出 [`zpf_abi`]，使用 `#[zpf_plugin]` 的 crate 不必直接依赖 `zpf-abi`
 /// （宏生成的代码通过 `::zpf_sdk::abi::ZPluginEntry` 引用入口类型）。
 pub use zpf_abi as abi;
+
+/// 重新导出 `async_trait`：实现 [`Plugin`] 与 bindgen 生成的服务端 trait 时写
+/// `#[zpf_sdk::async_trait]`，不必直接依赖 `async-trait`。
+pub use async_trait::async_trait;
 
 /// 常用类型的集合，`use zpf_sdk::prelude::*;` 即可。
 pub mod prelude {
