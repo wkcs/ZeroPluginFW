@@ -300,7 +300,7 @@ pub struct Session {
 
 生成的 `handle()` 与 `service()` 都返回 `Option`。本地对象，或远端句柄已经转移之后，两者都是 `None`，并不返回 `InvalidArgument`。内部的 `RemoteObject::service` / `OwnSlot::service` 在句柄已经转移时才失败。转移之后再次序列化也会失败。
 
-序列化写成 `own`。顶层参数上的 `borrow<R>` 在客户端方法上是 `&R`，只在本次调用期间借出。`Borrowed<'a, R>` 只是私有生命周期参数结构体里的字段类型；调用把 `&R` 包进 `Borrowed`。服务端 trait 收到的是拥有的 `R`。
+序列化写成 `own`。顶层参数上的 `borrow<R>` 在客户端方法上是 `&R`，只在本次调用期间借出，调用时再包进 `Borrowed<'a, R>`（这个包装只出现在私有参数结构体的字段上）。`list`、`option`、`tuple`、`result` 里的 `borrow<R>` 不走引用参数，公开方法签名上就是 `Borrowed<'a, R>` 或装着它的容器。服务端 trait 收到的是拥有的 `R`。
 
 资源 trait 带默认的 `on_release`。流方法的端点由框架传入，不出现在 WIT 参数列表里：
 
