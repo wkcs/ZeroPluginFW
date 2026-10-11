@@ -60,7 +60,8 @@ pub fn plugin_id(name: &str) -> PluginId {
 /// - `invoke`：方法 `echo`（默认）返回 `"<name>:<payload>"`；`sleep` 睡眠 `delay`；
 ///   `fail` 返回 `fail_code`。
 /// - `open_stream`：方法 `count` 按载荷中的数字 n 依次发送 n 个数据帧再 `End`；
-///   `echo` 把收到的数据帧原样回送，直到收到 `End`。
+///   `echo` 把收到的数据帧原样回送，直到收到 `End`；
+///   `hold` 立刻接受并返回，端点由后台任务持有，直到 [`MockInstance::with_stream_hold`] 的接收端结束。
 /// - 生命周期回调把 `"<回调>:<name>"` 追加到共享日志，便于断言启停顺序。
 /// - 能力对象：成功的应答带上 `reply_handles` 里预先放好的句柄（取走一次即清空）；
 ///   `$release` 不计入 `invoked`、不覆盖 `last_call`，只把 `object_id` 记入 `releases`。
@@ -87,6 +88,8 @@ pub struct MockInstance {
     pub reply_handles: Mutex<Vec<u64>>,
     /// 收到的每一次 `$release` 的 `object_id`，按到达顺序
     pub releases: Mutex<Vec<u64>>,
+    /// `hold` 流的端点守到这个接收端结束。用来把“已经接受”和“处理函数还在跑”拆开。
+    stream_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl MockInstance {
@@ -108,7 +111,14 @@ impl MockInstance {
             last_call: Mutex::new(None),
             reply_handles: Mutex::new(Vec::new()),
             releases: Mutex::new(Vec::new()),
+            stream_hold: Mutex::new(None),
         }
+    }
+
+    /// 流方法 `hold` 接受后仍持有端点，直到 `rx` 收到值或被丢弃。
+    pub fn with_stream_hold(self, rx: tokio::sync::oneshot::Receiver<()>) -> Self {
+        *self.stream_hold.lock().unwrap() = Some(rx);
+        self
     }
 
     /// 最近一次调用收到的句柄。还没有收到过调用时 panic。
@@ -272,6 +282,16 @@ impl Instance for MockInstance {
                             Frame::Error(_) => return,
                         }
                     }
+                });
+                Ok(())
+            }
+            "hold" => {
+                let hold = self.stream_hold.lock().unwrap().take();
+                tokio::spawn(async move {
+                    if let Some(rx) = hold {
+                        let _ = rx.await;
+                    }
+                    drop(end);
                 });
                 Ok(())
             }

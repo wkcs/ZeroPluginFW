@@ -326,7 +326,8 @@ impl Instance for NativeInstance {
 
     async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
-        // 路由不会把句柄随流打开请求传来，这里仍按同样的规则兜底，免得以后放开限制时漏掉失败路径
+        // 打开请求可以携带句柄。还没交给插件就失败时归还：
+        // own 从本实例名下删掉；borrow 临时条目若在这里提前删掉，流结束时路由再删一次也无害。
         let handles = call.handles.clone();
         let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
         let limits = self.state.limits;

@@ -12,7 +12,8 @@
 //!
 //! 能力对象（01 章第 7 节）：匿名服务是绑定表里的一种目标 [`Target::Anonymous`]。
 //! - `own` 的转移就是把条目的所有者改成接收方，编号不变；
-//! - `borrow` 在被调用方名下插入一个临时条目（目标的克隆），调用结束时由 [`BorrowLease`] 删除；
+//! - `borrow` 在被调用方名下插入一个临时条目（目标的克隆）。一元调用结束时，
+//!   或流的两个端点都释放时，由 [`BorrowLease`] 删除；
 //! - 一个匿名对象的全部引用（持有者的条目、borrow 临时条目、对象上进行中的调用和流）共享一个
 //!   [`AnonGuard`]，最后一份引用消失时向提供者发送一次 `$release`。
 //!
@@ -173,19 +174,23 @@ impl Drop for AnonGuard {
     }
 }
 
-/// 一次调用借出的临时条目。丢弃时（调用正常结束、失败、超时、被取消或 Future 被丢弃）删除它们。
-struct BorrowLease<'a> {
-    router: &'a Router,
+/// 一次调用借出的临时条目。丢弃时删除它们。
+///
+/// 一元调用在 `invoke` 结束（含失败、超时、取消、Future 被丢弃）时丢掉它。
+/// 流把它放进端点的 keepalive：打开返回只表示提供者接受了流，处理函数还要继续用这些编号，
+/// 所以要跟在途数一样活到两个端点都释放。
+struct BorrowLease {
+    bindings: Arc<Mutex<Bindings>>,
     temps: Vec<u64>,
 }
 
-impl Drop for BorrowLease<'_> {
+impl Drop for BorrowLease {
     fn drop(&mut self) {
         if self.temps.is_empty() {
             return;
         }
         let removed: Vec<Binding> = {
-            let mut bindings = self.router.lock_bindings();
+            let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
             self.temps
                 .iter()
                 .filter_map(|h| bindings.map.remove(h))
@@ -198,7 +203,7 @@ impl Drop for BorrowLease<'_> {
 pub struct Router {
     registry: Arc<Registry>,
     limits: StreamLimits,
-    bindings: Mutex<Bindings>,
+    bindings: Arc<Mutex<Bindings>>,
     next_handle: AtomicU64,
     /// 提供者返回 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
@@ -206,12 +211,12 @@ pub struct Router {
     runtime: Option<Handle>,
 }
 
-struct Prepared<'a> {
+struct Prepared {
     slot: Arc<InstanceSlot>,
     guard: InFlightGuard,
     call: Call,
     deadline: Option<Instant>,
-    lease: BorrowLease<'a>,
+    lease: BorrowLease,
     /// 目标是匿名对象时持有它，调用（或流）进行期间对象不会被释放
     object: Option<Arc<AnonGuard>>,
 }
@@ -232,7 +237,7 @@ impl Router {
         Self {
             registry,
             limits,
-            bindings: Mutex::new(Bindings::default()),
+            bindings: Arc::new(Mutex::new(Bindings::default())),
             next_handle: AtomicU64::new(1),
             faults,
             runtime: Handle::try_current().ok(),
@@ -390,9 +395,9 @@ impl Router {
         caller: &Caller,
         callee: InstanceId,
         args: &[HandleArg],
-    ) -> Result<(Vec<u64>, BorrowLease<'_>)> {
+    ) -> Result<(Vec<u64>, BorrowLease)> {
         let mut lease = BorrowLease {
-            router: self,
+            bindings: Arc::clone(&self.bindings),
             temps: Vec::new(),
         };
         if args.is_empty() {
@@ -591,9 +596,16 @@ impl Router {
             let slot = slot.clone();
             Arc::new(move || slot.cancel_error())
         };
-        // 在途数与匿名对象都跟随整条流，两个端点都释放后才放开
-        let (consumer, provider, control) =
-            stream::pair_with_fallback(self.limits, slot.cancel_token(), fallback, (guard, object));
+        // 在途数、匿名对象、borrow 租约都跟随整条流，两个端点都释放后才放开。
+        // `open_stream` 的返回是接受，不是处理函数结束；租约若在这里丢掉，
+        // 处理函数随后通过借来的编号调用会找不到条目。
+        // 丢弃顺序与一元调用相同：先租约，再在途数，再匿名对象。
+        let (consumer, provider, control) = stream::pair_with_fallback(
+            self.limits,
+            slot.cancel_token(),
+            fallback,
+            (lease, guard, object),
+        );
         if let Some(deadline) = deadline {
             control.abort_at(deadline);
         }
@@ -606,8 +618,6 @@ impl Router {
             )),
             _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
-        // borrow 临时条目活到提供者的 open_stream 返回，与一元调用活到 invoke 返回相同。
-        drop(lease);
         match opened {
             Ok(()) => Ok(consumer),
             Err(e) => {
@@ -625,7 +635,7 @@ impl Router {
         payload: Bytes,
         codec: Codec,
         opts: InvokeOpts,
-    ) -> Result<Prepared<'_>> {
+    ) -> Result<Prepared> {
         if method.starts_with('$') {
             return Err(ZpfError::new(
                 ErrorCode::InvalidArgument,
@@ -797,6 +807,8 @@ fn new_traceparent() -> String {
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
+
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::ids::InterfaceReq;
@@ -1797,7 +1809,8 @@ mod tests {
     #[tokio::test]
     async fn open_stream_passes_request_handles() {
         let h = harness();
-        let (m1, s1) = publish(&h, MockInstance::new("p1"));
+        let (keep, done) = oneshot::channel::<()>();
+        let (m1, s1) = publish(&h, MockInstance::new("p1").with_stream_hold(done));
         let c = caller("c");
         let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
         let owned = h.router.bind(&c, query(), BindMode::Sticky).unwrap();
@@ -1819,7 +1832,8 @@ mod tests {
             handles: vec![HandleArg::Borrow(borrowed)],
             ..Default::default()
         };
-        open(&h, &c, target, "count", "1", opts).await.unwrap();
+        // 消费者端点在语句结束时丢掉；hold 的处理函数仍持有提供者端点
+        open(&h, &c, target, "hold", "", opts).await.unwrap();
         let temps = m1.last_handles();
         assert_eq!(temps.len(), 1);
         assert_ne!(temps[0], borrowed, "borrow 交给提供者的是临时编号");
@@ -1828,10 +1842,66 @@ mod tests {
             "p1:",
             "borrow 不转移调用方的句柄"
         );
-        assert_eq!(h.router.handle_count(), 3, "打开返回后临时条目已删除");
-        // 消费者端点已经丢弃；等提供者侧的后台任务退出后，在途数归零
+        assert_eq!(h.router.handle_count(), 4, "处理函数还在运行，临时条目仍在");
+        drop(keep);
         settle().await;
+        assert_eq!(h.router.handle_count(), 3, "处理函数结束后临时条目已删除");
         assert_eq!(s1.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn borrowed_proxy_stays_usable_until_stream_handler_returns() {
+        let h = harness();
+        let (keep, done) = oneshot::channel::<()>();
+        let (m1, s1) = publish(&h, MockInstance::new("p1").with_stream_hold(done));
+        let (_m2, s2) = publish(&h, MockInstance::new("p2"));
+        let c = caller("c");
+        let p1 = as_caller(&s1);
+        let target = h.router.bind_entry(&c, &member(&h, &s1)).unwrap();
+        let borrowed = h.router.bind_entry(&c, &member(&h, &s2)).unwrap();
+        let base = h.router.handle_count();
+
+        let opts = InvokeOpts {
+            handles: vec![HandleArg::Borrow(borrowed)],
+            ..Default::default()
+        };
+        // 返回值是消费者端点：丢掉它只表示调用方不再读流，处理函数仍持有另一端
+        let end = open(&h, &c, target, "hold", "", opts).await.unwrap();
+        drop(end);
+        let temp = m1.last_handles()[0];
+        assert_ne!(temp, borrowed, "borrow 交给提供者的是临时编号");
+        assert_eq!(
+            h.router.handle_count(),
+            base + 1,
+            "流已接受且处理函数还在运行，临时条目仍在"
+        );
+        assert_eq!(
+            text(&call(&h, &p1, temp, "echo", "via").await.unwrap()),
+            "p2:via",
+            "接受之后、处理函数返回之前，借来的代理仍然可用"
+        );
+        assert_eq!(
+            text(&call(&h, &c, borrowed, "echo", "own").await.unwrap()),
+            "p2:own",
+            "借出方的句柄不受影响"
+        );
+
+        drop(keep);
+        settle().await;
+        assert_eq!(
+            h.router.handle_count(),
+            base,
+            "处理函数返回后临时条目已删除"
+        );
+        assert_eq!(
+            call(&h, &p1, temp, "echo", "").await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(s1.inflight(), 0);
+        assert_eq!(
+            text(&call(&h, &c, borrowed, "echo", "").await.unwrap()),
+            "p2:"
+        );
     }
 
     #[tokio::test]
