@@ -25,12 +25,14 @@ pub struct ResolvedPlugin {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
-    #[error("找不到插件 `{name}`（发布者 {publisher}）满足 `{req}` 的版本；已有版本: {available}")]
+    #[error("找不到插件 `{name}`（发布者 {publisher}）满足 `{req}` 的版本；已有版本: {available}{invalid_hint}")]
     NotFound {
         name: String,
         publisher: String,
         req: VersionReq,
         available: String,
+        /// 来源中存在无效清单时的提示（可能掩盖了真实原因）；没有则为空字符串
+        invalid_hint: String,
     },
     #[error("版本冲突: 插件 `{name}` 已选定 {chosen}，但 {required_by} 要求 `{req}`；M1 每个插件只允许一个版本")]
     Conflict {
@@ -76,6 +78,16 @@ pub fn resolve(
         let key = (want.publisher.clone(), want.name.clone());
         if let Some(existing) = chosen.get(&key) {
             if !want.req.matches(&existing.manifest.plugin.version) {
+                if want.optional {
+                    tracing::warn!(
+                        "可选依赖无法满足，已忽略: 插件 `{}` 已选定 {}，但 {} 要求 `{}`",
+                        want.name,
+                        existing.manifest.plugin.version,
+                        want.required_by,
+                        want.req
+                    );
+                    continue;
+                }
                 return Err(ResolveError::Conflict {
                     name: want.name,
                     chosen: existing.manifest.plugin.version.clone(),
@@ -92,6 +104,7 @@ pub fn resolve(
             }
             return Err(ResolveError::NotFound {
                 available: available_versions(sources, &want),
+                invalid_hint: invalid_hint(sources),
                 name: want.name,
                 publisher: want.publisher,
                 req: want.req,
@@ -141,6 +154,34 @@ fn pick_best<'a>(sources: &'a [DirSource], want: &Want) -> Option<&'a crate::sou
     best
 }
 
+/// 汇总所有来源中的无效清单（最多列 5 个），没有则返回空字符串。
+fn invalid_hint(sources: &[DirSource]) -> String {
+    const MAX_LISTED: usize = 5;
+    let invalid: Vec<String> = sources
+        .iter()
+        .flat_map(|s| s.invalid.iter())
+        .map(|e| e.to_string())
+        .collect();
+    if invalid.is_empty() {
+        return String::new();
+    }
+    let listed = invalid
+        .iter()
+        .take(MAX_LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more = if invalid.len() > MAX_LISTED {
+        " 等"
+    } else {
+        ""
+    };
+    format!(
+        "；提示: 来源中有 {} 个无效清单: {listed}{more}",
+        invalid.len()
+    )
+}
+
 fn available_versions(sources: &[DirSource], want: &Want) -> String {
     let mut versions: Vec<String> = sources
         .iter()
@@ -162,7 +203,7 @@ fn available_versions(sources: &[DirSource], want: &Want) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{fp, write_plugin};
+    use crate::testutil::{fp, manifest_toml, write_plugin};
     use semver::VersionReq;
 
     fn request(name: &str, req: &str) -> PluginRequest {
@@ -321,6 +362,77 @@ mod tests {
         // 显式要求 b ^1，随后 a 的硬依赖要求 >=2：M1 每个插件只允许一个版本，必须报冲突
         let err = resolve(&[request("test.b", "^1"), request("test.a", "^1")], &[src]).unwrap_err();
         assert!(matches!(err, ResolveError::Conflict { .. }), "{err}");
+    }
+
+    #[test]
+    fn optional_dependency_conflict_does_not_fail_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plugin(
+            dir.path(),
+            "a",
+            "test.a",
+            "1.0.0",
+            "[dependencies]\n\"test.b\" = { version = \">=2\", optional = true }",
+        );
+        write_plugin(dir.path(), "b1", "test.b", "1.2.0", "");
+        write_plugin(dir.path(), "b2", "test.b", "2.0.0", "");
+        let src = DirSource::scan(dir.path()).unwrap();
+        // 先请求 b ^1 使其先被选定，随后 a 的可选依赖要求 >=2：无法满足但不应影响启动
+        let r = resolve(&[request("test.b", "^1"), request("test.a", "^1")], &[src]).unwrap();
+        assert_eq!(
+            resolved_versions(&r),
+            vec![
+                ("test.a".into(), "1.0.0".into()),
+                ("test.b".into(), "1.2.0".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn not_found_reports_invalid_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("zpf.toml"), manifest_toml("Bad.Name", "1.0.0", "")).unwrap();
+        let src = DirSource::scan(dir.path()).unwrap();
+        let err = resolve(&[request("test.a", "^1")], &[src]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("无效清单"), "{msg}");
+        assert!(msg.contains("plugin.name"), "{msg}");
+    }
+
+    #[test]
+    fn not_found_without_invalid_manifests_has_no_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plugin(dir.path(), "a", "test.a", "2.0.0", "");
+        let src = DirSource::scan(dir.path()).unwrap();
+        let err = resolve(&[request("test.a", "^1")], &[src]).unwrap_err();
+        assert!(!err.to_string().contains("无效清单"), "{err}");
+    }
+
+    #[test]
+    fn explicit_entry_requested_after_dependent_keeps_config_and_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plugin(
+            dir.path(),
+            "a",
+            "test.a",
+            "1.0.0",
+            "[dependencies]\n\"test.b\" = \"^1\"",
+        );
+        write_plugin(dir.path(), "b", "test.b", "1.0.0", "");
+        let src = DirSource::scan(dir.path()).unwrap();
+        let mut b = request("test.b", "^1");
+        let mut cfg = toml::Table::new();
+        cfg.insert("k".into(), toml::Value::Integer(1));
+        b.config = Some(cfg);
+        let r = resolve(&[request("test.a", "^1"), b], &[src]).unwrap();
+        let b = r
+            .iter()
+            .find(|p| p.manifest.plugin.name == "test.b")
+            .unwrap();
+        assert!(b.explicit);
+        assert_eq!(b.config.as_ref().unwrap()["k"].as_integer(), Some(1));
     }
 
     #[test]
