@@ -4,3 +4,4 @@
 //! 本 crate 不依赖任何运行时实现（wasmtime、JS 引擎等）。
 
 pub mod error;
+pub mod ids;
