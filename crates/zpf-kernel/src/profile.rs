@@ -185,6 +185,12 @@ impl AppProfile {
                 "必须大于 0，否则流无法发送任何帧".into(),
             ));
         }
+        if self.kernel.max_frame_size == 0 {
+            return Err(err(
+                "kernel.max_frame_size",
+                "必须大于 0，否则流无法发送任何帧".into(),
+            ));
+        }
         for key in self.grants.keys() {
             parse_plugin_key(key).map_err(|m| err(&format!("grants.{key}"), m))?;
         }
@@ -194,13 +200,22 @@ impl AppProfile {
 
     /// 把 `[plugins]` 展开成请求列表，同时校验键与发布者。
     pub fn plugin_requests(&self, file: &str) -> Result<Vec<PluginRequest>, ConfigError> {
-        let mut out = Vec::with_capacity(self.plugins.len());
+        let mut out: Vec<PluginRequest> = Vec::with_capacity(self.plugins.len());
+        // 已出现的（发布者，名称）对应的键，用于检测重复
+        let mut seen: BTreeMap<(String, String), &str> = BTreeMap::new();
         for (key, entry) in &self.plugins {
             let field = format!("plugins.{key}");
             let pk = parse_plugin_key(key).map_err(|m| ConfigError::new(file, &field, m))?;
             let publisher = self
                 .resolve_publisher(&pk, entry)
                 .map_err(|m| ConfigError::new(file, &field, m))?;
+            if let Some(first) = seen.insert((publisher.clone(), pk.name.clone()), key) {
+                return Err(ConfigError::new(
+                    file,
+                    &field,
+                    format!("与 `plugins.{first}` 重复：两者解析为同一发布者的同一插件"),
+                ));
+            }
             out.push(PluginRequest {
                 name: pk.name,
                 short_fp: pk.short_fp,
@@ -354,6 +369,26 @@ max_frame_size = "2MiB"
         let text = profile_text(&one_publisher(), "", "[kernel]\nstream_initial_credit = 0");
         let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
         assert_eq!(err.field, "kernel.stream_initial_credit");
+    }
+
+    #[test]
+    fn rejects_zero_max_frame_size() {
+        let text = profile_text(&one_publisher(), "", "[kernel]\nmax_frame_size = 0");
+        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        assert_eq!(err.field, "kernel.max_frame_size");
+    }
+
+    #[test]
+    fn rejects_duplicate_publisher_and_name() {
+        // 两个键解析成同一（发布者，名称），不能静默合并
+        let text = profile_text(
+            &one_publisher(),
+            "\"zero.agent\" = { version = \"^1\" }\n\"zero.agent#7q3kx2ab\" = { version = \"^1\" }",
+            "",
+        );
+        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        assert!(err.message.contains("重复"), "{err}");
+        assert_eq!(err.field, "plugins.zero.agent#7q3kx2ab");
     }
 
     #[test]
