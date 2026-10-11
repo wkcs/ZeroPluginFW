@@ -20,10 +20,13 @@ use crate::ids::{
 use crate::selector::Selector;
 
 pub const SUPPORTED_SCHEMA: u32 = 1;
+/// 允许写成 `[runtime.<loader>]` 透传段的加载器名（`native` 有固定字段，另行解析）。
+pub const PASSTHROUGH_LOADERS: [&str; 3] = ["wasm", "js", "proc"];
 /// 内核伪插件的包名，元契约 `zpf.kernel/*` 总是可以被声明使用。
 pub const KERNEL_PACKAGE: &str = "zpf.kernel";
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: u32,
     pub plugin: PluginSection,
@@ -46,6 +49,7 @@ pub struct Manifest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginSection {
     pub name: String,
     pub version: Version,
@@ -96,9 +100,17 @@ pub struct RuntimeSection {
     pub native: NativeRuntime,
     #[serde(default)]
     pub lifecycle: LifecycleOptions,
+    /// `[runtime.<loader>]` 透传段（`wasm`、`js`、`proc`）：内核不解释，原样交给对应加载器。
+    ///
+    /// serde 的 `flatten` 与 `deny_unknown_fields` 不能同时使用，所以 `RuntimeSection` 本身不开
+    /// `deny_unknown_fields`，由 [`Manifest::validate`] 手工检查：只允许 [`PASSTHROUGH_LOADERS`]
+    /// 里的表，其余未知键按 `unknown field` 报错。
+    #[serde(flatten)]
+    pub loader_options: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeRuntime {
     /// 目标三元组到动态库相对路径的映射
     #[serde(default)]
@@ -107,6 +119,7 @@ pub struct NativeRuntime {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LifecycleOptions {
     pub restart: Option<String>,
     pub max_restarts: Option<u32>,
@@ -117,6 +130,7 @@ pub struct LifecycleOptions {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractSection {
     pub wit_package: String,
     #[serde(default)]
@@ -124,6 +138,7 @@ pub struct ContractSection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigSection {
     pub schema: Option<String>,
 }
@@ -191,6 +206,7 @@ impl<'de> Deserialize<'de> for DepSpec {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DepDetail {
     pub version: VersionReq,
     pub publisher: Option<String>,
@@ -223,6 +239,7 @@ impl DepSpec {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Provide {
     pub interface: String,
     #[serde(default)]
@@ -252,6 +269,7 @@ pub enum When {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Require {
     pub interface: String,
     #[serde(default)]
@@ -319,6 +337,7 @@ impl Manifest {
                 ),
             ));
         }
+        self.check_runtime_tables(file)?;
         validate_plugin_name(&self.plugin.name).map_err(|m| err("plugin.name", m))?;
         validate_publisher(&self.plugin.publisher).map_err(|m| err("plugin.publisher", m))?;
         for (alias, key) in &self.publishers {
@@ -381,6 +400,33 @@ impl Manifest {
                 return Err(err(
                     "permissions",
                     "loader = \"none\" 的包没有代码，不能声明 [permissions]".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `[runtime]` 下除固定字段外，只允许 [`PASSTHROUGH_LOADERS`] 命名的表；其余视为拼写错误。
+    fn check_runtime_tables(&self, file: &str) -> Result<(), ConfigError> {
+        for (key, value) in &self.runtime.loader_options {
+            if !PASSTHROUGH_LOADERS.contains(&key.as_str()) {
+                let expected = ["loader", "entry", "unload_safe", "native", "lifecycle"]
+                    .into_iter()
+                    .chain(PASSTHROUGH_LOADERS)
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ConfigError::new(
+                    file,
+                    "runtime",
+                    format!("unknown field `{key}`, expected one of {expected}"),
+                ));
+            }
+            if !value.is_table() {
+                return Err(ConfigError::new(
+                    file,
+                    format!("runtime.{key}"),
+                    format!("`[runtime.{key}]` 必须是表，实际是 {}", value.type_str()),
                 ));
             }
         }
@@ -569,6 +615,123 @@ when = "lazy"
             parse("[dependencies]\na = \"^1\"\nb = { version = \"^2\", optional = true }").unwrap();
         assert_eq!(m.dependencies["a"].req().to_string(), "^1");
         assert!(m.dependencies["b"].optional());
+    }
+
+    // ---- M-5：结构固定的表拒绝未知字段，透传段保持宽松 ----
+
+    /// 把 `from` 替换成 `to` 后解析，用来在固定的表里插入拼错的字段。
+    fn parse_replacing(from: &str, to: &str, extra: &str) -> Result<Manifest, ConfigError> {
+        let text = manifest_toml("zero.agent", "1.0.0", extra).replacen(from, to, 1);
+        assert!(text.contains(to), "替换没有生效: {from}");
+        Manifest::parse(&text, "zpf.toml")
+    }
+
+    fn assert_unknown_field(err: &ConfigError, field_prefix: &str, name: &str) {
+        assert!(
+            err.field.starts_with(field_prefix),
+            "字段路径应以 `{field_prefix}` 开头: {err}"
+        );
+        assert!(err.message.contains("unknown field"), "{err}");
+        assert!(err.message.contains(name), "{err}");
+    }
+
+    #[test]
+    fn m5_plugin_section_rejects_unknown_field() {
+        let err = parse_replacing("[plugin]\n", "[plugin]\nnme = \"x\"\n", "").unwrap_err();
+        assert_unknown_field(&err, "plugin", "nme");
+    }
+
+    #[test]
+    fn m5_top_level_rejects_unknown_field() {
+        let err = parse("[plugn]\nname = \"x\"").unwrap_err();
+        assert_unknown_field(&err, "", "plugn");
+    }
+
+    #[test]
+    fn m5_runtime_rejects_unknown_field() {
+        let err = parse_replacing(
+            "loader = \"native\"",
+            "loader = \"native\"\nunload_save = true",
+            "",
+        )
+        .unwrap_err();
+        assert_unknown_field(&err, "runtime", "unload_save");
+    }
+
+    #[test]
+    fn m5_runtime_native_rejects_unknown_field() {
+        let err = parse("[runtime.native]\nworker_thread = 1").unwrap_err();
+        assert_unknown_field(&err, "runtime.native", "worker_thread");
+    }
+
+    #[test]
+    fn m5_runtime_lifecycle_rejects_unknown_field() {
+        let err = parse("[runtime.lifecycle]\ndrain_timout = \"1s\"").unwrap_err();
+        assert_unknown_field(&err, "runtime.lifecycle", "drain_timout");
+    }
+
+    #[test]
+    fn m5_misspelled_runtime_subtable_is_rejected() {
+        // `[runtime.lifcycle]` 不是任何已知加载器的透传段，必须报错而不是被当成透传
+        let err = parse("[runtime.lifcycle]\nrestart = \"never\"").unwrap_err();
+        assert_unknown_field(&err, "runtime", "lifcycle");
+    }
+
+    #[test]
+    fn m5_runtime_loader_tables_are_passthrough() {
+        let m = parse(
+            "[runtime.wasm]\nmax_memory = \"64MiB\"\nanything = [1, 2]\n[runtime.js]\nengines = [\"deno>=2\"]\n[runtime.proc]\nwhatever = { nested = true }",
+        )
+        .unwrap();
+        assert_eq!(m.runtime.loader_options.len(), 3);
+        assert_eq!(
+            m.runtime.loader_options["wasm"]["max_memory"].as_str(),
+            Some("64MiB")
+        );
+    }
+
+    #[test]
+    fn m5_contract_section_rejects_unknown_field() {
+        let err = parse("[contract]\nwit_package = \"a:b\"\nfile = [\"x.wit\"]").unwrap_err();
+        assert_unknown_field(&err, "contract", "file");
+    }
+
+    #[test]
+    fn m5_config_section_rejects_unknown_field() {
+        let err = parse("[config]\nschem = \"c.json\"").unwrap_err();
+        assert_unknown_field(&err, "config", "schem");
+    }
+
+    #[test]
+    fn m5_dependency_detail_rejects_unknown_field() {
+        let err = parse("[dependencies]\nfoo = { version = \"^1\", optionl = true }").unwrap_err();
+        assert_unknown_field(&err, "dependencies.foo", "optionl");
+
+        let err = parse("[contracts]\nfoo = { version = \"^1\", publishr = \"x\" }").unwrap_err();
+        assert_unknown_field(&err, "contracts.foo", "publishr");
+    }
+
+    #[test]
+    fn m5_provides_and_requires_reject_unknown_field() {
+        let err =
+            parse("[[provides]]\ninterface = \"zero.agent/a@1.0.0\"\nattribute = {}").unwrap_err();
+        assert_unknown_field(&err, "provides[0]", "attribute");
+
+        let err =
+            parse("[[requires]]\ninterface = \"zpf.kernel/registry@^1\"\ncardinalty = \"many\"")
+                .unwrap_err();
+        assert_unknown_field(&err, "requires[0]", "cardinalty");
+    }
+
+    #[test]
+    fn m5_free_form_tables_stay_open() {
+        // [permissions] 的键由 M4 的权限模型定义，[provides].attributes 是任意字符串表
+        let m = parse(
+            "[permissions]\nanything = [\"x\"]\n[[provides]]\ninterface = \"zero.agent/a@1.0.0\"\nattributes = { whatever = \"v\" }",
+        )
+        .unwrap();
+        assert!(m.permissions.contains_key("anything"));
+        assert_eq!(m.provides[0].attributes["whatever"], "v");
     }
 
     #[test]

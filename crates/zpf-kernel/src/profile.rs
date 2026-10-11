@@ -16,6 +16,8 @@ use crate::ids::{
 };
 use crate::manifest::SUPPORTED_SCHEMA;
 
+// 顶层有意不加 `deny_unknown_fields`：02 章第 3 节描述了应用配置的 `[host]` 段（宿主自身要查找的接口），
+// 但 M1 尚未解析它。整体拒绝会让按文档书写的配置无法加载；等 `[host]` 落地后再开启。
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppProfile {
     pub schema: u32,
@@ -33,6 +35,7 @@ pub struct AppProfile {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppSection {
     pub name: String,
     pub data_dir: Option<String>,
@@ -40,18 +43,21 @@ pub struct AppSection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublisherEntry {
     pub key: String,
     pub trust: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourcesSection {
     #[serde(default)]
     pub catalogs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginEntry {
     pub version: VersionReq,
     pub publisher: Option<String>,
@@ -60,6 +66,7 @@ pub struct PluginEntry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(default)]
 pub struct KernelSection {
     #[serde(with = "humantime_serde")]
@@ -433,6 +440,93 @@ max_frame_size = "2MiB"
         let err = AppProfile::parse("schema = = 1", "zpf.app.toml").unwrap_err();
         assert_eq!(err.field, "");
         assert!(err.message.contains("line 1"), "{err}");
+    }
+
+    // ---- M-5：结构固定的表拒绝未知字段，透传段保持宽松 ----
+
+    fn assert_unknown_field(err: &ConfigError, field_prefix: &str, name: &str) {
+        assert!(
+            err.field.starts_with(field_prefix),
+            "字段路径应以 `{field_prefix}` 开头: {err}"
+        );
+        assert!(err.message.contains("unknown field"), "{err}");
+        assert!(err.message.contains(name), "{err}");
+    }
+
+    #[test]
+    fn m5_kernel_section_rejects_unknown_field() {
+        let err = parse_kernel("drain_timout = \"1s\"").unwrap_err();
+        // 路径带上拼错的键本身，直接指向出错的位置
+        assert_eq!(err.field, "kernel.drain_timout");
+        assert_unknown_field(&err, "kernel", "drain_timout");
+    }
+
+    #[test]
+    fn m5_app_section_rejects_unknown_field() {
+        let text = profile_text(&one_publisher(), "", "")
+            .replace("name = \"demo\"", "name = \"demo\"\nnam = \"x\"");
+        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err, "app", "nam");
+    }
+
+    #[test]
+    fn m5_sources_section_rejects_unknown_field() {
+        let text = profile_text(&one_publisher(), "", "[sources]\ncatalog = [\"dir:./p\"]");
+        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err, "sources", "catalog");
+    }
+
+    #[test]
+    fn m5_publisher_entry_rejects_unknown_field() {
+        let pubs = format!("zero = {{ key = \"{}\", trus = \"full\" }}", fp());
+        let text = profile_text(&pubs, "", "");
+        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err, "publishers.zero", "trus");
+    }
+
+    #[test]
+    fn m5_plugin_entry_rejects_unknown_field() {
+        let text = profile_text(
+            &one_publisher(),
+            "\"zero.agent\" = { version = \"^1\", confg = {} }",
+            "",
+        );
+        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err, "plugins", "confg");
+    }
+
+    #[test]
+    fn m5_plugin_config_table_accepts_arbitrary_keys() {
+        let text = profile_text(
+            &one_publisher(),
+            "\"zero.agent\" = { version = \"^1\", config = { anything = 1, nested = { deep = [true] }, \"odd key\" = \"v\" } }",
+            "",
+        );
+        let p = AppProfile::parse(&text, "zpf.app.toml").unwrap();
+        let cfg = p.plugin_requests("f").unwrap().remove(0).config.unwrap();
+        assert_eq!(cfg["anything"].as_integer(), Some(1));
+        assert!(cfg.contains_key("nested") && cfg.contains_key("odd key"));
+    }
+
+    #[test]
+    fn m5_top_level_still_accepts_documented_host_section() {
+        // 02 章第 3 节的 `[host]` 段 M1 尚未解析；顶层不开 deny_unknown_fields，按文档书写的配置仍能加载
+        let text = profile_text(
+            &one_publisher(),
+            "",
+            "[host]\nrequires = [\"zero.sdk.agent/api@^1\"]",
+        );
+        assert!(AppProfile::parse(&text, "zpf.app.toml").is_ok());
+    }
+
+    #[test]
+    fn m5_grants_tables_accept_arbitrary_keys() {
+        let text = profile_text(
+            &one_publisher(),
+            "",
+            "[grants.\"zero.agent\"]\nfuture-permission = [\"x\"]",
+        );
+        assert!(AppProfile::parse(&text, "zpf.app.toml").is_ok());
     }
 
     #[test]
