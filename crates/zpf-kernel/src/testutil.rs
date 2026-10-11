@@ -12,9 +12,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+use crate::contract::{ContractRegistry, ContractVerdict, ProviderContract};
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::host::{HostCtx, PluginFactory};
-use crate::ids::PluginId;
+use crate::ids::{InterfaceId, PluginId};
 use crate::instance::{Call, Codec, Instance, Reply};
 use crate::router::BindMode;
 use crate::slot::{InstanceId, InstanceSlot};
@@ -444,4 +445,33 @@ pub fn capture_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
     let result = tracing::subscriber::with_default(Collector(sink.clone()), f);
     let warnings = std::mem::take(&mut *sink.lock().unwrap());
     (result, warnings)
+}
+
+/// 手写的 [`ContractRegistry`] 假实现：总是返回固定的结论，并记录每次 `check` 的参数。
+pub struct FakeContracts {
+    verdict: ContractVerdict,
+    pub calls: Mutex<Vec<(InterfaceId, ProviderContract)>>,
+}
+
+impl FakeContracts {
+    pub fn new(verdict: ContractVerdict) -> Arc<Self> {
+        Arc::new(Self {
+            verdict,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl ContractRegistry for FakeContracts {
+    fn check(&self, interface: &InterfaceId, provider: &ProviderContract) -> ContractVerdict {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((interface.clone(), provider.clone()));
+        self.verdict.clone()
+    }
 }

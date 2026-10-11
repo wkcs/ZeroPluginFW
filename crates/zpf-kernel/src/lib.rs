@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod boot;
+pub mod contract;
 pub mod error;
 pub mod graph;
 pub mod host;
@@ -22,6 +23,8 @@ pub mod slot;
 pub mod source;
 pub mod state;
 pub mod stream;
+
+pub use contract::{ContractRegistry, ContractVerdict, NoContracts, ProviderContract};
 
 #[cfg(test)]
 mod proptests;

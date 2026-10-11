@@ -11,11 +11,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::acl;
+use crate::contract::{ContractRegistry, ContractVerdict, NoContracts, ProviderContract};
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::ids::{InterfaceId, InterfaceReq, PluginId};
 use crate::instance::{Codec, Instance, Reply};
 use crate::manifest::Manifest;
-use crate::registry::{Entry, Query, RegistrationId, Registry, ServiceSet};
+use crate::registry::{
+    validate_fingerprint, Entry, Query, RegistrationId, Registry, ServiceSet, CONTRACT_TREE_KEY,
+    FINGERPRINT_KEY,
+};
 use crate::router::{BindMode, Caller, InvokeOpts, Router};
 use crate::selector::Selector;
 use crate::slot::InstanceId;
@@ -41,6 +45,7 @@ pub struct HostCtx {
     manifest: Arc<Manifest>,
     registry: Arc<Registry>,
     router: Arc<Router>,
+    contracts: Arc<dyn ContractRegistry>,
 }
 
 impl HostCtx {
@@ -55,7 +60,14 @@ impl HostCtx {
             manifest,
             registry,
             router,
+            contracts: Arc::new(NoContracts),
         }
+    }
+
+    /// 指定注册时用来校验契约指纹的 [`ContractRegistry`]；不调用则不校验。
+    pub(crate) fn with_contracts(mut self, contracts: Arc<dyn ContractRegistry>) -> Self {
+        self.contracts = contracts;
+        self
     }
 
     pub fn plugin_id(&self) -> &PluginId {
@@ -97,7 +109,50 @@ impl HostCtx {
         for (key, value) in attrs {
             merged.insert((*key).to_string(), (*value).to_string());
         }
+        self.check_contract(&id, &mut merged)?;
         self.registry.register(self.caller.instance, id, merged)
+    }
+
+    /// 取走 `zpf.fingerprint` 与 `zpf.contract-tree`（它们不进入注册表），交给 [`ContractRegistry`] 校验。
+    ///
+    /// - 指纹格式非法：`InvalidArgument`；
+    /// - `Identical` / `MinorCompatible`：通过；
+    /// - `Incompatible(reason)`：`Incompatible`，消息含接口、提供者指纹与原因；
+    /// - `Unknown`、或提供者没带指纹：放行并记一条 `debug` 日志。
+    ///
+    /// 校验发生在写入注册表之前，失败时不会留下待发布的注册。
+    fn check_contract(&self, id: &InterfaceId, attrs: &mut BTreeMap<String, String>) -> Result<()> {
+        let fingerprint = attrs.remove(FINGERPRINT_KEY);
+        let tree_json = attrs.remove(CONTRACT_TREE_KEY);
+        let plugin = &self.caller.plugin.name;
+        let Some(fingerprint) = fingerprint else {
+            tracing::debug!(%plugin, interface = %id, "提供者没有附带契约指纹，跳过校验");
+            return Ok(());
+        };
+        validate_fingerprint(&fingerprint)?;
+        let provider = ProviderContract {
+            fingerprint,
+            tree_json,
+        };
+        match self.contracts.check(id, &provider) {
+            ContractVerdict::Identical | ContractVerdict::MinorCompatible => Ok(()),
+            ContractVerdict::Incompatible(reason) => Err(ZpfError::new(
+                ErrorCode::Incompatible,
+                format!(
+                    "插件 {plugin} 注册的接口 {id} 与当前契约不兼容（提供者指纹 {}）: {reason}",
+                    provider.fingerprint
+                ),
+            )),
+            ContractVerdict::Unknown => {
+                tracing::debug!(
+                    %plugin,
+                    interface = %id,
+                    fingerprint = %provider.fingerprint,
+                    "契约注册表不认识这个契约，放行"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// 取一个最匹配的提供者，返回绑定表中的句柄。当前没有提供者时返回 `NotFound`。
@@ -186,7 +241,7 @@ mod tests {
     use super::*;
     use crate::slot::InstanceSlot;
     use crate::stream::{Frame, StreamLimits};
-    use crate::testutil::{fp, fp2, manifest_toml, MockInstance};
+    use crate::testutil::{fp, fp2, manifest_toml, FakeContracts, MockInstance};
 
     struct Env {
         registry: Arc<Registry>,
@@ -405,5 +460,243 @@ mod tests {
         assert!(matches!(end.rx.recv().await, Some(Frame::Data(_))));
         assert!(matches!(end.rx.recv().await, Some(Frame::Data(_))));
         assert_eq!(end.rx.recv().await, Some(Frame::End));
+    }
+
+    // ---------------- 契约指纹校验 ----------------
+
+    const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TREE: &str = "{\"types\":[]}";
+
+    /// 用给定的假契约注册表构造提供者的宿主上下文。
+    fn host_with(env: &Env, contracts: &Arc<FakeContracts>) -> HostCtx {
+        host_for(env, "test.echo", PROVIDER_EXTRA).with_contracts(contracts.clone())
+    }
+
+    /// 发布 `host` 的待发布能力，返回注册表里唯一的条目。
+    fn publish_only_entry(env: &Env, host: &HostCtx) -> Arc<Entry> {
+        let slot = InstanceSlot::new(
+            host.instance_id(),
+            host.plugin_id().clone(),
+            Arc::new(MockInstance::new("test.echo")),
+        );
+        env.registry.publish(&slot);
+        let list = env.registry.list();
+        assert_eq!(list.len(), 1);
+        list[0].clone()
+    }
+
+    #[test]
+    fn identical_and_minor_compatible_let_the_registration_through() {
+        for verdict in [ContractVerdict::Identical, ContractVerdict::MinorCompatible] {
+            let env = env();
+            let contracts = FakeContracts::new(verdict.clone());
+            let host = host_with(&env, &contracts);
+            host.register(
+                "test.echo/echo@1.0.0",
+                &[
+                    ("zpf.fingerprint", FINGERPRINT),
+                    ("zpf.contract-tree", TREE),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("{verdict:?} 应当放行: {e}"));
+            publish_only_entry(&env, &host);
+            assert_eq!(contracts.call_count(), 1);
+        }
+    }
+
+    #[test]
+    fn check_receives_the_declared_interface_and_the_provider_contract() {
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Identical);
+        let host = host_with(&env, &contracts);
+        host.register(
+            "test.echo/echo@1.0.0",
+            &[
+                ("zpf.fingerprint", FINGERPRINT),
+                ("zpf.contract-tree", TREE),
+            ],
+        )
+        .unwrap();
+        let calls = contracts.calls.lock().unwrap();
+        let (interface, provider) = &calls[0];
+        assert_eq!(
+            interface.to_string(),
+            "test.echo/echo@1.0.0",
+            "接口含精确版本"
+        );
+        assert_eq!(provider.fingerprint, FINGERPRINT);
+        assert_eq!(provider.tree_json.as_deref(), Some(TREE));
+    }
+
+    #[test]
+    fn missing_tree_is_passed_as_none() {
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Identical);
+        let host = host_with(&env, &contracts);
+        host.register("test.echo/echo@1.0.0", &[("zpf.fingerprint", FINGERPRINT)])
+            .unwrap();
+        assert_eq!(contracts.calls.lock().unwrap()[0].1.tree_json, None);
+    }
+
+    #[test]
+    fn incompatible_verdict_fails_the_registration_without_leftovers() {
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Incompatible("字段 `x` 被删除".into()));
+        let host = host_with(&env, &contracts);
+        let err = host
+            .register("test.echo/echo@1.0.0", &[("zpf.fingerprint", FINGERPRINT)])
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Incompatible);
+        assert!(err.message.contains("test.echo/echo@1.0.0"), "{err}");
+        assert!(err.message.contains(FINGERPRINT), "{err}");
+        assert!(err.message.contains("字段 `x` 被删除"), "{err}");
+        assert_eq!(env.registry.pending_count(), 0, "不留下半成品注册");
+        let slot = InstanceSlot::new(
+            host.instance_id(),
+            host.plugin_id().clone(),
+            Arc::new(MockInstance::new("test.echo")),
+        );
+        assert_eq!(env.registry.publish(&slot), 0);
+        assert!(env.registry.list().is_empty());
+    }
+
+    #[test]
+    fn unknown_verdict_lets_the_registration_through() {
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Unknown);
+        let host = host_with(&env, &contracts);
+        host.register("test.echo/echo@1.0.0", &[("zpf.fingerprint", FINGERPRINT)])
+            .unwrap();
+        assert_eq!(contracts.call_count(), 1);
+        publish_only_entry(&env, &host);
+    }
+
+    #[test]
+    fn registration_without_fingerprint_skips_the_check() {
+        // 即使注册表会判不兼容，没带指纹也放行，且根本不调用 check
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Incompatible("不该被调用".into()));
+        let host = host_with(&env, &contracts);
+        host.register("test.echo/echo@1.0.0", &[]).unwrap();
+        assert_eq!(contracts.call_count(), 0);
+        publish_only_entry(&env, &host);
+    }
+
+    #[test]
+    fn contract_tree_without_fingerprint_is_dropped_and_not_checked() {
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Incompatible("不该被调用".into()));
+        let host = host_with(&env, &contracts);
+        host.register("test.echo/echo@1.0.0", &[("zpf.contract-tree", TREE)])
+            .unwrap();
+        assert_eq!(contracts.call_count(), 0);
+        let entry = publish_only_entry(&env, &host);
+        assert!(!entry.attrs.contains_key("zpf.contract-tree"));
+    }
+
+    #[test]
+    fn contract_attributes_never_reach_the_registry_entry() {
+        let env = env();
+        let contracts = FakeContracts::new(ContractVerdict::Identical);
+        let host = host_with(&env, &contracts);
+        host.register(
+            "test.echo/echo@1.0.0",
+            &[
+                ("zpf.fingerprint", FINGERPRINT),
+                ("zpf.contract-tree", TREE),
+                ("tier", "gold"),
+            ],
+        )
+        .unwrap();
+        let entry = publish_only_entry(&env, &host);
+        assert!(
+            !entry.attrs.contains_key("zpf.fingerprint"),
+            "{:?}",
+            entry.attrs
+        );
+        assert!(
+            !entry.attrs.contains_key("zpf.contract-tree"),
+            "{:?}",
+            entry.attrs
+        );
+        assert_eq!(entry.attrs["tier"], "gold", "普通属性不受影响");
+        assert_eq!(entry.attrs["vendor"], "zpf", "清单默认属性不受影响");
+
+        // lookup 看到的也一样，选择器不能按这两个键匹配
+        let consumer = host_for(&env, "test.consumer", CONSUMER_EXTRA);
+        let set = consumer.lookup_all("test.echo/echo@^1", None).unwrap();
+        let members = set.members();
+        assert_eq!(members.len(), 1);
+        assert!(members[0]
+            .attrs
+            .keys()
+            .all(|k| !k.starts_with("zpf.f") && k != "zpf.contract-tree"));
+        let by_fp = consumer
+            .lookup_all(
+                "test.echo/echo@^1",
+                Some(&format!("zpf.fingerprint={FINGERPRINT}")),
+            )
+            .unwrap();
+        assert!(by_fp.members().is_empty());
+    }
+
+    #[test]
+    fn malformed_fingerprint_is_invalid_argument() {
+        let bad = [
+            "",
+            "abc",
+            // 63 位与 65 位
+            &FINGERPRINT[..63],
+            &format!("{FINGERPRINT}0"),
+            // 大写
+            &FINGERPRINT.to_uppercase(),
+            // 非十六进制字符
+            &format!("{}g", &FINGERPRINT[..63]),
+            // 前缀
+            &format!("blake3:{FINGERPRINT}"),
+        ];
+        for value in bad {
+            let env = env();
+            let contracts = FakeContracts::new(ContractVerdict::Identical);
+            let host = host_with(&env, &contracts);
+            let err = host
+                .register("test.echo/echo@1.0.0", &[("zpf.fingerprint", value)])
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "指纹 `{value}`: {err}"
+            );
+            assert_eq!(contracts.call_count(), 0, "格式非法时不调用 check");
+            assert_eq!(env.registry.pending_count(), 0);
+        }
+    }
+
+    #[test]
+    fn other_reserved_attributes_are_still_rejected() {
+        for key in ["zpf.provider", "zpf.other", "zpf.fingerprint2"] {
+            let env = env();
+            let contracts = FakeContracts::new(ContractVerdict::Identical);
+            let host = host_with(&env, &contracts);
+            let err = host
+                .register(
+                    "test.echo/echo@1.0.0",
+                    &[("zpf.fingerprint", FINGERPRINT), (key, "x")],
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{key}: {err}");
+            assert_eq!(env.registry.pending_count(), 0);
+        }
+    }
+
+    #[test]
+    fn default_host_does_not_check_contracts() {
+        // 不设置 ContractRegistry（NoContracts）：带指纹的注册照常通过
+        let env = env();
+        let host = host_for(&env, "test.echo", PROVIDER_EXTRA);
+        host.register("test.echo/echo@1.0.0", &[("zpf.fingerprint", FINGERPRINT)])
+            .unwrap();
+        let entry = publish_only_entry(&env, &host);
+        assert!(!entry.attrs.contains_key("zpf.fingerprint"));
     }
 }

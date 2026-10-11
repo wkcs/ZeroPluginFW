@@ -21,12 +21,14 @@
 //! 该插件被拒绝的原因里（见 `ResolveError::NotFound` 的提示）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zpf_abi::StaticPlugin;
 
 use super::dynamic::{artifact_path, DynamicFactory};
 use super::HOST_TARGET;
+use crate::contract::ContractRegistry;
 use crate::error::ConfigError;
 use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec};
 use crate::manifest::{LoaderKind, Manifest};
@@ -78,6 +80,7 @@ pub enum BootError {
 pub struct Boot {
     statics: Vec<&'static StaticPlugin>,
     profile: Option<PathBuf>,
+    contracts: Option<Arc<dyn ContractRegistry>>,
 }
 
 impl Boot {
@@ -98,6 +101,12 @@ impl Boot {
     /// 配置里 `dir:` 来源和插件产物的相对路径都以配置文件所在目录为基准。
     pub fn profile(mut self, path: impl Into<PathBuf>) -> Self {
         self.profile = Some(path.into());
+        self
+    }
+
+    /// 设置注册时校验契约指纹用的 [`ContractRegistry`]；不设置时不校验（见 [`crate::contract::NoContracts`]）。
+    pub fn contracts(mut self, contracts: Arc<dyn ContractRegistry>) -> Self {
+        self.contracts = Some(contracts);
         self
     }
 
@@ -129,6 +138,9 @@ impl Boot {
             .unwrap_or_else(|| Path::new("."));
 
         let mut builder = Kernel::builder().config(config);
+        if let Some(contracts) = self.contracts {
+            builder = builder.contracts(contracts);
+        }
 
         // 静态插件排在所有目录来源之前：同名同版本时 `resolve` 取排在前面的来源
         let mut static_source = DirSource::default();
@@ -303,8 +315,9 @@ mod tests {
     use zpf_abi::{status, ZHostApi, ZInstance, ZPluginEntry, ABI_MAJOR, ABI_MINOR};
 
     use super::*;
+    use crate::contract::ContractVerdict;
     use crate::state::PluginState;
-    use crate::testutil::{fp, manifest_toml};
+    use crate::testutil::{fp, manifest_toml, FakeContracts, InitHook, MockFactory, MockInstance};
 
     /// 一个应用目录：`zpf.app.toml` 加 `plugins/` 目录来源。
     struct App {
@@ -780,6 +793,120 @@ mod tests {
         kernel.start().await.unwrap();
         assert_eq!(status_of(&kernel, "test.a").state, PluginState::Active);
         assert_eq!(status_of(&kernel, "test.extra").state, PluginState::Active);
+        kernel.shutdown().await;
+    }
+
+    // ---------------- 契约指纹校验 ----------------
+
+    const FINGERPRINT: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// 在 `init` 里带着指纹与类型树注册 `test.echo/echo@1.0.0` 的提供者。
+    fn contract_provider() -> PluginSpec {
+        let manifest = Manifest::parse(
+            &manifest_toml(
+                "test.echo",
+                "1.0.0",
+                "[[provides]]\ninterface = \"test.echo/echo@1.0.0\"",
+            ),
+            "t.toml",
+        )
+        .unwrap();
+        let hook: InitHook = std::sync::Arc::new(|host| {
+            host.register(
+                "test.echo/echo@1.0.0",
+                &[
+                    ("zpf.fingerprint", FINGERPRINT),
+                    ("zpf.contract-tree", "{\"types\":[]}"),
+                ],
+            )
+            .map(|_| ())
+        });
+        let factory = MockFactory::new(MockInstance::new("test.echo")).with_init(hook);
+        PluginSpec::new(manifest, std::sync::Arc::new(factory))
+    }
+
+    #[tokio::test]
+    async fn boot_contracts_are_consulted_when_a_provider_registers() {
+        for verdict in [
+            ContractVerdict::Identical,
+            ContractVerdict::MinorCompatible,
+            ContractVerdict::Unknown,
+        ] {
+            let app = App::new();
+            app.write_profile("", "");
+            let contracts = FakeContracts::new(verdict.clone());
+            let kernel = app
+                .boot()
+                .contracts(contracts.clone())
+                .into_builder()
+                .unwrap()
+                .plugin(contract_provider())
+                .build()
+                .unwrap();
+            kernel.start().await.unwrap();
+            assert_eq!(
+                status_of(&kernel, "test.echo").state,
+                PluginState::Active,
+                "{verdict:?}: {:?}",
+                kernel.status()
+            );
+            {
+                let calls = contracts.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1, "{verdict:?}");
+                assert_eq!(calls[0].0.to_string(), "test.echo/echo@1.0.0");
+                assert_eq!(calls[0].1.fingerprint, FINGERPRINT);
+                assert_eq!(calls[0].1.tree_json.as_deref(), Some("{\"types\":[]}"));
+            }
+            let entries = kernel.registry().list();
+            assert_eq!(entries.len(), 1, "{verdict:?}");
+            assert!(
+                entries[0].attrs.keys().all(|k| k == "zpf.provider"),
+                "契约属性不应进入注册表: {:?}",
+                entries[0].attrs
+            );
+            kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_incompatible_provider_fails_without_leaving_a_registration() {
+        let app = App::new();
+        app.write_profile("", "");
+        let contracts = FakeContracts::new(ContractVerdict::Incompatible("字段 `x` 被删除".into()));
+        let kernel = app
+            .boot()
+            .contracts(contracts.clone())
+            .into_builder()
+            .unwrap()
+            .plugin(contract_provider())
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let status = status_of(&kernel, "test.echo");
+        assert_eq!(status.state, PluginState::Failed);
+        let reason = status.reason.unwrap();
+        assert!(reason.contains("Incompatible"), "{reason}");
+        assert!(reason.contains("test.echo/echo@1.0.0"), "{reason}");
+        assert!(reason.contains(FINGERPRINT), "{reason}");
+        assert!(reason.contains("字段 `x` 被删除"), "{reason}");
+        assert!(kernel.registry().list().is_empty());
+        assert_eq!(kernel.registry().pending_count(), 0, "不留下半成品注册");
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn boot_without_contracts_does_not_check() {
+        let app = App::new();
+        app.write_profile("", "");
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(contract_provider())
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(status_of(&kernel, "test.echo").state, PluginState::Active);
         kernel.shutdown().await;
     }
 }

@@ -20,8 +20,31 @@ use crate::slot::{InstanceId, InstanceSlot};
 
 /// 内核保留的属性：优先级，整数，默认 0。
 pub const PRIORITY_KEY: &str = "zpf.priority";
+/// 保留属性：提供者构建时所用契约的结构指纹（64 位小写十六进制）。只在注册路径上被消费，不进入注册表条目。
+pub const FINGERPRINT_KEY: &str = "zpf.fingerprint";
+/// 保留属性：契约类型树的 JSON。只在注册路径上被消费，不进入注册表条目。
+pub const CONTRACT_TREE_KEY: &str = "zpf.contract-tree";
+const FINGERPRINT_LEN: usize = 64;
 const RESERVED_PREFIX: &str = "zpf.";
 const EVENT_CAPACITY: usize = 256;
+
+/// 校验 `zpf.fingerprint` 的取值：64 位小写十六进制。
+pub(crate) fn validate_fingerprint(value: &str) -> Result<()> {
+    let valid = value.len() == FINGERPRINT_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if valid {
+        Ok(())
+    } else {
+        Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "`{FINGERPRINT_KEY}` 必须是 {FINGERPRINT_LEN} 位小写十六进制，实际是 `{value}`"
+            ),
+        ))
+    }
+}
 
 /// 注册编号，注册表内唯一。
 pub type RegistrationId = u64;
@@ -130,7 +153,10 @@ impl Registry {
 
     /// 注册一项能力，进入“待发布”状态。
     ///
-    /// 属性键以 `zpf.` 开头的归内核保留，只有 `zpf.priority`（整数）允许插件设置。
+    /// 属性键以 `zpf.` 开头的归内核保留，插件只能设置 `zpf.priority`（整数）、
+    /// `zpf.fingerprint`（64 位小写十六进制）与 `zpf.contract-tree`。后两者由 `HostCtx::register`
+    /// 取走并交给 `ContractRegistry` 校验；这里即使收到也只做格式检查，**不保存**，
+    /// 所以它们不会出现在注册表条目或查找结果里。
     /// 插件已经发布（`Active`）之后不能再注册。
     pub(crate) fn register(
         &self,
@@ -139,8 +165,13 @@ impl Registry {
         attrs: BTreeMap<String, String>,
     ) -> Result<RegistrationId> {
         let mut priority = 0i64;
+        let mut attrs = attrs;
         for (key, value) in &attrs {
-            if key == PRIORITY_KEY {
+            if key == FINGERPRINT_KEY {
+                validate_fingerprint(value)?;
+            } else if key == CONTRACT_TREE_KEY {
+                // 内容由 ContractRegistry 解释，这里不检查
+            } else if key == PRIORITY_KEY {
                 priority = value.parse().map_err(|_| {
                     ZpfError::new(
                         ErrorCode::InvalidArgument,
@@ -154,6 +185,8 @@ impl Registry {
                 ));
             }
         }
+        attrs.remove(FINGERPRINT_KEY);
+        attrs.remove(CONTRACT_TREE_KEY);
         let mut inner = self.inner.lock().unwrap();
         if inner.published_instances.contains(&instance) {
             return Err(ZpfError::new(
@@ -636,5 +669,51 @@ mod tests {
         }
         assert!(set.members().is_empty());
         assert_eq!(snapshot.len(), 1, "已取得的快照不受影响");
+    }
+
+    #[test]
+    fn contract_attributes_are_accepted_but_never_stored() {
+        let reg = Registry::new();
+        let fingerprint = "ab".repeat(32);
+        let slot = provider(
+            &reg,
+            "a",
+            "1.0.0",
+            &[
+                ("zpf.fingerprint", fingerprint.as_str()),
+                ("zpf.contract-tree", "{}"),
+                ("vendor", "x"),
+            ],
+        );
+        let entry = reg.list().remove(0);
+        assert_eq!(entry.instance_id(), slot.id());
+        assert!(
+            !entry.attrs.contains_key("zpf.fingerprint"),
+            "{:?}",
+            entry.attrs
+        );
+        assert!(
+            !entry.attrs.contains_key("zpf.contract-tree"),
+            "{:?}",
+            entry.attrs
+        );
+        assert_eq!(entry.attrs["vendor"], "x");
+    }
+
+    #[test]
+    fn malformed_fingerprint_is_rejected_by_the_registry_too() {
+        let reg = Registry::new();
+        let id = InstanceId::next();
+        for value in ["", "ABCD", &"g".repeat(64), &"a".repeat(63)] {
+            let err = reg
+                .register(
+                    id,
+                    iface("test.echo/echo@1.0.0"),
+                    attrs(&[("zpf.fingerprint", value)]),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "`{value}`");
+        }
+        assert_eq!(reg.pending_count(), 0);
     }
 }

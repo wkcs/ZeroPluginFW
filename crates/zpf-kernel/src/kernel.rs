@@ -26,6 +26,7 @@ use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::contract::{ContractRegistry, NoContracts};
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
@@ -115,6 +116,7 @@ pub struct KernelBuilder {
     config: KernelConfig,
     plugins: Vec<PluginSpec>,
     rejected: Vec<(String, String)>,
+    contracts: Option<Arc<dyn ContractRegistry>>,
 }
 
 impl KernelBuilder {
@@ -125,6 +127,12 @@ impl KernelBuilder {
 
     pub fn plugin(mut self, spec: PluginSpec) -> Self {
         self.plugins.push(spec);
+        self
+    }
+
+    /// 设置注册时校验契约指纹用的 [`ContractRegistry`]；不设置时用 [`NoContracts`]（不校验）。
+    pub fn contracts(mut self, contracts: Arc<dyn ContractRegistry>) -> Self {
+        self.contracts = Some(contracts);
         self
     }
 
@@ -193,6 +201,7 @@ impl KernelBuilder {
                 cfg: self.config,
                 registry,
                 router,
+                contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
                 nodes,
                 graph,
                 layers,
@@ -235,6 +244,7 @@ struct Inner {
     cfg: KernelConfig,
     registry: Arc<Registry>,
     router: Arc<Router>,
+    contracts: Arc<dyn ContractRegistry>,
     nodes: Vec<Node>,
     graph: Graph,
     layers: Vec<Vec<usize>>,
@@ -605,7 +615,8 @@ impl Inner {
                 n.manifest.clone(),
                 self.registry.clone(),
                 self.router.clone(),
-            );
+            )
+            .with_contracts(self.contracts.clone());
             let created = self
                 .run_callback("装入", async {
                     instance = Some(factory.create(host).await?);
