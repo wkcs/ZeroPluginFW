@@ -1,0 +1,208 @@
+//! 动态加载（dlopen）所需的测试设施：构建插件 cdylib、把产物与清单摆进临时应用目录、用 `Boot` 得到内核构建器。
+//!
+//! 插件 cdylib 由测试进程自己调用 `cargo build` 构建，`--target-dir` 放在工作区
+//! `target/zpf-conformance-plugins` 下，与正在运行的 `cargo test` 不共用构建目录，所以不会互相等锁。
+//! 同一个测试进程里只构建一次（`OnceLock`），多个测试并发调用时其余的阻塞等待。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use tempfile::TempDir;
+use zpf_conformance::manifests::{
+    bare_native_manifest, echo2_manifest, with_native_target, PUBLISHER,
+};
+use zpf_kernel::boot::{Boot, HOST_TARGET};
+use zpf_kernel::kernel::KernelBuilder;
+
+use super::Options;
+
+/// 需要构建成动态库的测试插件（包名）。
+const PLUGIN_CRATES: [&str; 4] = ["echo-provider", "echo-consumer", "bad-abi", "no-entry"];
+
+/// 带 `#[zpf_plugin]` 宏、需要打开 `zpf_export` 特性才会导出入口符号的插件。
+const EXPORTING_CRATES: [&str; 2] = ["echo-provider", "echo-consumer"];
+
+/// 工作区根目录：从本 crate 的目录向上找到含 `[workspace]` 的 `Cargo.toml`。
+pub fn workspace_root() -> PathBuf {
+    let start = Path::new(env!("CARGO_MANIFEST_DIR"));
+    start
+        .ancestors()
+        .find(|dir| {
+            fs::read_to_string(dir.join("Cargo.toml"))
+                .is_ok_and(|text| text.contains("[workspace]"))
+        })
+        .unwrap_or_else(|| panic!("在 {} 之上找不到工作区根目录", start.display()))
+        .to_path_buf()
+}
+
+/// 构建 cdylib 用的独立目标目录。
+pub fn plugin_target_dir() -> PathBuf {
+    workspace_root()
+        .join("target")
+        .join("zpf-conformance-plugins")
+}
+
+/// 构建全部测试插件（debug profile），返回产物所在目录。整个进程只执行一次。
+fn build_once() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let root = workspace_root();
+        let target_dir = plugin_target_dir();
+        let features: Vec<String> = EXPORTING_CRATES
+            .iter()
+            .map(|name| format!("{name}/zpf_export"))
+            .collect();
+        let mut command = Command::new(env!("CARGO"));
+        command
+            .current_dir(&root)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target_dir)
+            // 依赖在 `cargo test` 之前已经下载好，测试期间不需要也不应该联网
+            .arg("--offline")
+            .arg("--features")
+            .arg(features.join(","));
+        for name in PLUGIN_CRATES {
+            command.arg("-p").arg(name);
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|e| panic!("无法运行 cargo build: {e}"));
+        assert!(
+            output.status.success(),
+            "构建测试插件失败（{}）:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        target_dir.join("debug")
+    })
+}
+
+/// 某个测试插件的动态库产物路径（必要时先构建）。`crate_name` 是包名，例如 `echo-provider`。
+pub fn library_path(crate_name: &str) -> PathBuf {
+    let file = format!(
+        "{}{}{}",
+        std::env::consts::DLL_PREFIX,
+        crate_name.replace('-', "_"),
+        std::env::consts::DLL_SUFFIX
+    );
+    let path = build_once().join(file);
+    assert!(path.is_file(), "构建之后找不到产物 {}", path.display());
+    path
+}
+
+/// 一个临时的应用目录：`zpf.app.toml` 加 `plugins/` 目录来源，随值一起删除。
+pub struct App {
+    dir: TempDir,
+}
+
+impl App {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        fs::create_dir(dir.path().join("plugins")).unwrap();
+        Self { dir }
+    }
+
+    pub fn profile_path(&self) -> PathBuf {
+        self.dir.path().join("zpf.app.toml")
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.dir.path().join("plugins")
+    }
+
+    /// 把 `library` 复制到 `plugins/<folder>/artifacts/`，并把 `manifest`（其中的占位目标）改写成
+    /// 指向它的真实映射后写成 `zpf.toml`。返回插件根目录。
+    pub fn install(&self, folder: &str, manifest: &str, library: &Path) -> PathBuf {
+        let root = self.plugins_dir().join(folder);
+        let artifacts = root.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let file_name = library.file_name().expect("产物应当有文件名");
+        fs::copy(library, artifacts.join(file_name)).unwrap();
+        let relative = format!("artifacts/{}", file_name.to_string_lossy());
+        let text = with_native_target(manifest, HOST_TARGET, &relative);
+        fs::write(root.join("zpf.toml"), text).unwrap();
+        root
+    }
+
+    /// 安装一个只测加载器行为的包（`bad-abi`、`no-entry`）：最小清单加上 `crate_name` 的动态库。
+    pub fn install_bare(&self, folder: &str, plugin_name: &str, crate_name: &str) -> PathBuf {
+        let library = library_path(crate_name);
+        let file = library.file_name().expect("产物应当有文件名");
+        let manifest = bare_native_manifest(
+            plugin_name,
+            HOST_TARGET,
+            &format!("artifacts/{}", file.to_string_lossy()),
+        );
+        let root = self.install_manifest(folder, &manifest);
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::copy(&library, root.join("artifacts").join(file)).unwrap();
+        root
+    }
+
+    /// 原样写一份清单，不复制产物。
+    pub fn install_manifest(&self, folder: &str, manifest: &str) -> PathBuf {
+        let root = self.plugins_dir().join(folder);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("zpf.toml"), manifest).unwrap();
+        root
+    }
+
+    /// 写应用配置：请求 `plugins` 里的插件（名称，版本要求统一为 `^1`）。
+    pub fn write_profile(&self, plugins: &[&str], initial_credit: Option<u32>) {
+        let requests: String = plugins
+            .iter()
+            .map(|name| format!("\"{name}\" = {{ version = \"^1\" }}\n"))
+            .collect();
+        let kernel = initial_credit
+            .map(|credit| format!("[kernel]\nstream_initial_credit = {credit}\n"))
+            .unwrap_or_default();
+        let text = format!(
+            "schema = 1\n\n[app]\nname = \"conformance\"\n\n[publishers]\nzero = {{ key = \"{PUBLISHER}\" }}\n\n\
+             [sources]\ncatalogs = [\"dir:./plugins\"]\n\n[plugins]\n{requests}\n{kernel}"
+        );
+        fs::write(self.profile_path(), text).unwrap();
+    }
+
+    pub fn boot(&self) -> Boot {
+        Boot::new().profile(self.profile_path())
+    }
+}
+
+/// 动态模式下 `Mode::Dynamic` 的内核构建器：把 echo-provider（可选再来一份 `test.echo2`）与
+/// echo-consumer 的 cdylib 摆进临时应用目录，写好应用配置，用 `Boot` 得到构建器。
+///
+/// 与静态模式的差别只有“怎样得到插件”：流初始额度走应用配置的 `[kernel]`，
+/// 其余（驱动插件、启动、断言）都由 `build_env` 共用。
+///
+/// 第二份 provider 与第一份是同一个动态库产物的另一份拷贝，清单由 `echo2_manifest` 派生，
+/// 两个实例的计数器各自独立。
+pub fn builder(options: &Options) -> (KernelBuilder, App) {
+    let provider_lib = library_path("echo-provider");
+    let consumer_lib = library_path("echo-consumer");
+    let app = App::new();
+
+    let mut names = vec!["test.echo"];
+    app.install("echo", echo_provider::PLUGIN.manifest, &provider_lib);
+    if options.second_provider {
+        app.install(
+            "echo2",
+            &echo2_manifest(echo_provider::PLUGIN.manifest),
+            &provider_lib,
+        );
+        names.push("test.echo2");
+    }
+    app.install("consumer", echo_consumer::PLUGIN.manifest, &consumer_lib);
+    names.push("test.consumer");
+
+    app.write_profile(&names, options.initial_credit);
+    let builder = app
+        .boot()
+        .into_builder()
+        .unwrap_or_else(|e| panic!("Boot 失败: {e}"));
+    (builder, app)
+}

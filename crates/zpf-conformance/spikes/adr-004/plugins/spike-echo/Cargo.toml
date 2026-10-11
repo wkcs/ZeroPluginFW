@@ -1,0 +1,20 @@
+[package]
+name = "spike-echo"
+description = "ADR-004 预研插件（方案 A）：用真实的 zpf-sdk 实现 1 KiB 回显，供线程/内存与跨边界延迟测量使用"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# rlib 供基线（同进程直接调用处理函数）链接，cdylib 供 dlopen
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# 约定：使用 #[zpf_plugin] 的 crate 必须声明该特性；默认关闭，构建 cdylib 时才开
+zpf_export = []
+
+[dependencies]
+async-trait.workspace = true
+zpf-sdk.workspace = true

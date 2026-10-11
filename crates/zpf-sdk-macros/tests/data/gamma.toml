@@ -1,0 +1,6 @@
+[plugin]
+name = "gamma"
+version = "0.1.0"
+
+[[provides]]
+interface = "test.macros/gamma@1.0.0"

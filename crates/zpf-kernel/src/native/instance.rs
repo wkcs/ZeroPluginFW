@@ -1,0 +1,319 @@
+//! `NativeInstance`：内核 -> 插件方向，以及实例的销毁顺序。
+
+use std::any::Any;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use tokio::sync::oneshot;
+use zpf_abi::{ZCompletion, ZInstance, ZInstanceVTable, ZStreamParams};
+
+use super::completion;
+use super::host_api::HostState;
+use super::stream_bridge::{self, StreamEntry, StreamSlot};
+use super::{build_zcall, codec_from_u8, owned_bytes, zresult_err, NativeResult};
+use crate::error::{ErrorCode, Result, ZpfError};
+use crate::instance::{Call, Instance, Reply};
+use crate::stream::StreamEnd;
+
+/// 对插件实例的受保护访问：**所有**对 `vtable` 的调用都要先 [`PluginGate::acquire`]，
+/// 销毁时 [`PluginGate::destroy`] 取得写锁，等正在进行的调用返回之后再销毁并清空。
+///
+/// 桥接任务、取消回调等是异步的，可能在实例销毁之后才运行；有了这道闸，
+/// 它们要么在销毁之前完整地调用完，要么拿不到实例（直接跳过），不会碰到已经销毁的 `this`。
+pub(crate) struct PluginGate {
+    inner: RwLock<Option<ZInstance>>,
+}
+
+/// 一次受保护的访问，持有读锁。不要把它带过 `.await`。
+pub(crate) struct PluginRef<'a> {
+    guard: RwLockReadGuard<'a, Option<ZInstance>>,
+}
+
+impl PluginGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn set(&self, instance: ZInstance) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(instance);
+    }
+
+    /// 取得访问权。实例尚未创建、正在销毁或已销毁时返回 `None`。
+    ///
+    /// 用 `try_read` 而不是 `read`：销毁线程在等写锁时，新的读者宁可跳过也不要排队，
+    /// 这样即使插件在一次回调里重入内核、又触发了对它自己的调用，也不会因为写者优先而死锁。
+    pub(crate) fn acquire(&self) -> Option<PluginRef<'_>> {
+        let guard = self.inner.try_read().ok()?;
+        guard.is_some().then_some(PluginRef { guard })
+    }
+
+    /// 销毁插件实例（只会执行一次）。持有写锁调用 `vtable.destroy`，
+    /// 所以销毁期间没有任何线程能再进入插件，销毁之后也拿不到实例。
+    pub(crate) fn destroy(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(instance) = guard.take() else {
+            return;
+        };
+        // SAFETY: `instance` 是 `create` 交出的实例，函数表在实例存活期间有效（ABI 约定）；
+        // 持有写锁，没有别的线程在调用它；`take` 之后不会再有第二次 `destroy`。
+        let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
+            ((*instance.vtable).destroy)(instance.this)
+        }));
+        if outcome.is_err() {
+            tracing::error!("插件的 destroy panic，已拦截");
+        }
+    }
+}
+
+impl PluginRef<'_> {
+    pub(crate) fn this(&self) -> *mut c_void {
+        self.guard.as_ref().map_or(std::ptr::null_mut(), |i| i.this)
+    }
+
+    pub(crate) fn vtable(&self) -> &ZInstanceVTable {
+        let instance = self.guard.as_ref().expect("acquire 已经确认实例存在");
+        // SAFETY: 函数表在实例存活期间有效（ABI 约定），而我们持有读锁，实例不会在此期间被销毁。
+        unsafe { &*instance.vtable }
+    }
+}
+
+/// 把一个已经创建好的 C ABI 插件实例适配成 [`Instance`]。
+pub struct NativeInstance {
+    state: Arc<HostState>,
+    /// `Arc::into_raw(state.clone())`，放在 `ZHostApi.host` 里交给插件；`Drop` 里回收。
+    host_raw: *const HostState,
+    /// `Box::into_raw(Box<ZHostApi>)`，`Drop` 里回收。
+    api: *mut zpf_abi::ZHostApi,
+    next_call_id: AtomicU64,
+    next_sid: AtomicU64,
+    /// 动态库句柄之类必须活得比实例久的东西。放在最后：字段按声明顺序析构，晚于 `Drop::drop` 的全部工作。
+    _keepalive: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+// SAFETY: 两个裸指针分别是 `Arc<HostState>` 的原始指针和 `Box<ZHostApi>`，
+// 前者的目标是 `Send + Sync` 的，后者是只读的函数表（`ZHostApi: Send + Sync`）；
+// 插件实例本身通过 `PluginGate` 访问，ABI 约定 `ZInstance` 可以跨线程并发使用（`invoke` 可并发）。
+unsafe impl Send for NativeInstance {}
+unsafe impl Sync for NativeInstance {}
+
+impl NativeInstance {
+    pub(crate) fn new(
+        state: Arc<HostState>,
+        host_raw: *const HostState,
+        api: *mut zpf_abi::ZHostApi,
+        keepalive: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Self {
+        Self {
+            state,
+            host_raw,
+            api,
+            next_call_id: AtomicU64::new(1),
+            // 内核分配偶数 sid，插件分配奇数 sid，两边互不冲突
+            next_sid: AtomicU64::new(2),
+            _keepalive: keepalive,
+        }
+    }
+
+    /// 测试用：查看宿主状态（流表、出站调用表的大小等）。
+    #[cfg(test)]
+    pub(crate) fn host_state(&self) -> &Arc<HostState> {
+        &self.state
+    }
+
+    /// 向插件发起一次异步操作：登记完成处理器、调用 `start`，返回等待句柄。
+    ///
+    /// 这是同步函数，读锁在返回前释放，所以不会被带过 `.await`。
+    /// `call_id` 不为空时，等待被放弃会通知插件取消。
+    fn dispatch(
+        &self,
+        call_id: Option<u64>,
+        start: impl FnOnce(&ZInstanceVTable, *mut c_void, ZCompletion),
+    ) -> Result<Pending> {
+        if self.state.is_closed() {
+            return Err(unavailable("插件实例已经关闭"));
+        }
+        let plugin = self
+            .state
+            .plugin
+            .acquire()
+            .ok_or_else(|| unavailable("插件实例已经销毁"))?;
+        let (tx, rx) = oneshot::channel();
+        let (key, done) = completion::register(Box::new(move |result| {
+            // 等待方已经离开时发送失败，丢弃结果即可
+            let _ = tx.send(result);
+        }));
+        start(plugin.vtable(), plugin.this(), done);
+        Ok(Pending {
+            rx,
+            guard: PendingGuard {
+                key,
+                call_id,
+                state: self.state.clone(),
+                armed: true,
+            },
+        })
+    }
+
+    async fn lifecycle(
+        &self,
+        what: &str,
+        start: impl FnOnce(&ZInstanceVTable, *mut c_void, ZCompletion),
+    ) -> Result<()> {
+        let pending = self.dispatch(None, start)?;
+        pending
+            .wait()
+            .await?
+            .into_result()
+            .map(|_| ())
+            .map_err(|e| ZpfError {
+                message: format!("{what}: {}", e.message),
+                ..e
+            })
+    }
+}
+
+fn unavailable(message: &str) -> ZpfError {
+    ZpfError::new(ErrorCode::Unavailable, message)
+}
+
+/// 等待插件完成的句柄。
+struct Pending {
+    rx: oneshot::Receiver<NativeResult>,
+    guard: PendingGuard,
+}
+
+impl Pending {
+    async fn wait(mut self) -> Result<NativeResult> {
+        let result = (&mut self.rx).await;
+        // 完成回调已经执行过，之后即使被丢弃也不需要再通知插件取消
+        self.guard.armed = false;
+        result.map_err(|_| ZpfError::new(ErrorCode::Internal, "完成回调在交出结果之前被丢弃"))
+    }
+}
+
+/// 放弃等待时的善后：注销完成处理器（之后插件的 `done` 被当作重复完成忽略），
+/// 如果操作确实还没完成，通知插件取消。
+struct PendingGuard {
+    key: usize,
+    call_id: Option<u64>,
+    state: Arc<HostState>,
+    armed: bool,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // `unregister` 返回 `false` 说明插件恰好刚刚完成，不用取消
+        if completion::unregister(self.key) {
+            if let Some(call_id) = self.call_id {
+                if let Some(plugin) = self.state.plugin.acquire() {
+                    // SAFETY: 持有读锁，实例存活；`cancel` 可以在任意线程调用（ABI 约定）。
+                    unsafe { (plugin.vtable().cancel)(plugin.this(), call_id) };
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Instance for NativeInstance {
+    async fn init(&self, config: Bytes) -> Result<()> {
+        self.lifecycle("init", |vt, this, done| {
+            // SAFETY: `this` 与 `vt` 来自持有读锁的 `PluginRef`；`config` 的所有权转移给插件。
+            unsafe { (vt.init)(this, owned_bytes(config), done) }
+        })
+        .await
+    }
+
+    async fn start(&self) -> Result<()> {
+        self.lifecycle("start", |vt, this, done| {
+            // SAFETY: 同 `init`。
+            unsafe { (vt.start)(this, done) }
+        })
+        .await
+    }
+
+    async fn stop(&self) -> Result<()> {
+        self.lifecycle("stop", |vt, this, done| {
+            // SAFETY: 同 `init`。
+            unsafe { (vt.stop)(this, done) }
+        })
+        .await
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        // 丢弃这个 Future（调用方取消、deadline、排空超时）时，`Pending` 里的守卫会通知插件取消
+        let pending = self.dispatch(Some(call_id), |vt, this, done| {
+            let zcall = build_zcall(call_id, call);
+            // SAFETY: 同 `init`；`zcall` 与 `done` 的所有权转移给插件。
+            unsafe { (vt.invoke)(this, zcall, done) }
+        })?;
+        let (payload, codec) = pending.wait().await?.into_result()?;
+        Ok(Reply {
+            payload,
+            codec: codec_from_u8(codec).map_err(|e| {
+                ZpfError::new(ErrorCode::Internal, format!("插件应答无效: {}", e.message))
+            })?,
+        })
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
+        let limits = self.state.limits;
+        let params = ZStreamParams {
+            initial_credit: limits.initial_credit,
+            max_frame_size: u32::try_from(limits.max_frame_size).unwrap_or(u32::MAX),
+        };
+        // 先登记流表再通知插件：插件接受之后可能立刻发来额度和帧
+        let (entry, from_plugin) = StreamEntry::new(&self.state, Some(end.rx.credit_handle()));
+        self.state.insert_stream(sid, entry.clone())?;
+        // 失败或被放弃（deadline、调用方取消）时把条目摘出流表
+        let slot = StreamSlot::new(self.state.clone(), sid, entry.clone());
+
+        let pending = self.dispatch(Some(call_id), |vt, this, done| {
+            let zcall = build_zcall(call_id, call);
+            // SAFETY: 同 `init`；`zcall`、`done` 的所有权转移给插件，`params` 按值传递。
+            unsafe { (vt.stream_open)(this, zcall, sid, params, done) }
+        })?;
+        pending.wait().await?.into_result()?;
+
+        // 插件接受了这条流：从现在起由桥接任务负责，流表条目也由它们回收
+        stream_bridge::spawn(self.state.clone(), sid, end, entry, from_plugin, slot);
+        Ok(())
+    }
+}
+
+impl Drop for NativeInstance {
+    /// 销毁顺序（顺序很重要，每一步都是为了让后面的步骤安全）：
+    ///
+    /// 1. 置 `closed`：新的入站调用立即被拒绝；
+    /// 2. 取消全部出站调用与流，并**同步**以 `CANCELLED` 完成插件还在等待的 `done`：
+    ///    `destroy` 之后插件可能已经释放了 `done.ctx`，那之后再调用它就是释放后使用；
+    /// 3. `vtable.destroy`（持有写锁，等进行中的 `vtable` 调用返回）；
+    /// 4. 回收 `Arc<HostState>` 和 `Box<ZHostApi>`。
+    fn drop(&mut self) {
+        self.state.close_and_cancel_all();
+        self.state.plugin.destroy();
+        // SAFETY: `host_raw` 来自 `Arc::into_raw(state.clone())`，`api` 来自 `Box::into_raw`，
+        // 各只回收这一次。`destroy` 已经返回，按 ABI 约定插件不会再使用这两个指针。
+        unsafe {
+            drop(Arc::from_raw(self.host_raw));
+            drop(Box::from_raw(self.api));
+        }
+    }
+}
+
+/// 以 `CANCELLED` 完成时的结果。
+pub(crate) fn cancelled_result(message: &str) -> zpf_abi::ZResult {
+    zresult_err(&ZpfError::new(ErrorCode::Cancelled, message))
+}

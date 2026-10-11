@@ -1,0 +1,9 @@
+[package]
+name = "zpf-abi"
+description = "zpf 插件 C ABI 定义：内核与插件之间的 repr(C) 类型、常量与辅助函数（no_std，仅依赖 core）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

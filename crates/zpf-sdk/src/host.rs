@@ -1,0 +1,564 @@
+//! 插件 -> 内核方向：对 `ZHostApi` 的受保护访问，以及面向插件代码的 [`HostContext`]。
+//!
+//! # 为什么需要“闸门”
+//!
+//! `ZHostApi` 的指针只在实例存活期间有效，而插件的任务可能跑在任意线程上（甚至是宿主共享的运行时里，
+//! 没法等它们全部退出）。ABI 要求 `destroy` 返回之后不再调用内核，所以所有对内核的调用
+//! （`ZHostApi` 的各函数，以及完成回调 `ZCompletion::complete`）都先通过 [`HostInner::enter`]
+//! 取得闸门的读锁；`destroy` 在最后取写锁，等正在进行的调用返回后把闸门永久关闭。
+//! 这样不论还有多少任务在运行，`destroy` 返回之后都不会再碰内核。
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError};
+
+use bytes::Bytes;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+use zpf_abi::{ZBytes, ZCall, ZCompletion, ZHostApi, ZResult};
+
+use crate::error::{Error, Result};
+use crate::stream::{StreamEnd, StreamShared};
+use crate::types::{BindMode, Codec, InvokeOpts, LogLevel, Reply, ServiceRef};
+use crate::wire::{encode_list, le_u64, lock, take_result};
+
+// ---------------------------------------------------------------------------
+// 入站调用的上下文（task_local）
+// ---------------------------------------------------------------------------
+
+/// 入站调用传播给出站调用的信息。
+pub(crate) struct CallScope {
+    /// 入站 `origin` 的原始编码，出站时逐字节回传（内核会追加调用方）
+    pub(crate) origin_raw: Bytes,
+    pub(crate) traceparent: Option<String>,
+    pub(crate) deadline: Option<Instant>,
+}
+
+tokio::task_local! {
+    /// 处理函数的 Future 在这个作用域里运行，`HostContext::invoke` 自动读取。
+    /// 注意：`tokio::spawn` 出去的子任务不会继承它，需要时请在子任务里重新 `scope`（或不依赖传播）。
+    pub(crate) static CALL_SCOPE: Arc<CallScope>;
+}
+
+fn current_scope() -> Option<Arc<CallScope>> {
+    CALL_SCOPE.try_with(Arc::clone).ok()
+}
+
+/// 出站调用要填进 `ZCall` 的元数据。
+pub(crate) struct OutMeta {
+    origin: Bytes,
+    traceparent: String,
+    headers: Vec<u8>,
+    deadline_ms: u64,
+}
+
+impl OutMeta {
+    /// 合并入站作用域与调用选项：
+    /// origin 原样回传；traceparent 显式指定优先；deadline 取两者中较早的，换算成剩余毫秒。
+    pub(crate) fn new(opts: &InvokeOpts) -> Self {
+        let scope = current_scope();
+        let origin = scope
+            .as_ref()
+            .map(|s| s.origin_raw.clone())
+            .unwrap_or_default();
+        let traceparent = opts
+            .traceparent
+            .clone()
+            .or_else(|| scope.as_ref().and_then(|s| s.traceparent.clone()))
+            .unwrap_or_default();
+        let inbound_deadline = scope.as_ref().and_then(|s| s.deadline);
+        let deadline = match (inbound_deadline, opts.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // 0 表示“没有 deadline”，所以已经到期或不足 1ms 的剩余时间向上取 1，
+        // 不能因此变成“没有 deadline”
+        let deadline_ms = deadline.map_or(0, |d| {
+            let remaining = d.saturating_duration_since(Instant::now()).as_millis();
+            u64::try_from(remaining).unwrap_or(u64::MAX).max(1)
+        });
+        let headers = encode_list(
+            opts.headers
+                .iter()
+                .flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]),
+        );
+        Self {
+            origin,
+            traceparent,
+            headers,
+            deadline_ms,
+        }
+    }
+
+    /// 构造借用形式的 `ZCall`。借用的缓冲必须活过随后对内核的调用（内核在返回前就复制了）。
+    pub(crate) fn zcall<'a>(
+        &'a self,
+        call_id: u64,
+        method: &'a str,
+        payload: &'a Bytes,
+        codec: Codec,
+    ) -> ZCall {
+        ZCall {
+            call_id,
+            method: ZBytes::borrowed(method.as_bytes()),
+            payload: ZBytes::borrowed(payload),
+            codec: codec.to_u8(),
+            _pad: [0; 7],
+            // 插件发起时 `caller` 被内核忽略
+            caller: ZBytes::EMPTY,
+            origin: ZBytes::borrowed(&self.origin),
+            traceparent: ZBytes::borrowed(self.traceparent.as_bytes()),
+            headers: ZBytes::borrowed(&self.headers),
+            deadline_ms: self.deadline_ms,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 出站完成表
+// ---------------------------------------------------------------------------
+
+type OutcomeTx = oneshot::Sender<Result<(Bytes, u8)>>;
+
+fn outbound_table() -> &'static Mutex<HashMap<usize, OutcomeTx>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, OutcomeTx>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static NEXT_OUTBOUND_KEY: AtomicUsize = AtomicUsize::new(1);
+
+/// 登记一次出站调用的等待端，返回（键，接收端）。
+///
+/// `ZCompletion.ctx` 放的是这个键而不是指针：即使内核有 bug 重复完成，也只是查不到表项，
+/// 不会造成释放后使用。键单调递增，不复用。
+pub(crate) fn outbound_register() -> (usize, oneshot::Receiver<Result<(Bytes, u8)>>) {
+    let (tx, rx) = oneshot::channel();
+    let key = NEXT_OUTBOUND_KEY.fetch_add(1, Ordering::Relaxed);
+    lock(outbound_table()).insert(key, tx);
+    (key, rx)
+}
+
+pub(crate) fn outbound_unregister(key: usize) {
+    // 在锁外丢弃发送端
+    let removed = lock(outbound_table()).remove(&key);
+    drop(removed);
+}
+
+/// 交给内核的完成回调。
+unsafe extern "C" fn outbound_complete(ctx: *mut c_void, result: ZResult) {
+    // 无论如何先接管结果缓冲：复制并释放，重复完成也不会泄漏内核的内存
+    let outcome = take_result(result);
+    // panic 不能穿过 FFI 边界回到内核里
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        let tx = lock(outbound_table()).remove(&(ctx as usize));
+        if let Some(tx) = tx {
+            // 等待方已经离开（调用被取消）时发送失败，丢弃结果即可
+            let _ = tx.send(outcome);
+        }
+    }));
+}
+
+pub(crate) fn outbound_completion(key: usize) -> ZCompletion {
+    ZCompletion {
+        ctx: key as *mut c_void,
+        complete: outbound_complete,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HostInner
+// ---------------------------------------------------------------------------
+
+struct ApiPtr(*const ZHostApi);
+
+// SAFETY: `ZHostApi` 只含函数指针与不透明指针，ABI 约定内核保证它在实例存活期间有效且可以跨线程使用
+// （`ZHostApi: Send + Sync`）；是否仍然存活由 `HostInner` 的闸门控制。
+unsafe impl Send for ApiPtr {}
+unsafe impl Sync for ApiPtr {}
+
+/// 一个插件实例与内核之间的全部共享状态。
+pub(crate) struct HostInner {
+    api: ApiPtr,
+    pub(crate) plugin_id: String,
+    /// `destroy` 已经开始：拒绝新的出站调用与新流
+    closed: AtomicBool,
+    /// 闸门：`true` 表示已经永久关闭（`destroy` 完成）。读锁期间可以安全使用 `api`。
+    gate: RwLock<bool>,
+    next_call_id: AtomicU64,
+    /// 插件分配奇数 sid：1、3、5……
+    next_sid: AtomicU64,
+    streams: Mutex<HashMap<u64, Arc<StreamShared>>>,
+}
+
+impl HostInner {
+    /// # Safety
+    ///
+    /// `api` 必须指向有效的 `ZHostApi`，且在随后的 `finalize` 返回之前保持有效。
+    pub(crate) unsafe fn new(api: *const ZHostApi) -> Arc<Self> {
+        // SAFETY: 调用方保证 `api` 有效；`plugin_id` 是借用的 UTF-8，这里立即复制。
+        let plugin_id =
+            String::from_utf8_lossy(unsafe { (*api).plugin_id.as_slice() }).into_owned();
+        Arc::new(Self {
+            api: ApiPtr(api),
+            plugin_id,
+            closed: AtomicBool::new(false),
+            gate: RwLock::new(false),
+            next_call_id: AtomicU64::new(1),
+            next_sid: AtomicU64::new(1),
+            streams: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// 标记 `destroy` 开始。之后新的出站调用被拒绝。
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// 永久关闭闸门：等正在进行的内核调用返回，之后所有 `with_gate`/`with_api` 都返回 `None`。
+    pub(crate) fn finalize(&self) {
+        let mut guard = self
+            .gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+    }
+
+    /// 取得闸门读锁；已关闭或 `destroy` 正在等写锁时返回 `None`。
+    ///
+    /// 用 `try_read` 而不是 `read`：`destroy` 在等写锁时，新的访问者宁可放弃也不要排队，
+    /// 这样即使内核在一次回调里重入插件，也不会因为写者优先而死锁。
+    fn enter(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let guard = match self.gate.try_read() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        if *guard {
+            None
+        } else {
+            Some(guard)
+        }
+    }
+
+    /// 在闸门打开期间执行 `f`（用于完成回调）。不检查 `closed`：
+    /// `destroy` 开始之后，在途调用仍然要以 `CANCELLED` 完成。
+    pub(crate) fn with_gate<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let guard = self.enter()?;
+        let r = f();
+        drop(guard);
+        Some(r)
+    }
+
+    /// 在闸门打开且实例未关闭时调用内核；否则返回 `None`。
+    pub(crate) fn with_api<R>(&self, f: impl FnOnce(&ZHostApi) -> R) -> Option<R> {
+        if self.is_closed() {
+            return None;
+        }
+        let guard = self.enter()?;
+        // SAFETY: 闸门读锁期间 `finalize` 取不到写锁，`new` 的调用方保证 `api` 在 `finalize` 返回前有效。
+        let api = unsafe { &*self.api.0 };
+        let r = f(api);
+        drop(guard);
+        Some(r)
+    }
+
+    fn closed_error() -> Error {
+        Error::unavailable("插件实例已经关闭")
+    }
+
+    // ----- 同步函数 -----
+
+    fn call_sync(&self, f: impl FnOnce(&ZHostApi) -> ZResult) -> Result<(Bytes, u8)> {
+        let raw = self.with_api(f).ok_or_else(Self::closed_error)?;
+        take_result(raw)
+    }
+
+    fn register(&self, interface: &str, attrs: &[(&str, &str)]) -> Result<u64> {
+        let attrs = encode_list(attrs.iter().flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]));
+        let (payload, _) = self.call_sync(|api| {
+            // SAFETY: `api.host` 与函数表由内核提供且在闸门内有效；两个参数都是借用的，内核在返回前复制。
+            unsafe {
+                (api.register)(
+                    api.host,
+                    ZBytes::borrowed(interface.as_bytes()),
+                    ZBytes::borrowed(&attrs),
+                )
+            }
+        })?;
+        le_u64(&payload, "注册号")
+    }
+
+    fn lookup_one(&self, req: &str, selector: &str, mode: BindMode) -> Result<ServiceRef> {
+        let (payload, _) = self.call_sync(|api| {
+            // SAFETY: 同 `register`。
+            unsafe {
+                (api.lookup_one)(
+                    api.host,
+                    ZBytes::borrowed(req.as_bytes()),
+                    ZBytes::borrowed(selector.as_bytes()),
+                    mode.to_u8(),
+                )
+            }
+        })?;
+        le_u64(&payload, "句柄").map(ServiceRef)
+    }
+
+    fn lookup_all(&self, req: &str, selector: &str) -> Result<Vec<ServiceRef>> {
+        let (payload, _) = self.call_sync(|api| {
+            // SAFETY: 同 `register`。
+            unsafe {
+                (api.lookup_all)(
+                    api.host,
+                    ZBytes::borrowed(req.as_bytes()),
+                    ZBytes::borrowed(selector.as_bytes()),
+                )
+            }
+        })?;
+        if payload.len() % 8 != 0 {
+            return Err(Error::internal("内核返回的句柄列表长度不是 8 的倍数"));
+        }
+        payload
+            .chunks_exact(8)
+            .map(|c| le_u64(c, "句柄").map(ServiceRef))
+            .collect()
+    }
+
+    fn release(&self, service: ServiceRef) -> Result<()> {
+        self.call_sync(|api| {
+            // SAFETY: 同 `register`。
+            unsafe { (api.release_handle)(api.host, service.0) }
+        })
+        .map(|_| ())
+    }
+
+    pub(crate) fn log(&self, level: LogLevel, message: &str) {
+        let _ = self.with_api(|api| {
+            // SAFETY: 同 `register`；`message` 借用，内核在返回前复制。
+            unsafe { (api.log)(api.host, level as u32, ZBytes::borrowed(message.as_bytes())) }
+        });
+    }
+
+    // ----- 异步调用 -----
+
+    pub(crate) fn next_call_id(&self) -> u64 {
+        self.next_call_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn next_sid(&self) -> u64 {
+        self.next_sid.fetch_add(2, Ordering::Relaxed)
+    }
+
+    /// 通知内核取消一个插件发起的调用。已经完成或实例已关闭时无害。
+    pub(crate) fn cancel_outbound(&self, call_id: u64) {
+        let _ = self.with_api(|api| {
+            // SAFETY: 同 `register`。
+            unsafe { (api.cancel)(api.host, call_id) }
+        });
+    }
+
+    async fn invoke(
+        self: &Arc<Self>,
+        service: ServiceRef,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+    ) -> Result<Reply> {
+        let meta = OutMeta::new(&opts);
+        let call_id = self.next_call_id();
+        let (key, rx) = outbound_register();
+        let sent = self.with_api(|api| {
+            let call = meta.zcall(call_id, method, &payload, codec);
+            // SAFETY: 同 `register`；`call` 的缓冲都是借用的，活到本次调用返回；
+            // `ZCompletion.ctx` 是完成表的键，内核恰好调用一次，重复调用查不到表项而被忽略。
+            unsafe { (api.invoke)(api.host, service.0, call, outbound_completion(key)) }
+        });
+        if sent.is_none() {
+            outbound_unregister(key);
+            return Err(Self::closed_error());
+        }
+        // 等待期间 Future 被丢弃（调用方取消、处理函数被中止）就通知内核取消
+        let mut guard = OutboundCancel::new(self.clone(), call_id);
+        let outcome = rx.await;
+        guard.disarm();
+        let (payload, codec) =
+            outcome.map_err(|_| Error::internal("完成回调在交出结果之前被丢弃"))??;
+        Ok(Reply {
+            payload,
+            codec: Codec::from_u8(codec)
+                .map_err(|e| Error::internal(format!("内核应答无效: {}", e.message)))?,
+        })
+    }
+
+    // ----- 流表 -----
+
+    pub(crate) fn insert_stream(&self, sid: u64, shared: Arc<StreamShared>) -> Result<()> {
+        let mut streams = lock(&self.streams);
+        // 在持有表锁时检查 `closed`：`destroy` 先置位再清表，新流要么被清走要么被拒绝
+        if self.is_closed() {
+            return Err(Self::closed_error());
+        }
+        if streams.contains_key(&sid) {
+            return Err(Error::invalid_argument(format!("sid {sid} 已被占用")));
+        }
+        streams.insert(sid, shared);
+        Ok(())
+    }
+
+    /// 只在表里的条目就是 `shared` 时才移除（`sid` 被复用时不能误删后来者）。
+    pub(crate) fn remove_stream(&self, shared: &Arc<StreamShared>) {
+        let mut streams = lock(&self.streams);
+        if streams
+            .get(&shared.sid())
+            .is_some_and(|s| Arc::ptr_eq(s, shared))
+        {
+            streams.remove(&shared.sid());
+        }
+    }
+
+    pub(crate) fn stream(&self, sid: u64) -> Option<Arc<StreamShared>> {
+        lock(&self.streams).get(&sid).cloned()
+    }
+
+    /// 用 `err` 终止并清空全部流（实例销毁时）。
+    pub(crate) fn terminate_all_streams(&self, err: &Error) {
+        let streams: Vec<Arc<StreamShared>> = lock(&self.streams).drain().map(|(_, s)| s).collect();
+        for stream in streams {
+            stream.terminate(err.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count(&self) -> usize {
+        lock(&self.streams).len()
+    }
+}
+
+/// 出站调用的取消守卫：等待期间被丢弃（调用方取消、处理函数被中止）就通知内核取消。
+pub(crate) struct OutboundCancel {
+    host: Arc<HostInner>,
+    call_id: u64,
+    armed: bool,
+}
+
+impl OutboundCancel {
+    pub(crate) fn new(host: Arc<HostInner>, call_id: u64) -> Self {
+        Self {
+            host,
+            call_id,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OutboundCancel {
+    fn drop(&mut self) {
+        if self.armed {
+            self.host.cancel_outbound(self.call_id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HostContext
+// ---------------------------------------------------------------------------
+
+/// 插件代码用来访问内核的上下文，可以克隆并保存（例如放进插件结构体）。
+///
+/// 实例销毁之后，所有方法都返回 `Unavailable`（不会再调用内核）。
+#[derive(Clone)]
+pub struct HostContext {
+    inner: Arc<HostInner>,
+    config: Bytes,
+}
+
+impl HostContext {
+    pub(crate) fn new(inner: Arc<HostInner>, config: Bytes) -> Self {
+        Self { inner, config }
+    }
+
+    /// 本插件的标识（`PluginId` 的 Display 形式）。
+    pub fn plugin_id(&self) -> &str {
+        &self.inner.plugin_id
+    }
+
+    /// `init` 时内核交来的配置（TOML 文本；没有配置时为空）。
+    pub fn config(&self) -> &Bytes {
+        &self.config
+    }
+
+    /// 注册一个能力，返回注册号。`attrs` 是该能力的属性键值对。
+    pub fn register(&self, interface: &str, attrs: &[(&str, &str)]) -> Result<u64> {
+        self.inner.register(interface, attrs)
+    }
+
+    /// 查找一个提供者，返回句柄。`selector` 为空字符串表示不加属性筛选。
+    pub fn lookup_one(&self, req: &str, selector: &str, mode: BindMode) -> Result<ServiceRef> {
+        self.inner.lookup_one(req, selector, mode)
+    }
+
+    /// M1：返回当前全部成员的 sticky 句柄快照（不支持 watch）。
+    pub fn lookup_all(&self, req: &str, selector: &str) -> Result<Vec<ServiceRef>> {
+        self.inner.lookup_all(req, selector)
+    }
+
+    /// 通过句柄发起一元调用。
+    ///
+    /// 在处理函数的 Future 里调用时，自动带上入站调用的 `origin`、`traceparent` 与 deadline
+    /// （出站 deadline 取入站剩余时间与 `opts.deadline` 中较早者）；在处理函数之外调用则没有这些。
+    /// 丢弃返回的 Future 会通知内核取消这次调用。
+    ///
+    /// 内核已经把下游的 `PLUGIN_FAULT` 转成了 `UNAVAILABLE`，这里原样返回错误，不再改写。
+    pub async fn invoke(
+        &self,
+        service: ServiceRef,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+    ) -> Result<Reply> {
+        self.inner
+            .invoke(service, method, payload, codec, opts)
+            .await
+    }
+
+    /// 打开一条流，成功后返回本端的收发端点。
+    pub async fn open_stream(
+        &self,
+        service: ServiceRef,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+    ) -> Result<StreamEnd> {
+        crate::stream::open_stream(&self.inner, service, method, payload, codec, opts).await
+    }
+
+    /// 释放一个句柄。
+    pub fn release(&self, service: ServiceRef) -> Result<()> {
+        self.inner.release(service)
+    }
+
+    /// 输出日志（经内核的日志管道）。
+    pub fn log(&self, level: LogLevel, message: &str) {
+        self.inner.log(level, message);
+    }
+}
+
+impl std::fmt::Debug for HostContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostContext")
+            .field("plugin_id", &self.inner.plugin_id)
+            .finish_non_exhaustive()
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "zpf-sdk-macros-fixture-default"
+description = "zpf-sdk-macros 的测试夹具：使用默认清单路径（crate 根目录的 zpf.toml）的真实插件 crate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# 约定：使用 #[zpf_plugin] 的 crate 必须声明该特性；默认关闭，构建 cdylib 时才开
+zpf_export = []
+
+[dependencies]
+async-trait.workspace = true
+zpf-sdk.workspace = true

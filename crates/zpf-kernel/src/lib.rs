@@ -1,0 +1,29 @@
+//! zpf 微内核。
+//!
+//! 内核只负责“发现、解析、加载、启停、卸载插件，并在插件之间路由调用”。
+//! 本 crate 不依赖任何运行时实现（wasmtime、JS 引擎等）。
+
+pub mod acl;
+pub mod boot;
+pub mod error;
+pub mod graph;
+pub mod host;
+pub mod ids;
+pub mod instance;
+pub mod kernel;
+pub mod manifest;
+pub mod native;
+pub mod profile;
+pub mod registry;
+pub mod resolve;
+pub mod router;
+pub mod selector;
+pub mod slot;
+pub mod source;
+pub mod state;
+pub mod stream;
+
+#[cfg(test)]
+mod proptests;
+#[cfg(test)]
+mod testutil;

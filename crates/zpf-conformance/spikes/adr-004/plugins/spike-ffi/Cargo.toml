@@ -1,0 +1,16 @@
+[package]
+name = "spike-ffi"
+description = "ADR-004 预研插件（方案 B 原型）：用 async-ffi 把异步处理函数包成 FfiFuture，由宿主运行时 poll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# rlib 供基线（同进程直接调用处理函数）链接，cdylib 供 dlopen
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+async-ffi = "0.5"
+zpf-abi.workspace = true

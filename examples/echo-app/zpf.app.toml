@@ -1,0 +1,25 @@
+# echo-app：用 zpf 内核加载两个 native 动态插件的最小示例应用。
+#
+# 运行前先执行 ./build.sh，它会把插件动态库与清单摆进本目录的 plugins/（已被 .gitignore 忽略）。
+schema = 1
+
+[app]
+name = "echo-app"
+
+# 发布者别名。M1 只校验指纹格式，不做签名校验（M4 才会）。
+# 指纹必须与两个插件 zpf.toml 里的 publisher 一致。
+[publishers]
+zero = { key = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k" }
+
+# 插件来源：相对路径以本配置文件所在目录为基准，所以不论从哪个目录运行 zpf 都能找到 plugins/。
+[sources]
+catalogs = ["dir:./plugins"]
+
+# 应用请求的插件。test.consumer 依赖 test.echo，所以启动顺序是 echo 先、consumer 后，停止顺序相反。
+[plugins]
+"test.echo" = { version = "^1" }
+"test.consumer" = { version = "^1" }
+
+[kernel]
+# 停止时排空在途调用的最长等待时间
+drain_timeout = "5s"

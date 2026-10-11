@@ -1,0 +1,25 @@
+schema = 1
+
+[plugin]
+name = "test.consumer"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+# 静态加载不会读取这里的路径；动态加载测试（C6）会在临时目录里重写成真实的产物路径。
+# 写一个占位目标，是为了让清单通过 loader = "native" 的校验。
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libecho_consumer"
+
+[contracts]
+"test.echo" = "^1"
+
+# 启动期依赖：echo 必须先于本插件进入 Active，本插件的 init 里就会调用它
+[[requires]]
+interface = "test.echo/echo@^1"
+when = "start"
+
+[[provides]]
+interface = "test.consumer/relay@1.0.0"

@@ -1,0 +1,5 @@
+error: `manifest` 的值必须是字符串字面量，例如 `manifest = "zpf.toml"`
+ --> tests/ui/manifest_not_string.rs:5:25
+  |
+5 | #[zpf_plugin(manifest = 42)]
+  |                         ^^

@@ -1,0 +1,27 @@
+[package]
+name = "zpf-sdk-macros"
+description = "zpf-sdk 的过程宏：#[zpf_plugin] 属性宏，一行生成静态插件描述与动态库入口"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+# 仅供本 crate 的集成测试使用：集成测试里的宏展开会读取“使用宏的 crate”的这个特性。
+# 默认关闭；`cargo test -p zpf-sdk-macros --features zpf_export` 可以验证导出分支。
+zpf_export = []
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+trybuild.workspace = true
+zpf-sdk.workspace = true
+zpf-sdk-macros-fixture-default = { path = "tests/fixtures/default_manifest" }

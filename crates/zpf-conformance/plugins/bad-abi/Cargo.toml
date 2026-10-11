@@ -1,0 +1,15 @@
+[package]
+name = "bad-abi"
+description = "zpf 一致性测试插件：导出入口符号但 ABI 主版本不匹配，用来验证加载器的版本协商会拒绝它"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 故意不使用 zpf-sdk：SDK 只会生成正确的入口，这里要手写一个错误的
+zpf-abi.workspace = true

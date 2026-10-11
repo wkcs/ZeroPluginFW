@@ -1,0 +1,19 @@
+schema = 1
+
+# 预研模板清单：插件名 spike.p00 会被驱动代码替换成 spike.pNN，真实的产物路径与 worker_threads 也由驱动写入。
+[plugin]
+name = "spike.p00"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libspike_fetch"
+
+[contracts]
+"spike.echo" = "^1"
+
+[[provides]]
+interface = "spike.echo/echo@1.0.0"
