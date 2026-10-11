@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod profile;
 pub mod resolve;
 pub mod source;
+pub mod state;
 
 #[cfg(test)]
 mod testutil;
