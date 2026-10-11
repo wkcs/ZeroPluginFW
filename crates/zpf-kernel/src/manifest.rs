@@ -1,0 +1,603 @@
+//! 插件清单 `zpf.toml` 的结构、解析与静态校验。
+//!
+//! M1 实现 02 章 2.3 节的第 1、3、5、6 条规则：
+//! 第 2 条（发布者与签名一致）推迟到 M4，第 4 条（WIT 文件可解析）推迟到 M2。
+//! 第 5 条由 [`Manifest::native_artifact`] 在 dlopen 时检查。
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use semver::{Version, VersionReq};
+use serde::Deserialize;
+
+use crate::error::{ConfigError, ErrorCode, ZpfError};
+use crate::ids::{
+    validate_plugin_name, validate_publisher, InterfaceId, InterfaceReq, PluginId, PUBLISHER_PREFIX,
+};
+
+pub const SUPPORTED_SCHEMA: u32 = 1;
+/// 内核伪插件的包名，元契约 `zpf.kernel/*` 总是可以被声明使用。
+pub const KERNEL_PACKAGE: &str = "zpf.kernel";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Manifest {
+    pub schema: u32,
+    pub plugin: PluginSection,
+    #[serde(default)]
+    pub publishers: BTreeMap<String, String>,
+    pub runtime: RuntimeSection,
+    pub contract: Option<ContractSection>,
+    #[serde(default)]
+    pub contracts: BTreeMap<String, DepSpec>,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, DepSpec>,
+    #[serde(default)]
+    pub provides: Vec<Provide>,
+    #[serde(default)]
+    pub requires: Vec<Require>,
+    /// M1 只解析、不生效（M4 才做权限）
+    #[serde(default)]
+    pub permissions: toml::Table,
+    pub config: Option<ConfigSection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PluginSection {
+    pub name: String,
+    pub version: Version,
+    pub publisher: String,
+    pub description: Option<String>,
+    pub license: Option<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum LoaderKind {
+    #[serde(rename = "native")]
+    Native,
+    #[serde(rename = "wasm")]
+    Wasm,
+    #[serde(rename = "js")]
+    Js,
+    #[serde(rename = "proc")]
+    Proc,
+    /// 只有契约、没有代码的包
+    #[serde(rename = "none")]
+    ContractOnly,
+}
+
+impl LoaderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Wasm => "wasm",
+            Self::Js => "js",
+            Self::Proc => "proc",
+            Self::ContractOnly => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuntimeSection {
+    pub loader: LoaderKind,
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub unload_safe: bool,
+    #[serde(default)]
+    pub native: NativeRuntime,
+    #[serde(default)]
+    pub lifecycle: LifecycleOptions,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NativeRuntime {
+    /// 目标三元组到动态库相对路径的映射
+    #[serde(default)]
+    pub targets: BTreeMap<String, String>,
+    pub worker_threads: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LifecycleOptions {
+    pub restart: Option<String>,
+    pub max_restarts: Option<u32>,
+    pub restart_backoff: Option<String>,
+    #[serde(default, with = "humantime_serde")]
+    pub drain_timeout: Option<Duration>,
+    pub upgrade: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContractSection {
+    pub wit_package: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConfigSection {
+    pub schema: Option<String>,
+}
+
+/// `[contracts]` 与 `[dependencies]` 的取值：简写或详细形式。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum DepSpec {
+    Simple(VersionReq),
+    Detailed(DepDetail),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DepDetail {
+    pub version: VersionReq,
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl DepSpec {
+    pub fn req(&self) -> &VersionReq {
+        match self {
+            Self::Simple(req) => req,
+            Self::Detailed(d) => &d.version,
+        }
+    }
+
+    /// 清单中写的发布者：别名或指纹；`None` 表示与本插件相同。
+    pub fn publisher(&self) -> Option<&str> {
+        match self {
+            Self::Simple(_) => None,
+            Self::Detailed(d) => d.publisher.as_deref(),
+        }
+    }
+
+    pub fn optional(&self) -> bool {
+        match self {
+            Self::Simple(_) => false,
+            Self::Detailed(d) => d.optional,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Provide {
+    pub interface: String,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl Provide {
+    pub fn id(&self) -> Result<InterfaceId, String> {
+        InterfaceId::parse(&self.interface)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cardinality {
+    #[default]
+    One,
+    Many,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    #[default]
+    Start,
+    Lazy,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Require {
+    pub interface: String,
+    #[serde(default)]
+    pub cardinality: Cardinality,
+    pub min: Option<u32>,
+    #[serde(default)]
+    pub when: When,
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl Require {
+    pub fn req(&self) -> Result<InterfaceReq, String> {
+        InterfaceReq::parse(&self.interface)
+    }
+
+    /// 启动前至少需要多少个提供者：`one` 默认 1，`many` 默认 0。
+    pub fn effective_min(&self) -> u32 {
+        self.min.unwrap_or(match self.cardinality {
+            Cardinality::One => 1,
+            Cardinality::Many => 0,
+        })
+    }
+}
+
+impl Manifest {
+    /// 解析并校验。`file` 只用于错误信息。
+    pub fn parse(text: &str, file: &str) -> Result<Self, ConfigError> {
+        let manifest: Manifest =
+            toml::from_str(text).map_err(|e| ConfigError::new(file, "", e.to_string()))?;
+        manifest.validate(file)?;
+        Ok(manifest)
+    }
+
+    pub fn identity(&self) -> PluginId {
+        PluginId {
+            name: self.plugin.name.clone(),
+            version: self.plugin.version.clone(),
+            publisher: self.plugin.publisher.clone(),
+        }
+    }
+
+    /// 依赖项的发布者指纹：别名查 `[publishers]`，直接写指纹则原样使用，省略则与本插件相同。
+    pub fn dep_publisher(&self, spec: &DepSpec) -> String {
+        match spec.publisher() {
+            None => self.plugin.publisher.clone(),
+            Some(p) => self
+                .publishers
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| p.to_string()),
+        }
+    }
+
+    /// 静态校验，规则 1、3、6 以及名称、发布者的格式。
+    pub fn validate(&self, file: &str) -> Result<(), ConfigError> {
+        let err = |field: &str, message: String| ConfigError::new(file, field, message);
+
+        if self.schema != SUPPORTED_SCHEMA {
+            return Err(err(
+                "schema",
+                format!(
+                    "不支持的清单版本 {}，内核支持 {}",
+                    self.schema, SUPPORTED_SCHEMA
+                ),
+            ));
+        }
+        validate_plugin_name(&self.plugin.name).map_err(|m| err("plugin.name", m))?;
+        validate_publisher(&self.plugin.publisher).map_err(|m| err("plugin.publisher", m))?;
+        for (alias, key) in &self.publishers {
+            validate_publisher(key).map_err(|m| err(&format!("publishers.{alias}"), m))?;
+        }
+
+        for (table, deps) in [
+            ("contracts", &self.contracts),
+            ("dependencies", &self.dependencies),
+        ] {
+            for (name, spec) in deps {
+                validate_plugin_name(name).map_err(|m| err(&format!("{table}.{name}"), m))?;
+                if let Some(p) = spec.publisher() {
+                    self.check_publisher_ref(p)
+                        .map_err(|m| err(&format!("{table}.{name}.publisher"), m))?;
+                }
+            }
+        }
+
+        for (i, p) in self.provides.iter().enumerate() {
+            let field = format!("provides[{i}].interface");
+            let id = p.id().map_err(|m| err(&field, m))?;
+            self.check_package(&id.package)
+                .map_err(|m| err(&field, m))?;
+        }
+        for (i, r) in self.requires.iter().enumerate() {
+            let field = format!("requires[{i}].interface");
+            let req = r.req().map_err(|m| err(&field, m))?;
+            self.check_package(&req.package)
+                .map_err(|m| err(&field, m))?;
+        }
+
+        if let Some(c) = &self.contract {
+            if c.wit_package.trim().is_empty() {
+                return Err(err("contract.wit_package", "不能为空".into()));
+            }
+        }
+
+        if self.runtime.loader == LoaderKind::ContractOnly {
+            if !self.provides.is_empty() {
+                return Err(err(
+                    "provides",
+                    "loader = \"none\" 的包没有代码，不能声明 [[provides]]".into(),
+                ));
+            }
+            if !self.permissions.is_empty() {
+                return Err(err(
+                    "permissions",
+                    "loader = \"none\" 的包没有代码，不能声明 [permissions]".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 规则 5：选出当前宿主目标三元组对应的动态库路径（相对包根目录）。
+    pub fn native_artifact(&self, host_target: &str) -> Result<&str, ZpfError> {
+        if self.runtime.loader != LoaderKind::Native {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("插件 {} 的 loader 不是 native", self.plugin.name),
+            ));
+        }
+        let targets = &self.runtime.native.targets;
+        if targets.is_empty() {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "loader = \"native\" 必须在 [runtime.native.targets] 中至少给出一个目标三元组",
+            ));
+        }
+        targets.get(host_target).map(String::as_str).ok_or_else(|| {
+            let available: Vec<&str> = targets.keys().map(String::as_str).collect();
+            ZpfError::new(
+                ErrorCode::Incompatible,
+                format!(
+                    "插件 {} 不支持当前目标 {host_target}，可用目标: {}",
+                    self.plugin.name,
+                    available.join(", ")
+                ),
+            )
+        })
+    }
+
+    fn check_publisher_ref(&self, p: &str) -> Result<(), String> {
+        if self.publishers.contains_key(p) {
+            Ok(())
+        } else if p.starts_with(PUBLISHER_PREFIX) {
+            validate_publisher(p)
+        } else {
+            Err(format!("发布者别名 `{p}` 未在 [publishers] 中定义"))
+        }
+    }
+
+    /// 规则 3：接口所属的包必须是本插件自身、内核元契约，或者已在 `[contracts]`/`[dependencies]` 中声明。
+    fn check_package(&self, package: &str) -> Result<(), String> {
+        if package == self.plugin.name
+            || package == KERNEL_PACKAGE
+            || self.contracts.contains_key(package)
+            || self.dependencies.contains_key(package)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "接口所属的包 `{package}` 既不是本插件，也没有在 [contracts] 或 [dependencies] 中声明"
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use crate::testutil::{fp, fp2, manifest_toml};
+
+    fn parse(extra: &str) -> Result<Manifest, ConfigError> {
+        Manifest::parse(&manifest_toml("zero.agent", "1.0.0", extra), "zpf.toml")
+    }
+
+    #[test]
+    fn minimal_manifest_parses() {
+        let m = parse("").unwrap();
+        assert_eq!(m.plugin.name, "zero.agent");
+        assert_eq!(m.plugin.version, semver::Version::new(1, 0, 0));
+        assert_eq!(m.runtime.loader, LoaderKind::Native);
+        assert!(m.provides.is_empty());
+        assert_eq!(m.identity().to_string(), "zero.agent@1.0.0#7q3kx2ab");
+    }
+
+    #[test]
+    fn full_manifest_parses() {
+        let extra = format!(
+            r#"
+[runtime.native]
+worker_threads = 1
+
+[runtime.native.targets]
+"aarch64-apple-darwin" = "artifacts/libx.dylib"
+
+[runtime.lifecycle]
+drain_timeout = "15s"
+
+[publishers]
+zero = "{}"
+
+[contracts]
+"zero.llm" = "^1.1"
+
+[dependencies]
+"zero.tool" = {{ version = "^1.0", publisher = "zero", optional = true }}
+
+[[provides]]
+interface = "zero.agent/session@1.0.0"
+attributes = {{ vendor = "zpf" }}
+
+[[requires]]
+interface = "zero.llm/chat@^1.1"
+
+[[requires]]
+interface = "zero.agent/hook@^1"
+cardinality = "many"
+when = "lazy"
+"#,
+            fp2()
+        );
+        let m = parse(&extra).unwrap();
+        assert_eq!(m.runtime.native.worker_threads, Some(1));
+        assert_eq!(
+            m.runtime.lifecycle.drain_timeout,
+            Some(std::time::Duration::from_secs(15))
+        );
+        assert_eq!(m.provides[0].attributes["vendor"], "zpf");
+        assert_eq!(m.requires.len(), 2);
+        assert_eq!(m.requires[0].cardinality, Cardinality::One);
+        assert_eq!(m.requires[0].when, When::Start);
+        assert_eq!(m.requires[1].cardinality, Cardinality::Many);
+        assert_eq!(m.requires[1].when, When::Lazy);
+        let dep = &m.dependencies["zero.tool"];
+        assert!(dep.optional());
+        assert_eq!(m.dep_publisher(dep), fp2());
+    }
+
+    #[test]
+    fn syntax_error_has_file_name() {
+        let err = Manifest::parse("schema = = 1", "a/zpf.toml").unwrap_err();
+        assert_eq!(err.file, "a/zpf.toml");
+        assert_eq!(err.field, "");
+    }
+
+    #[test]
+    fn rule1_rejects_unsupported_schema() {
+        let text = manifest_toml("zero.agent", "1.0.0", "").replace("schema = 1", "schema = 2");
+        let err = Manifest::parse(&text, "zpf.toml").unwrap_err();
+        assert_eq!(err.field, "schema");
+    }
+
+    #[test]
+    fn rejects_bad_plugin_name() {
+        let text = manifest_toml("Zero.Agent", "1.0.0", "");
+        let err = Manifest::parse(&text, "zpf.toml").unwrap_err();
+        assert_eq!(err.field, "plugin.name");
+    }
+
+    #[test]
+    fn rejects_bad_publisher() {
+        let text = manifest_toml("zero.agent", "1.0.0", "").replace(&fp(), "ed25519:xyz");
+        let err = Manifest::parse(&text, "zpf.toml").unwrap_err();
+        assert_eq!(err.field, "plugin.publisher");
+    }
+
+    #[test]
+    fn rule3_provides_of_foreign_package_is_rejected() {
+        let err = parse("[[provides]]\ninterface = \"other.pkg/svc@1.0.0\"").unwrap_err();
+        assert_eq!(err.field, "provides[0].interface");
+    }
+
+    #[test]
+    fn rule3_provides_must_be_exact_version() {
+        let err = parse("[[provides]]\ninterface = \"zero.agent/session@^1\"").unwrap_err();
+        assert_eq!(err.field, "provides[0].interface");
+    }
+
+    #[test]
+    fn rule3_requires_of_undeclared_package_is_rejected() {
+        let err = parse("[[requires]]\ninterface = \"zero.llm/chat@^1\"").unwrap_err();
+        assert_eq!(err.field, "requires[0].interface");
+    }
+
+    #[test]
+    fn rule3_requires_of_declared_contract_or_dependency_is_ok() {
+        assert!(parse(
+            "[contracts]\n\"zero.llm\" = \"^1\"\n[[requires]]\ninterface = \"zero.llm/chat@^1\""
+        )
+        .is_ok());
+        assert!(parse(
+            "[dependencies]\n\"zero.llm\" = \"^1\"\n[[requires]]\ninterface = \"zero.llm/chat@^1\""
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn rule3_kernel_meta_contracts_are_always_allowed() {
+        assert!(parse("[[requires]]\ninterface = \"zpf.kernel/registry@^1\"").is_ok());
+    }
+
+    #[test]
+    fn rule3_requires_of_self_package_is_ok() {
+        assert!(
+            parse("[[requires]]\ninterface = \"zero.agent/hook@^1\"\ncardinality = \"many\"")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_publisher_alias() {
+        let err =
+            parse("[dependencies]\n\"zero.tool\" = { version = \"^1\", publisher = \"nobody\" }")
+                .unwrap_err();
+        assert_eq!(err.field, "dependencies.zero.tool.publisher");
+    }
+
+    #[test]
+    fn accepts_inline_fingerprint_as_dependency_publisher() {
+        let extra = format!(
+            "[dependencies]\n\"zero.tool\" = {{ version = \"^1\", publisher = \"{}\" }}",
+            fp2()
+        );
+        let m = parse(&extra).unwrap();
+        assert_eq!(m.dep_publisher(&m.dependencies["zero.tool"]), fp2());
+    }
+
+    #[test]
+    fn dependency_publisher_defaults_to_own_publisher() {
+        let m = parse("[dependencies]\n\"zero.tool\" = \"^1\"").unwrap();
+        assert_eq!(m.dep_publisher(&m.dependencies["zero.tool"]), fp());
+    }
+
+    #[test]
+    fn rule6_contract_only_package_cannot_provide_or_have_permissions() {
+        let none = |extra: &str| {
+            let text = manifest_toml("zero.llm", "1.0.0", extra)
+                .replace("loader = \"native\"", "loader = \"none\"");
+            Manifest::parse(&text, "zpf.toml")
+        };
+        assert!(none("").is_ok());
+        let e1 = none("[[provides]]\ninterface = \"zero.llm/chat@1.0.0\"").unwrap_err();
+        assert_eq!(e1.field, "provides");
+        let e2 = none("[permissions]\nnet = [\"a:1\"]").unwrap_err();
+        assert_eq!(e2.field, "permissions");
+    }
+
+    #[test]
+    fn require_effective_min_follows_cardinality() {
+        let m = parse(
+            r#"
+[[requires]]
+interface = "zero.agent/a@^1"
+
+[[requires]]
+interface = "zero.agent/b@^1"
+cardinality = "many"
+
+[[requires]]
+interface = "zero.agent/c@^1"
+cardinality = "many"
+min = 2
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.requires[0].effective_min(), 1);
+        assert_eq!(m.requires[1].effective_min(), 0);
+        assert_eq!(m.requires[2].effective_min(), 2);
+    }
+
+    #[test]
+    fn rule5_native_artifact_selection() {
+        let m = parse("").unwrap();
+        let e = m.native_artifact("aarch64-apple-darwin").unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+
+        let m = parse("[runtime.native.targets]\n\"x86_64-unknown-linux-gnu\" = \"a.so\"\n\"aarch64-apple-darwin\" = \"a.dylib\"").unwrap();
+        assert_eq!(
+            m.native_artifact("aarch64-apple-darwin").unwrap(),
+            "a.dylib"
+        );
+        let e = m.native_artifact("x86_64-pc-windows-msvc").unwrap_err();
+        assert_eq!(e.code, ErrorCode::Incompatible);
+        assert!(e.message.contains("x86_64-pc-windows-msvc"));
+    }
+
+    #[test]
+    fn native_artifact_rejects_non_native_loader() {
+        let text = manifest_toml("zero.agent", "1.0.0", "")
+            .replace("loader = \"native\"", "loader = \"wasm\"");
+        let m = Manifest::parse(&text, "zpf.toml").unwrap();
+        let e = m.native_artifact("aarch64-apple-darwin").unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+    }
+}

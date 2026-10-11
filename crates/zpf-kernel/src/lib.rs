@@ -5,3 +5,8 @@
 
 pub mod error;
 pub mod ids;
+
+pub mod manifest;
+
+#[cfg(test)]
+mod testutil;
