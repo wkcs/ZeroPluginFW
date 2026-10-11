@@ -1,0 +1,17 @@
+schema = 1
+
+[plugin]
+name = "test.echo"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+# 静态加载不会读取这里的路径；动态加载测试（C6）会在临时目录里重写成真实的产物路径。
+# 写一个占位目标，是为了让清单通过 loader = "native" 的校验。
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libecho_provider"
+
+[[provides]]
+interface = "test.echo/echo@1.0.0"

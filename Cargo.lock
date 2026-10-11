@@ -122,6 +122,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-consumer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "echo-provider"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "tokio",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -786,6 +803,20 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zpf-abi"
 version = "0.1.0"
+
+[[package]]
+name = "zpf-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "echo-consumer",
+ "echo-provider",
+ "futures-util",
+ "tokio",
+ "zpf-abi",
+ "zpf-kernel",
+]
 
 [[package]]
 name = "zpf-kernel"

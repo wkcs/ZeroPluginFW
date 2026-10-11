@@ -1,0 +1,21 @@
+[package]
+name = "echo-provider"
+description = "zpf 一致性测试插件：提供 test.echo/echo@1.0.0，带有回显、睡眠、panic、失败、身份回报与流方法，并记录取消次数"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# rlib 供静态集成测试链接，cdylib 供 C6 的动态加载测试
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# 约定：使用 #[zpf_plugin] 的 crate 必须声明该特性；默认关闭，构建 cdylib 时才开
+zpf_export = []
+
+[dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+zpf-sdk.workspace = true

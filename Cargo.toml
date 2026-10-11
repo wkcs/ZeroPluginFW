@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/zpf-abi",
+    "crates/zpf-conformance",
+    "crates/zpf-conformance/plugins/echo-consumer",
+    "crates/zpf-conformance/plugins/echo-provider",
     "crates/zpf-kernel",
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
