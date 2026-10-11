@@ -22,8 +22,6 @@ pub fn manifest_toml(name: &str, version: &str, extra: &str) -> String {
 }
 
 /// 在 `dir/folder/zpf.toml` 写入一个插件清单。
-// 本任务暂未使用，后续任务（本地目录来源等）的测试会用到
-#[allow(dead_code)]
 pub fn write_plugin(dir: &Path, folder: &str, name: &str, version: &str, extra: &str) {
     let root = dir.join(folder);
     fs::create_dir_all(&root).unwrap();

@@ -8,6 +8,8 @@ pub mod ids;
 
 pub mod manifest;
 pub mod profile;
+pub mod resolve;
+pub mod source;
 
 #[cfg(test)]
 mod testutil;
