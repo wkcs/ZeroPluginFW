@@ -8,6 +8,7 @@ members = [
     "crates/zpf-conformance/plugins/echo-consumer",
     "crates/zpf-conformance/plugins/echo-provider",
     "crates/zpf-conformance/plugins/no-entry",
+    "crates/zpf-conformance/spikes/adr-004/driver",
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-echo",
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-fetch",
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-ffi",
