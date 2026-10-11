@@ -9,6 +9,7 @@ pub mod ids;
 pub mod instance;
 pub mod manifest;
 pub mod profile;
+pub mod registry;
 pub mod resolve;
 pub mod selector;
 pub mod slot;
