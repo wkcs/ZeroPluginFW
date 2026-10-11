@@ -7,6 +7,7 @@ pub mod error;
 pub mod ids;
 
 pub mod manifest;
+pub mod profile;
 
 #[cfg(test)]
 mod testutil;
