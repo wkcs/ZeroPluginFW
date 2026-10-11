@@ -52,6 +52,8 @@ impl Default for StreamLimits {
 struct Shared {
     cancel: CancellationToken,
     reason: Mutex<Option<ZpfError>>,
+    /// 没有显式原因就被取消时（例如上级令牌被取消）使用的错误，由创建方决定
+    fallback: Arc<dyn Fn() -> ZpfError + Send + Sync>,
     _keepalive: Box<dyn Any + Send + Sync>,
 }
 
@@ -72,7 +74,7 @@ impl Shared {
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| ZpfError::new(ErrorCode::Cancelled, "流被内核取消"))
+            .unwrap_or_else(|| (self.fallback)())
     }
 }
 
@@ -136,8 +138,9 @@ impl FrameSender {
                     _ = shared.cancel.cancelled() => return Err(shared.reason()),
                     permit = self.credit.acquire() => permit,
                 };
+                // 额度信号量只会因为对端丢弃接收半而关闭
                 permit
-                    .map_err(|_| ZpfError::new(ErrorCode::Internal, "流额度信号量已关闭"))?
+                    .map_err(|_| ZpfError::new(ErrorCode::Cancelled, "对端不再接收这条流"))?
                     .forget();
             }
             Frame::End | Frame::Error(_) => {
@@ -164,9 +167,10 @@ pub struct FrameReceiver {
 }
 
 impl FrameReceiver {
-    /// 授予对端 `n` 帧的发送额度。
+    /// 授予对端 `n` 帧的发送额度。累计额度饱和在信号量的上限（32 位平台上有可能触顶），不会 panic。
     pub fn grant(&self, n: u32) {
-        self.credit.add_permits(n as usize);
+        let room = Semaphore::MAX_PERMITS.saturating_sub(self.credit.available_permits());
+        self.credit.add_permits((n as usize).min(room));
     }
 
     /// 接收下一帧。收到 `End` 或 `Error` 之后返回 `None`。
@@ -191,6 +195,13 @@ impl FrameReceiver {
             self.done = true;
         }
         Some(frame)
+    }
+}
+
+impl Drop for FrameReceiver {
+    /// 接收半被丢弃后不会再有人授予额度：关闭信号量，唤醒正在等额度的对端发送方。
+    fn drop(&mut self) {
+        self.credit.close();
     }
 }
 
@@ -231,15 +242,32 @@ impl StreamControl {
 
 /// 创建一条流，返回（消费者端点，提供者端点，控制句柄）。
 ///
-/// `parent` 被取消时整条流随之取消；`keepalive` 在两个端点都被释放后才会被丢弃。
+/// `parent` 被取消时整条流随之取消，对端得到 `Cancelled`；`keepalive` 在两个端点都被释放后才会被丢弃。
 pub fn pair(
     limits: StreamLimits,
     parent: &CancellationToken,
     keepalive: impl Any + Send + Sync,
 ) -> (StreamEnd, StreamEnd, StreamControl) {
+    pair_with_fallback(
+        limits,
+        parent,
+        Arc::new(|| ZpfError::new(ErrorCode::Cancelled, "流被内核取消")),
+        keepalive,
+    )
+}
+
+/// 与 [`pair`] 相同，但没有显式原因就被取消时，对端得到的错误由 `fallback` 决定。
+/// 路由用它把“插件已失败”的取消原因（`PluginFault`）传给流的两端。
+pub fn pair_with_fallback(
+    limits: StreamLimits,
+    parent: &CancellationToken,
+    fallback: Arc<dyn Fn() -> ZpfError + Send + Sync>,
+    keepalive: impl Any + Send + Sync,
+) -> (StreamEnd, StreamEnd, StreamControl) {
     let shared = Arc::new(Shared {
         cancel: parent.child_token(),
         reason: Mutex::new(None),
+        fallback,
         _keepalive: Box::new(keepalive),
     });
     let control = StreamControl {
@@ -438,6 +466,44 @@ mod tests {
         match b.rx.recv().await {
             Some(Frame::Error(e)) => assert_eq!(e.code, ErrorCode::DeadlineExceeded),
             other => panic!("期望 DeadlineExceeded，实际是 {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_receiver_wakes_a_sender_waiting_for_credit() {
+        let (mut a, b, _c) = new_pair(limits(1, 1024));
+        a.tx.send(data("1")).await.unwrap();
+        let waiting = tokio::spawn(async move { a.tx.send(data("2")).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiting.is_finished(), "额度用完，发送方应当在等待");
+
+        let StreamEnd { tx, rx } = b;
+        drop(rx);
+        let err = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("接收半被丢弃后发送方必须被唤醒")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn fallback_error_is_used_when_the_parent_is_cancelled() {
+        let parent = CancellationToken::new();
+        let (_a, mut b, _c) = pair_with_fallback(
+            limits(4, 1024),
+            &parent,
+            Arc::new(|| ZpfError::new(ErrorCode::PluginFault, "插件已失败")),
+            (),
+        );
+        parent.cancel();
+        match b.rx.recv().await {
+            Some(Frame::Error(e)) => {
+                assert_eq!(e.code, ErrorCode::PluginFault);
+                assert!(e.retryable);
+            }
+            other => panic!("期望 PluginFault，实际是 {other:?}"),
         }
     }
 
