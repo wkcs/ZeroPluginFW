@@ -1,0 +1,16 @@
+[package]
+name = "zpf-bindgen"
+description = "zpf 契约的 Rust 绑定生成：由 WIT 生成类型、指纹常量、客户端与服务端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+semver.workspace = true
+zpf-contract.workspace = true
+
+[dev-dependencies]
+# 往返测试把生成的类型与动态路径逐字节比较，需要 `dynamic` 特性
+zpf-codec = { workspace = true, features = ["dynamic"] }

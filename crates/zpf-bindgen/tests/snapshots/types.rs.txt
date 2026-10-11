@@ -1,0 +1,287 @@
+// 由 zpf-bindgen 生成，请勿手工修改。
+// 依赖 `zpf-codec`（`default-features = false` 即可）。
+
+/// 契约包 `zpf:shared@0.3.1`。
+#[allow(dead_code, missing_docs, unused_imports, unused_qualifications, clippy::all, clippy::pedantic, clippy::nursery)]
+pub mod zpf_shared {
+    /// 跨包共享的类型
+    pub mod types {
+        use ::zpf_codec::serde as __serde;
+
+        /// 平面上的点
+        #[derive(Debug, Clone, PartialEq, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub struct Point {
+            #[serde(rename = "x", with = "::zpf_codec::serde_support::f64_shortest")]
+            pub x: f64,
+            #[serde(rename = "y", with = "::zpf_codec::serde_support::f64_shortest")]
+            pub y: f64,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub enum Level {
+            #[serde(rename = "low")]
+            Low,
+            #[serde(rename = "mid")]
+            Mid,
+            #[serde(rename = "high")]
+            High,
+        }
+    }
+}
+
+/// 契约包 `zpf:demo@1.2.0`。
+#[allow(dead_code, missing_docs, unused_imports, unused_qualifications, clippy::all, clippy::pedantic, clippy::nursery)]
+pub mod zpf_demo {
+    /// 共享类型：覆盖全部类型映射
+    pub mod types {
+        use ::zpf_codec::serde as __serde;
+
+        pub use super::super::zpf_shared::types::Level;
+        pub use super::super::zpf_shared::types::Point;
+
+        /// 权限
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+        pub struct Perms {
+            bits: u64,
+        }
+
+        impl Perms {
+            pub const READ: Self = Self { bits: 1 << 0 };
+            pub const WRITE: Self = Self { bits: 1 << 1 };
+            pub const EXEC: Self = Self { bits: 1 << 2 };
+            const __NAMES: [(&'static str, u64); 3] = [("read", 1 << 0), ("write", 1 << 1), ("exec", 1 << 2)];
+
+            /// 不含任何标志。
+            pub const fn empty() -> Self {
+                Self { bits: 0 }
+            }
+
+            /// 含全部标志。
+            pub const fn all() -> Self {
+                Self { bits: 0x7 }
+            }
+
+            /// 位集的原始值（第 i 个声明的标志是第 i 位）。
+            pub const fn bits(self) -> u64 {
+                self.bits
+            }
+
+            /// 是否不含任何标志。
+            pub const fn is_empty(self) -> bool {
+                self.bits == 0
+            }
+
+            /// 是否含有 `other` 的全部标志。
+            pub const fn contains(self, other: Self) -> bool {
+                self.bits & other.bits == other.bits
+            }
+
+            /// 加入 `other` 的全部标志。
+            pub fn insert(&mut self, other: Self) {
+                self.bits |= other.bits;
+            }
+
+            /// 去掉 `other` 的全部标志。
+            pub fn remove(&mut self, other: Self) {
+                self.bits &= !other.bits;
+            }
+
+            /// 并集。
+            pub const fn union(self, other: Self) -> Self {
+                Self { bits: self.bits | other.bits }
+            }
+        }
+
+        impl ::std::ops::BitOr for Perms {
+            type Output = Self;
+
+            fn bitor(self, other: Self) -> Self {
+                self.union(other)
+            }
+        }
+
+        impl ::std::ops::BitOrAssign for Perms {
+            fn bitor_assign(&mut self, other: Self) {
+                self.insert(other);
+            }
+        }
+
+        impl __serde::Serialize for Perms {
+            fn serialize<S: __serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {
+                use __serde::ser::SerializeSeq as _;
+                let set = |bit: u64| self.bits & bit != 0;
+                let count = Self::__NAMES.iter().filter(|(_, bit)| set(*bit)).count();
+                let mut seq = s.serialize_seq(Some(count))?;
+                for (name, bit) in Self::__NAMES {
+                    if set(bit) {
+                        seq.serialize_element(name)?;
+                    }
+                }
+                seq.end()
+            }
+        }
+
+        impl<'de> __serde::Deserialize<'de> for Perms {
+            fn deserialize<D: __serde::Deserializer<'de>>(d: D) -> ::std::result::Result<Self, D::Error> {
+                use __serde::de::Error as _;
+                let names = <::std::vec::Vec<::std::string::String> as __serde::Deserialize>::deserialize(d)?;
+                let mut out = Self::empty();
+                for name in &names {
+                    let Some(&(_, bit)) = Self::__NAMES.iter().find(|(n, _)| *n == name.as_str()) else {
+                        return Err(D::Error::custom(::std::format!("flags `perms` 中没有名为 `{name}` 的标志")));
+                    };
+                    if out.bits & bit != 0 {
+                        return Err(D::Error::custom(::std::format!("flags `perms` 中的标志 `{name}` 重复")));
+                    }
+                    out.bits |= bit;
+                }
+                Ok(out)
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub enum Color {
+            #[serde(rename = "red")]
+            Red,
+            #[serde(rename = "green")]
+            Green,
+            #[serde(rename = "blue-ish")]
+            BlueIsh,
+        }
+
+        /// 字节别名
+        pub type Blob = ::zpf_codec::serde_support::serde_bytes::ByteBuf;
+
+        pub type Ratio = ::zpf_codec::serde_support::F32;
+
+        pub type MaybeName = ::std::option::Option<::std::string::String>;
+
+        /// 一个样本，字段覆盖字段位置的全部映射
+        #[derive(Debug, Clone, PartialEq, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub struct Sample {
+            #[serde(rename = "id")]
+            pub id: u64,
+            #[serde(rename = "a-2b")]
+            pub a_2b: u16,
+            #[serde(rename = "blob")]
+            pub blob: Blob,
+            #[serde(rename = "data", with = "::zpf_codec::serde_support::serde_bytes")]
+            pub data: ::std::vec::Vec<u8>,
+            #[serde(rename = "done")]
+            pub done: ::zpf_codec::WitResult<(), ()>,
+            #[serde(rename = "flag")]
+            pub flag: bool,
+            #[serde(rename = "name")]
+            pub name: ::std::string::String,
+            #[serde(rename = "nick", default)]
+            pub nick: MaybeName,
+            #[serde(rename = "pair")]
+            pub pair: (u8, ::zpf_codec::serde_support::F32),
+            #[serde(rename = "tags")]
+            pub tags: ::std::vec::Vec<::std::string::String>,
+            #[serde(rename = "type")]
+            pub r#type: i32,
+            #[serde(rename = "color")]
+            pub color: Color,
+            #[serde(rename = "level")]
+            pub level: Level,
+            #[serde(rename = "perms")]
+            pub perms: Perms,
+            #[serde(rename = "ratio", with = "::zpf_codec::serde_support::f32_shortest")]
+            pub ratio: f32,
+            #[serde(rename = "scale")]
+            pub scale: Ratio,
+            #[serde(rename = "small")]
+            pub small: i8,
+            #[serde(rename = "chunks")]
+            pub chunks: ::std::vec::Vec<::zpf_codec::serde_support::serde_bytes::ByteBuf>,
+            #[serde(rename = "letter")]
+            pub letter: char,
+            #[serde(rename = "origin")]
+            pub origin: Point,
+            #[serde(rename = "scores")]
+            pub scores: ::std::vec::Vec<::zpf_codec::serde_support::F32>,
+            #[serde(rename = "status")]
+            pub status: ::zpf_codec::WitResult<(), Color>,
+            #[serde(rename = "weight", with = "::zpf_codec::serde_support::f64_shortest")]
+            pub weight: f64,
+            #[serde(rename = "outcome")]
+            pub outcome: ::zpf_codec::WitResult<u32, ::std::string::String>,
+            #[serde(rename = "weights")]
+            pub weights: ::std::vec::Vec<::zpf_codec::serde_support::F64>,
+            #[serde(rename = "measured")]
+            pub measured: ::zpf_codec::WitResult<::zpf_codec::serde_support::F32, ()>,
+            #[serde(rename = "maybe-data", default)]
+            pub maybe_data: ::std::option::Option<::zpf_codec::serde_support::serde_bytes::ByteBuf>,
+            #[serde(rename = "maybe-ratio", default)]
+            pub maybe_ratio: ::std::option::Option<::zpf_codec::serde_support::F64>,
+            #[serde(rename = "an-exactly-23-chars-key")]
+            pub an_exactly_23_chars_key: u8,
+            #[serde(rename = "a-key-of-exactly-24-char")]
+            pub a_key_of_exactly_24_char: u8,
+        }
+
+        #[derive(Debug, Clone, PartialEq, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub enum Shape {
+            #[serde(rename = "circle")]
+            Circle(::zpf_codec::serde_support::F32),
+            #[serde(rename = "rect")]
+            Rect((::zpf_codec::serde_support::F64, ::zpf_codec::serde_support::F64)),
+            #[serde(rename = "path")]
+            Path(::std::vec::Vec<Point>),
+            #[serde(rename = "raw")]
+            Raw(::zpf_codec::serde_support::serde_bytes::ByteBuf),
+            #[serde(rename = "labeled")]
+            Labeled(::std::option::Option<::std::string::String>),
+            #[serde(rename = "tinted")]
+            Tinted(Color),
+            #[serde(rename = "nothing")]
+            Nothing,
+        }
+    }
+
+    /// 目录：跨接口与跨包引用
+    pub mod catalog {
+        use ::zpf_codec::serde as __serde;
+
+        pub use super::types::Blob;
+        pub use super::types::Perms;
+        pub use super::super::zpf_shared::types::Point;
+        pub use super::types::Sample;
+        pub use super::types::Shape;
+
+        /// 注册用的接口标识（精确版本）。
+        pub const INTERFACE: &str = "zpf.demo/catalog@1.2.0";
+        /// 查找用的接口要求。
+        pub const REQUIREMENT: &str = "zpf.demo/catalog@^1.2";
+        /// 接口的结构指纹（规范化契约树的 BLAKE3）。
+        pub const FINGERPRINT: &str = "8992f3791387daec5cba60a551e558203215a5416f122d3e74cce6049f670899";
+        /// 接口的规范化契约树（JSON）。
+        pub const CONTRACT_TREE: &str = r#"{"functions":[{"idempotent":true,"kind":"free","name":"lookup","params":[{"name":"id","type":"u64"}],"result":{"option":{"def":{"record":[{"name":"sample","type":{"def":{"record":[{"name":"id","type":"u64"},{"name":"small","type":"s8"},{"name":"name","type":"string"},{"name":"letter","type":"char"},{"name":"flag","type":"bool"},{"name":"ratio","type":"f32"},{"name":"weight","type":"f64"},{"name":"data","type":{"list":"u8"}},{"name":"tags","type":{"list":"string"}},{"name":"scores","type":{"list":"f32"}},{"name":"weights","type":{"list":"f64"}},{"name":"chunks","type":{"list":{"list":"u8"}}},{"name":"maybe-data","type":{"option":{"list":"u8"}}},{"name":"maybe-ratio","type":{"option":"f64"}},{"name":"nick","type":{"def":{"alias":{"option":"string"}},"named":"maybe-name"}},{"name":"blob","type":{"def":{"alias":{"list":"u8"}},"named":"blob"}},{"name":"scale","type":{"def":{"alias":"f32"},"named":"ratio"}},{"name":"pair","type":{"tuple":["u8","f32"]}},{"name":"origin","type":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}},{"name":"level","type":{"def":{"enum":["low","mid","high"]},"named":"level"}},{"name":"perms","type":{"def":{"flags":["read","write","exec"]},"named":"perms"}},{"name":"color","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"outcome","type":{"result":{"err":"string","ok":"u32"}}},{"name":"status","type":{"result":{"err":{"def":{"enum":["red","green","blue-ish"]},"named":"color"},"ok":null}}},{"name":"measured","type":{"result":{"err":null,"ok":"f32"}}},{"name":"done","type":{"result":{"err":null,"ok":null}}},{"name":"type","type":"s32"},{"name":"a-2b","type":"u16"},{"name":"an-exactly-23-chars-key","type":"u8"},{"name":"a-key-of-exactly-24-char","type":"u8"}]},"named":"sample"}},{"name":"shapes","type":{"list":{"def":{"variant":[{"name":"circle","type":"f32"},{"name":"rect","type":{"tuple":["f64","f64"]}},{"name":"path","type":{"list":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"raw","type":{"list":"u8"}},{"name":"labeled","type":{"option":"string"}},{"name":"tinted","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"nothing","type":null}]},"named":"shape"}}},{"name":"at","type":{"option":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"extra","type":{"option":{"tuple":[{"def":{"alias":{"list":"u8"}},"named":"blob"},"f64"]}}}]},"named":"entry"}}},{"idempotent":false,"kind":"free","name":"put","params":[{"name":"entry","type":{"def":{"record":[{"name":"sample","type":{"def":{"record":[{"name":"id","type":"u64"},{"name":"small","type":"s8"},{"name":"name","type":"string"},{"name":"letter","type":"char"},{"name":"flag","type":"bool"},{"name":"ratio","type":"f32"},{"name":"weight","type":"f64"},{"name":"data","type":{"list":"u8"}},{"name":"tags","type":{"list":"string"}},{"name":"scores","type":{"list":"f32"}},{"name":"weights","type":{"list":"f64"}},{"name":"chunks","type":{"list":{"list":"u8"}}},{"name":"maybe-data","type":{"option":{"list":"u8"}}},{"name":"maybe-ratio","type":{"option":"f64"}},{"name":"nick","type":{"def":{"alias":{"option":"string"}},"named":"maybe-name"}},{"name":"blob","type":{"def":{"alias":{"list":"u8"}},"named":"blob"}},{"name":"scale","type":{"def":{"alias":"f32"},"named":"ratio"}},{"name":"pair","type":{"tuple":["u8","f32"]}},{"name":"origin","type":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}},{"name":"level","type":{"def":{"enum":["low","mid","high"]},"named":"level"}},{"name":"perms","type":{"def":{"flags":["read","write","exec"]},"named":"perms"}},{"name":"color","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"outcome","type":{"result":{"err":"string","ok":"u32"}}},{"name":"status","type":{"result":{"err":{"def":{"enum":["red","green","blue-ish"]},"named":"color"},"ok":null}}},{"name":"measured","type":{"result":{"err":null,"ok":"f32"}}},{"name":"done","type":{"result":{"err":null,"ok":null}}},{"name":"type","type":"s32"},{"name":"a-2b","type":"u16"},{"name":"an-exactly-23-chars-key","type":"u8"},{"name":"a-key-of-exactly-24-char","type":"u8"}]},"named":"sample"}},{"name":"shapes","type":{"list":{"def":{"variant":[{"name":"circle","type":"f32"},{"name":"rect","type":{"tuple":["f64","f64"]}},{"name":"path","type":{"list":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"raw","type":{"list":"u8"}},{"name":"labeled","type":{"option":"string"}},{"name":"tinted","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"nothing","type":null}]},"named":"shape"}}},{"name":"at","type":{"option":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"extra","type":{"option":{"tuple":[{"def":{"alias":{"list":"u8"}},"named":"blob"},"f64"]}}}]},"named":"entry"}},{"name":"perms","type":{"def":{"flags":["read","write","exec"]},"named":"perms"}}],"result":{"result":{"err":"string","ok":null}}}],"name":"catalog","resources":[],"types":[{"def":{"record":[{"name":"sample","type":{"def":{"record":[{"name":"id","type":"u64"},{"name":"small","type":"s8"},{"name":"name","type":"string"},{"name":"letter","type":"char"},{"name":"flag","type":"bool"},{"name":"ratio","type":"f32"},{"name":"weight","type":"f64"},{"name":"data","type":{"list":"u8"}},{"name":"tags","type":{"list":"string"}},{"name":"scores","type":{"list":"f32"}},{"name":"weights","type":{"list":"f64"}},{"name":"chunks","type":{"list":{"list":"u8"}}},{"name":"maybe-data","type":{"option":{"list":"u8"}}},{"name":"maybe-ratio","type":{"option":"f64"}},{"name":"nick","type":{"def":{"alias":{"option":"string"}},"named":"maybe-name"}},{"name":"blob","type":{"def":{"alias":{"list":"u8"}},"named":"blob"}},{"name":"scale","type":{"def":{"alias":"f32"},"named":"ratio"}},{"name":"pair","type":{"tuple":["u8","f32"]}},{"name":"origin","type":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}},{"name":"level","type":{"def":{"enum":["low","mid","high"]},"named":"level"}},{"name":"perms","type":{"def":{"flags":["read","write","exec"]},"named":"perms"}},{"name":"color","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"outcome","type":{"result":{"err":"string","ok":"u32"}}},{"name":"status","type":{"result":{"err":{"def":{"enum":["red","green","blue-ish"]},"named":"color"},"ok":null}}},{"name":"measured","type":{"result":{"err":null,"ok":"f32"}}},{"name":"done","type":{"result":{"err":null,"ok":null}}},{"name":"type","type":"s32"},{"name":"a-2b","type":"u16"},{"name":"an-exactly-23-chars-key","type":"u8"},{"name":"a-key-of-exactly-24-char","type":"u8"}]},"named":"sample"}},{"name":"shapes","type":{"list":{"def":{"variant":[{"name":"circle","type":"f32"},{"name":"rect","type":{"tuple":["f64","f64"]}},{"name":"path","type":{"list":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"raw","type":{"list":"u8"}},{"name":"labeled","type":{"option":"string"}},{"name":"tinted","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"nothing","type":null}]},"named":"shape"}}},{"name":"at","type":{"option":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"extra","type":{"option":{"tuple":[{"def":{"alias":{"list":"u8"}},"named":"blob"},"f64"]}}}]},"name":"entry"},{"def":{"alias":{"list":{"def":{"record":[{"name":"sample","type":{"def":{"record":[{"name":"id","type":"u64"},{"name":"small","type":"s8"},{"name":"name","type":"string"},{"name":"letter","type":"char"},{"name":"flag","type":"bool"},{"name":"ratio","type":"f32"},{"name":"weight","type":"f64"},{"name":"data","type":{"list":"u8"}},{"name":"tags","type":{"list":"string"}},{"name":"scores","type":{"list":"f32"}},{"name":"weights","type":{"list":"f64"}},{"name":"chunks","type":{"list":{"list":"u8"}}},{"name":"maybe-data","type":{"option":{"list":"u8"}}},{"name":"maybe-ratio","type":{"option":"f64"}},{"name":"nick","type":{"def":{"alias":{"option":"string"}},"named":"maybe-name"}},{"name":"blob","type":{"def":{"alias":{"list":"u8"}},"named":"blob"}},{"name":"scale","type":{"def":{"alias":"f32"},"named":"ratio"}},{"name":"pair","type":{"tuple":["u8","f32"]}},{"name":"origin","type":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}},{"name":"level","type":{"def":{"enum":["low","mid","high"]},"named":"level"}},{"name":"perms","type":{"def":{"flags":["read","write","exec"]},"named":"perms"}},{"name":"color","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"outcome","type":{"result":{"err":"string","ok":"u32"}}},{"name":"status","type":{"result":{"err":{"def":{"enum":["red","green","blue-ish"]},"named":"color"},"ok":null}}},{"name":"measured","type":{"result":{"err":null,"ok":"f32"}}},{"name":"done","type":{"result":{"err":null,"ok":null}}},{"name":"type","type":"s32"},{"name":"a-2b","type":"u16"},{"name":"an-exactly-23-chars-key","type":"u8"},{"name":"a-key-of-exactly-24-char","type":"u8"}]},"named":"sample"}},{"name":"shapes","type":{"list":{"def":{"variant":[{"name":"circle","type":"f32"},{"name":"rect","type":{"tuple":["f64","f64"]}},{"name":"path","type":{"list":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"raw","type":{"list":"u8"}},{"name":"labeled","type":{"option":"string"}},{"name":"tinted","type":{"def":{"enum":["red","green","blue-ish"]},"named":"color"}},{"name":"nothing","type":null}]},"named":"shape"}}},{"name":"at","type":{"option":{"def":{"record":[{"name":"x","type":"f64"},{"name":"y","type":"f64"}]},"named":"point"}}},{"name":"extra","type":{"option":{"tuple":[{"def":{"alias":{"list":"u8"}},"named":"blob"},"f64"]}}}]},"named":"entry"}}},"name":"entries"}]}"#;
+
+        /// 注册接口时附带的属性：`ctx.register(INTERFACE, &register_attributes())`。
+        pub fn register_attributes() -> [(&'static str, &'static str); 2] {
+            [("zpf.fingerprint", FINGERPRINT), ("zpf.contract-tree", CONTRACT_TREE)]
+        }
+
+        #[derive(Debug, Clone, PartialEq, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub struct Entry {
+            #[serde(rename = "at", default)]
+            pub at: ::std::option::Option<Point>,
+            #[serde(rename = "extra", default)]
+            pub extra: ::std::option::Option<(Blob, ::zpf_codec::serde_support::F64)>,
+            #[serde(rename = "sample")]
+            pub sample: Sample,
+            #[serde(rename = "shapes")]
+            pub shapes: ::std::vec::Vec<Shape>,
+        }
+
+        pub type Entries = ::std::vec::Vec<Entry>;
+    }
+}

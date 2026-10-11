@@ -2055,6 +2055,15 @@ name = "zpf-abi"
 version = "0.1.0"
 
 [[package]]
+name = "zpf-bindgen"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "zpf-codec",
+ "zpf-contract",
+]
+
+[[package]]
 name = "zpf-cli"
 version = "0.1.0"
 dependencies = [
