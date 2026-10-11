@@ -153,6 +153,6 @@ cargo test -p adr004-driver --test reqwest_compat
 
 - `docs/design/03-运行时与加载器.md` 第 2.4 节。
 - **不做的事**：不实现 `[runtime.native] executor = "host"`，不为它追加 `ZHostApi.spawn`；`worker_threads` 默认值不改，仍是 2。
-- **遗留问题（需要负责人另行处理）**：A 的全链路 p50 实测为 8.9 µs（默认 `worker_threads = 2`）或 5.6 µs（`worker_threads = 1`），都高于 10 章“native 之间调用小于 5 µs”的目标。选 A 之后这个差距不会自行消失，需要在 M2 之前决定：调整 10 章的目标值，或者重新评审是否补上 B 路径。本次没有改动 10 章的目标值。
+- **性能目标已放宽**：A 的全链路 p50 实测为 8.9 µs（默认 `worker_threads = 2`）或 5.6 µs（`worker_threads = 1`），都高于原来 10 章“native 之间调用小于 5 µs”的目标。负责人决定放宽目标，10 章第 4 节已改为“小于 20 µs（含 CBOR）”。20 µs 是按实测值留出余量定的，没有 CBOR 编解码的实测数据支撑，M2 实现 `zpf-codec` 后需要用含 CBOR 的基准校准。
 - **与实测相关的提示**：`worker_threads = 1` 比 2 更快、线程数减半、内存几乎相同。保持默认 2 是负责人的决定；如果将来对延迟敏感，可以按插件把 `[runtime.native] worker_threads` 配成 1，不需要改默认值。
 - **可逆**：选项 B 只需要在 `ZHostApi` 中追加一个 `spawn` 函数，通过 `abi_minor` 向后兼容，不会破坏已有的插件。
