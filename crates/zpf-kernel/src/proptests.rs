@@ -6,6 +6,10 @@
 //! 3. **`sticky` 句柄失效后不会被重新绑定**：绑定的提供者离开之后，该句柄的调用只会返回
 //!    `Unavailable`，绝不会由别的提供者应答；`rebindable` 句柄的应答总是来自当前最匹配的提供者。
 //!
+//! 4. **取消、超时、流与强制排空之后在途数同样归零**：随机地放弃后台调用、带 deadline 的调用、
+//!    打开与丢弃流、排空超时后被强制取消的提供者；
+//! 5. **已经卸载的调用方不能再创建句柄**。
+//!
 //! 另外每一步之后都检查：注册表里的能力与存活的提供者一一对应。
 
 use std::sync::Arc;
@@ -22,7 +26,7 @@ use crate::registry::{Query, Registry};
 use crate::router::{BindMode, Caller, InvokeOpts, Router};
 use crate::selector::Selector;
 use crate::slot::{InstanceId, InstanceSlot};
-use crate::stream::StreamLimits;
+use crate::stream::{StreamEnd, StreamLimits};
 use crate::testutil::{fp, mock_slot_from, plugin_id, MockInstance};
 
 const PROVIDERS: usize = 3;
@@ -31,9 +35,19 @@ const PROVIDERS: usize = 3;
 enum Op {
     Publish(usize),
     Leave(usize),
-    Bind { sticky: bool },
+    Bind {
+        sticky: bool,
+    },
     Call(usize),
     CallSlow(usize),
+    /// 放弃一个后台慢调用（中止任务，相当于丢弃调用的 Future）
+    CancelSlow(usize),
+    /// 带 2 秒 deadline 的慢调用，必须以 DeadlineExceeded 或 Unavailable 结束
+    CallDeadline(usize),
+    OpenStream(usize),
+    DropStream(usize),
+    /// 先撤回再排空：在途调用超时后被强制取消
+    ForcedLeave(usize),
     Release(usize),
 }
 
@@ -44,6 +58,11 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => any::<bool>().prop_map(|sticky| Op::Bind { sticky }),
         4 => any::<usize>().prop_map(Op::Call),
         2 => any::<usize>().prop_map(Op::CallSlow),
+        1 => any::<usize>().prop_map(Op::CancelSlow),
+        1 => any::<usize>().prop_map(Op::CallDeadline),
+        2 => any::<usize>().prop_map(Op::OpenStream),
+        1 => any::<usize>().prop_map(Op::DropStream),
+        1 => (0..PROVIDERS).prop_map(Op::ForcedLeave),
         1 => any::<usize>().prop_map(Op::Release),
     ]
 }
@@ -85,6 +104,7 @@ async fn run(ops: Vec<Op>) {
     let mut generation = 0u32;
     let mut handles: Vec<Handle> = Vec::new();
     let mut background = Vec::new();
+    let mut streams: Vec<StreamEnd> = Vec::new();
 
     for op in ops {
         match op {
@@ -202,6 +222,72 @@ async fn run(ops: Vec<Op>) {
                         .await;
                 }));
             }
+            Op::CancelSlow(i) => {
+                if !background.is_empty() {
+                    let task: tokio::task::JoinHandle<()> = background.remove(i % background.len());
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+            Op::CallDeadline(i) => {
+                if handles.is_empty() {
+                    continue;
+                }
+                let opts = InvokeOpts {
+                    deadline: Some(tokio::time::Instant::now() + Duration::from_secs(2)),
+                    ..Default::default()
+                };
+                let result = router
+                    .invoke(
+                        &consumer,
+                        handles[i % handles.len()].id,
+                        "sleep",
+                        Bytes::new(),
+                        Codec::Raw,
+                        opts,
+                    )
+                    .await;
+                let err = result.expect_err("慢调用不可能在 deadline 之前成功");
+                assert!(
+                    matches!(
+                        err.code,
+                        ErrorCode::DeadlineExceeded | ErrorCode::Unavailable
+                    ),
+                    "意外的错误 {err:?}"
+                );
+            }
+            Op::OpenStream(i) => {
+                if handles.is_empty() {
+                    continue;
+                }
+                let result = router
+                    .open_stream(
+                        &consumer,
+                        handles[i % handles.len()].id,
+                        "count",
+                        Bytes::from_static(b"3"),
+                        Codec::Raw,
+                        InvokeOpts::default(),
+                    )
+                    .await;
+                match result {
+                    Ok(end) => streams.push(end),
+                    Err(e) => assert_eq!(e.code, ErrorCode::Unavailable),
+                }
+            }
+            Op::DropStream(i) => {
+                if !streams.is_empty() {
+                    drop(streams.remove(i % streams.len()));
+                }
+            }
+            Op::ForcedLeave(k) => {
+                if let Some(slot) = live[k].take() {
+                    registry.withdraw(slot.id());
+                    // 持有的流和慢调用会让排空超时；结果是 Clean、Forced 或 Stuck 都合法
+                    slot.drain(Duration::from_secs(1), Duration::from_secs(1))
+                        .await;
+                }
+            }
             Op::Release(i) => {
                 if !handles.is_empty() {
                     let h = handles.remove(i % handles.len());
@@ -232,10 +318,20 @@ async fn run(ops: Vec<Op>) {
     }
     assert_eq!(router.handle_count(), 0, "句柄泄漏");
     assert_eq!(router.release_owner(consumer.instance), 0);
+    // 卸载之后的调用方不能再创建句柄
+    if registry.lookup_one(&query()).is_some() {
+        let err = router
+            .bind(&consumer, query(), BindMode::Sticky)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+    }
+    assert_eq!(router.handle_count(), 0);
 
+    streams.clear();
     for task in background {
         task.await.unwrap();
     }
+    tokio::task::yield_now().await;
     for slot in &all_slots {
         assert_eq!(slot.inflight(), 0, "{} 的在途数没有归零", slot.plugin());
     }

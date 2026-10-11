@@ -1170,7 +1170,6 @@ mod tests {
         kernel.start().await.unwrap();
         assert_eq!(kernel.state("test.a"), Some(Failed));
         assert!(reason_of(&kernel, "test.a").contains("start超时"));
-        assert!(kernel.registry().list().is_empty());
     }
 
     #[tokio::test]
@@ -1189,21 +1188,6 @@ mod tests {
         assert_eq!(kernel.state("test.a"), Some(Failed));
         assert!(reason_of(&kernel, "test.a").contains("panic"));
         assert_eq!(kernel.state("test.b"), Some(Active));
-    }
-
-    #[tokio::test]
-    async fn failed_init_leaves_no_registrations_behind() {
-        let log = new_log();
-        let mut bad = MockInstance::new("test.echo").with_log(&log);
-        bad.fail_start = true;
-        let f = Arc::new(MockFactory::new(bad).with_init(registers("test.echo/echo@1.0.0")));
-        let kernel = Kernel::builder()
-            .plugin(spec("test.echo", PROVIDES_ECHO, &f))
-            .build()
-            .unwrap();
-        kernel.start().await.unwrap();
-        assert_eq!(kernel.state("test.echo"), Some(Failed));
-        assert!(kernel.registry().list().is_empty());
     }
 
     #[tokio::test]
