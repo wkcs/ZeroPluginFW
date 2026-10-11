@@ -257,7 +257,7 @@ pub fn register_attributes() -> [(&'static str, &'static str); 2] {
 
 ### 8.2 客户端、资源与服务端
 
-客户端是同步的 `lookup`，持有 `HostContext` 与 `ServiceRef`。每个方法的最后一个参数是 `InvokeOpts`。一元调用走 `zpf_sdk::contract::call`：参数编成命名结构体，应答在解码作用域里解回 Rust 值。
+客户端持有 `HostContext` 与 `ServiceRef`。每个方法的最后一个参数是 `InvokeOpts`。一元调用走 `zpf_sdk::contract::call`：参数编成命名结构体，应答在解码作用域里解回 Rust 值。
 
 ```rust
 pub struct ChatClient {
@@ -273,9 +273,9 @@ impl ChatClient {
 }
 ```
 
-客户端返回值按 WIT 形态生成（外层 `Result` 是传输错误）：
+客户端方法是 `pub async fn`。下表是这些方法的返回类型（外层 `Result` 是传输错误）。`lookup` 仍是同步的 `pub fn`：
 
-| WIT | 客户端返回值 |
+| WIT | 方法返回类型 |
 | --- | --- |
 | `-> R` | `Result<R>` |
 | `-> result<R, E>` | `Result<Result<R, E>>` |
@@ -295,10 +295,12 @@ pub struct Session {
 }
 ```
 
-- **远端**：反序列化得到的总是 `Remote`（`HostContext` 加句柄槽）。丢弃尚未转移的句柄时释放它；已经转移时 `handle()` 为 `None`，`service()` 与再次序列化失败。
+- **远端**：反序列化得到的总是 `Remote`（`HostContext` 加句柄槽）。丢弃尚未转移的句柄时释放它。
 - **本地**：`Session::local(obj)` 把实现包进 `Arc`，并装上 `on_release`。放进返回值时，框架在编码结束后把它登记成匿名服务，不在 `local` 当时登记。
 
-序列化写成 `own`。顶层参数上的 `borrow<R>` 在客户端是 `Borrowed<'_, R>`，只在本次调用期间借出。
+生成的 `handle()` 与 `service()` 都返回 `Option`。本地对象，或远端句柄已经转移之后，两者都是 `None`，并不返回 `InvalidArgument`。内部的 `RemoteObject::service` / `OwnSlot::service` 在句柄已经转移时才失败。转移之后再次序列化也会失败。
+
+序列化写成 `own`。顶层参数上的 `borrow<R>` 在客户端方法上是 `&R`，只在本次调用期间借出。`Borrowed<'a, R>` 只是私有生命周期参数结构体里的字段类型；调用把 `&R` 包进 `Borrowed`。服务端 trait 收到的是拥有的 `R`。
 
 资源 trait 带默认的 `on_release`。流方法的端点由框架传入，不出现在 WIT 参数列表里：
 
@@ -312,7 +314,7 @@ pub trait SessionResource: Send + Sync + 'static {
 
 构造函数的 Rust 方法名是 `<resource>_new`（内核方法名仍是 `<resource>.new`）。静态函数是 `<resource>_<函数名>`。
 
-服务端是接口 trait、`serve_xxx` 与 `XxxServer<T>`。`serve_xxx` 只保存实现并返回服务器，由插件在一元入口调用 `dispatch`、在打开流时调用 `dispatch_stream`。`dispatch_stream` 返回 `Ok` 后，SDK 补发 `End`。
+服务端是接口 trait、`serve_xxx` 与 `XxxServer<T>`。`serve_xxx` 克隆 `HostContext`，保存实现，并存下 `ctx.object_table()`，然后返回服务器。插件在一元入口调用 `dispatch`、在打开流时调用 `dispatch_stream`。`dispatch_stream` 返回 `Ok` 后，SDK 补发 `End`。
 
 ```rust
 pub struct ChatServer<T> {
