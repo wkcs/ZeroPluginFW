@@ -310,6 +310,44 @@ fn sigterm_stops_the_app_in_reverse_start_order() {
     graceful_stop_on(libc::SIGTERM);
 }
 
+/// 应用目录下有 `contracts/` 时接入契约目录：无效文件只在 stderr 报告，不阻止启动，应用照常运行并正常停止。
+#[test]
+fn contracts_directory_is_loaded_and_invalid_files_only_warn() {
+    let app = temp_app();
+    let contracts = app.path().join("contracts");
+    fs::create_dir(&contracts).unwrap();
+    fs::write(
+        contracts.join("ok.wit"),
+        "package zero:ok@1.0.0;\ninterface api { ping: func() -> u32; }\n",
+    )
+    .unwrap();
+    fs::write(contracts.join("bad.wit"), "这不是 WIT").unwrap();
+
+    let mut zpf = Zpf::run(&app.path().join("zpf.app.toml"));
+    zpf.wait_until("两个插件都变成 Active", both_active);
+    zpf.signal(libc::SIGINT);
+    let code = zpf.wait_exit();
+    let stderr = zpf.stderr_text();
+    assert_eq!(code, 0, "stderr:\n{stderr}\nstdout: {:#?}", zpf.seen);
+    assert!(stderr.contains("契约文件无效"), "{stderr}");
+    assert!(stderr.contains("bad.wit"), "{stderr}");
+    assert!(!stderr.contains("ok.wit"), "有效文件不应被报告：{stderr}");
+    assert!(zpf.seen.iter().all(|l| l.get("to") != Some("Failed")));
+}
+
+/// 没有 `contracts/` 目录时不接入契约，也没有任何契约相关的告警。
+#[test]
+fn app_without_contracts_directory_has_no_contract_warnings() {
+    let app = temp_app();
+    let mut zpf = Zpf::run(&app.path().join("zpf.app.toml"));
+    zpf.wait_until("两个插件都变成 Active", both_active);
+    zpf.signal(libc::SIGINT);
+    let code = zpf.wait_exit();
+    let stderr = zpf.stderr_text();
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert!(!stderr.contains("契约"), "{stderr}");
+}
+
 #[test]
 fn missing_profile_exits_with_code_2_and_error_on_stderr() {
     let dir = tempfile::tempdir().unwrap();

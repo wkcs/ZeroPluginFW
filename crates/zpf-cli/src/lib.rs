@@ -12,12 +12,13 @@
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::{broadcast, oneshot};
+use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::{Boot, BootError};
 
 pub mod format;
@@ -101,7 +102,7 @@ fn run_app(args: RunArgs) -> ExitCode {
                 return format::EXIT_PLUGIN_FAILED;
             }
         };
-        let boot = Boot::new().profile(&args.app);
+        let boot = app_boot(&args.app);
         let out: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
         let shutdown = async move {
             let name = signals.recv().await;
@@ -116,6 +117,38 @@ fn run_app(args: RunArgs) -> ExitCode {
         }
     });
     ExitCode::from(code)
+}
+
+/// 应用目录（`zpf.app.toml` 所在目录）下存放契约（`*.wit`）的子目录名。
+pub const CONTRACTS_DIR: &str = "contracts";
+
+/// 由应用配置构造 [`Boot`]：应用目录下有 `contracts/` 目录时，接入基于它的契约注册表。
+fn app_boot(app: &Path) -> Boot {
+    let boot = Boot::new().profile(app);
+    match load_contracts(app) {
+        Some(registry) => boot.contracts(registry),
+        None => boot,
+    }
+}
+
+/// 应用目录下存在 `contracts/` 目录时构造 [`DirContractRegistry`]，否则返回 `None`（不接入）。
+///
+/// 无效的契约文件用 `tracing::warn!` 报告，不阻止启动。
+fn load_contracts(app: &Path) -> Option<Arc<DirContractRegistry>> {
+    let app_dir = match app.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let dir = app_dir.join(CONTRACTS_DIR);
+    if !dir.is_dir() {
+        return None;
+    }
+    let registry = DirContractRegistry::open(&dir);
+    for (path, reason) in registry.invalid() {
+        tracing::warn!("契约文件无效，已忽略：{}：{reason}", path.display());
+    }
+    tracing::info!("已加载契约目录 {}", dir.display());
+    Some(Arc::new(registry))
 }
 
 /// 事件行与状态行的输出目的地。真正运行时是 stdout，单元测试里是内存缓冲区。
@@ -387,6 +420,68 @@ mod tests {
         );
         assert_eq!(run(["zpf", "run"]), ExitCode::from(2));
         assert_eq!(run(["zpf", "bogus"]), ExitCode::from(2));
+    }
+
+    #[test]
+    fn contracts_are_not_attached_without_a_contracts_directory() {
+        let (_dir, profile) = write_app("");
+        assert!(load_contracts(&profile).is_none());
+        // `contracts` 是普通文件而不是目录，同样不接入
+        fs::write(profile.parent().unwrap().join(CONTRACTS_DIR), "").unwrap();
+        assert!(load_contracts(&profile).is_none());
+    }
+
+    #[test]
+    fn contracts_directory_next_to_the_app_toml_is_attached() {
+        let (dir, profile) = write_app("");
+        let contracts = dir.path().join(CONTRACTS_DIR);
+        fs::create_dir(&contracts).unwrap();
+        fs::write(
+            contracts.join("llm.wit"),
+            "package zero:llm@1.0.0;\ninterface chat { say: func(m: string) -> string; }\n",
+        )
+        .unwrap();
+        let registry = load_contracts(&profile).expect("存在 contracts/ 目录时应接入");
+        assert!(registry.invalid().is_empty(), "{:?}", registry.invalid());
+
+        // 注册表确实读到了契约：同版本、同指纹的提供者是 Identical
+        use zpf_kernel::{ContractRegistry, ContractVerdict, ProviderContract};
+        let contract = zpf_contract::parse_str(
+            "llm.wit",
+            &fs::read_to_string(contracts.join("llm.wit")).unwrap(),
+        )
+        .unwrap();
+        let fingerprint = contract
+            .expand_interface("zero:llm", "chat")
+            .unwrap()
+            .fingerprint();
+        let id = zpf_kernel::ids::InterfaceId::parse("zero.llm/chat@1.0.0").unwrap();
+        let provider = ProviderContract {
+            fingerprint,
+            tree_json: None,
+        };
+        assert_eq!(registry.check(&id, &provider), ContractVerdict::Identical);
+    }
+
+    #[tokio::test]
+    async fn invalid_contract_files_do_not_block_startup() {
+        let (dir, profile) = write_app("");
+        let contracts = dir.path().join(CONTRACTS_DIR);
+        fs::create_dir(&contracts).unwrap();
+        fs::write(contracts.join("bad.wit"), "这不是 WIT").unwrap();
+        let registry = load_contracts(&profile).expect("目录存在就接入");
+        assert_eq!(registry.invalid().len(), 1, "{:?}", registry.invalid());
+
+        let buffer = Buffer::default();
+        let outcome = execute(
+            app_boot(&profile),
+            Arc::new(Mutex::new(buffer.clone())),
+            ready(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Clean);
+        assert!(buffer.lines().is_empty(), "{:?}", buffer.lines());
     }
 
     #[test]
