@@ -11,6 +11,7 @@ pub mod ids;
 pub mod instance;
 pub mod kernel;
 pub mod manifest;
+pub mod native;
 pub mod profile;
 pub mod registry;
 pub mod resolve;
