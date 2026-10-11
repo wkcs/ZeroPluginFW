@@ -1,0 +1,6 @@
+[plugin]
+name = "default-manifest"
+version = "0.1.0"
+
+[[provides]]
+interface = "test.macros/default-manifest@1.0.0"

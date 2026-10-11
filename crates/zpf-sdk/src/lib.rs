@@ -5,13 +5,14 @@
 //!
 //! # 用法
 //!
-//! 实现 [`Plugin`]，然后用 [`static_plugin`]（静态链接）或 [`entry_v1`]（动态库导出）暴露入口：
+//! 实现 [`Plugin`]，然后用 [`zpf_plugin`] 属性宏一行生成入口（推荐）：
 //!
 //! ```ignore
 //! use zpf_sdk::prelude::*;
 //!
 //! struct Echo;
 //!
+//! #[zpf_plugin] // 默认嵌入 crate 根目录的 zpf.toml；可写 #[zpf_plugin(manifest = "路径")]
 //! #[async_trait::async_trait]
 //! impl Plugin for Echo {
 //!     async fn init(_ctx: &HostContext) -> Result<Self> { Ok(Echo) }
@@ -19,7 +20,15 @@
 //!         Ok(Reply::new(call.payload, call.codec))
 //!     }
 //! }
+//! ```
 //!
+//! 宏会生成 `pub static PLUGIN: StaticPlugin`（静态链接用），以及在 `zpf_export` 特性开启时导出的
+//! `zpf_plugin_entry_v1`（动态库用）。使用宏的 crate 需要在自己的 `Cargo.toml` 里声明 `[features] zpf_export = []`，
+//! 详见 [`zpf_plugin`] 的文档。
+//!
+//! 不用宏时也可以手写，直接使用 [`static_plugin`]（静态链接）或 [`entry_v1`]（动态库导出）：
+//!
+//! ```ignore
 //! pub static PLUGIN: StaticPlugin = static_plugin::<Echo>(include_str!("../zpf.toml"));
 //! ```
 //!
@@ -56,6 +65,11 @@ pub use types::{
     BindMode, Call, Codec, Frame, InvokeOpts, LogLevel, Metadata, OriginEntry, Reply, ServiceRef,
 };
 pub use zpf_abi::StaticPlugin;
+pub use zpf_sdk_macros::zpf_plugin;
+
+/// 重新导出 [`zpf_abi`]，使用 `#[zpf_plugin]` 的 crate 不必直接依赖 `zpf-abi`
+/// （宏生成的代码通过 `::zpf_sdk::abi::ZPluginEntry` 引用入口类型）。
+pub use zpf_abi as abi;
 
 /// 常用类型的集合，`use zpf_sdk::prelude::*;` 即可。
 pub mod prelude {
@@ -64,4 +78,5 @@ pub mod prelude {
         InvokeOpts, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ServiceRef,
         StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
     };
+    pub use zpf_sdk_macros::zpf_plugin;
 }

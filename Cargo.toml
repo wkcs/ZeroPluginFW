@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/zpf-abi", "crates/zpf-kernel", "crates/zpf-sdk"]
+members = [
+    "crates/zpf-abi",
+    "crates/zpf-kernel",
+    "crates/zpf-sdk",
+    "crates/zpf-sdk-macros",
+    "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,13 +20,19 @@ async-trait = "0.1"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 humantime-serde = "1"
+proc-macro2 = "1"
 proptest = "1"
+quote = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+syn = { version = "2", features = ["full"] }
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
+trybuild = "1"
 zpf-abi = { path = "crates/zpf-abi" }
+zpf-sdk = { path = "crates/zpf-sdk" }
+zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }

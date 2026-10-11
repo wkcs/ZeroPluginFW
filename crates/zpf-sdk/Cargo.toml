@@ -13,6 +13,7 @@ futures-util.workspace = true
 # SDK 自建运行时需要多线程调度器；同时启用 sync、time、macros 供插件代码使用
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 zpf-abi.workspace = true
+zpf-sdk-macros.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
