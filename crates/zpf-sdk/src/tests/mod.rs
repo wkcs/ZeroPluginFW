@@ -1,0 +1,10 @@
+//! SDK 的测试：用 `zpf-abi` 手写的“假内核”驱动测试插件，覆盖计划 C3 列出的全部场景。
+
+pub(crate) mod fake_kernel;
+pub(crate) mod fixture;
+
+mod calls;
+mod host_api;
+mod lifecycle;
+mod runtime;
+mod streams;
