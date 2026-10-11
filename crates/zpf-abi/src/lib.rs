@@ -1,0 +1,779 @@
+//! zpf 插件 C ABI 定义。
+//!
+//! 本 crate 是内核（`zpf-kernel`）与插件 SDK（`zpf-sdk`）之间的唯一公共契约：
+//! 只包含 `repr(C)` 类型、常量与少量不分配堆内存的辅助函数，
+//! 是 `#![no_std]` 的，且不依赖任何外部 crate（只用 `core`）。
+//!
+//! 约定概览：
+//!
+//! - 跨边界的字节缓冲 [`ZBytes`] 按值传递即转移所有权，接收方须调用 [`ZBytes::release`] 恰好一次；
+//!   `release == None` 表示借用，只在本次函数调用期间有效。
+//! - 异步操作通过 [`ZCompletion`] 完成，回调必须恰好调用一次。
+//! - 动态库只导出一个符号 [`ENTRY_SYMBOL`]，其签名为 [`EntryFn`]。
+//! - 字符串列表（`origin`、`headers`、`attrs`）的编码由 kernel 和 SDK 各自实现（需要堆分配），
+//!   本 crate 只提供无堆分配的遍历器 [`StrList`]。
+
+#![no_std]
+
+use core::ffi::c_void;
+
+/// ABI 主版本号。主版本不一致时拒绝加载。
+pub const ABI_MAJOR: u16 = 1;
+/// ABI 次版本号。新增字段只升次版本，靠各结构体的 `size` 字段兼容。
+pub const ABI_MINOR: u16 = 0;
+/// 动态库必须导出的唯一符号（以 NUL 结尾，便于传给 `dlsym`）。
+pub const ENTRY_SYMBOL: &[u8] = b"zpf_plugin_entry_v1\0";
+
+/// 状态码，与 `zpf-kernel` 的 `ErrorCode` 数值一致；0 表示成功。
+pub mod status {
+    /// 成功。
+    pub const OK: u32 = 0;
+    /// 目标不存在。
+    pub const NOT_FOUND: u32 = 1;
+    /// 目标暂时不可用（通常可重试）。
+    pub const UNAVAILABLE: u32 = 2;
+    /// 权限被拒绝。
+    pub const PERMISSION_DENIED: u32 = 3;
+    /// 参数无效。
+    pub const INVALID_ARGUMENT: u32 = 4;
+    /// 版本或协议不兼容。
+    pub const INCOMPATIBLE: u32 = 5;
+    /// 超过 deadline。
+    pub const DEADLINE_EXCEEDED: u32 = 6;
+    /// 调用被取消。
+    pub const CANCELLED: u32 = 7;
+    /// 资源耗尽（例如额度、队列已满）。
+    pub const RESOURCE_EXHAUSTED: u32 = 8;
+    /// 插件故障（panic、漏调完成回调等）。
+    pub const PLUGIN_FAULT: u32 = 9;
+    /// 内部错误。
+    pub const INTERNAL: u32 = 10;
+}
+
+/// 载荷编码，对应 [`ZCall::codec`] 与 [`ZResult::codec`]。
+pub mod codec {
+    /// CBOR 编码。
+    pub const CBOR: u8 = 0;
+    /// JSON 编码。
+    pub const JSON: u8 = 1;
+    /// 原始字节，不做解释。
+    pub const RAW: u8 = 2;
+}
+
+/// 流帧类型，对应 [`ZFrame::kind`]。
+pub mod frame_kind {
+    /// 数据帧。
+    pub const DATA: u32 = 0;
+    /// 正常结束帧。
+    pub const END: u32 = 1;
+    /// 错误帧：`ZFrame.code`、`retryable` 与 `data`（UTF-8 消息）描述错误；错误帧终止整条流。
+    pub const ERROR: u32 = 2;
+}
+
+/// 跨边界字节缓冲。
+///
+/// **按值传递即转移所有权**：接收方用完后必须调用 [`ZBytes::release`]（如果有）恰好一次。
+/// `release == None` 表示借用，只在本次函数调用期间有效，接收方需要保留就必须复制。
+#[repr(C)]
+pub struct ZBytes {
+    /// 数据起始地址；`len == 0` 时可以为空指针。
+    pub ptr: *const u8,
+    /// 数据字节数。
+    pub len: usize,
+    /// 所有者上下文，原样传给 `release`。
+    pub owner: *mut c_void,
+    /// 释放函数；`None` 表示借用（无需释放）。
+    pub release: Option<unsafe extern "C" fn(owner: *mut c_void)>,
+}
+
+// 所有权转移语义保证同一时刻只有一个持有者，可以跨线程移动。
+unsafe impl Send for ZBytes {}
+
+impl ZBytes {
+    /// 空缓冲：无数据、无所有者、无需释放。
+    pub const EMPTY: ZBytes = ZBytes {
+        ptr: core::ptr::null(),
+        len: 0,
+        owner: core::ptr::null_mut(),
+        release: None,
+    };
+
+    /// 借用一段字节（`release = None`）。
+    ///
+    /// 调用方保证切片在被调用函数返回前有效。
+    pub fn borrowed(s: &[u8]) -> ZBytes {
+        ZBytes {
+            ptr: s.as_ptr(),
+            len: s.len(),
+            owner: core::ptr::null_mut(),
+            release: None,
+        }
+    }
+
+    /// 视为切片。`len == 0` 时返回空切片（即使 `ptr` 为空）。
+    ///
+    /// # Safety
+    ///
+    /// 当 `len > 0` 时，`ptr` 必须指向至少 `len` 字节的有效内存，
+    /// 且在返回的切片（生命周期 `'a` 由调用方选择）使用期间保持有效、不被修改；
+    /// 在 [`ZBytes::release`] 之后不得再使用返回的切片。
+    pub unsafe fn as_slice<'a>(&self) -> &'a [u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(self.ptr, self.len)
+        }
+    }
+
+    /// 调用 `release`（如果有）并把自己置空；重复调用无害（幂等）。
+    ///
+    /// # Safety
+    ///
+    /// `release` 与 `owner` 必须是匹配的、对方提供的有效组合；
+    /// 调用之后此前通过 [`ZBytes::as_slice`] 取得的切片不再有效。
+    pub unsafe fn release(&mut self) {
+        let release = self.release.take();
+        let owner = self.owner;
+        // 先置空再回调，即使回调重入或 panic 也不会二次释放。
+        *self = ZBytes::EMPTY;
+        if let Some(f) = release {
+            f(owner);
+        }
+    }
+}
+
+/// 一次调用的结果，用于所有同步返回和 [`ZCompletion`]。`code == 0` 成功。
+#[repr(C)]
+pub struct ZResult {
+    /// 状态码，见 [`status`]；0 表示成功。
+    pub code: u32,
+    /// 失败时是否可以重试（0 / 1）。
+    pub retryable: u8,
+    /// `payload` 的编码，见 [`codec`]。
+    pub codec: u8,
+    /// 对齐填充，必须为 0。
+    pub _pad: [u8; 2],
+    /// 成功：应答载荷（或各函数约定的返回值）；失败：UTF-8 错误消息。
+    pub payload: ZBytes,
+    /// 失败时可选的附加信息（M2 之前总是空）。
+    pub details: ZBytes,
+}
+
+impl ZResult {
+    /// 构造成功结果：`code = OK`，`payload` 为应答载荷，`details` 为空。
+    pub fn ok(payload: ZBytes, codec: u8) -> ZResult {
+        ZResult {
+            code: status::OK,
+            retryable: 0,
+            codec,
+            _pad: [0; 2],
+            payload,
+            details: ZBytes::EMPTY,
+        }
+    }
+
+    /// 构造失败结果：`message` 为 UTF-8 错误消息，`details` 为空，`codec` 为 [`codec::RAW`]。
+    pub fn err(code: u32, retryable: bool, message: ZBytes) -> ZResult {
+        ZResult {
+            code,
+            retryable: retryable as u8,
+            codec: codec::RAW,
+            _pad: [0; 2],
+            payload: message,
+            details: ZBytes::EMPTY,
+        }
+    }
+}
+
+/// 异步完成回调：**必须恰好调用一次**，可以在任意线程调用，调用时转移 `ctx` 的所有权。
+#[repr(C)]
+pub struct ZCompletion {
+    /// 回调上下文，原样传给 `complete`。
+    pub ctx: *mut c_void,
+    /// 完成函数，接收 `result` 的所有权。
+    pub complete: unsafe extern "C" fn(ctx: *mut c_void, result: ZResult),
+}
+
+// 完成回调可以在任意线程调用，`ctx` 的所有权随回调转移。
+unsafe impl Send for ZCompletion {}
+
+/// 调用请求。
+///
+/// 内核 -> 插件（`invoke`、`stream_open`）与插件 -> 内核（`ZHostApi.invoke`、`open_stream`）共用。
+/// 插件发起时 `caller` 被内核忽略，`origin` 填入口调用的链（SDK 自动处理）。
+#[repr(C)]
+pub struct ZCall {
+    /// 在发起方范围内唯一，用于 `cancel`。
+    pub call_id: u64,
+    /// 方法名，UTF-8。
+    pub method: ZBytes,
+    /// 请求载荷。
+    pub payload: ZBytes,
+    /// `payload` 的编码，见 [`codec`]。
+    pub codec: u8,
+    /// 对齐填充，必须为 0。
+    pub _pad: [u8; 7],
+    /// 调用方标识，UTF-8，`PluginId` 的 Display 形式；没有则为空。
+    pub caller: ZBytes,
+    /// 入口调用链，字符串列表（见 [`StrList`]）。
+    pub origin: ZBytes,
+    /// W3C traceparent，UTF-8；为空表示没有（发起时由内核生成）。
+    pub traceparent: ZBytes,
+    /// 请求头，字符串列表：k1, v1, k2, v2, ...
+    pub headers: ZBytes,
+    /// 剩余毫秒数；0 表示没有 deadline。
+    pub deadline_ms: u64,
+}
+
+/// 流帧，两个方向相同。按值传递并转移 `data` 的所有权。
+#[repr(C)]
+pub struct ZFrame {
+    /// 帧类型，见 [`frame_kind`]。
+    pub kind: u32,
+    /// 错误码，仅 [`frame_kind::ERROR`] 使用。
+    pub code: u32,
+    /// 错误是否可重试（0 / 1），仅 [`frame_kind::ERROR`] 使用。
+    pub retryable: u8,
+    /// 对齐填充，必须为 0。
+    pub _pad: [u8; 7],
+    /// 帧数据；错误帧时是 UTF-8 消息。
+    pub data: ZBytes,
+}
+
+/// 流参数，两个方向相同。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZStreamParams {
+    /// 对端的初始发送额度（帧数）。
+    pub initial_credit: u32,
+    /// 单帧数据的最大字节数。
+    pub max_frame_size: u32,
+}
+
+impl ZStreamParams {
+    /// 编码后的字节数。
+    pub const ENCODED_LEN: usize = 8;
+
+    /// 编码为 8 字节小端：`initial_credit` 在前，`max_frame_size` 在后。
+    ///
+    /// 用于 `open_stream` 完成结果的 payload。
+    pub fn to_le_bytes(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&self.initial_credit.to_le_bytes());
+        out[4..].copy_from_slice(&self.max_frame_size.to_le_bytes());
+        out
+    }
+
+    /// 从 8 字节小端解码；长度不是 8 时返回 `None`。
+    pub fn from_le_bytes(bytes: &[u8]) -> Option<ZStreamParams> {
+        let bytes: &[u8; 8] = bytes.try_into().ok()?;
+        Some(ZStreamParams {
+            initial_credit: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            max_frame_size: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        })
+    }
+}
+
+/// 插件实例的函数表（内核 -> 插件）。
+///
+/// 生命周期回调（`init`、`start`、`stop`）由内核串行调用，`invoke` 等可并发。
+#[repr(C)]
+pub struct ZInstanceVTable {
+    /// 本结构的字节数；读取新增字段前先检查。
+    pub size: usize,
+    /// 初始化，`config` 是该插件的配置（TOML 文本）。
+    pub init: unsafe extern "C" fn(this: *mut c_void, config: ZBytes, done: ZCompletion),
+    /// 启动。
+    pub start: unsafe extern "C" fn(this: *mut c_void, done: ZCompletion),
+    /// 停止。
+    pub stop: unsafe extern "C" fn(this: *mut c_void, done: ZCompletion),
+    /// 一元调用。
+    pub invoke: unsafe extern "C" fn(this: *mut c_void, call: ZCall, done: ZCompletion),
+    /// 取消一个进行中的 `invoke`。被取消的调用仍然必须调用 `done`（以 `CANCELLED` 完成）。
+    pub cancel: unsafe extern "C" fn(this: *mut c_void, call_id: u64),
+    /// 插件作为提供者收到一条新流；`done` 成功表示插件接受了这条流。
+    pub stream_open: unsafe extern "C" fn(
+        this: *mut c_void,
+        call: ZCall,
+        sid: u64,
+        params: ZStreamParams,
+        done: ZCompletion,
+    ),
+    /// 收到对端的一帧。
+    pub stream_frame: unsafe extern "C" fn(this: *mut c_void, sid: u64, frame: ZFrame),
+    /// 对端归还发送额度。
+    pub stream_grant: unsafe extern "C" fn(this: *mut c_void, sid: u64, credit: u32),
+    /// 销毁实例，之后 `this` 不再被使用。
+    pub destroy: unsafe extern "C" fn(this: *mut c_void),
+}
+
+/// 插件实例：不透明的 `this` 指针加函数表。
+#[repr(C)]
+pub struct ZInstance {
+    /// 实例指针，原样传给函数表里的各函数。
+    pub this: *mut c_void,
+    /// 函数表，在实例存活期间必须保持有效。
+    pub vtable: *const ZInstanceVTable,
+}
+
+unsafe impl Send for ZInstance {}
+unsafe impl Sync for ZInstance {}
+
+/// 内核提供给插件的反向函数表，每个实例一份，实例身份绑在 `host` 里。
+///
+/// 同步函数返回 [`ZResult`]；异步函数通过 `done` 完成。**字符串参数是借用的**（`release == None`）。
+#[repr(C)]
+pub struct ZHostApi {
+    /// 本结构的字节数；读取新增字段前先检查。
+    pub size: usize,
+    /// 不透明的宿主上下文，原样传给下面的各函数。
+    pub host: *mut c_void,
+    /// 插件标识，UTF-8，借用，在函数表存活期间有效。
+    pub plugin_id: ZBytes,
+    /// `[runtime.native] worker_threads`，0 表示用 SDK 默认值。
+    pub worker_threads: u32,
+    /// 对齐填充，必须为 0。
+    pub _pad: u32,
+    /// 注册能力。`attrs` 是字符串列表 k1, v1, ...；成功时 payload 是 8 字节小端的注册号。
+    pub register:
+        unsafe extern "C" fn(host: *mut c_void, interface: ZBytes, attrs: ZBytes) -> ZResult,
+    /// M1 占位：总是返回 `UNAVAILABLE`。
+    pub register_anonymous: unsafe extern "C" fn(host: *mut c_void) -> ZResult,
+    /// 查找一个提供者。`mode`：0 = rebindable，1 = sticky。成功时 payload 是 8 字节小端的句柄。
+    pub lookup_one:
+        unsafe extern "C" fn(host: *mut c_void, req: ZBytes, selector: ZBytes, mode: u8) -> ZResult,
+    /// M1：返回当前成员的 sticky 句柄快照，payload 是若干个 8 字节小端句柄；不支持 watch（M2）。
+    pub lookup_all:
+        unsafe extern "C" fn(host: *mut c_void, req: ZBytes, selector: ZBytes) -> ZResult,
+    /// 通过句柄发起一元调用，结果经 `done` 返回（即使同步拒绝也通过 `done`）。
+    pub invoke:
+        unsafe extern "C" fn(host: *mut c_void, handle: u64, call: ZCall, done: ZCompletion),
+    /// 取消一个插件发起的、尚未完成的 `invoke` / `open_stream`（按 `call_id`）。
+    pub cancel: unsafe extern "C" fn(host: *mut c_void, call_id: u64),
+    /// 打开一条流。`sid` 由插件分配（奇数）。`done` 成功时 payload 是 [`ZStreamParams`] 的 8 字节小端形式。
+    pub open_stream: unsafe extern "C" fn(
+        host: *mut c_void,
+        handle: u64,
+        call: ZCall,
+        sid: u64,
+        done: ZCompletion,
+    ),
+    /// 向对端发送一帧。
+    pub stream_frame: unsafe extern "C" fn(host: *mut c_void, sid: u64, frame: ZFrame),
+    /// 归还对端的发送额度。
+    pub stream_grant: unsafe extern "C" fn(host: *mut c_void, sid: u64, credit: u32),
+    /// 释放一个句柄。
+    pub release_handle: unsafe extern "C" fn(host: *mut c_void, handle: u64) -> ZResult,
+    /// 输出日志。`level`：0 trace、1 debug、2 info、3 warn、4 error；`message` 借用。
+    pub log: unsafe extern "C" fn(host: *mut c_void, level: u32, message: ZBytes),
+}
+
+unsafe impl Send for ZHostApi {}
+unsafe impl Sync for ZHostApi {}
+
+/// 插件入口描述，由动态库（或静态插件）填写。
+#[repr(C)]
+pub struct ZPluginEntry {
+    /// 本结构的字节数，应填 `core::mem::size_of::<ZPluginEntry>()`。
+    pub size: usize,
+    /// 插件构建时使用的 ABI 主版本。
+    pub abi_major: u16,
+    /// 插件构建时使用的 ABI 次版本。
+    pub abi_minor: u16,
+    /// 对齐填充，必须为 0。
+    pub _pad: u32,
+    /// 创建实例。`host` 指向的函数表在实例存活期间必须保持有效；返回 [`status`] 码。
+    pub create: unsafe extern "C" fn(host: *const ZHostApi, out: *mut ZInstance) -> u32,
+}
+
+/// 动态库导出的函数签名（符号名见 [`ENTRY_SYMBOL`]）：`out` 由库填写，返回 [`status`] 码。
+pub type EntryFn = unsafe extern "C" fn(out: *mut ZPluginEntry) -> u32;
+
+/// 静态插件的描述（普通 Rust 结构，不是 `repr(C)`）：清单文本加入口。
+pub struct StaticPlugin {
+    /// 插件清单（`zpf.toml`）的文本内容。
+    pub manifest: &'static str,
+    /// 插件入口。
+    pub entry: ZPluginEntry,
+}
+
+/// 字符串列表解码错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrListError {
+    /// 列表在 4 字节长度头处被截断。
+    Truncated,
+    /// 某项声明的长度超过剩余字节数。
+    LengthOutOfBounds,
+}
+
+/// 字符串列表的无堆分配遍历器。
+///
+/// 编码格式：每项是 4 字节小端长度加对应字节，依次拼接，空列表为空字节串。
+/// 本 crate 不提供编码函数（编码需要堆分配，由 kernel 和 SDK 各自实现）。
+///
+/// 遇到截断或长度越界时返回一次 `Err`，之后迭代终止。
+#[derive(Clone, Debug)]
+pub struct StrList<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> StrList<'a> {
+    /// 从编码后的字节创建遍历器。
+    pub fn new(bytes: &'a [u8]) -> Self {
+        StrList { rest: bytes }
+    }
+}
+
+impl<'a> Iterator for StrList<'a> {
+    type Item = Result<&'a [u8], StrListError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let Some((head, body)) = self.rest.split_first_chunk::<4>() else {
+            self.rest = &[];
+            return Some(Err(StrListError::Truncated));
+        };
+        let len = u32::from_le_bytes(*head) as usize;
+        if len > body.len() {
+            self.rest = &[];
+            return Some(Err(StrListError::LengthOutOfBounds));
+        }
+        let (item, rest) = body.split_at(len);
+        self.rest = rest;
+        Some(Ok(item))
+    }
+}
+
+/// 版本协商：返回 `Ok(())` 或应当以其拒绝加载的错误消息。
+///
+/// 检查 `abi_major == ABI_MAJOR` 且 `size >= size_of::<ZPluginEntry>()`。
+pub fn check_entry(entry: &ZPluginEntry) -> Result<(), &'static str> {
+    if entry.abi_major != ABI_MAJOR {
+        return Err("插件 ABI 主版本与内核不一致");
+    }
+    if entry.size < core::mem::size_of::<ZPluginEntry>() {
+        return Err("插件入口结构 ZPluginEntry 的 size 过小");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::vec::Vec;
+
+    /// 测试用的计数释放函数：`owner` 指向一个 `AtomicUsize`。
+    unsafe extern "C" fn count_release(owner: *mut c_void) {
+        let counter = &*(owner as *const AtomicUsize);
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 测试用编码 helper：每项 4 字节小端长度加字节。
+    fn encode_list(items: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for item in items {
+            out.extend_from_slice(&(item.len() as u32).to_le_bytes());
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    unsafe extern "C" fn dummy_create(_host: *const ZHostApi, _out: *mut ZInstance) -> u32 {
+        status::OK
+    }
+
+    fn entry(abi_major: u16, size: usize) -> ZPluginEntry {
+        ZPluginEntry {
+            size,
+            abi_major,
+            abi_minor: ABI_MINOR,
+            _pad: 0,
+            create: dummy_create,
+        }
+    }
+
+    #[test]
+    fn zbytes_空缓冲() {
+        let b = ZBytes::EMPTY;
+        assert!(b.ptr.is_null());
+        assert_eq!(b.len, 0);
+        assert!(b.release.is_none());
+        assert_eq!(unsafe { b.as_slice() }, b"");
+    }
+
+    #[test]
+    fn zbytes_借用() {
+        let data = b"hello";
+        let b = ZBytes::borrowed(data);
+        assert_eq!(b.len, 5);
+        assert!(b.release.is_none());
+        assert!(b.owner.is_null());
+        assert_eq!(unsafe { b.as_slice() }, data);
+
+        // 借用空切片同样得到空切片
+        let e = ZBytes::borrowed(&[]);
+        assert_eq!(unsafe { e.as_slice() }, b"");
+    }
+
+    #[test]
+    fn zbytes_长度为零时忽略空指针() {
+        let b = ZBytes {
+            ptr: core::ptr::null(),
+            len: 0,
+            owner: core::ptr::null_mut(),
+            release: None,
+        };
+        assert_eq!(unsafe { b.as_slice() }, b"");
+    }
+
+    #[test]
+    fn zbytes_release_幂等只调用一次() {
+        let counter = AtomicUsize::new(0);
+        let data = b"payload";
+        let mut b = ZBytes {
+            ptr: data.as_ptr(),
+            len: data.len(),
+            owner: &counter as *const AtomicUsize as *mut c_void,
+            release: Some(count_release),
+        };
+        unsafe {
+            b.release();
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            // 已置空
+            assert!(b.ptr.is_null());
+            assert_eq!(b.len, 0);
+            assert!(b.owner.is_null());
+            assert!(b.release.is_none());
+            // 重复调用无害
+            b.release();
+            b.release();
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn zbytes_借用时_release_无操作() {
+        let data = b"abc";
+        let mut b = ZBytes::borrowed(data);
+        unsafe { b.release() };
+        assert!(b.ptr.is_null());
+        assert_eq!(b.len, 0);
+    }
+
+    #[test]
+    fn strlist_往返() {
+        let items: [&[u8]; 4] = [b"k1", b"", b"value-2", "中文".as_bytes()];
+        let enc = encode_list(&items);
+        let got: Vec<&[u8]> = StrList::new(&enc).map(|r| r.unwrap()).collect();
+        assert_eq!(got, items);
+    }
+
+    #[test]
+    fn strlist_空列表() {
+        assert_eq!(StrList::new(&[]).count(), 0);
+    }
+
+    #[test]
+    fn strlist_头部截断() {
+        let mut enc = encode_list(&[b"ab"]);
+        enc.extend_from_slice(&[1, 0]); // 第二项只有 2 字节长度头
+        let mut it = StrList::new(&enc);
+        assert_eq!(it.next(), Some(Ok(&b"ab"[..])));
+        assert_eq!(it.next(), Some(Err(StrListError::Truncated)));
+        assert_eq!(it.next(), None);
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn strlist_长度越界() {
+        let mut enc = encode_list(&[b"ab"]);
+        enc.extend_from_slice(&10u32.to_le_bytes());
+        enc.extend_from_slice(b"xyz"); // 声明 10 字节，只有 3 字节
+        let mut it = StrList::new(&enc);
+        assert_eq!(it.next(), Some(Ok(&b"ab"[..])));
+        assert_eq!(it.next(), Some(Err(StrListError::LengthOutOfBounds)));
+        assert_eq!(it.next(), None);
+
+        // 极大的长度值也不会溢出或 panic
+        let huge = u32::MAX.to_le_bytes();
+        let mut it = StrList::new(&huge);
+        assert_eq!(it.next(), Some(Err(StrListError::LengthOutOfBounds)));
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn strlist_恰好用尽的末项长度() {
+        let enc = encode_list(&[b"abc"]);
+        let mut it = StrList::new(&enc);
+        assert_eq!(it.next(), Some(Ok(&b"abc"[..])));
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn stream_params_往返() {
+        let p = ZStreamParams {
+            initial_credit: 0x0102_0304,
+            max_frame_size: 0x0A0B_0C0D,
+        };
+        let b = p.to_le_bytes();
+        assert_eq!(b, [4, 3, 2, 1, 0x0D, 0x0C, 0x0B, 0x0A]);
+        assert_eq!(ZStreamParams::from_le_bytes(&b), Some(p));
+    }
+
+    #[test]
+    fn stream_params_长度不对返回_none() {
+        assert_eq!(ZStreamParams::from_le_bytes(&[]), None);
+        assert_eq!(ZStreamParams::from_le_bytes(&[0; 7]), None);
+        assert_eq!(ZStreamParams::from_le_bytes(&[0; 9]), None);
+    }
+
+    #[test]
+    fn zresult_ok() {
+        let data = b"reply";
+        let r = ZResult::ok(ZBytes::borrowed(data), codec::JSON);
+        assert_eq!(r.code, status::OK);
+        assert_eq!(r.retryable, 0);
+        assert_eq!(r.codec, codec::JSON);
+        assert_eq!(r._pad, [0; 2]);
+        assert_eq!(unsafe { r.payload.as_slice() }, data);
+        assert_eq!(r.details.len, 0);
+        assert!(r.details.release.is_none());
+    }
+
+    #[test]
+    fn zresult_err() {
+        let msg = "出错了".as_bytes();
+        let r = ZResult::err(status::UNAVAILABLE, true, ZBytes::borrowed(msg));
+        assert_eq!(r.code, status::UNAVAILABLE);
+        assert_eq!(r.retryable, 1);
+        assert_eq!(r.codec, codec::RAW);
+        assert_eq!(unsafe { r.payload.as_slice() }, msg);
+        assert_eq!(r.details.len, 0);
+
+        let r = ZResult::err(status::INTERNAL, false, ZBytes::EMPTY);
+        assert_eq!(r.retryable, 0);
+    }
+
+    #[test]
+    fn check_entry_接受合法入口() {
+        assert_eq!(
+            check_entry(&entry(ABI_MAJOR, size_of::<ZPluginEntry>())),
+            Ok(())
+        );
+        // size 更大（未来次版本追加字段）也接受
+        assert_eq!(
+            check_entry(&entry(ABI_MAJOR, size_of::<ZPluginEntry>() + 16)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn check_entry_拒绝主版本不一致() {
+        let e = entry(ABI_MAJOR + 1, size_of::<ZPluginEntry>());
+        assert!(check_entry(&e).unwrap_err().contains("主版本"));
+        let e = entry(0, size_of::<ZPluginEntry>());
+        assert!(check_entry(&e).is_err());
+    }
+
+    #[test]
+    fn check_entry_拒绝_size_过小() {
+        let e = entry(ABI_MAJOR, size_of::<ZPluginEntry>() - 1);
+        assert!(check_entry(&e).unwrap_err().contains("size"));
+        let e = entry(ABI_MAJOR, 0);
+        assert!(check_entry(&e).is_err());
+    }
+
+    #[test]
+    fn 常量与符号名() {
+        assert_eq!(ENTRY_SYMBOL, b"zpf_plugin_entry_v1\0");
+        assert_eq!(status::OK, 0);
+        assert_eq!(status::INTERNAL, 10);
+        assert_eq!(codec::RAW, 2);
+        assert_eq!(frame_kind::ERROR, 2);
+    }
+
+    /// 锁定 64 位平台上每个 `repr(C)` 结构体的布局，防止无意改动 ABI。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn 布局锁定_64位() {
+        // ZBytes: ptr + len + owner + release
+        assert_eq!(size_of::<ZBytes>(), 32);
+        assert_eq!(align_of::<ZBytes>(), 8);
+        assert_eq!(offset_of!(ZBytes, ptr), 0);
+        assert_eq!(offset_of!(ZBytes, len), 8);
+        assert_eq!(offset_of!(ZBytes, owner), 16);
+        assert_eq!(offset_of!(ZBytes, release), 24);
+
+        // ZResult: code(4) retryable(1) codec(1) pad(2) payload(32) details(32)
+        assert_eq!(size_of::<ZResult>(), 72);
+        assert_eq!(align_of::<ZResult>(), 8);
+        assert_eq!(offset_of!(ZResult, code), 0);
+        assert_eq!(offset_of!(ZResult, retryable), 4);
+        assert_eq!(offset_of!(ZResult, codec), 5);
+        assert_eq!(offset_of!(ZResult, _pad), 6);
+        assert_eq!(offset_of!(ZResult, payload), 8);
+        assert_eq!(offset_of!(ZResult, details), 40);
+
+        // ZCompletion: ctx + complete
+        assert_eq!(size_of::<ZCompletion>(), 16);
+        assert_eq!(align_of::<ZCompletion>(), 8);
+
+        // ZCall
+        assert_eq!(size_of::<ZCall>(), 216);
+        assert_eq!(align_of::<ZCall>(), 8);
+        assert_eq!(offset_of!(ZCall, call_id), 0);
+        assert_eq!(offset_of!(ZCall, method), 8);
+        assert_eq!(offset_of!(ZCall, payload), 40);
+        assert_eq!(offset_of!(ZCall, codec), 72);
+        assert_eq!(offset_of!(ZCall, caller), 80);
+        assert_eq!(offset_of!(ZCall, origin), 112);
+        assert_eq!(offset_of!(ZCall, traceparent), 144);
+        assert_eq!(offset_of!(ZCall, headers), 176);
+        assert_eq!(offset_of!(ZCall, deadline_ms), 208);
+
+        // ZFrame: kind(4) code(4) retryable(1) pad(7) data(32)
+        assert_eq!(size_of::<ZFrame>(), 48);
+        assert_eq!(align_of::<ZFrame>(), 8);
+        assert_eq!(offset_of!(ZFrame, kind), 0);
+        assert_eq!(offset_of!(ZFrame, code), 4);
+        assert_eq!(offset_of!(ZFrame, retryable), 8);
+        assert_eq!(offset_of!(ZFrame, data), 16);
+
+        // ZStreamParams
+        assert_eq!(size_of::<ZStreamParams>(), 8);
+        assert_eq!(align_of::<ZStreamParams>(), 4);
+
+        // ZInstanceVTable: size + 9 个函数指针
+        assert_eq!(size_of::<ZInstanceVTable>(), 80);
+        assert_eq!(align_of::<ZInstanceVTable>(), 8);
+        assert_eq!(offset_of!(ZInstanceVTable, size), 0);
+        assert_eq!(offset_of!(ZInstanceVTable, init), 8);
+        assert_eq!(offset_of!(ZInstanceVTable, destroy), 72);
+
+        // ZInstance: this + vtable
+        assert_eq!(size_of::<ZInstance>(), 16);
+        assert_eq!(align_of::<ZInstance>(), 8);
+
+        // ZHostApi: size + host + plugin_id(32) + worker_threads(4) + pad(4) + 11 个函数指针
+        assert_eq!(size_of::<ZHostApi>(), 144);
+        assert_eq!(align_of::<ZHostApi>(), 8);
+        assert_eq!(offset_of!(ZHostApi, host), 8);
+        assert_eq!(offset_of!(ZHostApi, plugin_id), 16);
+        assert_eq!(offset_of!(ZHostApi, worker_threads), 48);
+        assert_eq!(offset_of!(ZHostApi, register), 56);
+        assert_eq!(offset_of!(ZHostApi, log), 136);
+
+        // ZPluginEntry: size + major(2) minor(2) pad(4) + create
+        assert_eq!(size_of::<ZPluginEntry>(), 24);
+        assert_eq!(align_of::<ZPluginEntry>(), 8);
+        assert_eq!(offset_of!(ZPluginEntry, abi_major), 8);
+        assert_eq!(offset_of!(ZPluginEntry, abi_minor), 10);
+        assert_eq!(offset_of!(ZPluginEntry, create), 16);
+    }
+}

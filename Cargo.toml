@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zpf-kernel"]
+members = ["crates/zpf-abi", "crates/zpf-kernel"]
 
 [workspace.package]
 version = "0.1.0"
