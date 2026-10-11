@@ -8,7 +8,7 @@
 //! - [`wait`]：带超时的轮询辅助，用来等待异步状态收敛，测试里不靠 `sleep` 猜时间。
 //!
 //! 集成测试本身在 `tests/` 下：`tests/common` 里是静态与动态加载**共用**的环境与用例，
-//! `tests/static_native.rs` 以静态链接的方式逐个运行它们（C6 的 `dynamic_native.rs` 用 dlopen 再跑一遍）。
+//! `tests/static_native.rs` 以静态链接的方式逐个运行它们，`tests/dynamic_native.rs` 用 dlopen 加载同样的插件再跑一遍，并补充只有动态加载才有的用例。
 
 pub mod driver;
 pub mod manifests;

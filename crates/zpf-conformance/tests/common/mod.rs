@@ -1,9 +1,9 @@
 //! 静态与动态加载**共用**的集成测试环境。
 //!
-//! 结构（C6 的 `dynamic_native.rs` 照此复用）：
+//! 结构（`static_native.rs` 与 `dynamic_native.rs` 各用自己的 `Mode` 复用）：
 //!
 //! - [`Mode`]：插件是怎样装进内核的。`Static` 直接链接 `echo-provider`/`echo-consumer` 的 `PLUGIN`；
-//!   `Dynamic` 由 C6 实现（见 [`provider_specs`]）。
+//!   `Dynamic` 构建它们的 cdylib，摆进临时应用目录，用 `Boot` 从应用配置加载（见 [`dynamic`]）。
 //! - [`build_env`]：构造并启动内核，返回 [`Env`]。**这是唯一依赖加载方式的地方**，
 //!   其余代码只通过驱动插件的 `HostCtx` 与内核交互，所以与加载方式无关。
 //! - `cases.rs` 里的 `pub async fn case_xxx(mode: Mode)`：每个用例自己调用 `build_env(mode, ...)`，
@@ -15,6 +15,7 @@
 #![allow(dead_code)]
 
 pub mod cases;
+pub mod dynamic;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +29,7 @@ use zpf_conformance::DriverFactory;
 use zpf_kernel::error::Result;
 use zpf_kernel::host::{HostCtx, ServiceRef};
 use zpf_kernel::instance::{Codec, Reply};
-use zpf_kernel::kernel::{Kernel, KernelConfig, PluginSpec};
+use zpf_kernel::kernel::{Kernel, KernelBuilder, KernelConfig, PluginSpec};
 use zpf_kernel::router::{BindMode, InvokeOpts};
 use zpf_kernel::state::{LifecycleEvent, PluginState};
 use zpf_kernel::stream::{StreamEnd, StreamLimits};
@@ -38,7 +39,7 @@ use zpf_kernel::stream::{StreamEnd, StreamLimits};
 pub enum Mode {
     /// 静态链接：`PluginSpec::static_native(&PLUGIN)`
     Static,
-    /// 动态加载（dlopen）。C6 实现。
+    /// 动态加载（dlopen）：`Boot` 读取应用配置，从临时目录里的插件包装入 cdylib
     Dynamic,
 }
 
@@ -74,55 +75,69 @@ pub struct Env {
     pub relay: ServiceRef,
     /// 启动之前订阅的生命周期事件，从内核启动的第一个事件开始记录
     events: Mutex<broadcast::Receiver<LifecycleEvent>>,
+    /// 动态模式的临时应用目录，随 `Env` 一起删除（动态库永不卸载，删除文件不影响已装入的库）
+    _app: Option<dynamic::App>,
 }
 
-/// 返回要装进内核的各个提供者与消费者的 `PluginSpec`，**顺序决定“先激活者优先”**：
+/// 静态模式：返回装进内核的各个提供者与消费者的 `PluginSpec`，**顺序决定“先激活者优先”**：
 /// echo 在 echo2 之前，所以 rebindable 句柄总是先落在 `test.echo` 上。
 ///
-/// 这是 `Mode` 唯一分叉的地方。
-///
-/// # C6 需要补的东西
-///
-/// `Mode::Dynamic`：构建 `echo-provider` 与 `echo-consumer` 的 cdylib（`--features zpf_export`），
-/// 在临时目录里摆好产物，并把各自 `zpf.toml` 的 `[runtime.native.targets]` 改成当前宿主三元组指向的真实路径，
-/// 再通过 `Boot`/`DynamicFactory` 得到同样顺序的 `PluginSpec`。
-/// 第二份 provider 用 `zpf_conformance::manifests::echo2_manifest` 由 echo-provider 的清单派生，
-/// 同一个动态库产物再装一次（`dlopen` 同一路径得到同一个库句柄，两个实例的计数器各自独立）。
-fn provider_specs(mode: Mode, options: &Options) -> Vec<PluginSpec> {
+/// 动态模式没有对应的函数：顺序由 `Boot` 的解析结果决定（按发布者、名称排序，`test.echo` 排在 `test.echo2` 之前，
+/// 同样满足上面的要求），见 [`dynamic::builder`]。
+fn static_specs(options: &Options) -> Vec<PluginSpec> {
+    let mut specs = vec![PluginSpec::static_native(&echo_provider::PLUGIN)
+        .unwrap_or_else(|e| panic!("装入 echo-provider 失败: {e}"))];
+    if options.second_provider {
+        specs.push(static_spec_with_manifest(
+            &echo_provider::PLUGIN,
+            &echo2_manifest(echo_provider::PLUGIN.manifest),
+        ));
+    }
+    specs.push(
+        PluginSpec::static_native(&echo_consumer::PLUGIN)
+            .unwrap_or_else(|e| panic!("装入 echo-consumer 失败: {e}")),
+    );
+    specs
+}
+
+/// 按 `mode` 得到装好 provider 与 consumer 的内核构建器（还没有驱动插件）。**这是 `Mode` 唯一分叉的地方。**
+fn plugin_builder(mode: Mode, options: &Options) -> (KernelBuilder, Option<dynamic::App>) {
     match mode {
         Mode::Static => {
-            let mut specs = vec![PluginSpec::static_native(&echo_provider::PLUGIN)
-                .unwrap_or_else(|e| panic!("装入 echo-provider 失败: {e}"))];
-            if options.second_provider {
-                specs.push(static_spec_with_manifest(
-                    &echo_provider::PLUGIN,
-                    &echo2_manifest(echo_provider::PLUGIN.manifest),
-                ));
+            let mut config = KernelConfig::default();
+            if let Some(credit) = options.initial_credit {
+                config.limits = StreamLimits {
+                    initial_credit: credit,
+                    ..StreamLimits::default()
+                };
             }
-            specs.push(
-                PluginSpec::static_native(&echo_consumer::PLUGIN)
-                    .unwrap_or_else(|e| panic!("装入 echo-consumer 失败: {e}")),
-            );
-            specs
+            let mut builder = Kernel::builder().config(config);
+            for spec in static_specs(options) {
+                builder = builder.plugin(spec);
+            }
+            (builder, None)
         }
-        Mode::Dynamic => unimplemented!("Mode::Dynamic 由 C6 实现，见 provider_specs 的文档"),
+        Mode::Dynamic => {
+            let (builder, app) = dynamic::builder(options);
+            (builder, Some(app))
+        }
     }
 }
 
 /// 构造并启动内核，确认全部插件都进入 `Active`。
 pub async fn build_env(mode: Mode, options: Options) -> Env {
-    let driver = DriverFactory::new();
-    let mut config = KernelConfig::default();
-    if let Some(credit) = options.initial_credit {
-        config.limits = StreamLimits {
-            initial_credit: credit,
-            ..StreamLimits::default()
-        };
-    }
-    let mut builder = Kernel::builder().config(config);
-    for spec in provider_specs(mode, &options) {
-        builder = builder.plugin(spec);
-    }
+    let (builder, app) = plugin_builder(mode, &options);
+    start_env(mode, builder, DriverFactory::new(), app).await
+}
+
+/// 在 `builder`（已装好被测插件）上加驱动插件，构建并启动内核，确认全部插件都进入 `Active`。
+/// 需要自己拼内核（例如静态与动态混用）的测试直接用它。
+pub async fn start_env(
+    mode: Mode,
+    builder: KernelBuilder,
+    driver: Arc<DriverFactory>,
+    app: Option<dynamic::App>,
+) -> Env {
     let kernel = builder
         .plugin(driver.spec())
         .build()
@@ -157,6 +172,7 @@ pub async fn build_env(mode: Mode, options: Options) -> Env {
         echo,
         relay,
         events: Mutex::new(events),
+        _app: app,
     }
 }
 

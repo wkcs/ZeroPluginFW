@@ -1,0 +1,11 @@
+[package]
+name = "no-entry"
+description = "zpf 一致性测试插件：合法的动态库，但没有导出入口符号，用来验证加载器对符号缺失的处理"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]

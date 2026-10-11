@@ -55,6 +55,56 @@ pub fn echo2_manifest(base: &str) -> String {
     format!("{renamed}\n[contracts]\n\"test.echo\" = \"^1\"\n")
 }
 
+/// 测试插件清单里占位目标三元组的名字（见各插件 `zpf.toml` 里 `[runtime.native.targets]` 的注释）。
+pub const PLACEHOLDER_TARGET: &str = "placeholder-target";
+
+/// 把清单里的占位目标 `"placeholder-target" = "..."` 换成 `target` 到 `artifact`（相对插件根目录）的真实映射。
+/// 动态加载测试用它让清单指向临时目录里摆好的动态库。
+///
+/// 清单里没有占位行，或者有多行时 panic：说明插件的 `zpf.toml` 与约定不一致。
+pub fn with_native_target(manifest: &str, target: &str, artifact: &str) -> String {
+    let marker = format!("\"{PLACEHOLDER_TARGET}\"");
+    let mut replaced = 0;
+    let lines: Vec<String> = manifest
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with(&marker) {
+                replaced += 1;
+                format!("\"{target}\" = \"{artifact}\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    assert_eq!(
+        replaced, 1,
+        "清单里应当恰好有一行 {marker} 占位目标，实际 {replaced} 行"
+    );
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// 一份最小的 native 插件清单：没有提供也不依赖任何能力，只有一个目标三元组到产物的映射。
+/// 用于 `bad-abi`、`no-entry` 这类只测加载器行为的动态库。
+pub fn bare_native_manifest(name: &str, target: &str, artifact: &str) -> String {
+    format!(
+        r#"schema = 1
+
+[plugin]
+name = "{name}"
+version = "1.0.0"
+publisher = "{PUBLISHER}"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"{target}" = "{artifact}"
+"#
+    )
+}
+
 /// 用 `plugin` 的入口与 `manifest_text` 这份（可以与 `plugin.manifest` 不同的）清单构造 [`PluginSpec`]。
 ///
 /// `PluginSpec::static_native` 只会用插件自带的清单，装不出“同一份代码的第二个插件”，所以这里自己拼：
@@ -102,6 +152,45 @@ mod tests {
         assert_eq!(consumer.plugin.name, "test.consumer");
         assert_eq!(consumer.provides[0].interface, "test.consumer/relay@1.0.0");
         assert_eq!(consumer.requires.len(), 1);
+    }
+
+    #[test]
+    fn placeholder_target_is_replaced_in_every_test_plugin_manifest() {
+        for text in [
+            echo_provider::PLUGIN.manifest,
+            echo_consumer::PLUGIN.manifest,
+        ] {
+            let rewritten =
+                with_native_target(text, "x86_64-unknown-linux-gnu", "artifacts/libx.so");
+            let manifest = parse(&rewritten);
+            assert_eq!(
+                manifest
+                    .runtime
+                    .native
+                    .targets
+                    .get("x86_64-unknown-linux-gnu"),
+                Some(&"artifacts/libx.so".to_string())
+            );
+            assert!(!manifest
+                .runtime
+                .native
+                .targets
+                .contains_key(PLACEHOLDER_TARGET));
+            assert_eq!(manifest.runtime.native.targets.len(), 1);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "占位目标")]
+    fn rewriting_a_manifest_without_the_placeholder_panics() {
+        with_native_target(&bare_native_manifest("test.x", "t", "a"), "u", "b");
+    }
+
+    #[test]
+    fn bare_manifest_is_valid() {
+        let m = parse(&bare_native_manifest("test.bare", "some-target", "a/b.so"));
+        assert_eq!(m.plugin.name, "test.bare");
+        assert_eq!(m.native_artifact("some-target").unwrap(), "a/b.so");
     }
 
     #[test]
