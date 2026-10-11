@@ -278,6 +278,15 @@ impl Manifest {
                     self.check_publisher_ref(p)
                         .map_err(|m| err(&format!("{table}.{name}.publisher"), m))?;
                 }
+                if table == "dependencies"
+                    && *name == self.plugin.name
+                    && self.dep_publisher(spec) == self.plugin.publisher
+                {
+                    return Err(err(
+                        &format!("dependencies.{name}"),
+                        "插件不能依赖自己".into(),
+                    ));
+                }
             }
         }
 
@@ -531,6 +540,31 @@ when = "lazy"
         );
         let m = parse(&extra).unwrap();
         assert_eq!(m.dep_publisher(&m.dependencies["zero.tool"]), fp2());
+    }
+
+    #[test]
+    fn rejects_dependency_on_itself() {
+        let err = parse("[dependencies]\n\"zero.agent\" = \"^1\"").unwrap_err();
+        assert_eq!(err.field, "dependencies.zero.agent");
+        assert!(err.message.contains("不能依赖自己"), "{err}");
+
+        // 显式写成与自己相同的发布者指纹，同样是依赖自己
+        let extra = format!(
+            "[dependencies]\n\"zero.agent\" = {{ version = \"^1\", publisher = \"{}\" }}",
+            fp()
+        );
+        let err = parse(&extra).unwrap_err();
+        assert_eq!(err.field, "dependencies.zero.agent");
+    }
+
+    #[test]
+    fn dependency_on_same_name_from_other_publisher_is_allowed() {
+        let extra = format!(
+            "[dependencies]\n\"zero.agent\" = {{ version = \"^1\", publisher = \"{}\" }}",
+            fp2()
+        );
+        let m = parse(&extra).unwrap();
+        assert_eq!(m.dep_publisher(&m.dependencies["zero.agent"]), fp2());
     }
 
     #[test]

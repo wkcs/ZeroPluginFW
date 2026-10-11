@@ -412,6 +412,26 @@ mod tests {
     }
 
     #[test]
+    fn cycle_path_excludes_non_cycle_downstream_nodes() {
+        let a = plugin(
+            "test.a",
+            "[[provides]]\ninterface = \"test.a/svc@1.0.0\"\n[contracts]\n\"test.b\" = \"^1\"\n[[requires]]\ninterface = \"test.b/svc@^1\"",
+        );
+        let b = plugin(
+            "test.b",
+            "[[provides]]\ninterface = \"test.b/svc@1.0.0\"\n[contracts]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"",
+        );
+        // c 硬依赖 a，挂在环的下游，但自己不在环上
+        let c = plugin("test.c", "[dependencies]\n\"test.a\" = \"^1\"");
+        let g = graph_of(&[a, b, c]);
+        let GraphError::Cycle(path) = g.layers().unwrap_err();
+        assert_eq!(path.first(), path.last());
+        assert!(path.contains(&"test.a".to_string()), "{path:?}");
+        assert!(path.contains(&"test.b".to_string()), "{path:?}");
+        assert!(!path.contains(&"test.c".to_string()), "{path:?}");
+    }
+
+    #[test]
     fn lazy_edge_breaks_a_cycle() {
         let a = plugin(
             "test.a",
