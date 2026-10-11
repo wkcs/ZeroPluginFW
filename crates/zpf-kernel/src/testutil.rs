@@ -70,6 +70,10 @@ pub struct MockInstance {
     pub fail_start: bool,
     pub hang_start: bool,
     pub panic_start: bool,
+    pub panic_stop: bool,
+    pub hang_stop: bool,
+    /// 设置后，`start` 要等到这个信号才返回
+    pub start_gate: Option<Arc<tokio::sync::Notify>>,
     /// 进入过 `invoke` 的次数
     pub invoked: AtomicUsize,
     /// `invoke` 的 Future 在完成前被丢弃（即被取消）的次数
@@ -89,6 +93,9 @@ impl MockInstance {
             fail_start: false,
             hang_start: false,
             panic_start: false,
+            panic_stop: false,
+            hang_stop: false,
+            start_gate: None,
             invoked: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
             last_call: Mutex::new(None),
@@ -150,6 +157,9 @@ impl Instance for MockInstance {
         if self.hang_start {
             std::future::pending::<()>().await;
         }
+        if let Some(gate) = &self.start_gate {
+            gate.notified().await;
+        }
         if self.fail_start {
             return Err(ZpfError::new(ErrorCode::Internal, "start 失败（测试注入）"));
         }
@@ -158,6 +168,12 @@ impl Instance for MockInstance {
 
     async fn stop(&self) -> Result<()> {
         self.record("stop");
+        if self.panic_stop {
+            panic!("stop 中 panic（测试注入）");
+        }
+        if self.hang_stop {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 
@@ -262,6 +278,13 @@ struct HostedMock {
     mock: Arc<MockInstance>,
     host: HostCtx,
     init_hook: Option<InitHook>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for HostedMock {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -298,6 +321,8 @@ pub struct MockFactory {
     init_hook: Option<InitHook>,
     pub fail_create: bool,
     host: Mutex<Option<HostCtx>>,
+    /// 这个工厂创建的实例被释放（Drop）的次数
+    pub dropped: Arc<AtomicUsize>,
 }
 
 impl MockFactory {
@@ -307,6 +332,7 @@ impl MockFactory {
             init_hook: None,
             fail_create: false,
             host: Mutex::new(None),
+            dropped: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -337,6 +363,7 @@ impl PluginFactory for MockFactory {
             mock: self.mock.clone(),
             host,
             init_hook: self.init_hook.clone(),
+            drops: self.dropped.clone(),
         }))
     }
 }

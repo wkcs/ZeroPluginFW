@@ -1,12 +1,19 @@
 //! `Kernel` 门面与生命周期编排（04 章第 1、3、4 节）。
 //!
 //! - **启动**：先把每个插件从 `Discovered` 推进到 `Resolved`（依赖或加载器不满足的直接 `Failed`），
-//!   再按依赖图的拓扑分层逐层并行启动（装入、`init`、`start`、发布能力）。
-//!   某个插件失败时，只有**必须依赖**它的下游被跳过（停在 `Resolved` 并记录原因），无关插件照常启动。
+//!   再按依赖图的拓扑分层逐层并行启动（装入、`init`、`start`）。一层全部结束后，
+//!   这一层成功的插件按节点序依次发布能力并进入 `Active`，所以 `lookup-one` 的“先激活者优先”
+//!   在多次运行之间是确定的。
+//!   某个插件失败时，只有**必须依赖**它的下游被跳过（停在 `Resolved` 并记录原因）：
+//!   必需的能力依赖只在存活的提供者少于 `min` 个时才阻塞，无关插件照常启动。
 //! - **停止**：按分层逆序并行。每个插件先从注册表移除能力，再排空在途调用（超时则取消），
 //!   然后调用 `stop`，最后卸载实例并回收句柄。
 //! - **故障**：提供者返回 `PluginFault` 时，路由通知这里把它从 `Active` 标记为 `Failed`。
 //!   重启策略在 M5。
+//!
+//! `start` 与 `shutdown` 把编排放到独立的任务里执行：调用方丢弃它们返回的 Future 不会让
+//! 编排停在半途。持有 [`Kernel`] 的一方在退出前必须调用 [`Kernel::shutdown`]，
+//! 丢弃 `Kernel` 本身不会停止插件。
 //!
 //! 每次状态迁移都会通过 [`Kernel::subscribe`] 广播一个 [`LifecycleEvent`]。
 
@@ -31,6 +38,7 @@ use crate::state::{LifecycleEvent, PluginState, StateMachine};
 use crate::stream::StreamLimits;
 
 const EVENT_CAPACITY: usize = 1024;
+const FAULT_REASON: &str = "运行期故障: 提供者返回了 PluginFault";
 
 /// 一个待启动的插件：清单、启动配置，以及装入后的构造入口。
 pub struct PluginSpec {
@@ -167,6 +175,7 @@ impl KernelBuilder {
                         machine: StateMachine::new(name),
                         reason: None,
                         slot: None,
+                        fault_pending: false,
                     }),
                 }
             })
@@ -210,6 +219,8 @@ struct NodeRuntime {
     machine: StateMachine,
     reason: Option<String>,
     slot: Option<Arc<InstanceSlot>>,
+    /// 在 `Loaded`/`Initialized` 期间收到的 `PluginFault`，进入 `Active` 后立刻处理
+    fault_pending: bool,
 }
 
 struct Node {
@@ -287,8 +298,34 @@ impl Kernel {
     }
 
     /// 启动全部插件。只能调用一次。单个插件失败不会让它返回错误，请用 [`Kernel::status`] 查看。
+    ///
+    /// 编排在独立任务里进行，丢弃这个 Future 不会中断启动。
     pub async fn start(&self) -> Result<()> {
-        let inner = &self.inner;
+        let inner = self.inner.clone();
+        tokio::spawn(async move { inner.run_start().await })
+            .await
+            .unwrap_or_else(|e| {
+                Err(ZpfError::new(
+                    ErrorCode::Internal,
+                    format!("启动编排任务异常: {e}"),
+                ))
+            })
+    }
+
+    /// 按启动的逆序停止全部插件。内核没有启动，或已经停止时什么也不做。
+    ///
+    /// 编排在独立任务里进行，丢弃这个 Future 不会中断停止。
+    pub async fn shutdown(&self) {
+        let inner = self.inner.clone();
+        if let Err(e) = tokio::spawn(async move { inner.run_shutdown().await }).await {
+            tracing::error!("停止编排任务异常: {e}");
+        }
+    }
+}
+
+impl Inner {
+    async fn run_start(self: &Arc<Self>) -> Result<()> {
+        let inner = self;
         let mut phase = inner.phase.lock().await;
         if *phase != Phase::NotStarted {
             return Err(ZpfError::new(
@@ -335,9 +372,10 @@ impl Kernel {
                 let handle = set.spawn(async move { (node, inner.start_node(node).await) });
                 task_nodes.insert(handle.id(), node);
             }
+            let mut started: Vec<usize> = Vec::new();
             while let Some(joined) = set.join_next().await {
                 match joined {
-                    Ok((_, Ok(()))) => {}
+                    Ok((node, Ok(()))) => started.push(node),
                     Ok((node, Err(_))) => {
                         unavailable.insert(node);
                     }
@@ -350,13 +388,19 @@ impl Kernel {
                     }
                 }
             }
+            // 任务完成的先后顺序不确定，按节点序发布才能让“先激活者优先”可复现
+            started.sort_unstable();
+            for node in started {
+                if !inner.activate(node) {
+                    unavailable.insert(node);
+                }
+            }
         }
         Ok(())
     }
 
-    /// 按启动的逆序停止全部插件。内核没有启动，或已经停止时什么也不做。
-    pub async fn shutdown(&self) {
-        let inner = &self.inner;
+    async fn run_shutdown(self: &Arc<Self>) {
+        let inner = self;
         let mut phase = inner.phase.lock().await;
         if *phase != Phase::Running {
             return;
@@ -385,9 +429,7 @@ impl Kernel {
             task.abort();
         }
     }
-}
 
-impl Inner {
     fn state_of(&self, node: usize) -> PluginState {
         self.nodes[node].runtime.lock().unwrap().machine.state()
     }
@@ -398,17 +440,39 @@ impl Inner {
 
     /// 执行一次状态迁移并广播事件。非法迁移是内核自身的 bug，只记录错误。
     fn transition(&self, node: usize, to: PluginState, reason: Option<String>) {
-        let event = {
-            let mut rt = self.nodes[node].runtime.lock().unwrap();
-            match rt.machine.transition(to, reason.clone()) {
-                Ok(event) => {
-                    rt.reason = reason;
-                    event
-                }
-                Err(e) => {
-                    tracing::error!("内核 bug: {e}");
-                    return;
-                }
+        let mut rt = self.nodes[node].runtime.lock().unwrap();
+        self.transition_locked(&mut rt, to, reason);
+    }
+
+    /// 只有节点当前恰好处于 `from` 时才迁移，检查与迁移在同一把锁里。返回是否由本次调用完成了迁移。
+    /// 并发的 `stop` 与故障处理靠它决定谁先到、谁来做后续的副作用。
+    fn transition_if(
+        &self,
+        node: usize,
+        from: PluginState,
+        to: PluginState,
+        reason: Option<String>,
+    ) -> bool {
+        let mut rt = self.nodes[node].runtime.lock().unwrap();
+        rt.machine.state() == from && self.transition_locked(&mut rt, to, reason)
+    }
+
+    /// 在已经持有节点锁时迁移。事件在锁内发送（广播发送不会阻塞），
+    /// 同一个节点的事件顺序因此与迁移顺序一致。
+    fn transition_locked(
+        &self,
+        rt: &mut NodeRuntime,
+        to: PluginState,
+        reason: Option<String>,
+    ) -> bool {
+        let event = match rt.machine.transition(to, reason.clone()) {
+            Ok(event) => {
+                rt.reason = reason;
+                event
+            }
+            Err(e) => {
+                tracing::error!("内核 bug: {e}");
+                return false;
             }
         };
         match &event.reason {
@@ -422,22 +486,45 @@ impl Inner {
         }
         // 没有订阅者时发送失败是正常的
         let _ = self.events.send(event);
+        true
     }
 
-    /// 清理插件已经留下的痕迹（能力、槽位），再迁移到 `Failed`。返回原因，方便直接 `Err(...)`。
+    /// 清理插件已经留下的痕迹，再迁移到 `Failed`（用于启动阶段的失败）。返回原因，方便直接 `Err(...)`。
     fn fail(&self, node: usize, reason: String) -> String {
-        let slot = self.nodes[node].runtime.lock().unwrap().slot.clone();
-        self.registry.withdraw(self.nodes[node].instance_id);
+        self.cleanup_failed(node, &reason);
+        self.transition(node, PluginState::Failed, Some(reason.clone()));
+        reason
+    }
+
+    /// 已经 `Active` 的插件发生故障：只有赢得 `Active -> Failed` 的一方才做清理。
+    fn fail_active(&self, node: usize, reason: String) -> bool {
+        if !self.transition_if(
+            node,
+            PluginState::Active,
+            PluginState::Failed,
+            Some(reason.clone()),
+        ) {
+            return false;
+        }
+        self.cleanup_failed(node, &reason);
+        true
+    }
+
+    /// 失败插件的善后：撤回能力，让在途调用以 `PluginFault` 结束
+    /// （04 章第 8 节，消费者可以按可重试处理），并回收它持有的句柄。
+    /// 实例本身留到卸载时再释放。
+    fn cleanup_failed(&self, node: usize, reason: &str) {
+        let n = &self.nodes[node];
+        let slot = n.runtime.lock().unwrap().slot.clone();
+        self.registry.withdraw(n.instance_id);
         if let Some(slot) = slot {
             slot.close();
-            // 仍在执行的调用以 PluginFault 结束（04 章第 8 节），消费者可以按可重试处理
             slot.cancel_with(ZpfError::new(
                 ErrorCode::PluginFault,
                 format!("插件 {} 已失败: {reason}", slot.plugin()),
             ));
         }
-        self.transition(node, PluginState::Failed, Some(reason.clone()));
-        reason
+        self.router.release_owner(n.instance_id);
     }
 
     /// M1 只有 native 加载器；其他加载器的实现是 M3（ADR-012：加载器本身是进程内 native 插件）。
@@ -489,7 +576,23 @@ impl Inner {
         }
     }
 
-    /// `Resolved -> Loaded -> Initialized -> Active`。失败时已经迁移到 `Failed`。
+    /// `stop` 回调在独立任务里执行：它 panic 或超时都只会变成一条警告，
+    /// 不会让插件卡在 `Stopping`。
+    async fn run_stop(&self, instance: Arc<dyn Instance>) -> std::result::Result<(), String> {
+        let timeout = self.cfg.callback_timeout;
+        let mut task = tokio::spawn(async move { instance.stop().await });
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(format!("stop失败: {e}")),
+            Ok(Err(e)) => Err(format!("stop 回调异常: {e}")),
+            Err(_) => {
+                task.abort();
+                Err(format!("stop超时（{timeout:?}）"))
+            }
+        }
+    }
+
+    /// `Resolved -> Loaded -> Initialized`，之后由 `activate` 发布并进入 `Active`。。失败时已经迁移到 `Failed`。
     async fn start_node(self: &Arc<Self>, node: usize) -> std::result::Result<(), String> {
         let n = &self.nodes[node];
         let mut instance: Option<Arc<dyn Instance>> = None;
@@ -529,20 +632,44 @@ impl Inner {
         }
         self.transition(node, PluginState::Initialized, None);
 
-        if let (Some(instance), Some(slot)) = (&instance, &slot) {
+        if let Some(instance) = &instance {
             if let Err(reason) = self.run_callback("start", instance.start()).await {
                 return Err(self.fail(node, reason));
             }
+        }
+        // 发布能力并进入 Active 由 `activate` 在整层结束后统一完成
+        Ok(())
+    }
+
+    /// 发布能力并进入 `Active`。返回 `false` 表示插件在此之前已经失败，或在发布后
+    /// 立刻被报告了故障（此时已经转入 `Failed`）。
+    fn activate(&self, node: usize) -> bool {
+        if self.state_of(node) != PluginState::Initialized {
+            return false;
+        }
+        let slot = self.nodes[node].runtime.lock().unwrap().slot.clone();
+        if let Some(slot) = &slot {
             self.registry.publish(slot);
         }
         self.transition(node, PluginState::Active, None);
-        Ok(())
+        let faulted = std::mem::take(&mut self.nodes[node].runtime.lock().unwrap().fault_pending);
+        if faulted {
+            self.fail_active(node, FAULT_REASON.to_string());
+            return false;
+        }
+        true
     }
 
     /// `Active -> Stopping -> Stopped -> Unloaded`。
     async fn stop_node(self: &Arc<Self>, node: usize) {
         let n = &self.nodes[node];
-        self.transition(node, PluginState::Stopping, None);
+        if !self.transition_if(node, PluginState::Active, PluginState::Stopping, None) {
+            // 在读到 Active 之后、迁移之前，故障处理抢先把它标成了 Failed：按失败的插件卸载
+            if self.state_of(node) == PluginState::Failed {
+                self.unload_failed(node);
+            }
+            return;
+        }
         let slot = n.runtime.lock().unwrap().slot.clone();
         // 先从快照移除，新的查找看不到它；再排空在途调用
         self.registry.withdraw(n.instance_id);
@@ -565,7 +692,7 @@ impl Inner {
                 ),
             }
             if let Some(instance) = slot.instance() {
-                if let Err(reason) = self.run_callback("stop", instance.stop()).await {
+                if let Err(reason) = self.run_stop(instance).await {
                     tracing::warn!("插件 {}: {reason}", slot.plugin());
                 }
             }
@@ -591,15 +718,31 @@ impl Inner {
         }
     }
 
-    /// 路由报告某个实例返回了 `PluginFault`：`Active -> Failed`。
+    /// 路由报告某个实例返回了 `PluginFault`。
+    ///
+    /// - `Active`：转入 `Failed` 并善后；
+    /// - `Loaded`/`Initialized`（能力刚发布、还没进入 `Active`）：记下来，进入 `Active` 时处理；
+    /// - 其他状态（正在停止、已经失败或卸载）：忽略。
     fn on_fault(&self, instance: InstanceId) {
         let Some(node) = self.nodes.iter().position(|n| n.instance_id == instance) else {
             return;
         };
-        if self.state_of(node) != PluginState::Active {
-            return;
+        let failed_now = {
+            let mut rt = self.nodes[node].runtime.lock().unwrap();
+            match rt.machine.state() {
+                PluginState::Active => {
+                    self.transition_locked(&mut rt, PluginState::Failed, Some(FAULT_REASON.into()))
+                }
+                PluginState::Loaded | PluginState::Initialized => {
+                    rt.fault_pending = true;
+                    false
+                }
+                _ => false,
+            }
+        };
+        if failed_now {
+            self.cleanup_failed(node, FAULT_REASON);
         }
-        self.fail(node, "运行期故障: 提供者返回了 PluginFault".to_string());
     }
 
     fn spawn_fault_watcher(self: &Arc<Self>) {
@@ -1259,5 +1402,299 @@ mod tests {
             Some(Unloaded),
             "Failed 的插件在关闭时被卸载"
         );
+    }
+
+    // ---- 评审修复的回归测试 ----
+
+    fn node_of(kernel: &Kernel, name: &str) -> usize {
+        kernel
+            .inner
+            .nodes
+            .iter()
+            .position(|n| n.manifest.plugin.name == name)
+            .unwrap_or_else(|| panic!("没有插件 {name}"))
+    }
+
+    fn report_fault(kernel: &Kernel, name: &str) {
+        let node = node_of(kernel, name);
+        kernel.inner.on_fault(kernel.inner.nodes[node].instance_id);
+    }
+
+    async fn wait_for_log(log: &Log, entry: &str) {
+        for _ in 0..200 {
+            if log.lock().unwrap().iter().any(|e| e == entry) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("日志里始终没有 {entry}");
+    }
+
+    #[tokio::test]
+    async fn a_fault_reported_before_active_is_not_lost() {
+        let log = new_log();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut slow = MockInstance::new("test.a").with_log(&log);
+        slow.start_gate = Some(gate.clone());
+        let f = Arc::new(MockFactory::new(slow));
+        let kernel = Kernel::builder()
+            .plugin(spec("test.a", "", &f))
+            .build()
+            .unwrap();
+        let starting = tokio::spawn({
+            let kernel = kernel.clone();
+            async move { kernel.start().await }
+        });
+        wait_for_log(&log, "start:test.a").await;
+        assert_eq!(kernel.state("test.a"), Some(Initialized));
+
+        report_fault(&kernel, "test.a");
+        gate.notify_one();
+        starting.await.unwrap().unwrap();
+        assert_eq!(
+            kernel.state("test.a"),
+            Some(Failed),
+            "启动窗口里的故障不能丢"
+        );
+        assert!(kernel.registry().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_that_lost_the_race_to_a_fault_still_unloads_the_plugin() {
+        let log = new_log();
+        let f = mock_factory("test.a", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec("test.a", "", &f))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let node = node_of(&kernel, "test.a");
+
+        report_fault(&kernel, "test.a");
+        assert_eq!(kernel.state("test.a"), Some(Failed));
+        // 模拟 shutdown 在故障处理之前读到 Active，随后才执行 stop_node
+        kernel.inner.stop_node(node).await;
+        assert_eq!(kernel.state("test.a"), Some(Unloaded));
+        assert!(
+            !log.lock().unwrap().contains(&"stop:test.a".to_string()),
+            "失败的插件不会再收到 stop 回调"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_fault_report_is_ignored() {
+        let log = new_log();
+        let f = mock_factory("test.a", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec("test.a", "", &f))
+            .build()
+            .unwrap();
+        let mut events = kernel.subscribe();
+        kernel.start().await.unwrap();
+        report_fault(&kernel, "test.a");
+        report_fault(&kernel, "test.a");
+        let failed = drain_events(&mut events)
+            .into_iter()
+            .filter(|e| e.to == Failed)
+            .count();
+        assert_eq!(failed, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_calls_of_a_failed_plugin_end_with_plugin_fault() {
+        let provider = Arc::new(
+            MockFactory::new(MockInstance::new("test.echo").with_delay(Duration::from_secs(3600)))
+                .with_init(registers("test.echo/echo@1.0.0")),
+        );
+        let consumer = Arc::new(MockFactory::new(MockInstance::new("test.consumer")));
+        let kernel = Kernel::builder()
+            .plugin(spec("test.consumer", REQUIRES_ECHO, &consumer))
+            .plugin(spec("test.echo", PROVIDES_ECHO, &provider))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let host = consumer.host();
+        let target = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+        let call = tokio::spawn(async move {
+            host.invoke(
+                target,
+                "sleep",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        report_fault(&kernel, "test.echo");
+        let err = call.await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault, "{}", err.message);
+        assert!(err.retryable);
+    }
+
+    #[tokio::test]
+    async fn a_failed_plugin_loses_its_handles() {
+        let (kernel, consumer, _) =
+            echo_pair(MockInstance::new("test.echo"), Default::default()).await;
+        let host = consumer.host();
+        host.lookup_one("test.echo/echo@^1", None, BindMode::Sticky)
+            .unwrap();
+        assert_eq!(kernel.inner.router.handle_count(), 1);
+
+        report_fault(&kernel, "test.consumer");
+        assert_eq!(kernel.inner.router.handle_count(), 0);
+        let err = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Sticky)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable, "失败之后不能再创建句柄");
+    }
+
+    #[tokio::test]
+    async fn instances_are_dropped_on_unload_even_if_registry_entries_are_still_held() {
+        let provider = Arc::new(
+            MockFactory::new(MockInstance::new("test.echo"))
+                .with_init(registers("test.echo/echo@1.0.0")),
+        );
+        let consumer = Arc::new(MockFactory::new(MockInstance::new("test.consumer")));
+        let kernel = Kernel::builder()
+            .plugin(spec("test.consumer", REQUIRES_ECHO, &consumer))
+            .plugin(spec("test.echo", PROVIDES_ECHO, &provider))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        // ServiceSet 的成员（Entry）持有提供者的槽位
+        let members = consumer
+            .host()
+            .lookup_all("test.echo/echo@^1", None)
+            .unwrap()
+            .members();
+        assert_eq!(members.len(), 1);
+        assert_eq!(provider.dropped.load(SeqCst), 0);
+
+        kernel.shutdown().await;
+        assert_eq!(provider.dropped.load(SeqCst), 1, "卸载后实例必须被释放");
+        assert_eq!(consumer.dropped.load(SeqCst), 1);
+        assert!(members[0].slot.instance().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_layer_providers_are_published_in_node_order_whatever_finishes_first() {
+        let log = new_log();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut first = MockInstance::new("test.p1").with_log(&log);
+        first.start_gate = Some(gate.clone());
+        let p1 = Arc::new(MockFactory::new(first).with_init(registers("test.echo/echo@1.0.0")));
+        let p2 = Arc::new(
+            MockFactory::new(MockInstance::new("test.p2").with_log(&log))
+                .with_init(registers("test.echo/echo@1.0.0")),
+        );
+        let extra = format!("[contracts]\n\"test.echo\" = \"^1\"\n{PROVIDES_ECHO}");
+        let kernel = Kernel::builder()
+            .plugin(spec("test.p1", &extra, &p1))
+            .plugin(spec("test.p2", &extra, &p2))
+            .build()
+            .unwrap();
+        let starting = tokio::spawn({
+            let kernel = kernel.clone();
+            async move { kernel.start().await }
+        });
+        // p2 先完成 start，p1 还卡在闸门上
+        wait_for_log(&log, "start:test.p2").await;
+        tokio::task::yield_now().await;
+        gate.notify_one();
+        starting.await.unwrap().unwrap();
+
+        let q = crate::registry::Query {
+            publisher: crate::testutil::fp(),
+            req: crate::ids::InterfaceReq::parse("test.echo/echo@^1").unwrap(),
+            selector: Default::default(),
+        };
+        let best = kernel.registry().lookup_one(&q).unwrap();
+        assert_eq!(
+            best.plugin.name, "test.p1",
+            "同优先级时按节点序，而不是按完成先后"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_start_future_does_not_abandon_the_startup() {
+        let log = new_log();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut slow = MockInstance::new("test.a").with_log(&log);
+        slow.start_gate = Some(gate.clone());
+        let f = Arc::new(MockFactory::new(slow));
+        let kernel = Kernel::builder()
+            .plugin(spec("test.a", "", &f))
+            .build()
+            .unwrap();
+        let timed_out = tokio::time::timeout(Duration::from_secs(1), kernel.start()).await;
+        assert!(timed_out.is_err(), "调用方放弃等待");
+
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            kernel.state("test.a"),
+            Some(Active),
+            "启动继续完成，不会停在半途"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_stop_callback_does_not_strand_the_plugin() {
+        let log = new_log();
+        let mut boom = MockInstance::new("test.a").with_log(&log);
+        boom.panic_stop = true;
+        let fa = Arc::new(MockFactory::new(boom));
+        let fb = mock_factory("test.b", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec("test.a", "", &fa))
+            .plugin(spec("test.b", "", &fb))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        kernel.shutdown().await;
+        assert_eq!(kernel.state("test.a"), Some(Unloaded));
+        assert_eq!(kernel.state("test.b"), Some(Unloaded));
+        assert_eq!(fa.dropped.load(SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_stop_callback_times_out_and_the_plugin_is_unloaded() {
+        let log = new_log();
+        let mut hang = MockInstance::new("test.a").with_log(&log);
+        hang.hang_stop = true;
+        let f = Arc::new(MockFactory::new(hang));
+        let cfg = KernelConfig {
+            callback_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let kernel = Kernel::builder()
+            .config(cfg)
+            .plugin(spec("test.a", "", &f))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        kernel.shutdown().await;
+        assert_eq!(kernel.state("test.a"), Some(Unloaded));
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_fails_after_registering_leaves_nothing_behind() {
+        let log = new_log();
+        // init 钩子先把能力注册为“待发布”，随后 start 失败
+        let mut bad = MockInstance::new("test.echo").with_log(&log);
+        bad.fail_start = true;
+        let f = Arc::new(MockFactory::new(bad).with_init(registers("test.echo/echo@1.0.0")));
+        let kernel = Kernel::builder()
+            .plugin(spec("test.echo", PROVIDES_ECHO, &f))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("test.echo"), Some(Failed));
+        assert!(kernel.registry().list().is_empty());
+        assert_eq!(kernel.registry().pending_count(), 0, "待发布的注册也被清掉");
     }
 }
