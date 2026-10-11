@@ -39,7 +39,7 @@ pub fn decode(ty: &XType, bytes: &[u8]) -> Result<Value> {
 // ---------------------------------------------------------------------------
 
 /// 沿着类型别名走到底层类型。
-fn resolve(ty: &XType) -> &XType {
+pub(crate) fn resolve(ty: &XType) -> &XType {
     let mut cur = ty;
     while let XType::Named { def, .. } = cur {
         match &**def {
@@ -50,16 +50,16 @@ fn resolve(ty: &XType) -> &XType {
     cur
 }
 
-fn is_option(ty: &XType) -> bool {
+pub(crate) fn is_option(ty: &XType) -> bool {
     matches!(resolve(ty), XType::Option(_))
 }
 
-fn is_u8(ty: &XType) -> bool {
+pub(crate) fn is_u8(ty: &XType) -> bool {
     matches!(resolve(ty), XType::U8)
 }
 
 /// 整数类型的取值范围。
-fn int_range(ty: &XType) -> Option<(i128, i128)> {
+pub(crate) fn int_range(ty: &XType) -> Option<(i128, i128)> {
     Some(match ty {
         XType::U8 => (0, u8::MAX.into()),
         XType::U16 => (0, u16::MAX.into()),
@@ -73,7 +73,7 @@ fn int_range(ty: &XType) -> Option<(i128, i128)> {
     })
 }
 
-fn type_label(ty: &XType) -> String {
+pub(crate) fn type_label(ty: &XType) -> String {
     match ty {
         XType::Bool => "bool".into(),
         XType::U8 => "u8".into(),
@@ -134,7 +134,7 @@ fn cbor_label(v: &CValue) -> &'static str {
     }
 }
 
-fn enc_mismatch(ty: &XType, v: &Value, path: &str) -> CodecError {
+pub(crate) fn enc_mismatch(ty: &XType, v: &Value, path: &str) -> CodecError {
     CodecError::new(
         path,
         format!("值的种类 {} 与类型 {} 不符", value_label(v), type_label(ty)),
@@ -148,7 +148,7 @@ fn dec_mismatch(ty: &XType, v: &CValue, path: &str) -> CodecError {
     )
 }
 
-fn stream_error(path: &str) -> CodecError {
+pub(crate) fn stream_error(path: &str) -> CodecError {
     CodecError::new(path, "stream<T> 不是值，不能编码或解码")
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "zpf-codec"
-description = "zpf 契约载荷的编解码：值模型与确定性 CBOR 的动态编解码"
+description = "zpf 契约载荷的编解码：值模型与确定性 CBOR、JSON 的动态编解码"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,14 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 ciborium.workspace = true
 half.workspace = true
+serde.workspace = true
+# float_roundtrip：保证 JSON 浮点解析与输出严格往返（默认解析器可能差 1 ulp）。
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 zpf-contract.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
