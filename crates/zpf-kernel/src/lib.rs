@@ -6,6 +6,7 @@
 pub mod acl;
 pub mod error;
 pub mod graph;
+pub mod host;
 pub mod ids;
 pub mod instance;
 pub mod manifest;
