@@ -515,7 +515,8 @@ fn spawn_open_stream(
         let end = match opened {
             Ok(end) => end,
             Err(err) => {
-                // `slot` 随任务结束被丢弃，流表条目一并回收
+                // 先回收流表条目再完成：插件收到失败后立刻复用同一个 sid 不能被当成重复
+                drop(slot);
                 guard.finish(|| zresult_err(&translate_downstream(err)));
                 return;
             }
