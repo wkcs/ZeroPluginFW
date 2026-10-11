@@ -1,0 +1,21 @@
+[package]
+name = "zpf-conformance"
+description = "zpf 一致性测试：测试驱动插件、测试辅助，以及静态与动态加载共用的集成测试用例"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+zpf-abi.workspace = true
+zpf-kernel = { path = "../zpf-kernel" }
+
+[dev-dependencies]
+echo-consumer = { path = "plugins/echo-consumer" }
+echo-provider = { path = "plugins/echo-provider" }
+futures-util.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
