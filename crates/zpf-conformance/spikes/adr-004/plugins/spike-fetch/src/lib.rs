@@ -16,6 +16,7 @@
 //! |------|------|------|
 //! | `fetch` | URL（UTF-8） | 校验后用 reqwest GET，成功（2xx）返回响应体（`Raw`），否则返回错误 |
 //! | `echo` | 任意 | 原样返回，用于内存测量 |
+//! | `static_addr` | 忽略 | 返回本动态库内一个静态变量的地址（十进制），用来证明多份拷贝是独立的映像（与 `spike-echo` 一致） |
 //! | `probe` | 忽略 | 返回 `thread=<线程名>;tokio_context=<处理函数里 Handle::try_current 是否成功>` |
 //!
 //! 启用 `zpf_export` 时额外导出 C 函数 `spike_fetch_has_tokio_context`，
@@ -26,6 +27,9 @@ use std::time::Duration;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use zpf_sdk::prelude::*;
+
+/// 用来取地址的静态变量：每个被装入的动态库映像各有一份（见 `static_addr` 方法）。
+static MARKER: u8 = 0;
 
 /// 唯一允许访问的主机。
 pub const ALLOWED_HOST: &str = "127.0.0.1";
@@ -94,6 +98,10 @@ impl Plugin for SpikeFetch {
                 Ok(Reply::new(body, Codec::Raw))
             }
             "echo" => Ok(Reply::new(call.payload, call.codec)),
+            "static_addr" => {
+                let addr = std::ptr::addr_of!(MARKER) as usize;
+                Ok(Reply::new(addr.to_string(), Codec::Raw))
+            }
             "probe" => {
                 let thread = std::thread::current().name().unwrap_or("").to_string();
                 let in_context = tokio::runtime::Handle::try_current().is_ok();
