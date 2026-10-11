@@ -5,12 +5,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+build = "build.rs"
 
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 humantime-serde.workspace = true
+libloading.workspace = true
 semver.workspace = true
 serde.workspace = true
 thiserror.workspace = true

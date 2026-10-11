@@ -1,9 +1,15 @@
-//! 引导：把静态链接（以及之后 C6 加入的动态加载）的插件变成内核的 [`PluginSpec`]。
+//! 引导：把静态链接与动态加载（dlopen）的插件变成内核的 [`PluginSpec`]。
 //!
 //! 与 [`crate::native`] 一样，C ABI 类型只出现在本模块和 `native` 里，内核核心不依赖 `zpf_abi`。
-//! C6 会继续往本模块里加动态库加载与 `Boot`。
+//!
+//! - [`dynamic`]：[`DynamicFactory`]（`dlopen` 装入）与产物路径的安全检查 [`artifact_path`]；
+//! - 本文件：[`PluginSpec::static_native`] 与 [`HOST_TARGET`]。
 
 use std::sync::Arc;
+
+pub mod dynamic;
+
+pub use dynamic::{artifact_path, DynamicFactory};
 
 use zpf_abi::{check_entry, StaticPlugin, ZPluginEntry};
 
@@ -11,6 +17,11 @@ use crate::error::{ErrorCode, Result, ZpfError};
 use crate::kernel::PluginSpec;
 use crate::manifest::{LoaderKind, Manifest};
 use crate::native::NativeFactory;
+
+/// 宿主的目标三元组（编译 `zpf-kernel` 时的 `TARGET`，由 `build.rs` 通过 `ZPF_HOST_TARGET` 传入）。
+///
+/// 动态插件清单的 `[runtime.native.targets]` 以它为键选出要装入的动态库。
+pub const HOST_TARGET: &str = env!("ZPF_HOST_TARGET");
 
 /// 静态插件的清单没有文件名，错误信息里用这个占位。
 const STATIC_MANIFEST_FILE: &str = "<静态插件清单>";
@@ -64,6 +75,16 @@ mod tests {
     use zpf_abi::{status, ZHostApi, ZInstance, ABI_MAJOR, ABI_MINOR};
 
     use super::*;
+
+    #[test]
+    fn host_target_is_a_target_triple() {
+        // 形如 `aarch64-apple-darwin`：至少三段，由字母数字、`_`、`.` 与 `-` 组成
+        assert!(HOST_TARGET.split('-').count() >= 3, "{HOST_TARGET}");
+        assert!(HOST_TARGET
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')));
+    }
+
     use crate::testutil::{fp, manifest_toml};
 
     unsafe extern "C" fn dummy_create(_host: *const ZHostApi, _out: *mut ZInstance) -> u32 {

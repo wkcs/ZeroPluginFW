@@ -23,6 +23,7 @@ async-trait = "0.1"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 humantime-serde = "1"
+libloading = "0.8"
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"
