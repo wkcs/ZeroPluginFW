@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod profile;
 pub mod registry;
 pub mod resolve;
+pub mod router;
 pub mod selector;
 pub mod slot;
 pub mod source;
