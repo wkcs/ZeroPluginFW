@@ -866,7 +866,7 @@ fn 同一记录里的_own_与_borrow_在本地路径上所有权不同() {
     );
     assert!(
         out.contains(
-            "::zpf_sdk::contract::LocalTransfer::stage(__tx, <::zpf_sdk::contract::AsResource>::as_resource(&(p).owned))"
+            "::zpf_sdk::contract::LocalTransfer::stage(__tx, <Session as ::zpf_sdk::contract::AsResource>::as_resource(&(p).owned))"
         ),
         "own 字段应预备转移，提交留给事务：\n{out}"
     );

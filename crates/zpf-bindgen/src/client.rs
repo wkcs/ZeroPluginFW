@@ -382,12 +382,12 @@ impl Gen<'_> {
         out.sep();
         out.line("/// 不取得所有权的代理。远端句柄丢弃时不释放，本地对象不登记匿名服务。");
         out.open("pub fn borrowed_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {");
-        out.line("::zpf_sdk::contract::Resource::borrowed_proxy(src.as_resource()).map(|inner| Self { inner })");
+        out.line("::zpf_sdk::contract::Resource::borrowed_proxy(<Self as ::zpf_sdk::contract::AsResource>::as_resource(src)).map(|inner| Self { inner })");
         out.close("}");
         out.sep();
         out.line("/// 取得所有权的代理。远端句柄从调用方转移走；本地对象只增加一个引用。");
         out.open("pub fn transferred_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {");
-        out.line("::zpf_sdk::contract::Resource::transferred_proxy(src.as_resource()).map(|inner| Self { inner })");
+        out.line("::zpf_sdk::contract::Resource::transferred_proxy(<Self as ::zpf_sdk::contract::AsResource>::as_resource(src)).map(|inner| Self { inner })");
         out.close("}");
         out.close("}");
 
@@ -1232,7 +1232,7 @@ impl Gen<'_> {
                 if own {
                     // 不调用 transferred_proxy：那会在后面的字段 `?` 失败前就武装句柄。
                     return format!(
-                        "::zpf_sdk::contract::LocalTransfer::stage(__tx, <::zpf_sdk::contract::AsResource>::as_resource({place})).map(|inner| {name} {{ inner }})"
+                        "::zpf_sdk::contract::LocalTransfer::stage(__tx, <{name} as ::zpf_sdk::contract::AsResource>::as_resource({place})).map(|inner| {name} {{ inner }})"
                     );
                 }
                 return format!("{name}::borrowed_proxy({place})");

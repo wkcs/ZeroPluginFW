@@ -1,6 +1,8 @@
-//! 可编译性：把生成的代码放进一个独立的临时 crate，只依赖 `zpf-codec`（`default-features = false`，
-//! 即使用者的真实依赖形态），用 `cargo check --offline` 编译，并以 `#![deny(warnings)]` 确认
-//! 模块级 `#[allow(...)]` 足以压住生成代码的告警。
+//! 可编译性：把生成的代码放进一个独立的临时 crate，用 `cargo check --offline` 编译，并以
+//! `#![deny(warnings)]` 确认模块级 `#[allow(...)]` 足以压住生成代码的告警。
+//!
+//! 类型侧只依赖 `zpf-codec`（`default-features = false`）。客户端侧再依赖 `zpf-sdk`
+//! （`contract` 特性，默认开启），`zpf-codec` 同样 `default-features = false`。
 //!
 //! 临时 crate 放在 `CARGO_TARGET_TMPDIR` 下（跨次运行复用编译缓存），复制工作区的 `Cargo.lock`
 //! 以固定依赖版本。找不到 cargo、或离线状态下依赖不全时**明确跳过**并打印原因；编译失败则测试失败。
@@ -47,7 +49,7 @@ fn 生成的类型在只开_serde_路径时能编译() {
     }
 
     let root = workspace_root();
-    // 只编译类型与常量。客户端会引用 zpf-sdk，真实编译留到 B5。
+    // 只编译类型与常量。客户端由 `生成的客户端能通过_cargo_check` 编译。
     let generated = generate(&Options {
         contract: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contracts/types-only"),
         package: None,
@@ -122,5 +124,103 @@ fn 生成的类型在只开_serde_路径时能编译() {
     assert!(
         !tree.contains("zpf-contract") && !tree.contains("wit-parser"),
         "生成代码的依赖闭包不应含 zpf-contract / wit-parser：\n{tree}"
+    );
+}
+
+#[test]
+fn 生成的客户端能通过_cargo_check() {
+    match cargo().arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            return skip(&format!(
+                "`cargo --version` 失败：{}",
+                String::from_utf8_lossy(&o.stderr)
+            ))
+        }
+        Err(e) => return skip(&format!("找不到 cargo：{e}")),
+    }
+
+    let root = workspace_root();
+    // 用生成器的当前输出，而不是只比较快照文本。资源代理的 `as_resource` 必须能类型检查。
+    let generated = generate(&Options {
+        contract: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contracts/client"),
+        package: None,
+        side: Side::Client,
+    })
+    .unwrap();
+    // 夹具快照没有「记录里的 own」。这条契约会生成 LocalTransfer::stage 的完全限定调用。
+    let local_wit = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zpf-bindgen-client-local.wit");
+    std::fs::write(
+        &local_wit,
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource session {\n\
+             take: func(p: pack);\n\
+           }\n\
+           record pack {\n\
+             kept: borrow<session>,\n\
+             owned: own<session>,\n\
+           }\n\
+         }\n",
+    )
+    .unwrap();
+    let local = generate(&Options {
+        contract: local_wit,
+        package: None,
+        side: Side::Client,
+    })
+    .unwrap();
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zpf-bindgen-client-compile");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let codec = root.join("crates/zpf-codec");
+    let sdk = root.join("crates/zpf-sdk");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"zpf-bindgen-client-compile\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+             # 独立于本仓库的工作区\n[workspace]\n\n\
+             [dependencies]\n\
+             zpf-sdk = {{ path = {:?}, features = [\"contract\"] }}\n\
+             zpf-codec = {{ path = {:?}, default-features = false }}\n",
+            sdk.display().to_string(),
+            codec.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "#![deny(warnings)]\n\n\
+         pub mod bindings {\n    include!(\"bindings.rs\");\n}\n\n\
+         pub mod local_own {\n    include!(\"local_own.rs\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/bindings.rs"), &generated).unwrap();
+    std::fs::write(dir.join("src/local_own.rs"), &local).unwrap();
+    std::fs::copy(root.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
+
+    let target = dir.join("target");
+    let fetch = cargo()
+        .args(["fetch", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    if !fetch.status.success() {
+        return skip(&format!(
+            "离线状态下依赖不全（`cargo fetch --offline` 失败）：{}",
+            String::from_utf8_lossy(&fetch.stderr)
+        ));
+    }
+
+    let check = cargo()
+        .args(["check", "--offline", "--quiet"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "生成的客户端在依赖 zpf-sdk 与 zpf-codec（default-features = false）时编译失败：\n{}",
+        String::from_utf8_lossy(&check.stderr)
     );
 }
