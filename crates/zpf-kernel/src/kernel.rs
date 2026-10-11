@@ -734,6 +734,12 @@ impl Inner {
             let mut rt = self.nodes[node].runtime.lock().unwrap();
             match rt.machine.state() {
                 PluginState::Active => {
+                    // 先撤回能力并停止接受调用，再对外报告 `Failed`：订阅者看到事件之后立刻发起的
+                    // 调用不会再被路由到已经失败的实例（两个操作都是幂等的，`cleanup_failed` 会再做一遍）
+                    self.registry.withdraw(self.nodes[node].instance_id);
+                    if let Some(slot) = &rt.slot {
+                        slot.close();
+                    }
                     self.transition_locked(&mut rt, PluginState::Failed, Some(FAULT_REASON.into()))
                 }
                 PluginState::Loaded | PluginState::Initialized => {
