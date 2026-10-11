@@ -367,3 +367,48 @@ impl PluginFactory for MockFactory {
         }))
     }
 }
+
+/// 在 `f` 执行期间捕获当前线程上所有 `WARN` 级别的 `tracing` 事件，返回每条事件的全部字段拼成的文本。
+///
+/// 只对同步代码有效（订阅者按线程设置）。用来断言“只是警告、不是错误”的路径。
+pub fn capture_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    struct Collector(Arc<Mutex<Vec<String>>>);
+
+    struct Fields(String);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+    }
+
+    impl Subscriber for Collector {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let result = tracing::subscriber::with_default(Collector(sink.clone()), f);
+    let warnings = std::mem::take(&mut *sink.lock().unwrap());
+    (result, warnings)
+}
