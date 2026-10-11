@@ -2064,6 +2064,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zpf-contract",
+ "zpf-contract-kernel",
  "zpf-kernel",
 ]
 
@@ -2107,6 +2109,17 @@ dependencies = [
  "tempfile",
  "thiserror",
  "wit-parser",
+]
+
+[[package]]
+name = "zpf-contract-kernel"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "tempfile",
+ "tracing",
+ "zpf-contract",
+ "zpf-kernel",
 ]
 
 [[package]]

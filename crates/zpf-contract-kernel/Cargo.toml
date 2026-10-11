@@ -1,0 +1,17 @@
+[package]
+name = "zpf-contract-kernel"
+description = "基于契约目录（*.wit）的 ContractRegistry 实现：连接 zpf-contract 与 zpf-kernel，用于注册时的契约指纹校验"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+semver.workspace = true
+tracing.workspace = true
+zpf-contract.workspace = true
+zpf-kernel = { path = "../zpf-kernel" }
+
+[dev-dependencies]
+tempfile.workspace = true

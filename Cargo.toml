@@ -14,6 +14,7 @@ members = [
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-fetch",
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-ffi",
     "crates/zpf-contract",
+    "crates/zpf-contract-kernel",
     "crates/zpf-kernel",
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
