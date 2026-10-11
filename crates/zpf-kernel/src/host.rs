@@ -104,8 +104,8 @@ impl HostCtx {
     }
 
     /// 为 `ServiceSet` 的某个成员创建 `Sticky` 句柄，之后可以对这个具体的提供者发起调用。
-    pub fn bind_member(&self, entry: &Arc<Entry>) -> ServiceRef {
-        ServiceRef(self.router.bind_entry(&self.caller, entry))
+    pub fn bind_member(&self, entry: &Arc<Entry>) -> Result<ServiceRef> {
+        self.router.bind_entry(&self.caller, entry).map(ServiceRef)
     }
 
     pub async fn invoke(
@@ -346,7 +346,7 @@ mod tests {
         let set = consumer.lookup_all("test.echo/echo@^1", None).unwrap();
         let members = set.members();
         assert_eq!(members.len(), 1);
-        let target = consumer.bind_member(&members[0]);
+        let target = consumer.bind_member(&members[0]).unwrap();
         let reply = consumer
             .invoke(
                 target,

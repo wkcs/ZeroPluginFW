@@ -10,7 +10,7 @@
 //!
 //! 句柄编号全局递增，但每个句柄记录了所有者，别的插件拿到同一个整数也无法使用。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,8 +41,8 @@ pub enum BindMode {
 /// 发起调用的插件实例。由 `HostCtx` 构造，所以不可伪造。
 #[derive(Debug, Clone)]
 pub struct Caller {
-    pub plugin: PluginId,
-    pub instance: InstanceId,
+    pub(crate) plugin: PluginId,
+    pub(crate) instance: InstanceId,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,10 +66,18 @@ struct Binding {
     target: Target,
 }
 
+#[derive(Default)]
+struct Bindings {
+    map: HashMap<u64, Binding>,
+    /// 已经卸载的所有者。它们不能再创建句柄，否则卸载之后创建的句柄没有人回收，
+    /// 还会让 sticky 句柄一直持有提供者槽位。
+    closed_owners: HashSet<InstanceId>,
+}
+
 pub struct Router {
     registry: Arc<Registry>,
     limits: StreamLimits,
-    bindings: Mutex<HashMap<u64, Binding>>,
+    bindings: Mutex<Bindings>,
     next_handle: AtomicU64,
     /// 提供者返回 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
@@ -83,7 +91,7 @@ struct Prepared {
 }
 
 impl Router {
-    pub fn new(
+    pub(crate) fn new(
         registry: Arc<Registry>,
         limits: StreamLimits,
         faults: mpsc::UnboundedSender<InstanceId>,
@@ -91,18 +99,14 @@ impl Router {
         Self {
             registry,
             limits,
-            bindings: Mutex::new(HashMap::new()),
+            bindings: Mutex::new(Bindings::default()),
             next_handle: AtomicU64::new(1),
             faults,
         }
     }
 
-    pub fn registry(&self) -> &Arc<Registry> {
-        &self.registry
-    }
-
     /// 为 `caller` 创建一个 ServiceRef。当前没有任何匹配的提供者时返回 `NotFound`。
-    pub fn bind(&self, caller: &Caller, query: Query, mode: BindMode) -> Result<u64> {
+    pub(crate) fn bind(&self, caller: &Caller, query: Query, mode: BindMode) -> Result<u64> {
         let entry = self.registry.lookup_one(&query).ok_or_else(|| {
             ZpfError::new(
                 ErrorCode::NotFound,
@@ -113,50 +117,65 @@ impl Router {
             BindMode::Rebindable => Target::Rebindable(query),
             BindMode::Sticky => Target::Sticky(entry.slot.clone()),
         };
-        Ok(self.insert(caller.instance, target))
+        self.insert(caller.instance, target)
     }
 
     /// 绑定到某个具体的提供者（用于 ServiceSet 的成员），总是 `Sticky`。
-    pub fn bind_entry(&self, caller: &Caller, entry: &Arc<Entry>) -> u64 {
+    pub(crate) fn bind_entry(&self, caller: &Caller, entry: &Arc<Entry>) -> Result<u64> {
         self.insert(caller.instance, Target::Sticky(entry.slot.clone()))
     }
 
-    fn insert(&self, owner: InstanceId, target: Target) -> u64 {
+    fn insert(&self, owner: InstanceId, target: Target) -> Result<u64> {
+        let mut bindings = self.bindings.lock().unwrap();
+        if bindings.closed_owners.contains(&owner) {
+            return Err(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"));
+        }
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert(handle, Binding { owner, target });
-        handle
+        bindings.map.insert(handle, Binding { owner, target });
+        Ok(handle)
     }
 
     /// 释放一个句柄。句柄不存在或不属于该实例时返回 `NotFound`。
-    pub fn release(&self, owner: InstanceId, handle: u64) -> Result<()> {
-        let mut bindings = self.bindings.lock().unwrap();
-        match bindings.get(&handle) {
-            Some(b) if b.owner == owner => {
-                bindings.remove(&handle);
-                Ok(())
+    pub(crate) fn release(&self, owner: InstanceId, handle: u64) -> Result<()> {
+        let removed = {
+            let mut bindings = self.bindings.lock().unwrap();
+            match bindings.map.get(&handle) {
+                Some(b) if b.owner == owner => bindings.map.remove(&handle),
+                _ => None,
             }
-            _ => Err(invalid_handle(handle)),
-        }
+        };
+        // 在锁外丢弃：sticky 句柄持有槽位，槽位的最后一份引用会触发实例的 Drop
+        removed.map(drop).ok_or_else(|| invalid_handle(handle))
     }
 
-    /// 实例卸载时回收它持有的全部句柄，返回回收的个数。
-    pub fn release_owner(&self, owner: InstanceId) -> usize {
-        let mut bindings = self.bindings.lock().unwrap();
-        let before = bindings.len();
-        bindings.retain(|_, b| b.owner != owner);
-        before - bindings.len()
+    /// 实例卸载（或失败）时回收它持有的全部句柄，返回回收的个数，
+    /// 并禁止这个所有者之后再创建句柄。可以重复调用。
+    pub(crate) fn release_owner(&self, owner: InstanceId) -> usize {
+        let removed: Vec<Binding> = {
+            let mut bindings = self.bindings.lock().unwrap();
+            bindings.closed_owners.insert(owner);
+            let handles: Vec<u64> = bindings
+                .map
+                .iter()
+                .filter(|(_, b)| b.owner == owner)
+                .map(|(h, _)| *h)
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| bindings.map.remove(&h))
+                .collect()
+        };
+        removed.len()
     }
 
-    /// 当前存活的句柄总数，用于诊断和泄漏测试。
-    pub fn handle_count(&self) -> usize {
-        self.bindings.lock().unwrap().len()
+    /// 当前存活的句柄总数，用于泄漏测试。
+    #[cfg(test)]
+    pub(crate) fn handle_count(&self) -> usize {
+        self.bindings.lock().unwrap().map.len()
     }
 
     /// 一元调用。
-    pub async fn invoke(
+    pub(crate) async fn invoke(
         &self,
         caller: &Caller,
         handle: u64,
@@ -175,6 +194,8 @@ impl Router {
             return Err(unavailable_released(&slot));
         };
         let result = tokio::select! {
+            // 同时就绪时优先采用提供者的结果，不要把已经完成的调用误报成超时或取消
+            biased;
             result = instance.invoke(call) => result,
             _ = sleep_until_opt(deadline) => Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
@@ -191,7 +212,7 @@ impl Router {
     /// 打开一条双向流，返回消费者一侧的端点。
     ///
     /// 在途数从流打开计到两个端点都被释放；`deadline` 作用于整条流。
-    pub async fn open_stream(
+    pub(crate) async fn open_stream(
         &self,
         caller: &Caller,
         handle: u64,
@@ -219,6 +240,7 @@ impl Router {
             control.abort_at(deadline);
         }
         let opened = tokio::select! {
+            biased;
             opened = instance.open_stream(call, provider) => opened,
             _ = sleep_until_opt(deadline) => Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
@@ -245,6 +267,9 @@ impl Router {
         opts: InvokeOpts,
     ) -> Result<Prepared> {
         validate_headers(&opts.headers)?;
+        if let Some(tp) = &opts.traceparent {
+            validate_traceparent(tp)?;
+        }
         acl::check_depth(opts.origin.len())?;
         if opts.deadline.is_some_and(|d| d <= Instant::now()) {
             return Err(ZpfError::new(
@@ -283,7 +308,7 @@ impl Router {
         }
         let resolved = {
             let bindings = self.bindings.lock().unwrap();
-            match bindings.get(&handle) {
+            match bindings.map.get(&handle) {
                 Some(b) if b.owner == caller.instance => match &b.target {
                     Target::Rebindable(q) => Resolved::Rebindable(q.clone()),
                     Target::Sticky(slot) => Resolved::Sticky(slot.clone()),
@@ -325,6 +350,29 @@ impl Router {
                 let _ = self.faults.send(slot.id());
             }
         }
+    }
+}
+
+/// 校验 W3C Trace Context 的 `traceparent`：`版本-trace_id-parent_id-标志`，小写十六进制，
+/// trace_id 与 parent_id 不能全为 0，版本不能是 `ff`。
+fn validate_traceparent(tp: &str) -> Result<()> {
+    let parts: Vec<&str> = tp.split('-').collect();
+    let hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let nonzero = |s: &str| s.bytes().any(|b| b != b'0');
+    let ok = matches!(parts.as_slice(), [ver, trace, parent, flags]
+        if hex(ver, 2) && *ver != "ff"
+            && hex(trace, 32) && nonzero(trace)
+            && hex(parent, 16) && nonzero(parent)
+            && hex(flags, 2));
+    if ok {
+        Ok(())
+    } else {
+        Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("traceparent `{tp}` 不符合 W3C Trace Context 格式"),
+        ))
     }
 }
 
@@ -547,13 +595,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebindable_skips_a_provider_that_closed_before_it_was_withdrawn() {
+    async fn rebindable_reports_unavailable_when_the_only_candidate_just_closed() {
         let h = harness();
         let (_m1, s1) = publish(&h, MockInstance::new("p1"));
         publish(&h, MockInstance::new("p2"));
         let c = caller("c");
         let handle = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
-        // 槽位已关闭但还留在注册表快照里（竞态窗口）：重新挑选只会再次选中它，最终返回 Unavailable
+        // 槽位已关闭但还留在注册表快照里（竞态窗口）：`lookup-one` 仍会选中它（优先级相同时
+        // 先激活的在前），重新挑选 REBIND_ATTEMPTS 次都落在它身上，最终返回可重试的 Unavailable。
+        // 调用方再试一次时，注册表通常已经撤回了它。
         s1.close();
         let err = call(&h, &c, handle, "echo", "").await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Unavailable);
@@ -590,7 +640,7 @@ mod tests {
         let c = caller("c");
         let members = h.registry.lookup_all(&query());
         let p2 = members.iter().find(|e| e.plugin.name == "p2").unwrap();
-        let handle = h.router.bind_entry(&c, p2);
+        let handle = h.router.bind_entry(&c, p2).unwrap();
         assert_eq!(
             text(&call(&h, &c, handle, "echo", "").await.unwrap()),
             "p2:"
@@ -712,6 +762,7 @@ mod tests {
         assert_eq!(outcome, DrainOutcome::Forced { cancelled: 1 });
         let err = task.await.unwrap().unwrap_err();
         assert_eq!(err.code, ErrorCode::Cancelled);
+        assert!(err.message.contains("排空超时"), "{}", err.message);
         assert_eq!(mock.cancelled.load(SeqCst), 1);
     }
 
@@ -779,6 +830,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_traceparent_is_rejected_before_reaching_the_provider() {
+        let h = harness();
+        let (mock, _slot) = publish(&h, MockInstance::new("p1"));
+        let c = caller("c");
+        let handle = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
+        for bad in [
+            "",
+            "garbage",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        ] {
+            let opts = InvokeOpts {
+                traceparent: Some(bad.to_string()),
+                ..Default::default()
+            };
+            let err = h
+                .router
+                .invoke(&c, handle, "echo", Bytes::new(), Codec::Raw, opts)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{bad}");
+        }
+        assert_eq!(mock.invoked.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_owner_cannot_create_handles() {
+        let h = harness();
+        let (_m, slot) = publish(&h, MockInstance::new("p1"));
+        let c = caller("gone");
+        h.router.bind(&c, query(), BindMode::Sticky).unwrap();
+        assert_eq!(h.router.release_owner(c.instance), 1);
+
+        let err = h.router.bind(&c, query(), BindMode::Sticky).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        let members = h.registry.lookup_all(&query());
+        let err = h.router.bind_entry(&c, &members[0]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(h.router.handle_count(), 0, "卸载之后没有残留句柄");
+        drop(slot);
+        // 重复回收是安全的
+        assert_eq!(h.router.release_owner(c.instance), 0);
+    }
+
+    #[tokio::test]
     async fn caller_supplied_traceparent_is_preserved() {
         let h = harness();
         let (mock, _slot) = publish(&h, MockInstance::new("p1"));
@@ -817,7 +916,7 @@ mod tests {
         // 用 sticky 句柄直接指向 p0
         let members = h.registry.lookup_all(&query());
         let p0 = members.iter().find(|e| e.plugin.name == "p0").unwrap();
-        let handle = h.router.bind_entry(&c, p0);
+        let handle = h.router.bind_entry(&c, p0).unwrap();
         let err = call(&h, &c, handle, "fail", "").await.unwrap_err();
         assert_eq!(err.code, ErrorCode::PluginFault);
         assert_eq!(h.faults.try_recv().unwrap(), bad.id());

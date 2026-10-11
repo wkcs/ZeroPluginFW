@@ -74,7 +74,9 @@ pub trait Instance: Send + Sync {
 pub fn validate_headers(headers: &BTreeMap<String, String>) -> Result<()> {
     let mut total = 0usize;
     for (k, v) in headers {
-        if k.starts_with(RESERVED_HEADER_PREFIX) {
+        // HTTP 头名不区分大小写，`ZPF-` 与 `zpf-` 同样保留
+        let prefix = RESERVED_HEADER_PREFIX.as_bytes();
+        if k.len() >= prefix.len() && k.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix) {
             return Err(ZpfError::new(
                 ErrorCode::InvalidArgument,
                 format!("请求头 `{k}` 使用了内核保留前缀 `{RESERVED_HEADER_PREFIX}`"),
@@ -113,6 +115,15 @@ mod tests {
         let err = validate_headers(&headers(&[("zpf-internal", "1")])).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert!(err.message.contains("zpf-internal"));
+    }
+
+    #[test]
+    fn reserved_prefix_is_case_insensitive() {
+        for key in ["ZPF-x", "Zpf-x", "zPf-"] {
+            let err = validate_headers(&headers(&[(key, "1")])).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{key}");
+        }
+        assert!(validate_headers(&headers(&[("zpf", "1"), ("zp", "1"), ("项目-x", "1")])).is_ok());
     }
 
     #[test]
