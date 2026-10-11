@@ -2,6 +2,9 @@
 //!
 //! M1 约束：每个插件只允许一个版本（多版本共存与 PubGrub 在 M4）；
 //! 不自动引入能力依赖的提供者（ADR-013）；不自动引入契约依赖（M2）。
+//!
+//! 已知限制：可选依赖本身存在、但它自己的非可选依赖缺失时，整个 `resolve` 仍返回 `NotFound`，
+//! 而不是只放弃这个可选依赖。可选依赖的“版本冲突”已经按设计被忽略，这一种情形留待 M4 的 PubGrub。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
