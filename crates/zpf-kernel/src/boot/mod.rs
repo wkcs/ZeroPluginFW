@@ -3,13 +3,16 @@
 //! 与 [`crate::native`] 一样，C ABI 类型只出现在本模块和 `native` 里，内核核心不依赖 `zpf_abi`。
 //!
 //! - [`dynamic`]：[`DynamicFactory`]（`dlopen` 装入）与产物路径的安全检查 [`artifact_path`]；
+//! - [`Boot`]：从应用配置启动内核（见 `launch.rs` 的模块文档，其中写明了失败语义）；
 //! - 本文件：[`PluginSpec::static_native`] 与 [`HOST_TARGET`]。
 
 use std::sync::Arc;
 
 pub mod dynamic;
+mod launch;
 
 pub use dynamic::{artifact_path, DynamicFactory};
+pub use launch::{Boot, BootError};
 
 use zpf_abi::{check_entry, StaticPlugin, ZPluginEntry};
 

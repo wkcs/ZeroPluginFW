@@ -17,7 +17,8 @@ use crate::source::DirSource;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedPlugin {
-    pub root: PathBuf,
+    /// 包根目录；静态链接的插件没有目录，为 `None`
+    pub root: Option<PathBuf>,
     pub manifest: Manifest,
     /// 来自应用配置的启动配置
     pub config: Option<toml::Table>,
@@ -460,6 +461,6 @@ mod tests {
         let s1 = DirSource::scan(d1.path()).unwrap();
         let s2 = DirSource::scan(d2.path()).unwrap();
         let r = resolve(&[request("test.a", "^1")], &[s1, s2]).unwrap();
-        assert!(r[0].root.starts_with(d1.path()));
+        assert!(r[0].root.as_ref().unwrap().starts_with(d1.path()));
     }
 }

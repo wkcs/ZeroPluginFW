@@ -23,7 +23,8 @@ pub enum SourceError {
 /// 一个可用的插件包：包根目录加上已通过静态校验的清单。
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    pub root: PathBuf,
+    /// 包根目录；静态链接的插件没有目录，为 `None`（引导时用它与目录插件区分）
+    pub root: Option<PathBuf>,
     pub manifest: Manifest,
 }
 
@@ -109,11 +110,17 @@ impl DirSource {
                         tracing::warn!(
                             "重复的插件包 {}: {} 与 {} 同名同版本同发布者，路径靠前者优先",
                             manifest.identity(),
-                            first.root.display(),
+                            first
+                                .root
+                                .as_deref()
+                                .map_or_else(String::new, |p| p.display().to_string()),
                             root.display()
                         );
                     }
-                    out.candidates.push(Candidate { root, manifest });
+                    out.candidates.push(Candidate {
+                        root: Some(root),
+                        manifest,
+                    });
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "忽略无效的插件清单");
@@ -159,7 +166,11 @@ mod tests {
             .map(|c| c.manifest.plugin.name.as_str())
             .collect();
         assert_eq!(names, vec!["test.a", "test.b"]);
-        assert!(src.candidates[0].root.ends_with("a-plugin"));
+        assert!(src.candidates[0]
+            .root
+            .as_ref()
+            .unwrap()
+            .ends_with("a-plugin"));
         assert!(src.invalid.is_empty());
     }
 
