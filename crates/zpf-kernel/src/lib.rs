@@ -10,6 +10,7 @@ pub mod instance;
 pub mod manifest;
 pub mod profile;
 pub mod resolve;
+pub mod selector;
 pub mod slot;
 pub mod source;
 pub mod state;

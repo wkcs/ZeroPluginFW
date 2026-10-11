@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ids::{InterfaceId, InterfaceReq};
 use crate::manifest::{LoaderKind, Manifest, When};
+use crate::selector::Selector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsatisfied {
@@ -29,6 +30,8 @@ pub struct Graph {
     names: Vec<String>,
     preds: Vec<BTreeSet<usize>>,
     succs: Vec<BTreeSet<usize>>,
+    /// 只因可选依赖而存在的边；这类边的上游失败时，下游照常启动。
+    optional_edges: BTreeSet<(usize, usize)>,
     pub unsatisfied: Vec<Unsatisfied>,
 }
 
@@ -50,6 +53,7 @@ impl Graph {
             names: manifests.iter().map(|m| m.plugin.name.clone()).collect(),
             preds: vec![BTreeSet::new(); n],
             succs: vec![BTreeSet::new(); n],
+            optional_edges: BTreeSet::new(),
             unsatisfied: Vec::new(),
         };
 
@@ -84,7 +88,7 @@ impl Graph {
                 continue;
             }
             for j in found {
-                self.add_edge(j, i);
+                self.add_edge(j, i, spec.optional());
             }
         }
     }
@@ -95,11 +99,26 @@ impl Graph {
                 continue;
             }
             let Ok(req) = r.req() else { continue };
+            let selector = match Selector::parse(r.selector.as_deref().unwrap_or("")) {
+                Ok(selector) => selector,
+                Err(e) => {
+                    self.unsatisfied.push(Unsatisfied {
+                        node: i,
+                        message: format!("能力依赖 `{req}` 的选择器无效: {e}"),
+                    });
+                    continue;
+                }
+            };
             let providers: Vec<usize> = (0..provided.len())
-                .filter(|&j| j != i && provided[j].iter().any(|(id, _)| req.matches(id)))
+                .filter(|&j| {
+                    j != i
+                        && provided[j].iter().any(|(id, attrs)| {
+                            req.matches(id) && selector.matches(&self.names[j], attrs)
+                        })
+                })
                 .collect();
             for &j in &providers {
-                self.add_edge(j, i);
+                self.add_edge(j, i, r.optional);
             }
             let need = r.effective_min() as usize;
             if providers.len() < need && !r.optional {
@@ -158,13 +177,20 @@ impl Graph {
             return;
         }
         for j in loaders {
-            self.add_edge(j, i);
+            self.add_edge(j, i, false);
         }
     }
 
-    fn add_edge(&mut self, from: usize, to: usize) {
+    /// 加边。同一条边既被必需依赖又被可选依赖引入时，按必需处理。
+    fn add_edge(&mut self, from: usize, to: usize, optional: bool) {
+        let existed = self.succs[from].contains(&to);
         self.succs[from].insert(to);
         self.preds[to].insert(from);
+        if !optional {
+            self.optional_edges.remove(&(from, to));
+        } else if !existed {
+            self.optional_edges.insert((from, to));
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -217,6 +243,24 @@ impl Graph {
         let mut queue = VecDeque::from([node]);
         while let Some(i) = queue.pop_front() {
             for &s in &self.succs[i] {
+                if seen.insert(s) {
+                    queue.push_back(s);
+                }
+            }
+        }
+        seen
+    }
+
+    /// 某节点失败时，**必须跳过**的下游节点：只沿着必需边传播。
+    /// 只因可选依赖而存在的边不传播失败（04 章 3.2 节）。
+    pub fn blocking_downstream(&self, node: usize) -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::from([node]);
+        while let Some(i) = queue.pop_front() {
+            for &s in &self.succs[i] {
+                if self.optional_edges.contains(&(i, s)) {
+                    continue;
+                }
                 if seen.insert(s) {
                     queue.push_back(s);
                 }
@@ -469,5 +513,90 @@ mod tests {
         assert_eq!(g.len(), 2);
         assert_eq!(g.name(1), "test.b");
         assert!(g.predecessors(1).contains(&0));
+    }
+
+    const PROVIDES_A_OPENAI: &str =
+        "[[provides]]\ninterface = \"test.a/svc@1.0.0\"\nattributes = { vendor = \"openai\" }";
+
+    fn requires_a_with(extra_fields: &str) -> String {
+        format!(
+            "[contracts]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"\n{extra_fields}"
+        )
+    }
+
+    #[test]
+    fn selector_must_match_provider_attributes_to_create_an_edge() {
+        let requires = requires_a_with("selector = \"vendor=claude\"");
+        let g = graph_of(&[
+            plugin("test.b", &requires),
+            plugin("test.a", PROVIDES_A_OPENAI),
+        ]);
+        assert_eq!(
+            g.layers().unwrap(),
+            vec![vec![0, 1]],
+            "选择器不匹配，不连边"
+        );
+        assert_eq!(g.unsatisfied.len(), 1);
+        assert!(g.unsatisfied[0].message.contains("提供者不足"));
+
+        let requires = requires_a_with("selector = \"vendor=openai\"");
+        let g = graph_of(&[
+            plugin("test.b", &requires),
+            plugin("test.a", PROVIDES_A_OPENAI),
+        ]);
+        assert_eq!(g.layers().unwrap(), vec![vec![1], vec![0]]);
+        assert!(g.unsatisfied.is_empty());
+    }
+
+    #[test]
+    fn selector_can_pin_a_provider_by_plugin_name() {
+        // 两个不同名的插件通过 [contracts] 实现同一个契约包 test.a 的接口
+        let implements_a = format!("[contracts]\n\"test.a\" = \"^1\"\n{PROVIDES_A}");
+        let requires = requires_a_with("selector = \"zpf.provider=test.a2\"");
+        let g = graph_of(&[
+            plugin("test.b", &requires),
+            plugin("test.a1", &implements_a),
+            plugin("test.a2", &implements_a),
+        ]);
+        // 只有 test.a2（下标 2）连边
+        assert_eq!(
+            g.predecessors(0).iter().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn blocking_downstream_skips_optional_only_edges() {
+        let g = graph_of(&[
+            plugin("test.a", ""),
+            plugin(
+                "test.b",
+                "[dependencies]\n\"test.a\" = { version = \"^1\", optional = true }",
+            ),
+            plugin("test.c", "[dependencies]\n\"test.a\" = \"^1\""),
+            plugin("test.d", "[dependencies]\n\"test.c\" = \"^1\""),
+        ]);
+        assert_eq!(g.downstream(0).len(), 3, "downstream 包含全部下游");
+        let blocked: Vec<usize> = g.blocking_downstream(0).into_iter().collect();
+        assert_eq!(blocked, vec![2, 3], "可选依赖方 test.b 不受影响");
+    }
+
+    #[test]
+    fn an_edge_that_is_both_required_and_optional_is_required() {
+        // test.b 同时通过必需的硬依赖和可选的能力依赖指向 test.a
+        let extra = "[dependencies]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"\noptional = true";
+        let g = graph_of(&[plugin("test.a", PROVIDES_A), plugin("test.b", extra)]);
+        assert_eq!(
+            g.blocking_downstream(0).into_iter().collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn optional_requirement_alone_does_not_block_downstream() {
+        let extra = "[contracts]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"\noptional = true";
+        let g = graph_of(&[plugin("test.a", PROVIDES_A), plugin("test.b", extra)]);
+        assert!(g.blocking_downstream(0).is_empty());
+        assert_eq!(g.downstream(0).len(), 1);
     }
 }

@@ -14,6 +14,7 @@ use crate::error::{ConfigError, ErrorCode, ZpfError};
 use crate::ids::{
     validate_plugin_name, validate_publisher, InterfaceId, InterfaceReq, PluginId, PUBLISHER_PREFIX,
 };
+use crate::selector::Selector;
 
 pub const SUPPORTED_SCHEMA: u32 = 1;
 /// 内核伪插件的包名，元契约 `zpf.kernel/*` 总是可以被声明使用。
@@ -301,6 +302,10 @@ impl Manifest {
             let req = r.req().map_err(|m| err(&field, m))?;
             self.check_package(&req.package)
                 .map_err(|m| err(&field, m))?;
+            if let Some(selector) = &r.selector {
+                Selector::parse(selector)
+                    .map_err(|m| err(&format!("requires[{i}].selector"), m))?;
+            }
         }
 
         if let Some(c) = &self.contract {
@@ -509,6 +514,15 @@ when = "lazy"
             "[dependencies]\n\"zero.llm\" = \"^1\"\n[[requires]]\ninterface = \"zero.llm/chat@^1\""
         )
         .is_ok());
+    }
+
+    #[test]
+    fn requires_selector_must_be_well_formed() {
+        let ok = "[[requires]]\ninterface = \"zpf.kernel/registry@^1\"\nselector = \"vendor=zpf\"";
+        assert!(parse(ok).is_ok());
+        let bad = "[[requires]]\ninterface = \"zpf.kernel/registry@^1\"\nselector = \"vendor\"";
+        let err = parse(bad).unwrap_err();
+        assert_eq!(err.field, "requires[0].selector");
     }
 
     #[test]
