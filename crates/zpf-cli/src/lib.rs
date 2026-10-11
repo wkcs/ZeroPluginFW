@@ -1,11 +1,11 @@
-//! `zpf` 命令行（库部分）：目前只有 `zpf run <app.toml>`。
+//! `zpf` 命令行（库部分）：`zpf run <app.toml>` 与 `zpf bindgen`。
 //!
 //! 流程：`Boot` 读取应用配置并构建内核 -> 订阅生命周期事件并逐行打印到 stdout -> `start`
 //! -> 等待 Ctrl-C（SIGINT）或 SIGTERM -> `shutdown` -> 打印每个插件的最终状态。
 //!
 //! 日志（`tracing`）输出到 stderr，stdout 只有格式固定的事件行与状态行（见 [`format`]）。
 //!
-//! 退出码：0 正常；1 停止之后有插件处于 `Failed`；2 引导失败（应用配置无法读取或无效等）或命令行用法错误。
+//! 退出码：0 正常；1 停止之后有插件处于 `Failed`；2 引导失败、`bindgen` 失败或命令行用法错误。
 //!
 //! `main` 只是调用 [`run`]；事件格式化与退出码计算在 [`format`] 里，是不做 I/O 的纯函数。
 
@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::{broadcast, oneshot};
+use zpf_bindgen::{generate, BindgenError, Options as BindgenOptions, Side};
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::{Boot, BootError};
 
@@ -39,6 +40,8 @@ pub struct Cli {
 pub enum Command {
     /// 加载应用配置，启动全部插件，等待 Ctrl-C 或 SIGTERM，然后按启动的逆序停止
     Run(RunArgs),
+    /// 由 WIT 契约生成 Rust 绑定，写到 `<目录>/bindings.rs`（一个文件包含本次生成的全部包）
+    Bindgen(BindgenArgs),
 }
 
 #[derive(Debug, Args)]
@@ -46,6 +49,46 @@ pub struct RunArgs {
     /// 应用配置文件（zpf.app.toml）的路径
     #[arg(value_name = "app.toml")]
     pub app: PathBuf,
+}
+
+/// `zpf bindgen` 的参数。
+#[derive(Debug, Args)]
+pub struct BindgenArgs {
+    /// 契约路径：目录（依赖包在 `deps/`）或单个 `.wit` 文件
+    #[arg(long, value_name = "路径")]
+    pub contract: PathBuf,
+    /// 只生成这个包（形如 `ns:name`，不含版本）。默认生成路径下的全部包，仍写进同一个 bindings.rs
+    #[arg(long, value_name = "ns:name")]
+    pub package: Option<String>,
+    /// 生成哪一侧：client、server 或 both
+    #[arg(long, value_enum)]
+    pub side: BindgenSide,
+    /// 输出目录。绑定写到该目录下的单个文件 `bindings.rs`
+    #[arg(long, value_name = "目录")]
+    pub out: PathBuf,
+    /// 绑定语言。默认 rust；ts 会报错（TypeScript 绑定在 M3 提供）
+    #[arg(long, value_enum, default_value = "rust")]
+    pub lang: BindgenLang,
+}
+
+/// 生成哪一侧的代码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BindgenSide {
+    /// 客户端
+    Client,
+    /// 服务端
+    Server,
+    /// 两侧
+    Both,
+}
+
+/// 绑定语言。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BindgenLang {
+    /// Rust
+    Rust,
+    /// TypeScript（M3 才提供）
+    Ts,
 }
 
 /// 命令行入口：解析参数、运行、返回退出码。
@@ -68,7 +111,44 @@ where
     init_tracing();
     match cli.command {
         Command::Run(args) => run_app(args),
+        Command::Bindgen(args) => bindgen(args),
     }
+}
+
+/// 生成绑定并写到 `out/bindings.rs`。失败时把原因打到 stderr，退出码 2。
+fn bindgen(args: BindgenArgs) -> ExitCode {
+    if args.lang == BindgenLang::Ts {
+        eprintln!("错误: TypeScript 绑定在 M3 提供");
+        return ExitCode::from(EXIT_BOOT_FAILED);
+    }
+    let side = match args.side {
+        BindgenSide::Client => Side::Client,
+        BindgenSide::Server => Side::Server,
+        BindgenSide::Both => Side::Both,
+    };
+    let src = match generate(&BindgenOptions {
+        contract: args.contract,
+        package: args.package,
+        side,
+    }) {
+        Ok(src) => src,
+        Err(e) => return bindgen_failed(&e),
+    };
+    if let Err(e) = std::fs::create_dir_all(&args.out) {
+        eprintln!("错误: 无法创建输出目录 {}: {e}", args.out.display());
+        return ExitCode::from(EXIT_BOOT_FAILED);
+    }
+    let dest = args.out.join("bindings.rs");
+    if let Err(e) = std::fs::write(&dest, src) {
+        eprintln!("错误: 无法写入 {}: {e}", dest.display());
+        return ExitCode::from(EXIT_BOOT_FAILED);
+    }
+    ExitCode::SUCCESS
+}
+
+fn bindgen_failed(err: &BindgenError) -> ExitCode {
+    eprintln!("{err}");
+    ExitCode::from(EXIT_BOOT_FAILED)
 }
 
 /// 日志写到 stderr。级别由 `RUST_LOG` 控制，默认 `info`。重复初始化（测试里）不是错误。
@@ -487,7 +567,9 @@ mod tests {
     #[test]
     fn cli_parses_run_with_the_app_path() {
         let cli = Cli::try_parse_from(["zpf", "run", "a/b.toml"]).unwrap();
-        let Command::Run(args) = cli.command;
+        let Command::Run(args) = cli.command else {
+            panic!("应为 run");
+        };
         assert_eq!(args.app, PathBuf::from("a/b.toml"));
     }
 }

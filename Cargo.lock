@@ -2085,6 +2085,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zpf-bindgen",
  "zpf-contract",
  "zpf-contract-kernel",
  "zpf-kernel",

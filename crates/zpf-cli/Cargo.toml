@@ -1,6 +1,6 @@
 [package]
 name = "zpf-cli"
-description = "zpf 命令行：目前只有 `zpf run <app.toml>`，加载应用配置、启动插件、等待退出信号并逆序停止"
+description = "zpf 命令行：`zpf run` 启动应用，`zpf bindgen` 由 WIT 生成 Rust 绑定"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,6 +20,7 @@ clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zpf-bindgen = { path = "../zpf-bindgen" }
 zpf-contract-kernel = { path = "../zpf-contract-kernel" }
 zpf-kernel = { path = "../zpf-kernel" }
 
