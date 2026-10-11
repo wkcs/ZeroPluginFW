@@ -3,13 +3,18 @@
 //! 提供动态路径：[`Value`] 值模型与由 [`zpf_contract::XType`] 驱动的编解码——
 //! 确定性 CBOR（[`cbor`]，RFC 8949 第 4.2 节）与 JSON（[`json`]），
 //! 并由顶层的 [`encode`]、[`decode`] 按 [`Format`] 分发。
+//!
+//! 另有 serde 路径的辅助类型（[`serde_support`]）：bindgen 生成的类型经 `ciborium` 编解码，
+//! 输出与动态路径逐字节一致。
 
 pub mod cbor;
 pub mod error;
 pub mod json;
+pub mod serde_support;
 pub mod value;
 
 pub use error::{CodecError, Result};
+pub use serde_support::{HandleIndex, WitResult};
 pub use value::Value;
 
 use zpf_contract::XType;

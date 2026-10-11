@@ -12,6 +12,7 @@ base64.workspace = true
 ciborium.workspace = true
 half.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 # float_roundtrip：保证 JSON 浮点解析与输出严格往返（默认解析器可能差 1 ulp）。
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
