@@ -21,7 +21,7 @@ use zpf_kernel::state::PluginState;
 use zpf_kernel::stream::{Frame, StreamEnd};
 
 use super::{
-    assert_valid_traceparent, build_env, deadline_in, event_index, parse_whoami, text, Mode,
+    assert_valid_traceparent, build_env, deadline_in, event_index, parse_whoami, text, Env, Mode,
     Options, FIXED_TRACEPARENT,
 };
 
@@ -737,4 +737,204 @@ pub async fn case_shutdown(mode: Mode) {
     );
     // 重复关闭是空操作
     env.kernel.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 12. 能力对象（匿名服务与句柄）
+// ---------------------------------------------------------------------------
+//
+// 这一组是 SDK 与真实内核之间的第一条端到端路径：驱动只调用 consumer（`env.relay`）的 `obj-*` 方法，
+// 句柄始终由两个 SDK 插件持有（consumer 按名字保存收到的对象，provider 最多保留一个句柄），
+// 驱动通过 provider（`env.echo`）的 `obj-release-count` 观察 `$release`。
+
+/// provider 收到的、token 为 `token` 的对象的 `$release` 次数。
+async fn release_count(env: &Env, token: u64) -> usize {
+    env.call_text(env.echo, "obj-release-count", token.to_string().as_bytes())
+        .await
+        .parse()
+        .expect("obj-release-count 返回十进制数字")
+}
+
+/// consumer 让 provider 造一个 token 为 `token` 的对象，经应答收下并以 `name` 保存，返回句柄编号。
+async fn make_object(env: &Env, name: &str, token: u64) -> u64 {
+    env.call_text(env.relay, "obj-make", format!("{name}:{token}").as_bytes())
+        .await
+        .parse()
+        .expect("obj-make 返回句柄编号")
+}
+
+/// 对象经应答传递、在匿名服务上调用与开流（`object_id` 送达提供者）、
+/// 持有者释放后提供者恰好收到一次 `$release`。
+pub async fn case_object_reply_invoke_and_release(mode: Mode) {
+    let env = build_env(mode, Options::default()).await;
+
+    // 接口本身上的调用 object_id 为 0：对象的方法在接口上不存在
+    let err = env.call(env.echo, "obj-whoami", b"").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "{err}");
+
+    let a = make_object(&env, "a", 7).await;
+    let b = make_object(&env, "b", 8).await;
+    assert_ne!(a, b);
+    assert_eq!(env.call_text(env.relay, "obj-call", b"a").await, "object=7");
+    assert_eq!(env.call_text(env.relay, "obj-call", b"b").await, "object=8");
+    // 流方法打在匿名服务上，object_id 照常传递
+    assert_eq!(
+        env.call_text(env.relay, "obj-stream", b"a").await,
+        "object=7"
+    );
+    // 持有期间不会有 $release
+    assert_eq!(release_count(&env, 7).await, 0);
+    assert_eq!(release_count(&env, 8).await, 0);
+
+    // consumer 释放 a：provider 恰好收到一次 $release(7)，b 不受影响
+    assert_eq!(env.call_text(env.relay, "obj-drop", b"a").await, "dropped");
+    eventually("provider 收到 a 的 $release", || async {
+        release_count(&env, 7).await == 1
+    })
+    .await;
+    assert_eq!(env.call_text(env.relay, "obj-call", b"b").await, "object=8");
+    assert_eq!(release_count(&env, 8).await, 0);
+    let err = env.call(env.relay, "obj-call", b"a").await.unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::InvalidArgument,
+        "consumer 已经没有 a: {err}"
+    );
+
+    assert_eq!(env.call_text(env.relay, "obj-drop", b"b").await, "dropped");
+    eventually("provider 收到 b 的 $release", || async {
+        release_count(&env, 8).await == 1
+    })
+    .await;
+    // 负向断言：再等一会儿也不会有第二次
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(release_count(&env, 7).await, 1);
+    assert_eq!(release_count(&env, 8).await, 1);
+
+    env.wait_idle().await;
+    env.finish().await;
+}
+
+/// `borrow` 参数：被调用方能在调用期间使用借来的句柄，但不能转移它；调用结束后借来的编号失效
+/// （被调用方释放它也不报错），调用方的原句柄始终有效，对象的生命周期不受影响。
+pub async fn case_object_borrow(mode: Mode) {
+    let env = build_env(mode, Options::default()).await;
+    let a = make_object(&env, "a", 11).await;
+
+    // provider 在调用期间用借来的句柄调用对象，再试图把它当作 own 转移：内核拒绝
+    assert_eq!(
+        env.call_text(env.relay, "obj-borrow-probe", b"a").await,
+        "used=object=11;transfer=InvalidArgument"
+    );
+    // 调用方的原句柄仍然有效
+    assert_eq!(
+        env.call_text(env.relay, "obj-call", b"a").await,
+        "object=11"
+    );
+
+    // provider 把借来的句柄留到调用结束之后：它是一个新的临时编号，调用结束时被内核删除
+    let kept: u64 = env
+        .call_text(env.relay, "obj-borrow-keep", b"a")
+        .await
+        .parse()
+        .unwrap();
+    assert_ne!(kept, a, "borrow 是被调用方名下的临时编号");
+    let err = env.call(env.echo, "obj-kept-call", b"").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound, "{err}");
+    // 释放已经被内核删除的临时条目：SDK 吞掉内核的错误
+    assert_eq!(
+        env.call_text(env.echo, "obj-kept-drop", b"").await,
+        "dropped"
+    );
+    assert_eq!(env.state("test.echo"), PluginState::Active);
+
+    // 借出不影响对象的生命周期：只有持有者释放时才有 $release
+    assert_eq!(release_count(&env, 11).await, 0);
+    assert_eq!(
+        env.call_text(env.relay, "obj-call", b"a").await,
+        "object=11"
+    );
+    assert_eq!(env.call_text(env.relay, "obj-drop", b"a").await, "dropped");
+    eventually("provider 收到 $release", || async {
+        release_count(&env, 11).await == 1
+    })
+    .await;
+
+    env.wait_idle().await;
+    env.finish().await;
+}
+
+/// `own` 参数：句柄转移给被调用方（编号不变），调用方再用原编号得到 `NotFound`；
+/// 新持有者能使用它，并在释放时让提供者恰好收到一次 `$release`。
+pub async fn case_object_own_transfer(mode: Mode) {
+    let env = build_env(mode, Options::default()).await;
+    let a = make_object(&env, "a", 21).await;
+
+    assert_eq!(
+        env.call_text(env.relay, "obj-give", b"a").await,
+        format!("kept={a};after-give=NotFound")
+    );
+    let err = env.call(env.relay, "obj-call", b"a").await.unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::InvalidArgument,
+        "consumer 已经交出 a: {err}"
+    );
+
+    // 新持有者（provider 自己）在对象上调用
+    assert_eq!(
+        env.call_text(env.echo, "obj-kept-call", b"").await,
+        "object=21"
+    );
+    assert_eq!(release_count(&env, 21).await, 0);
+
+    assert_eq!(
+        env.call_text(env.echo, "obj-kept-drop", b"").await,
+        "dropped"
+    );
+    eventually("provider 收到 $release", || async {
+        release_count(&env, 21).await == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(release_count(&env, 21).await, 1);
+
+    env.wait_idle().await;
+    env.finish().await;
+}
+
+/// 提供者失败（卸载）之后：持有者在对象上调用与开流都得到 `Unavailable`，释放句柄不报错，持有者不受牵连。
+pub async fn case_object_provider_gone(mode: Mode) {
+    let env = build_env(mode, Options::default()).await;
+    make_object(&env, "a", 31).await;
+    assert_eq!(
+        env.call_text(env.relay, "obj-call", b"a").await,
+        "object=31"
+    );
+
+    let err = env.call(env.echo, "panic", b"").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::PluginFault, "{err}");
+    env.wait_state("test.echo", PluginState::Failed).await;
+    // 状态先变成 Failed，槽位随后停止接受调用
+    eventually("对象上的调用得到 Unavailable", || async {
+        matches!(
+            env.call(env.relay, "obj-call", b"a").await,
+            Err(e) if e.code == ErrorCode::Unavailable
+        )
+    })
+    .await;
+    let err = env.call(env.relay, "obj-call", b"a").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable, "{err}");
+    let err = env.call(env.relay, "obj-stream", b"a").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable, "{err}");
+
+    // 持有者释放句柄：不报错，自己保持健康
+    assert_eq!(env.call_text(env.relay, "obj-drop", b"a").await, "dropped");
+    assert_eq!(env.state("test.consumer"), PluginState::Active);
+    assert!(env
+        .call_text(env.relay, "self-check", b"")
+        .await
+        .starts_with("consumer:ok"));
+
+    env.finish().await;
 }

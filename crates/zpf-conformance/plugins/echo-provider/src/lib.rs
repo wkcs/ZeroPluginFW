@@ -24,9 +24,27 @@
 //!   发送失败（下游断开、额度被关闭）就停下；
 //! - `echo`：回显收到的数据帧，直到对端结束。
 //!
+//! # 能力对象（手写，不使用 bindgen）
+//!
+//! 接口上的方法（`object_id == 0`）：
+//!
+//! | 方法 | 载荷 | 行为 |
+//! |------|------|------|
+//! | `obj-new` | token（十进制） | 登记 token 的匿名服务，句柄放进应答交给调用方，应答文本是句柄编号 |
+//! | `obj-release-count` | token | 返回该 token 收到 `$release` 的累计次数 |
+//! | `obj-borrow-probe` | 忽略，请求带 1 个句柄 | 用这个（借来的）句柄调用对象的 `obj-whoami`，再试图把它作为 `own` 参数转移；返回 `used=<应答>;transfer=<错误码>` |
+//! | `obj-keep` | 忽略，请求带 1 个句柄 | 留下这个句柄（替换之前留下的），返回它的编号 |
+//! | `obj-kept-call` | 忽略 | 在留下的句柄上调用 `obj-whoami`，错误原样返回 |
+//! | `obj-kept-drop` | 忽略 | 丢弃留下的句柄，返回 `dropped` |
+//!
+//! 对象上的方法（`object_id != 0`，即 token）：一元 `obj-whoami` 返回 `object=<object_id>`；
+//! `$release` 累加该 token 的计数；流方法 `obj-stream` 发送一帧 `object=<object_id>` 后结束。
+//!
 //! 计数器属于实例而不是进程：同一个进程里的多个内核、多个用例互不干扰。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use zpf_sdk::prelude::*;
@@ -62,9 +80,87 @@ impl Drop for CancelGuard<'_> {
 
 /// 测试用的提供者。
 pub struct EchoProvider {
+    ctx: HostContext,
     /// 插件名（不含版本与发布者），用作回显前缀
     name: String,
     stats: Stats,
+    /// 每个 token 收到的 `$release` 次数
+    releases: Mutex<BTreeMap<u64, usize>>,
+    /// `obj-keep` 留下的句柄
+    kept: Mutex<Option<Handle>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 请求里恰好一个句柄。
+fn single_handle(call: Call) -> Result<Handle> {
+    let mut handles = call.handles;
+    match (handles.pop(), handles.is_empty()) {
+        (Some(handle), true) => Ok(handle),
+        _ => Err(Error::invalid_argument(format!(
+            "{} 需要恰好一个句柄参数",
+            call.method
+        ))),
+    }
+}
+
+fn text_of(reply: &Reply) -> String {
+    String::from_utf8_lossy(&reply.payload).into_owned()
+}
+
+impl EchoProvider {
+    async fn whoami(&self, target: ServiceRef) -> Result<Reply> {
+        self.ctx
+            .invoke(
+                target,
+                "obj-whoami",
+                Default::default(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+    }
+
+    /// 打在匿名服务上的一元调用。
+    fn invoke_object(&self, call: Call) -> Result<Reply> {
+        match call.method.as_str() {
+            "obj-whoami" => Ok(Reply::new(format!("object={}", call.object_id), Codec::Raw)),
+            "$release" => {
+                *lock(&self.releases).entry(call.object_id).or_default() += 1;
+                Ok(Reply::new("", Codec::Raw))
+            }
+            other => Err(Error::invalid_argument(format!("对象方法不存在: {other}"))),
+        }
+    }
+
+    async fn borrow_probe(&self, call: Call) -> Result<Reply> {
+        let handle = single_handle(call)?;
+        let used = text_of(&self.whoami(handle.service()).await?);
+        let target = handle.service();
+        let transfer = match self
+            .ctx
+            .invoke_with_handles(
+                target,
+                "obj-whoami",
+                Default::default(),
+                Codec::Raw,
+                InvokeOpts::default(),
+                vec![Arg::Own(handle)],
+            )
+            .await
+        {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("{:?}", e.code),
+        };
+        Ok(Reply::new(
+            format!("used={used};transfer={transfer}"),
+            Codec::Raw,
+        ))
+    }
 }
 
 fn parse_number(payload: &[u8], what: &str) -> Result<u64> {
@@ -91,12 +187,76 @@ impl Plugin for EchoProvider {
             .unwrap_or_default()
             .to_string();
         Ok(EchoProvider {
+            ctx: ctx.clone(),
             name,
             stats: Stats::default(),
+            releases: Mutex::new(BTreeMap::new()),
+            kept: Mutex::new(None),
         })
     }
 
     async fn invoke(&self, call: Call) -> Result<Reply> {
+        if call.object_id != 0 {
+            return self.invoke_object(call);
+        }
+        match call.method.as_str() {
+            "obj-new" => {
+                let token = parse_number(&call.payload, "obj-new")?;
+                let handle = self.ctx.register_anonymous(token)?;
+                Ok(Reply::with_handles(
+                    handle.id().to_string(),
+                    Codec::Raw,
+                    vec![handle],
+                ))
+            }
+            "obj-release-count" => {
+                let token = parse_number(&call.payload, "obj-release-count")?;
+                let count = lock(&self.releases).get(&token).copied().unwrap_or(0);
+                Ok(Reply::new(count.to_string(), Codec::Raw))
+            }
+            "obj-borrow-probe" => self.borrow_probe(call).await,
+            "obj-keep" => {
+                let handle = single_handle(call)?;
+                let id = handle.id();
+                // 替换下来的旧句柄在锁外丢弃
+                let old = lock(&self.kept).replace(handle);
+                drop(old);
+                Ok(Reply::new(id.to_string(), Codec::Raw))
+            }
+            "obj-kept-call" => {
+                let target = lock(&self.kept)
+                    .as_ref()
+                    .map(Handle::service)
+                    .ok_or_else(|| Error::invalid_argument("没有留下的句柄"))?;
+                self.whoami(target).await
+            }
+            "obj-kept-drop" => {
+                let kept = lock(&self.kept).take();
+                drop(kept);
+                Ok(Reply::new("dropped", Codec::Raw))
+            }
+            _ => self.invoke_interface(call).await,
+        }
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        if call.object_id != 0 {
+            return match call.method.as_str() {
+                "obj-stream" => {
+                    end.tx.send(format!("object={}", call.object_id)).await?;
+                    Ok(())
+                }
+                other => Err(Error::invalid_argument(format!(
+                    "对象流方法不存在: {other}"
+                ))),
+            };
+        }
+        self.open_interface_stream(call, end).await
+    }
+}
+
+impl EchoProvider {
+    async fn invoke_interface(&self, call: Call) -> Result<Reply> {
         match call.method.as_str() {
             "echo" => {
                 let mut out = format!("{}:", self.name).into_bytes();
@@ -147,7 +307,7 @@ impl Plugin for EchoProvider {
         }
     }
 
-    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+    async fn open_interface_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
         match call.method.as_str() {
             "count" => {
                 // 先校验参数：载荷不对就在碰流之前拒绝，对端的打开直接失败

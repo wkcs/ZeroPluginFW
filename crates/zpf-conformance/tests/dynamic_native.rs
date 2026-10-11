@@ -47,6 +47,10 @@ dynamic_cases!(
     case_whoami_metadata,
     case_i4_downstream_fault_is_unavailable,
     case_shutdown,
+    case_object_reply_invoke_and_release,
+    case_object_borrow,
+    case_object_own_transfer,
+    case_object_provider_gone,
 );
 
 // ---------------------------------------------------------------------------
