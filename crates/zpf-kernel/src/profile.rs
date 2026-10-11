@@ -3,12 +3,14 @@
 //! M1 限制：`[sources].catalogs` 只支持 `dir:` 本地目录；`trust` 与 `[grants]` 只解析，不生效。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use semver::VersionReq;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::error::ConfigError;
+use crate::error::{parse_toml, ConfigError};
 use crate::ids::{
     short_fingerprint, validate_plugin_name, validate_publisher, validate_short_fingerprint,
 };
@@ -96,17 +98,51 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("大小 `{s}` 溢出"))
 }
 
+/// `max_frame_size`：非负整数（字节数）或形如 `1MiB` 的字符串。
+///
+/// 手写 `Visitor`（而不是 untagged 枚举），错误才能带上真实原因。
 fn deserialize_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Raw {
-        Number(u64),
-        Text(String),
+    const EXPECTED: &str = "期望非负整数或形如 `1MiB` 的大小字符串";
+
+    struct SizeVisitor;
+
+    impl<'de> Visitor<'de> for SizeVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("非负整数或形如 `1MiB` 的大小字符串")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+            u64::try_from(v).map_err(|_| E::custom(format!("大小必须非负，实际是 {v}")))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<u64, E> {
+            parse_size(v).map_err(E::custom)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<u64, E> {
+            Err(E::custom(format!("{EXPECTED}，实际是布尔值")))
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<u64, E> {
+            Err(E::custom(format!("{EXPECTED}，实际是浮点数")))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<u64, A::Error> {
+            Err(de::Error::custom(format!("{EXPECTED}，实际是数组")))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<u64, A::Error> {
+            Err(de::Error::custom(format!("{EXPECTED}，实际是表")))
+        }
     }
-    match Raw::deserialize(d)? {
-        Raw::Number(n) => Ok(n),
-        Raw::Text(s) => parse_size(&s).map_err(serde::de::Error::custom),
-    }
+
+    d.deserialize_any(SizeVisitor)
 }
 
 /// `[plugins]` 中的键：`名称` 或 `名称#短指纹`。
@@ -149,8 +185,7 @@ pub struct PluginRequest {
 
 impl AppProfile {
     pub fn parse(text: &str, file: &str) -> Result<Self, ConfigError> {
-        let profile: AppProfile =
-            toml::from_str(text).map_err(|e| ConfigError::new(file, "", e.to_string()))?;
+        let profile: AppProfile = parse_toml(text, file)?;
         profile.validate(file)?;
         Ok(profile)
     }
@@ -344,6 +379,60 @@ max_frame_size = "2MiB"
         assert_eq!(p.kernel.stream_initial_credit, 16);
         assert_eq!(p.kernel.max_frame_size, 1024 * 1024);
         assert!(p.sources.catalogs.is_empty());
+    }
+
+    // ---- M-4：max_frame_size 的错误携带真实原因与字段路径 ----
+
+    fn parse_kernel(body: &str) -> Result<AppProfile, ConfigError> {
+        let text = profile_text(&one_publisher(), "", &format!("[kernel]\n{body}"));
+        AppProfile::parse(&text, "zpf.app.toml")
+    }
+
+    #[test]
+    fn m4_unknown_size_unit_reports_field_and_cause() {
+        let err = parse_kernel("max_frame_size = \"2 parsecs\"").unwrap_err();
+        assert_eq!(err.field, "kernel.max_frame_size");
+        assert!(err.message.contains("未知的大小单位"), "{err}");
+        assert!(!err.message.contains("did not match any variant"), "{err}");
+    }
+
+    #[test]
+    fn m4_size_of_wrong_type_is_described() {
+        let err = parse_kernel("max_frame_size = true").unwrap_err();
+        assert_eq!(err.field, "kernel.max_frame_size");
+        assert!(err.message.contains("期望非负整数或形如"), "{err}");
+    }
+
+    #[test]
+    fn m4_negative_size_is_rejected_with_reason() {
+        let err = parse_kernel("max_frame_size = -1").unwrap_err();
+        assert_eq!(err.field, "kernel.max_frame_size");
+        assert!(err.message.contains("非负"), "{err}");
+    }
+
+    #[test]
+    fn m4_integer_and_string_sizes_still_parse() {
+        assert_eq!(
+            parse_kernel("max_frame_size = 4096")
+                .unwrap()
+                .kernel
+                .max_frame_size,
+            4096
+        );
+        assert_eq!(
+            parse_kernel("max_frame_size = \"3KiB\"")
+                .unwrap()
+                .kernel
+                .max_frame_size,
+            3072
+        );
+    }
+
+    #[test]
+    fn m4_syntax_error_keeps_empty_field_and_location() {
+        let err = AppProfile::parse("schema = = 1", "zpf.app.toml").unwrap_err();
+        assert_eq!(err.field, "");
+        assert!(err.message.contains("line 1"), "{err}");
     }
 
     #[test]

@@ -5,12 +5,15 @@
 //! 第 5 条由 [`Manifest::native_artifact`] 在 dlopen 时检查。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use semver::{Version, VersionReq};
-use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
-use crate::error::{ConfigError, ErrorCode, ZpfError};
+use crate::error::{parse_toml, ConfigError, ErrorCode, ZpfError};
 use crate::ids::{
     validate_plugin_name, validate_publisher, InterfaceId, InterfaceReq, PluginId, PUBLISHER_PREFIX,
 };
@@ -126,11 +129,65 @@ pub struct ConfigSection {
 }
 
 /// `[contracts]` 与 `[dependencies]` 的取值：简写或详细形式。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+///
+/// 手写 `Deserialize`（而不是 `#[serde(untagged)]`）：untagged 会把真实原因吞成
+/// “data did not match any variant”，字段路径也会丢失。
+#[derive(Debug, Clone)]
 pub enum DepSpec {
     Simple(VersionReq),
     Detailed(DepDetail),
+}
+
+impl<'de> Deserialize<'de> for DepSpec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct DepSpecVisitor;
+
+        impl DepSpecVisitor {
+            fn wrong_type<E: de::Error>(actual: &str) -> E {
+                E::custom(format!("期望版本要求字符串或表，实际是 {actual}"))
+            }
+        }
+
+        impl<'de> Visitor<'de> for DepSpecVisitor {
+            type Value = DepSpec;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("版本要求字符串或表")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<DepSpec, E> {
+                VersionReq::parse(v)
+                    .map(DepSpec::Simple)
+                    .map_err(|e| E::custom(format!("无效的版本要求 `{v}`: {e}")))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<DepSpec, A::Error> {
+                DepDetail::deserialize(MapAccessDeserializer::new(map)).map(DepSpec::Detailed)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<DepSpec, E> {
+                Err(Self::wrong_type("布尔值"))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<DepSpec, E> {
+                Err(Self::wrong_type("整数"))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<DepSpec, E> {
+                Err(Self::wrong_type("整数"))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<DepSpec, E> {
+                Err(Self::wrong_type("浮点数"))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<DepSpec, A::Error> {
+                Err(Self::wrong_type("数组"))
+            }
+        }
+
+        d.deserialize_any(DepSpecVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -224,8 +281,7 @@ impl Require {
 impl Manifest {
     /// 解析并校验。`file` 只用于错误信息。
     pub fn parse(text: &str, file: &str) -> Result<Self, ConfigError> {
-        let manifest: Manifest =
-            toml::from_str(text).map_err(|e| ConfigError::new(file, "", e.to_string()))?;
+        let manifest: Manifest = parse_toml(text, file)?;
         manifest.validate(file)?;
         Ok(manifest)
     }
@@ -470,6 +526,49 @@ when = "lazy"
         let text = manifest_toml("zero.agent", "1.0.0", "").replace("schema = 1", "schema = 2");
         let err = Manifest::parse(&text, "zpf.toml").unwrap_err();
         assert_eq!(err.field, "schema");
+    }
+
+    // ---- M-4：依赖简写与详细形式的错误携带真实原因与字段路径 ----
+
+    #[test]
+    fn m4_dependency_shorthand_with_bad_version_reports_real_cause() {
+        let err = parse("[dependencies]\nfoo = \"not-a-version\"").unwrap_err();
+        assert_eq!(err.field, "dependencies.foo");
+        assert!(
+            err.message.contains("not-a-version") || err.message.contains("unexpected"),
+            "{err}"
+        );
+        assert!(!err.message.contains("did not match any variant"), "{err}");
+    }
+
+    #[test]
+    fn m4_dependency_detail_missing_version_reports_missing_field() {
+        let err = parse("[dependencies]\nfoo = { publisher = \"me\" }").unwrap_err();
+        assert!(err.field.starts_with("dependencies.foo"), "{err}");
+        assert!(err.message.contains("version"), "{err}");
+        assert!(!err.message.contains("did not match any variant"), "{err}");
+    }
+
+    #[test]
+    fn m4_dependency_detail_with_bad_version_points_at_the_version_field() {
+        let err = parse("[contracts]\nfoo = { version = \"???\" }").unwrap_err();
+        assert!(err.field.starts_with("contracts.foo"), "{err}");
+        assert!(!err.message.contains("did not match any variant"), "{err}");
+    }
+
+    #[test]
+    fn m4_dependency_of_wrong_type_is_described() {
+        let err = parse("[dependencies]\nfoo = 3").unwrap_err();
+        assert_eq!(err.field, "dependencies.foo");
+        assert!(err.message.contains("期望版本要求字符串或表"), "{err}");
+    }
+
+    #[test]
+    fn m4_valid_dependency_forms_still_parse() {
+        let m =
+            parse("[dependencies]\na = \"^1\"\nb = { version = \"^2\", optional = true }").unwrap();
+        assert_eq!(m.dependencies["a"].req().to_string(), "^1");
+        assert!(m.dependencies["b"].optional());
     }
 
     #[test]

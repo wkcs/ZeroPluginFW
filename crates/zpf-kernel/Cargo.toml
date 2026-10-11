@@ -12,6 +12,7 @@ arc-swap.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 humantime-serde.workspace = true
+serde_path_to_error.workspace = true
 libloading.workspace = true
 semver.workspace = true
 serde.workspace = true

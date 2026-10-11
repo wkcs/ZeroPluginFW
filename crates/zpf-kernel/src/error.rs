@@ -114,6 +114,24 @@ impl ConfigError {
     }
 }
 
+/// 解析 TOML 文本，失败时把 `serde_path_to_error` 给出的字段路径填进 [`ConfigError::field`]。
+///
+/// `message` 是底层的真实原因（toml 自带的行列号和源码片段原样保留）。
+/// TOML 语法错误发生在进入任何字段之前，所以 `field` 为空。
+pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(
+    text: &str,
+    file: &str,
+) -> std::result::Result<T, ConfigError> {
+    serde_path_to_error::deserialize(toml::de::Deserializer::new(text)).map_err(|e| {
+        let field = if e.path().iter().next().is_none() {
+            String::new()
+        } else {
+            e.path().to_string()
+        };
+        ConfigError::new(file, field, e.inner().to_string())
+    })
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.field.is_empty() {
