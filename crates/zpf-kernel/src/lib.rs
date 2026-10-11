@@ -9,6 +9,7 @@ pub mod graph;
 pub mod host;
 pub mod ids;
 pub mod instance;
+pub mod kernel;
 pub mod manifest;
 pub mod profile;
 pub mod registry;

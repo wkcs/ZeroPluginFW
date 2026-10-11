@@ -44,7 +44,6 @@ pub struct HostCtx {
 }
 
 impl HostCtx {
-    #[allow(dead_code)] // 由 Kernel 在后续任务中使用，届时删除这行
     pub(crate) fn new(
         caller: Caller,
         manifest: Arc<Manifest>,

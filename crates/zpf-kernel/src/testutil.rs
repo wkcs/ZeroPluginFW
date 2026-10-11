@@ -13,8 +13,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::error::{ErrorCode, Result, ZpfError};
+use crate::host::{HostCtx, PluginFactory};
 use crate::ids::PluginId;
 use crate::instance::{Call, Instance, Reply};
+use crate::router::BindMode;
 use crate::slot::{InstanceId, InstanceSlot};
 use crate::stream::{Frame, StreamEnd};
 
@@ -67,6 +69,7 @@ pub struct MockInstance {
     pub fail_init: bool,
     pub fail_start: bool,
     pub hang_start: bool,
+    pub panic_start: bool,
     /// 进入过 `invoke` 的次数
     pub invoked: AtomicUsize,
     /// `invoke` 的 Future 在完成前被丢弃（即被取消）的次数
@@ -85,6 +88,7 @@ impl MockInstance {
             fail_init: false,
             fail_start: false,
             hang_start: false,
+            panic_start: false,
             invoked: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
             last_call: Mutex::new(None),
@@ -140,6 +144,9 @@ impl Instance for MockInstance {
 
     async fn start(&self) -> Result<()> {
         self.record("start");
+        if self.panic_start {
+            panic!("start 中 panic（测试注入）");
+        }
         if self.hang_start {
             std::future::pending::<()>().await;
         }
@@ -235,4 +242,101 @@ pub fn mock_slot_from(mock: MockInstance) -> (Arc<MockInstance>, Arc<InstanceSlo
     let mock = Arc::new(mock);
     let slot = InstanceSlot::new(InstanceId::next(), plugin_id(&mock.name), mock.clone());
     (mock, slot)
+}
+
+/// `init` 阶段由测试注入的动作，可以使用该实例的宿主上下文（注册能力、查找依赖……）。
+pub type InitHook = Arc<dyn Fn(&HostCtx) -> Result<()> + Send + Sync>;
+
+/// 在 `init` 里注册 `interface` 的钩子。
+pub fn registers(interface: &'static str) -> InitHook {
+    Arc::new(move |host| host.register(interface, &[]).map(|_| ()))
+}
+
+/// 在 `init` 里查找 `req` 的钩子，找不到则 `init` 失败。
+pub fn looks_up(req: &'static str) -> InitHook {
+    Arc::new(move |host| host.lookup_one(req, None, BindMode::Rebindable).map(|_| ()))
+}
+
+/// 把 [`MockInstance`] 与宿主上下文、`init` 钩子组合起来的实例。
+struct HostedMock {
+    mock: Arc<MockInstance>,
+    host: HostCtx,
+    init_hook: Option<InitHook>,
+}
+
+#[async_trait]
+impl Instance for HostedMock {
+    async fn init(&self, config: Bytes) -> Result<()> {
+        self.mock.init(config).await?;
+        match &self.init_hook {
+            Some(hook) => hook(&self.host),
+            None => Ok(()),
+        }
+    }
+
+    async fn start(&self) -> Result<()> {
+        self.mock.start().await
+    }
+
+    async fn stop(&self) -> Result<()> {
+        self.mock.stop().await
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        self.mock.invoke(call).await
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        self.mock.open_stream(call, end).await
+    }
+}
+
+/// 测试用插件工厂。`create` 时记下实例的宿主上下文，测试之后可以用 [`MockFactory::host`]
+/// 扮演这个插件去查找和调用别的插件。
+pub struct MockFactory {
+    pub mock: Arc<MockInstance>,
+    init_hook: Option<InitHook>,
+    pub fail_create: bool,
+    host: Mutex<Option<HostCtx>>,
+}
+
+impl MockFactory {
+    pub fn new(mock: MockInstance) -> Self {
+        Self {
+            mock: Arc::new(mock),
+            init_hook: None,
+            fail_create: false,
+            host: Mutex::new(None),
+        }
+    }
+
+    pub fn with_init(mut self, hook: InitHook) -> Self {
+        self.init_hook = Some(hook);
+        self
+    }
+
+    pub fn failing_create(mut self) -> Self {
+        self.fail_create = true;
+        self
+    }
+
+    /// 实例创建后的宿主上下文。实例尚未创建时 panic。
+    pub fn host(&self) -> HostCtx {
+        self.host.lock().unwrap().clone().expect("实例尚未创建")
+    }
+}
+
+#[async_trait]
+impl PluginFactory for MockFactory {
+    async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+        if self.fail_create {
+            return Err(ZpfError::new(ErrorCode::Internal, "装入失败（测试注入）"));
+        }
+        *self.host.lock().unwrap() = Some(host.clone());
+        Ok(Arc::new(HostedMock {
+            mock: self.mock.clone(),
+            host,
+            init_hook: self.init_hook.clone(),
+        }))
+    }
 }
