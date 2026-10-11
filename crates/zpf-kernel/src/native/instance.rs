@@ -14,8 +14,12 @@ use zpf_abi::{ZCompletion, ZInstance, ZInstanceVTable, ZStreamParams};
 use super::completion;
 use super::host_api::HostState;
 use super::stream_bridge::{self, StreamEntry, StreamSlot};
-use super::{build_zcall, codec_from_u8, owned_bytes, zresult_err, NativeResult};
+use super::{
+    build_zcall, codec_from_u8, decode_reply_handles, lenient_reply_handles, owned_bytes,
+    zresult_err, NativeResult,
+};
 use crate::error::{ErrorCode, Result, ZpfError};
+use crate::host::ServiceRef;
 use crate::instance::{Call, Instance, Reply};
 use crate::stream::StreamEnd;
 
@@ -160,6 +164,24 @@ impl NativeInstance {
         })
     }
 
+    /// 把路由转到本实例名下、却没能交给插件的句柄还给路由（从本实例名下删除）。
+    ///
+    /// 只用在“`ZCall` 还没有交给插件”的失败路径上：之后句柄的归属就是插件的了，
+    /// 由插件释放，或在实例卸载时由内核回收。`Call.handles` 里 `own` 是原编号，
+    /// `borrow` 是本次调用的临时编号，两者都可以直接释放（临时条目随后被路由的守卫删除时找不到，无害）。
+    fn give_back_handles(&self, handles: &[u64]) {
+        for handle in handles {
+            // 已经被卸载流程回收时返回 `NotFound`，忽略
+            let _ = self.state.host.release(ServiceRef(*handle));
+        }
+    }
+
+    /// 丢弃插件应答里的句柄：它们登记在本实例名下，应答被拒绝或调用失败时没有人会接手，
+    /// 不回收就会一直留到实例卸载。只回收合法的 `own` 编号。
+    fn discard_reply_handles(&self, raw: &[u8]) {
+        self.give_back_handles(&lenient_reply_handles(raw));
+    }
+
     async fn lifecycle(
         &self,
         what: &str,
@@ -251,24 +273,61 @@ impl Instance for NativeInstance {
 
     async fn invoke(&self, call: Call) -> Result<Reply> {
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        // 句柄在路由里已经转到本实例名下：构造 `ZCall` 之前（`dispatch` 里实例已关闭、已销毁）失败时要还回去
+        let handles = call.handles.clone();
         // 丢弃这个 Future（调用方取消、deadline、排空超时）时，`Pending` 里的守卫会通知插件取消
-        let pending = self.dispatch(Some(call_id), |vt, this, done| {
+        let pending = match self.dispatch(Some(call_id), |vt, this, done| {
             let zcall = build_zcall(call_id, call);
             // SAFETY: 同 `init`；`zcall` 与 `done` 的所有权转移给插件。
             unsafe { (vt.invoke)(this, zcall, done) }
-        })?;
-        let (payload, codec) = pending.wait().await?.into_result()?;
-        Ok(Reply {
-            payload,
-            codec: codec_from_u8(codec).map_err(|e| {
-                ZpfError::new(ErrorCode::Internal, format!("插件应答无效: {}", e.message))
-            })?,
-            handles: Vec::new(),
-        })
+        }) {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.give_back_handles(&handles);
+                return Err(err);
+            }
+        };
+        let mut result = pending.wait().await?;
+        let raw_handles = std::mem::take(&mut result.handles);
+        let (payload, codec) = match result.into_result() {
+            Ok(ok) => ok,
+            Err(err) => {
+                // 失败应答里的句柄没有人接手
+                self.discard_reply_handles(&raw_handles);
+                return Err(err);
+            }
+        };
+        let codec = match codec_from_u8(codec) {
+            Ok(codec) => codec,
+            Err(e) => {
+                self.discard_reply_handles(&raw_handles);
+                return Err(ZpfError::new(
+                    ErrorCode::Internal,
+                    format!("插件应答无效: {}", e.message),
+                ));
+            }
+        };
+        match decode_reply_handles(&raw_handles) {
+            Ok(handles) => Ok(Reply {
+                payload,
+                codec,
+                handles,
+            }),
+            Err(why) => {
+                // 协议违规：已经解析得出的合法句柄也一并回收，提供者由路由登记为故障
+                self.discard_reply_handles(&raw_handles);
+                Err(ZpfError::new(
+                    ErrorCode::PluginFault,
+                    format!("插件 {} 的应答无效: {why}", self.state.plugin_id),
+                ))
+            }
+        }
     }
 
     async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        // 路由不会把句柄随流打开请求传来，这里仍按同样的规则兜底，免得以后放开限制时漏掉失败路径
+        let handles = call.handles.clone();
         let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
         let limits = self.state.limits;
         let params = ZStreamParams {
@@ -277,16 +336,32 @@ impl Instance for NativeInstance {
         };
         // 先登记流表再通知插件：插件接受之后可能立刻发来额度和帧
         let (entry, from_plugin) = StreamEntry::new(&self.state, Some(end.rx.credit_handle()));
-        self.state.insert_stream(sid, entry.clone())?;
+        if let Err(err) = self.state.insert_stream(sid, entry.clone()) {
+            self.give_back_handles(&handles);
+            return Err(err);
+        }
         // 失败或被放弃（deadline、调用方取消）时把条目摘出流表
         let slot = StreamSlot::new(self.state.clone(), sid, entry.clone());
 
-        let pending = self.dispatch(Some(call_id), |vt, this, done| {
+        let pending = match self.dispatch(Some(call_id), |vt, this, done| {
             let zcall = build_zcall(call_id, call);
             // SAFETY: 同 `init`；`zcall`、`done` 的所有权转移给插件，`params` 按值传递。
             unsafe { (vt.stream_open)(this, zcall, sid, params, done) }
-        })?;
-        pending.wait().await?.into_result()?;
+        }) {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.give_back_handles(&handles);
+                return Err(err);
+            }
+        };
+        let mut result = pending.wait().await?;
+        // 流的打开应答不携带句柄；插件塞了也只能回收，不影响流本身
+        let raw_handles = std::mem::take(&mut result.handles);
+        if !raw_handles.is_empty() {
+            tracing::warn!("插件 {} 的流打开应答带有句柄，已回收", self.state.plugin_id);
+            self.discard_reply_handles(&raw_handles);
+        }
+        result.into_result()?;
 
         // 插件接受了这条流：从现在起由桥接任务负责，流表条目也由它们回收
         stream_bridge::spawn(self.state.clone(), sid, end, entry, from_plugin, slot);

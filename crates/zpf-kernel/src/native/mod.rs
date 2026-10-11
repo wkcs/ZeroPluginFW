@@ -39,12 +39,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::time::Instant;
-use zpf_abi::{codec, frame_kind, StrList, ZBytes, ZCall, ZFrame, ZResult};
+use zpf_abi::{codec, frame_kind, HandleList, StrList, ZBytes, ZCall, ZFrame, ZResult};
 
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::ids::{validate_plugin_name, validate_publisher, PluginId};
-use crate::instance::{Call, Codec};
-use crate::router::InvokeOpts;
+use crate::instance::{Call, Codec, Reply};
+use crate::router::{HandleArg, InvokeOpts};
 use crate::stream::Frame;
 
 /// 加锁并忽略中毒。本模块的锁只保护简单的表，持锁期间不会执行用户代码；
@@ -148,6 +148,8 @@ pub(crate) struct NativeResult {
     pub(crate) codec: u8,
     pub(crate) payload: Bytes,
     pub(crate) details: Bytes,
+    /// 应答携带的句柄数组原样（8 字节小端的 `u64` 序列），解析在使用处完成
+    pub(crate) handles: Bytes,
 }
 
 impl NativeResult {
@@ -155,14 +157,14 @@ impl NativeResult {
     pub(crate) fn from_raw(mut raw: ZResult) -> Self {
         // SAFETY: `raw` 是按值转移给我们的，缓冲在 `release` 之前有效；
         // 先复制再释放，之后不再触碰原指针。`release` 幂等，重复调用无害。
-        let (payload, details) = unsafe {
+        let (payload, details, handles) = unsafe {
             let payload = copy_of(&raw.payload);
             let details = copy_of(&raw.details);
+            let handles = copy_of(&raw.handles);
             raw.payload.release();
             raw.details.release();
-            // 句柄的接线在后续任务里完成；这里先释放缓冲，避免插件交来的句柄数组泄漏
             raw.handles.release();
-            (payload, details)
+            (payload, details, handles)
         };
         Self {
             code: raw.code,
@@ -170,6 +172,7 @@ impl NativeResult {
             codec: raw.codec,
             payload,
             details,
+            handles,
         }
     }
 
@@ -200,6 +203,13 @@ pub(crate) fn zresult_ok(payload: Bytes, codec: u8) -> ZResult {
     ZResult::ok(owned_bytes(payload), codec)
 }
 
+/// 把内核的 [`Reply`] 变成交给插件的成功结果：载荷与句柄数组都由内核分配，所有权转移给插件。
+pub(crate) fn zresult_reply(reply: Reply) -> ZResult {
+    let mut result = zresult_ok(reply.payload, codec_to_u8(reply.codec));
+    result.handles = owned_bytes(encode_handles(&reply.handles));
+    result
+}
+
 /// 把 [`ZpfError`] 变成交给插件的失败结果。
 pub(crate) fn zresult_err(err: &ZpfError) -> ZResult {
     let mut result = ZResult::err(err.code.as_u32(), err.retryable, owned_string(&err.message));
@@ -211,6 +221,53 @@ pub(crate) fn zresult_err(err: &ZpfError) -> ZResult {
 
 pub(crate) fn zresult_internal(message: &str) -> ZResult {
     zresult_err(&ZpfError::new(ErrorCode::Internal, message))
+}
+
+// ---------------------------------------------------------------------------
+// 句柄数组
+// ---------------------------------------------------------------------------
+
+/// 编码内核名下的句柄编号：`u64` 小端数组。编号最高位永远空闲，所以不会被当成 `borrow`。
+pub(crate) fn encode_handles(handles: &[u64]) -> Bytes {
+    let mut out = Vec::with_capacity(handles.len() * 8);
+    for handle in handles {
+        out.extend_from_slice(&handle.to_le_bytes());
+    }
+    Bytes::from(out)
+}
+
+/// 解码插件**请求**里的句柄：最高位置位是 `borrow`，否则是 `own`。长度不是 8 的倍数 → `InvalidArgument`。
+pub(crate) fn decode_request_handles(bytes: &[u8]) -> Result<Vec<HandleArg>> {
+    HandleList::new(bytes)
+        .map(|item| match item {
+            Ok((id, true)) => Ok(HandleArg::Borrow(id)),
+            Ok((id, false)) => Ok(HandleArg::Own(id)),
+            Err(_) => Err(invalid("handles 的长度不是 8 的倍数")),
+        })
+        .collect()
+}
+
+/// 解码插件**应答**里的句柄：全部是 `own`，不允许置位最高位，长度必须是 8 的倍数。
+/// 返回的错误消息由调用方包装成 `PluginFault`。
+pub(crate) fn decode_reply_handles(bytes: &[u8]) -> std::result::Result<Vec<u64>, String> {
+    HandleList::new(bytes)
+        .map(|item| match item {
+            Ok((id, false)) => Ok(id),
+            Ok((id, true)) => Err(format!("应答里的句柄 {id} 置位了 borrow 标志")),
+            Err(_) => Err("应答里的 handles 长度不是 8 的倍数".to_string()),
+        })
+        .collect()
+}
+
+/// 尽力取出应答 `handles` 里**合法的** `own` 编号（跳过 borrow 标志与残缺的尾部），
+/// 用来在应答被丢弃时把这些句柄从提供者名下回收。
+pub(crate) fn lenient_reply_handles(bytes: &[u8]) -> Vec<u64> {
+    HandleList::new(bytes)
+        .filter_map(|item| match item {
+            Ok((id, false)) => Some(id),
+            _ => None,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -251,15 +308,18 @@ impl RawCall {
     pub(crate) fn parse(&self) -> Result<ParsedCall> {
         let call = &self.0;
         // SAFETY: 缓冲在 `RawCall` 存活期间有效（释放发生在 Drop 里），这里只读取并复制。
-        let (method, payload, origin, traceparent, headers) = unsafe {
+        let (method, payload, origin, traceparent, headers, handles) = unsafe {
             (
                 call.method.as_slice(),
                 copy_of(&call.payload),
                 call.origin.as_slice(),
                 call.traceparent.as_slice(),
                 call.headers.as_slice(),
+                call.handles.as_slice(),
             )
         };
+        // `call.object_id` 被忽略：插件发起调用时目标由句柄决定，`object_id` 由内核按目标填写
+        let handles = decode_request_handles(handles)?;
         let method = std::str::from_utf8(method)
             .map_err(|_| invalid("方法名不是 UTF-8"))?
             .to_string();
@@ -303,7 +363,7 @@ impl RawCall {
                 headers,
                 traceparent,
                 origin: parse_origin(origin)?,
-                handles: Vec::new(),
+                handles,
             },
         })
     }
@@ -341,8 +401,8 @@ pub(crate) fn build_zcall(call_id: u64, call: Call) -> ZCall {
         payload,
         codec,
         meta,
-        handles: _,
-        object_id: _,
+        handles,
+        object_id,
     } = call;
     let caller = meta
         .caller
@@ -376,9 +436,9 @@ pub(crate) fn build_zcall(call_id: u64, call: Call) -> ZCall {
         origin: owned_bytes(origin),
         traceparent: owned_string(meta.traceparent.as_deref().unwrap_or("")),
         headers: owned_bytes(headers),
-        handles: ZBytes::EMPTY,
+        handles: owned_bytes(encode_handles(&handles)),
         deadline_ms,
-        object_id: 0,
+        object_id,
     }
 }
 

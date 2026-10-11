@@ -49,6 +49,9 @@ pub(crate) struct SeenCall {
     pub traceparent: String,
     pub headers: Vec<(String, String)>,
     pub deadline_ms: u64,
+    /// `ZCall.handles` 解码后的编号（内核交给插件的句柄都不带 borrow 标志）
+    pub handles: Vec<u64>,
+    pub object_id: u64,
 }
 
 /// 假插件在一条流上收到的帧。
@@ -189,6 +192,10 @@ pub(crate) struct Fake {
     pub sent: AtomicUsize,
     /// 收到未知 sid 的帧的次数
     pub unknown_frames: AtomicUsize,
+    /// 假插件放进应答的 `handles` 缓冲被内核释放的次数（缓冲都带释放计数）
+    pub handles_released: Arc<AtomicUsize>,
+    /// `late-handles` 方法完成的次数
+    pub late_done: AtomicUsize,
     closed: AtomicBool,
 }
 
@@ -216,6 +223,15 @@ impl Fake {
 
     pub(crate) fn call(&self, i: usize) -> SeenCall {
         lock(&self.calls)[i].clone()
+    }
+
+    /// 收到的、方法名为 `method` 的全部调用。
+    pub(crate) fn calls_of(&self, method: &str) -> Vec<SeenCall> {
+        lock(&self.calls)
+            .iter()
+            .filter(|c| c.method == method)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn stream(&self, sid: u64) -> Arc<FakeStream> {
@@ -285,6 +301,31 @@ fn complete_err(done: &ZCompletion, code: u32, message: &str) {
     unsafe { (done.complete)(done.ctx, result) }
 }
 
+/// 带句柄数组的完成。`handles` 是原样的字节（可以故意写成非法的），缓冲带释放计数。
+fn complete_with_handles(done: &ZCompletion, fake: &Fake, ok: bool, handles: &[u8]) {
+    let mut result = if ok {
+        ZResult::ok(ZBytes::borrowed(b"ok"), codec::RAW)
+    } else {
+        ZResult::err(
+            status::INTERNAL,
+            false,
+            ZBytes::borrowed("带句柄的失败（测试注入）".as_bytes()),
+        )
+    };
+    result.handles = counted(handles, &fake.handles_released);
+    // SAFETY: 同 `complete_ok`；`handles` 缓冲所有权转移给内核，内核恰好释放一次。
+    unsafe { (done.complete)(done.ctx, result) }
+}
+
+/// 把十进制、逗号分隔的编号编码成句柄数组（编号原样写入，可以带 `BORROW_FLAG`）。
+fn raw_handle_list(payload: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(payload)
+        .split(',')
+        .filter(|item| !item.is_empty())
+        .flat_map(|item| item.parse::<u64>().expect("十进制编号").to_le_bytes())
+        .collect()
+}
+
 fn string_list(bytes: &ZBytes) -> Vec<String> {
     // SAFETY: 调用方保证缓冲有效（尚未 release）。
     StrList::new(unsafe { bytes.as_slice() })
@@ -314,6 +355,14 @@ fn take_call(mut call: ZCall) -> SeenCall {
                 .map(|kv| (kv[0].clone(), kv[1].clone()))
                 .collect(),
             deadline_ms: call.deadline_ms,
+            handles: zpf_abi::HandleList::new(call.handles.as_slice())
+                .map(|item| {
+                    let (id, borrow) = item.expect("内核交来的句柄数组长度合法");
+                    assert!(!borrow, "内核交给插件的句柄不带 borrow 标志");
+                    id
+                })
+                .collect(),
+            object_id: call.object_id,
         };
         call.method.release();
         call.payload.release();
@@ -416,6 +465,43 @@ unsafe extern "C" fn fake_invoke(this: *mut c_void, call: ZCall, done: ZCompleti
             complete_err(&done, status::INTERNAL, "second");
             complete_ok(&done, b"third", codec::RAW);
             fake.dup_finished.store(true, Ordering::SeqCst);
+        }),
+        // 内核转来的 `$release`：只记录（上面已经记了），成功完成
+        "$release" => complete_ok(&done, b"", codec::RAW),
+        // 载荷是十进制、逗号分隔的编号：原样放进成功应答的 `handles`
+        "reply-handles" => me.spawn(move || {
+            complete_with_handles(&done, &fake, true, &raw_handle_list(&seen.payload));
+        }),
+        // 同上，但是以失败状态完成
+        "fail-with-handles" => me.spawn(move || {
+            complete_with_handles(&done, &fake, false, &raw_handle_list(&seen.payload));
+        }),
+        // 长度不是 8 的倍数的 `handles`
+        "reply-bad-length" => me.spawn(move || {
+            complete_with_handles(&done, &fake, true, &[1, 0, 0, 0, 0]);
+        }),
+        // 被取消之后才完成（此时内核已经注销了完成处理器），应答里带句柄
+        "late-handles" => me.spawn(move || {
+            let call_id = seen.call_id;
+            while !lock(&fake.cancels).contains(&call_id) && !fake.closed.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            complete_with_handles(&done, &fake, true, &raw_handle_list(&seen.payload));
+            fake.late_done.fetch_add(1, Ordering::SeqCst);
+        }),
+        // 在被调用期间，通过自己的 `ZHostApi.invoke` 对收到的第一个句柄发起 `echo`，把结果当作自己的结果
+        "relay" => me.spawn(move || {
+            let host = FakeHost::new(&fake);
+            let rx = host.invoke(
+                seen.handles[0],
+                &CallSpec::new(seen.call_id, "echo", b"relay"),
+            );
+            let result = rx.blocking_recv().expect("完成回调被调用");
+            if result.code == status::OK {
+                complete_ok(&done, &result.payload, codec::RAW);
+            } else {
+                complete_err(&done, result.code, "转发失败");
+            }
         }),
         // 载荷是十进制的状态码
         "status" => me.spawn(move || {
@@ -700,6 +786,8 @@ pub(crate) struct Running {
     pub instance: Arc<dyn Instance>,
     pub fake: Arc<Fake>,
     pub host: HostCtx,
+    /// 与内核启动时一样，装入后立即登记到路由（匿名服务需要它找到提供者自己）
+    pub slot: Arc<InstanceSlot>,
 }
 
 /// 只装入（`create`）一个假插件，不初始化。
@@ -707,11 +795,14 @@ pub(crate) async fn load(env: &Env, name: &str, extra: &str) -> Running {
     let fake = Fake::named(name);
     let host = env.host_for(name, extra);
     let native = Arc::new(factory().create_instance(host.clone()).unwrap());
+    let slot = InstanceSlot::new(host.instance_id(), host.plugin_id().clone(), native.clone());
+    env.router.attach_slot(&slot);
     Running {
         instance: native.clone(),
         native,
         fake,
         host,
+        slot,
     }
 }
 
@@ -720,12 +811,7 @@ pub(crate) async fn load_and_start(env: &Env, name: &str, extra: &str) -> Runnin
     let running = load(env, name, extra).await;
     running.instance.init(Bytes::new()).await.unwrap();
     running.instance.start().await.unwrap();
-    let slot = InstanceSlot::new(
-        running.host.instance_id(),
-        running.host.plugin_id().clone(),
-        running.instance.clone(),
-    );
-    env.registry.publish(&slot);
+    env.registry.publish(&running.slot);
     running
 }
 
@@ -743,6 +829,7 @@ pub(crate) struct CallSpec {
     pub deadline_ms: u64,
     origin: Vec<u8>,
     headers: Vec<u8>,
+    handles: Vec<u8>,
 }
 
 fn encode(items: &[&[u8]]) -> Vec<u8> {
@@ -767,7 +854,20 @@ impl CallSpec {
             deadline_ms: 0,
             origin: Vec::new(),
             headers: Vec::new(),
+            handles: Vec::new(),
         }
+    }
+
+    /// 请求里的句柄：每个是 `own`（编号原样）或 `borrow`（`BORROW_FLAG | 编号`）。
+    pub(crate) fn handles(mut self, items: &[u64]) -> Self {
+        self.handles = items.iter().flat_map(|h| h.to_le_bytes()).collect();
+        self
+    }
+
+    /// 原样的句柄字节（可以故意写成长度非法的）。
+    pub(crate) fn raw_handles(mut self, bytes: Vec<u8>) -> Self {
+        self.handles = bytes;
+        self
     }
 
     pub(crate) fn origin(mut self, chain: &[PluginId]) -> Self {
@@ -822,9 +922,10 @@ impl CallSpec {
             origin: ZBytes::borrowed(&self.origin),
             traceparent: ZBytes::borrowed(self.traceparent.as_bytes()),
             headers: ZBytes::borrowed(&self.headers),
-            handles: ZBytes::EMPTY,
+            handles: ZBytes::borrowed(&self.handles),
             deadline_ms: self.deadline_ms,
-            object_id: 0,
+            // 插件发起调用时填的 `object_id` 会被内核忽略：故意填一个非零值来验证
+            object_id: 0xDEAD,
         }
     }
 
@@ -840,9 +941,14 @@ impl CallSpec {
             origin: counted(&self.origin, counter),
             traceparent: counted(self.traceparent.as_bytes(), counter),
             headers: counted(&self.headers, counter),
-            handles: ZBytes::EMPTY,
+            // 没有句柄时保持空缓冲（不带释放函数），已有的释放计数断言不变
+            handles: if self.handles.is_empty() {
+                ZBytes::EMPTY
+            } else {
+                counted(&self.handles, counter)
+            },
             deadline_ms: self.deadline_ms,
-            object_id: 0,
+            object_id: 0xDEAD,
         }
     }
 }
@@ -931,10 +1037,10 @@ impl FakeHost {
         })
     }
 
-    pub(crate) fn register_anonymous(&self) -> NativeResult {
+    pub(crate) fn register_anonymous(&self, token: u64) -> NativeResult {
         let api = self.ptr.api();
         // SAFETY: 同上。
-        NativeResult::from_raw(unsafe { (api.register_anonymous)(api.host, 0) })
+        NativeResult::from_raw(unsafe { (api.register_anonymous)(api.host, token) })
     }
 
     pub(crate) fn lookup_one(&self, req: &str, selector: &str, mode: u8) -> NativeResult {
@@ -998,10 +1104,19 @@ impl FakeHost {
         spec: &CallSpec,
         sid: u64,
     ) -> oneshot::Receiver<NativeResult> {
+        self.open_stream_z(handle, spec.to_z(), sid)
+    }
+
+    pub(crate) fn open_stream_z(
+        &self,
+        handle: u64,
+        call: ZCall,
+        sid: u64,
+    ) -> oneshot::Receiver<NativeResult> {
         let (done, rx) = self.completion();
         let api = self.ptr.api();
         // SAFETY: 同 `invoke_z`。
-        unsafe { (api.open_stream)(api.host, handle, spec.to_z(), sid, done) };
+        unsafe { (api.open_stream)(api.host, handle, call, sid, done) };
         rx
     }
 
@@ -1024,6 +1139,17 @@ impl FakeHost {
 pub(crate) fn le_u64(result: &NativeResult) -> u64 {
     assert_eq!(result.code, status::OK, "期望成功，实际是 {}", result.code);
     u64::from_le_bytes(result.payload[..8].try_into().unwrap())
+}
+
+/// 解出应答里的句柄数组（编号不应带 borrow 标志）。
+pub(crate) fn handles_of(result: &NativeResult) -> Vec<u64> {
+    zpf_abi::HandleList::new(&result.handles)
+        .map(|item| {
+            let (id, borrow) = item.expect("应答的句柄数组长度合法");
+            assert!(!borrow, "应答里的句柄都是 own");
+            id
+        })
+        .collect()
 }
 
 /// 轮询等待条件成立，超时则 panic。

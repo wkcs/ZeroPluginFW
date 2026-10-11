@@ -835,7 +835,12 @@ async fn register_lookup_and_release_through_the_host_api() {
     );
     assert_eq!(host.register("bad", &[]).code, status::INVALID_ARGUMENT);
 
-    assert_eq!(host.register_anonymous().code, status::UNAVAILABLE);
+    // register_anonymous：token 为 0 无效；成功时返回 8 字节小端的句柄，句柄可以释放一次
+    assert_eq!(host.register_anonymous(0).code, status::INVALID_ARGUMENT);
+    let object = host.register_anonymous(7);
+    assert_eq!(object.code, status::OK);
+    assert_eq!(object.payload.len(), 8);
+    assert_eq!(host.release_handle(le_u64(&object)).code, status::OK);
 
     // lookup_one：两种模式；未知模式、坏选择器、未声明的包
     let rebindable = le_u64(&host.lookup_one("test.echo/echo@^1", "", 0));
@@ -1167,6 +1172,11 @@ async fn closed_instance_rejects_calls_from_both_sides() {
         host.register("test.fk-closed/x@1.0.0", &[]).code,
         status::UNAVAILABLE
     );
+    assert_eq!(
+        host.register_anonymous(7).code,
+        status::UNAVAILABLE,
+        "实例关闭之后不能再登记匿名服务"
+    );
 }
 
 // ===========================================================================
@@ -1202,7 +1212,7 @@ async fn panics_in_host_functions_never_cross_the_ffi_boundary() {
             host.register("test.fk-panic/x@1.0.0", &[]).code,
             status::INTERNAL
         );
-        assert_eq!(host.register_anonymous().code, status::INTERNAL);
+        assert_eq!(host.register_anonymous(7).code, status::INTERNAL);
         assert_eq!(
             host.lookup_one("test.echo/echo@^1", "", 0).code,
             status::INTERNAL
@@ -1441,4 +1451,498 @@ fn error_details_survive_the_round_trip() {
         .into_result()
         .unwrap_err();
     assert_eq!(back, err);
+}
+
+// ===========================================================================
+// 句柄与匿名服务（通过 C ABI）
+// ===========================================================================
+
+/// 提供者（假插件，提供 `{pkg}/svc@1.0.0`）与消费者（假插件）两个实例，
+/// 双方都通过 `ZHostApi` 回调真实的路由。
+struct Pair {
+    prov: Running,
+    prov_host: FakeHost,
+    cons: Running,
+    cons_host: FakeHost,
+    /// 消费者名下指向提供者接口的句柄
+    handle: u64,
+}
+
+async fn pair(env: &Env, tag: &str) -> Pair {
+    let pkg = format!("test.fkp-{tag}");
+    let provides = format!("[[provides]]\ninterface = \"{pkg}/svc@1.0.0\"");
+    Fake::named(&pkg)
+        .register
+        .lock()
+        .unwrap()
+        .push(format!("{pkg}/svc@1.0.0"));
+    let prov = load_and_start(env, &pkg, &provides).await;
+    let requires =
+        format!("[contracts]\n\"{pkg}\" = \"^1\"\n[[requires]]\ninterface = \"{pkg}/svc@^1\"");
+    let cons = load_and_start(env, &format!("test.fkc-{tag}"), &requires).await;
+    let prov_host = FakeHost::new(&prov.fake);
+    let cons_host = FakeHost::new(&cons.fake);
+    let handle = le_u64(&cons_host.lookup_one(&format!("{pkg}/svc@^1"), "", 0));
+    Pair {
+        prov,
+        prov_host,
+        cons,
+        cons_host,
+        handle,
+    }
+}
+
+/// 等某个假插件收到恰好 `n` 次 `$release`，并确认之后不会再多。
+async fn expect_releases(fake: &Fake, n: usize) -> Vec<SeenCall> {
+    wait_until("收到 $release", || fake.calls_of("$release").len() >= n).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let got = fake.calls_of("$release");
+    assert_eq!(got.len(), n, "$release 的次数");
+    got
+}
+
+async fn call_ok(host: &FakeHost, handle: u64, spec: CallSpec) -> NativeResult {
+    let result = within(host.invoke(handle, &spec)).await.unwrap();
+    assert_eq!(result.code, status::OK, "{}", text(&result.payload));
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anonymous_object_travels_over_the_c_abi_and_release_is_sent_exactly_once() {
+    let env = Env::new();
+    let p = pair(&env, "anon").await;
+
+    // 提供者登记匿名服务，句柄放进应答转移给消费者
+    let object = le_u64(&p.prov_host.register_anonymous(7));
+    let reply = call_ok(
+        &p.cons_host,
+        p.handle,
+        CallSpec::new(1, "reply-handles", object.to_string().as_bytes()),
+    )
+    .await;
+    assert_eq!(handles_of(&reply), [object], "编号不变，所有者变成消费者");
+    let seen = &p.prov.fake.calls_of("reply-handles")[0];
+    assert_eq!(
+        seen.object_id, 0,
+        "调用接口本身，插件传入的 object_id 被忽略"
+    );
+    assert!(seen.handles.is_empty());
+
+    // 消费者在句柄上调用：提供者收到 object_id == token
+    let echoed = call_ok(&p.cons_host, object, CallSpec::new(2, "echo", b"x")).await;
+    assert_eq!(text(&echoed.payload), "fake:x");
+    let seen = &p.prov.fake.calls_of("echo")[0];
+    assert_eq!(seen.object_id, 7);
+
+    // 提供者名下没有这个句柄了
+    assert_eq!(
+        within(p.prov_host.invoke(object, &CallSpec::new(3, "echo", b"")))
+            .await
+            .unwrap()
+            .code,
+        status::NOT_FOUND
+    );
+
+    // 消费者释放：提供者收到恰好一次 `$release`
+    assert_eq!(p.cons_host.release_handle(object).code, status::OK);
+    let released = expect_releases(&p.prov.fake, 1).await;
+    assert_eq!(released[0].object_id, 7);
+    assert!(released[0].payload.is_empty());
+    assert_eq!(released[0].codec, codec::RAW);
+
+    // 释放之后不可再用，重复释放也是 NotFound
+    assert_eq!(
+        within(p.cons_host.invoke(object, &CallSpec::new(4, "echo", b"")))
+            .await
+            .unwrap()
+            .code,
+        status::NOT_FOUND
+    );
+    assert_eq!(p.cons_host.release_handle(object).code, status::NOT_FOUND);
+    assert_eq!(env.router.handle_count(), 1, "只剩消费者查找得到的那个句柄");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn borrowed_handle_works_during_the_call_and_is_gone_afterwards() {
+    let env = Env::new();
+    let p = pair(&env, "borrow").await;
+    // 消费者自己提供一个匿名服务，借给提供者；提供者在调用期间通过它回调消费者
+    let object = le_u64(&p.cons_host.register_anonymous(9));
+
+    let spec = CallSpec::new(1, "relay", b"").handles(&[object | zpf_abi::handle::BORROW_FLAG]);
+    let reply = call_ok(&p.cons_host, p.handle, spec).await;
+    assert_eq!(
+        text(&reply.payload),
+        "fake:relay",
+        "提供者在调用期间用临时句柄回调成功"
+    );
+    assert_eq!(p.cons.fake.calls_of("echo")[0].object_id, 9);
+
+    let temp = p.prov.fake.calls_of("relay")[0].handles.clone();
+    assert_eq!(temp.len(), 1);
+    assert_ne!(temp[0], object, "borrow 给被调用方的是临时编号");
+
+    // 调用结束：临时句柄失效，调用方的原句柄仍然有效
+    assert_eq!(p.prov_host.release_handle(temp[0]).code, status::NOT_FOUND);
+    assert_eq!(
+        within(p.prov_host.invoke(temp[0], &CallSpec::new(2, "echo", b"")))
+            .await
+            .unwrap()
+            .code,
+        status::NOT_FOUND
+    );
+    call_ok(&p.cons_host, object, CallSpec::new(3, "echo", b"again")).await;
+    assert_eq!(p.cons.fake.calls_of("echo").len(), 2);
+
+    // borrow 没有触发 `$release`；真正释放时才发
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(p.cons.fake.calls_of("$release").is_empty());
+    assert_eq!(p.cons_host.release_handle(object).code, status::OK);
+    let released = expect_releases(&p.cons.fake, 1).await;
+    assert_eq!(released[0].object_id, 9);
+    assert_eq!(env.router.handle_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_handle_is_transferred_by_the_call_and_the_caller_loses_it() {
+    let env = Env::new();
+    let p = pair(&env, "own").await;
+    let object = le_u64(&p.cons_host.register_anonymous(9));
+
+    call_ok(
+        &p.cons_host,
+        p.handle,
+        CallSpec::new(1, "echo", b"").handles(&[object]),
+    )
+    .await;
+    let seen = &p.prov.fake.calls_of("echo")[0];
+    assert_eq!(seen.handles, [object], "own 传递的是原编号");
+    assert_eq!(seen.object_id, 0);
+
+    // 调用方再使用：NotFound（调用目标或 release 无效沿用 NotFound），再次作为参数：InvalidArgument
+    assert_eq!(
+        within(p.cons_host.invoke(object, &CallSpec::new(2, "echo", b"")))
+            .await
+            .unwrap()
+            .code,
+        status::NOT_FOUND
+    );
+    assert_eq!(p.cons_host.release_handle(object).code, status::NOT_FOUND);
+    let again = CallSpec::new(3, "echo", b"").handles(&[object]);
+    assert_eq!(
+        within(p.cons_host.invoke(p.handle, &again))
+            .await
+            .unwrap()
+            .code,
+        status::INVALID_ARGUMENT
+    );
+
+    // 新持有者（提供者）可以使用它：消费者收到 object_id == 9 的调用
+    let relayed = call_ok(&p.prov_host, object, CallSpec::new(4, "echo", b"")).await;
+    assert_eq!(text(&relayed.payload), "fake:");
+    assert_eq!(p.cons.fake.calls_of("echo")[0].object_id, 9);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        p.cons.fake.calls_of("$release").is_empty(),
+        "转移不会触发 $release"
+    );
+
+    // 新持有者释放，对象的提供者（消费者）收到恰好一次 `$release`
+    assert_eq!(p.prov_host.release_handle(object).code, status::OK);
+    let released = expect_releases(&p.cons.fake, 1).await;
+    assert_eq!(released[0].object_id, 9);
+    assert_eq!(env.router.handle_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_handle_arguments_complete_done_with_errors_and_move_nothing() {
+    let env = Env::new();
+    let p = pair(&env, "badargs").await;
+    let object = le_u64(&p.cons_host.register_anonymous(9));
+    let released = Arc::new(AtomicUsize::new(0));
+
+    // 长度不是 8 的倍数：解析失败，四个带缓冲的字段加 handles 共 7 个缓冲都释放
+    let spec = CallSpec::new(1, "echo", b"").raw_handles(vec![1, 2, 3, 4, 5]);
+    let result = within(p.cons_host.invoke_z(p.handle, spec.to_counted_z(&released)))
+        .await
+        .unwrap();
+    assert_eq!(result.code, status::INVALID_ARGUMENT, "handles 长度");
+    assert_eq!(released.load(Ordering::SeqCst), 7);
+
+    // 不存在 / 不属于调用方 / 重复 / own 与 borrow 混用同一个编号：InvalidArgument，什么也没有转移
+    for (what, list) in [
+        ("不存在", vec![object, 999_999]),
+        ("重复", vec![object, object | zpf_abi::handle::BORROW_FLAG]),
+        (
+            "别人的句柄",
+            vec![object, le_u64(&p.prov_host.register_anonymous(5))],
+        ),
+    ] {
+        let spec = CallSpec::new(2, "echo", b"").handles(&list);
+        let result = within(p.cons_host.invoke(p.handle, &spec)).await.unwrap();
+        assert_eq!(result.code, status::INVALID_ARGUMENT, "{what}");
+    }
+    assert!(
+        p.prov.fake.calls_of("echo").is_empty(),
+        "校验失败的调用不应到达提供者"
+    );
+    call_ok(&p.cons_host, object, CallSpec::new(3, "echo", b"")).await;
+
+    // open_stream 带句柄：由路由拒绝，句柄原样留在调用方；插件没有收到流打开
+    let spec = CallSpec::new(4, "echo", b"").handles(&[object]);
+    let result = within(p.cons_host.open_stream(p.handle, &spec, 1))
+        .await
+        .unwrap();
+    assert_eq!(result.code, status::INVALID_ARGUMENT);
+    assert!(
+        text(&result.payload).contains("不能携带句柄"),
+        "{}",
+        text(&result.payload)
+    );
+    assert!(p.prov.fake.stream_opens.lock().unwrap().is_empty());
+    call_ok(&p.cons_host, object, CallSpec::new(5, "echo", b"")).await;
+
+    // open_stream 的 handles 长度非法：同样以 INVALID_ARGUMENT 完成，缓冲全部释放
+    let spec = CallSpec::new(6, "echo", b"").raw_handles(vec![9; 3]);
+    let result = within(
+        p.cons_host
+            .open_stream_z(p.handle, spec.to_counted_z(&released), 3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.code,
+        status::INVALID_ARGUMENT,
+        "open_stream handles 长度"
+    );
+    assert_eq!(released.load(Ordering::SeqCst), 14);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_reply_handles_are_a_plugin_fault_and_nothing_leaks() {
+    let mut env = Env::new();
+    let p = pair(&env, "badreply").await;
+    let fake = &p.prov.fake;
+    let held = le_u64(&p.cons_host.register_anonymous(9));
+
+    // 1) 应答里夹带了带 borrow 标志的句柄：整条应答作废，合法的那个从提供者名下回收（并通知提供者）
+    let good = le_u64(&p.prov_host.register_anonymous(7));
+    let flagged = le_u64(&p.prov_host.register_anonymous(8));
+    let payload = format!("{good},{}", flagged | zpf_abi::handle::BORROW_FLAG);
+    let result = within(p.cons_host.invoke(
+        p.handle,
+        &CallSpec::new(1, "reply-handles", payload.as_bytes()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        result.code,
+        status::UNAVAILABLE,
+        "下游 PluginFault 对调用方插件转成 Unavailable"
+    );
+    assert!(
+        text(&result.payload).contains("下游插件故障"),
+        "{}",
+        text(&result.payload)
+    );
+    assert!(env.faults.try_recv().is_ok(), "提供者被登记为故障");
+    assert_eq!(
+        fake.handles_released.load(Ordering::SeqCst),
+        1,
+        "handles 缓冲恰好释放一次"
+    );
+    let released = expect_releases(fake, 1).await;
+    assert_eq!(released[0].object_id, 7, "合法的句柄已经回收");
+    // 带标志的那个没有被当成句柄回收（仍在提供者名下），好句柄已不在表里
+    assert_eq!(p.prov_host.release_handle(good).code, status::NOT_FOUND);
+    assert_eq!(p.prov_host.release_handle(flagged).code, status::OK);
+
+    // 2) 长度非法
+    let result = within(
+        p.cons_host
+            .invoke(p.handle, &CallSpec::new(2, "reply-bad-length", b"")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.code, status::UNAVAILABLE);
+    assert_eq!(fake.handles_released.load(Ordering::SeqCst), 2);
+    assert!(env.faults.try_recv().is_ok());
+
+    // 3) 应答里是别人（消费者）的句柄：由路由判为 PluginFault，消费者的句柄不受影响
+    let result = within(p.cons_host.invoke(
+        p.handle,
+        &CallSpec::new(3, "reply-handles", held.to_string().as_bytes()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.code, status::UNAVAILABLE);
+    assert!(env.faults.try_recv().is_ok());
+    call_ok(&p.cons_host, held, CallSpec::new(4, "echo", b"")).await;
+
+    // 4) 失败应答里的句柄：随错误丢弃，提供者收到 `$release`
+    let doomed = le_u64(&p.prov_host.register_anonymous(10));
+    let result = within(p.cons_host.invoke(
+        p.handle,
+        &CallSpec::new(5, "fail-with-handles", doomed.to_string().as_bytes()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.code, status::INTERNAL);
+    assert_eq!(fake.handles_released.load(Ordering::SeqCst), 4);
+    // 之前已经有 7（作废应答里的合法句柄）与 8（测试里主动释放的 flagged）两次
+    let released = expect_releases(fake, 3).await;
+    assert_eq!(released[2].object_id, 10);
+
+    assert_eq!(p.cons_host.release_handle(held).code, status::OK);
+    assert_eq!(env.router.handle_count(), 1, "没有句柄泄漏");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_completion_after_cancel_releases_the_handles_buffer_exactly_once() {
+    let env = Env::new();
+    let run = load_and_start(&env, "test.fk-late-handles", "").await;
+
+    // 调用在插件完成之前被放弃（超时）：内核注销完成处理器并通知取消，插件随后带着句柄完成
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(100),
+        run.instance.invoke(mk_call("late-handles", b"123,456")),
+    )
+    .await;
+    assert!(outcome.is_err(), "调用应当超时被放弃");
+    wait_until("插件迟到的完成", || {
+        run.fake.late_done.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        run.fake.handles_released.load(Ordering::SeqCst),
+        1,
+        "迟到的 ZResult.handles 缓冲被释放，且只释放一次"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handles_given_to_an_instance_that_cannot_take_the_call_are_returned() {
+    let env = Env::new();
+    let p = pair(&env, "closed").await;
+    let object = le_u64(&p.cons_host.register_anonymous(9));
+    // 提供者的 NativeInstance 已经关闭，但路由还认为它在接受调用：
+    // 路由已经把句柄转到它名下，`NativeInstance` 在构造 ZCall 之前失败，必须把句柄还回去
+    p.prov.native.host_state().close_and_cancel_all();
+
+    let spec = CallSpec::new(1, "echo", b"").handles(&[object]);
+    let result = within(p.cons_host.invoke(p.handle, &spec)).await.unwrap();
+    assert_eq!(result.code, status::UNAVAILABLE);
+    assert!(p.prov.fake.calls_of("echo").is_empty());
+
+    // 句柄没有留在提供者名下：表里只剩消费者查找得到的那个；对象的提供者（消费者）收到 `$release`
+    let released = expect_releases(&p.cons.fake, 1).await;
+    assert_eq!(released[0].object_id, 9);
+    assert_eq!(env.router.handle_count(), 1);
+    assert_eq!(
+        within(p.cons_host.invoke(object, &CallSpec::new(2, "echo", b"")))
+            .await
+            .unwrap()
+            .code,
+        status::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_in_invoke_with_handles_releases_every_buffer_and_moves_nothing() {
+    let env = Env::new();
+    let p = pair(&env, "panic").await;
+    let object = le_u64(&p.cons_host.register_anonymous(9));
+    let released = Arc::new(AtomicUsize::new(0));
+
+    let spec = CallSpec::new(1, "echo", b"").handles(&[object]);
+    let rx = {
+        let _inject = InjectPanic::on();
+        p.cons_host.invoke_z(p.handle, spec.to_counted_z(&released))
+    };
+    assert_eq!(within(rx).await.unwrap().code, status::INTERNAL);
+    assert_eq!(
+        released.load(Ordering::SeqCst),
+        7,
+        "含 handles 在内的 7 个缓冲都释放了"
+    );
+
+    // 没有转移：句柄仍属于消费者
+    assert!(p.prov.fake.calls_of("echo").is_empty());
+    call_ok(&p.cons_host, object, CallSpec::new(2, "echo", b"")).await;
+    assert_eq!(env.router.handle_count(), 2);
+}
+
+// ===========================================================================
+// 句柄数组的编解码
+// ===========================================================================
+
+#[test]
+fn request_handles_distinguish_own_and_borrow() {
+    use crate::router::HandleArg::{Borrow, Own};
+    let bytes = encode_handles(&[3, 4 | zpf_abi::handle::BORROW_FLAG, 5]);
+    assert_eq!(
+        decode_request_handles(&bytes).unwrap(),
+        [Own(3), Borrow(4), Own(5)]
+    );
+    assert!(decode_request_handles(&[]).unwrap().is_empty());
+    assert_eq!(
+        decode_request_handles(&[1; 9]).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+}
+
+#[test]
+fn reply_handles_reject_borrow_flag_and_truncation() {
+    assert_eq!(
+        decode_reply_handles(&encode_handles(&[1, 2])).unwrap(),
+        [1, 2]
+    );
+    assert!(decode_reply_handles(&[]).unwrap().is_empty());
+    let flagged = encode_handles(&[1, 2 | zpf_abi::handle::BORROW_FLAG]);
+    assert!(decode_reply_handles(&flagged).is_err());
+    assert!(decode_reply_handles(&[1; 12]).is_err());
+
+    // 宽松解码只保留合法的 own 编号，用于应答作废时回收
+    let mut mixed = flagged.to_vec();
+    mixed.extend_from_slice(&[7; 3]);
+    assert_eq!(lenient_reply_handles(&mixed), [1]);
+}
+
+#[test]
+fn kernel_replies_and_calls_carry_handles_over_the_abi() {
+    let reply = crate::instance::Reply {
+        payload: Bytes::from_static(b"p"),
+        codec: Codec::Raw,
+        handles: vec![11, 12],
+    };
+    let result = NativeResult::from_raw(zresult_reply(reply));
+    assert_eq!(result.code, status::OK);
+    assert_eq!(decode_reply_handles(&result.handles).unwrap(), [11, 12]);
+    let empty = NativeResult::from_raw(zresult_reply(crate::instance::Reply {
+        payload: Bytes::new(),
+        codec: Codec::Raw,
+        handles: Vec::new(),
+    }));
+    assert!(empty.handles.is_empty());
+
+    let mut call = mk_call("m", b"");
+    call.handles = vec![21, 22];
+    call.object_id = 7;
+    let mut zcall = build_zcall(1, call);
+    assert_eq!(zcall.object_id, 7);
+    // SAFETY: `zcall` 的缓冲都是 `owned_bytes` 生成的，各释放一次。
+    unsafe {
+        assert_eq!(
+            decode_reply_handles(zcall.handles.as_slice()).unwrap(),
+            [21, 22]
+        );
+        zcall.method.release();
+        zcall.payload.release();
+        zcall.caller.release();
+        zcall.origin.release();
+        zcall.traceparent.release();
+        zcall.headers.release();
+        zcall.handles.release();
+    }
 }

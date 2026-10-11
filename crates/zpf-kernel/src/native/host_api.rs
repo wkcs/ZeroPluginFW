@@ -23,7 +23,7 @@ use super::completion::DoneCell;
 use super::instance::{cancelled_result, PluginGate};
 use super::stream_bridge::{self, StreamEntry, StreamSlot};
 use super::{
-    codec_to_u8, invalid, lock, zresult_err, zresult_internal, zresult_ok, ParsedCall, RawCall,
+    invalid, lock, zresult_err, zresult_internal, zresult_ok, zresult_reply, ParsedCall, RawCall,
     RawFrame,
 };
 use crate::error::{ErrorCode, Result, ZpfError};
@@ -341,9 +341,14 @@ unsafe extern "C" fn host_register(host: *mut c_void, interface: ZBytes, attrs: 
     })
 }
 
-unsafe extern "C" fn host_register_anonymous(_host: *mut c_void, _token: u64) -> ZResult {
+unsafe extern "C" fn host_register_anonymous(host: *mut c_void, token: u64) -> ZResult {
     guard_result("register_anonymous", || {
-        Err(ZpfError::new(ErrorCode::Unavailable, "M1 不支持匿名注册"))
+        // SAFETY: 同 `host_register`。
+        let state = unsafe { state_ref(host) };
+        state.ensure_open()?;
+        // token 为 0、实例已经被路由回收等情况由路由给出错误
+        let handle = state.host.register_anonymous(token)?;
+        Ok(handle_payload(handle.0))
     })
 }
 
@@ -444,10 +449,21 @@ fn spawn_invoke(
             // 取消时丢弃这个 Future，路由会把取消传给提供者
             result = task_state.host.invoke(ServiceRef(handle), &method, payload, codec, opts) => result,
         };
-        guard.finish(|| match result {
-            Ok(reply) => zresult_ok(reply.payload, codec_to_u8(reply.codec)),
+        // 路由已经把应答里的句柄转给了本实例；如果应答没能交给插件（完成权已被实例销毁拿走、
+        // 或实例已经销毁），这些句柄没有人知道，在这里回收，免得留在表里直到实例卸载
+        let transferred = result
+            .as_ref()
+            .map(|reply| reply.handles.clone())
+            .unwrap_or_default();
+        let delivered = guard.finish(|| match result {
+            Ok(reply) => zresult_reply(reply),
             Err(err) => zresult_err(&translate_downstream(err)),
         });
+        if !delivered {
+            for handle in transferred {
+                let _ = task_state.host.release(ServiceRef(handle));
+            }
+        }
     });
     Ok(())
 }
