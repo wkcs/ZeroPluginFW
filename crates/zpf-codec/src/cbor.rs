@@ -10,8 +10,7 @@ use crate::error::{CodecError, Result};
 use crate::value::Value;
 use zpf_contract::{XDef, XType};
 
-/// 句柄的 CBOR 标签号（ADR-006）。
-pub const HANDLE_TAG: u64 = 40101;
+pub use crate::serde_support::HANDLE_TAG;
 
 /// 按 `ty` 把 `value` 编码为确定性 CBOR。
 pub fn encode(ty: &XType, value: &Value) -> Result<Vec<u8>> {

@@ -9,6 +9,8 @@
 //! `Bytes`）；record 的字段按声明顺序给全（缺字段、重复字段、未知字段属于错误输入，
 //! 由单元测试覆盖，不在合法值的生成范围内）；record 的键只会是文本。
 
+#![cfg(feature = "dynamic")]
+
 use proptest::prelude::*;
 use zpf_codec::{cbor, json, Value};
 use zpf_contract::{XDef, XType};

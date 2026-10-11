@@ -1,5 +1,7 @@
 //! 动态 JSON 编解码的单元测试。
 
+#![cfg(feature = "dynamic")]
+
 use zpf_codec::{json, Format, Value};
 use zpf_contract::{XDef, XType};
 

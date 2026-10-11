@@ -1,8 +1,10 @@
-//! serde 路径的辅助类型，与动态路径（[`crate::cbor`]）逐字节一致。
+//! serde 路径的辅助类型，与动态路径（`crate::cbor`，`dynamic` 特性）逐字节一致。
 //!
 //! bindgen 生成的类型实现 `Serialize` / `Deserialize`，经 [`to_vec`]、[`from_slice`]
-//! 走 `ciborium`；内核与动态工具走 [`crate::cbor::encode`]。两条路径对同一个值必须
+//! 走 `ciborium`；内核与动态工具走 `crate::cbor::encode`。两条路径对同一个值必须
 //! 产生完全相同的字节，这由 `tests/serde_equiv.rs` 里的等价测试保证。
+//!
+//! 本模块不依赖 `zpf-contract`，关闭默认特性时同样可用。
 //!
 //! # `ciborium 0.2.2` 默认行为的实测结论（`ciborium_defaults_probe`）
 //!
@@ -52,7 +54,6 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 
-use crate::cbor::HANDLE_TAG;
 use crate::error::{CodecError, Result};
 
 /// 重新导出，生成代码用 `#[serde(with = "zpf_codec::serde_support::serde_bytes")]`
@@ -62,6 +63,9 @@ pub use serde_bytes;
 // ---------------------------------------------------------------------------
 // HandleIndex
 // ---------------------------------------------------------------------------
+
+/// 句柄的 CBOR 标签号（ADR-006）。
+pub const HANDLE_TAG: u64 = 40101;
 
 /// 句柄下标：编码为标签 40101 包裹的整数（ADR-006）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -333,16 +337,76 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 }
 
 /// 从 CBOR 解码；输入必须恰好是一个完整的数据项。
+///
+/// 失败时 [`CodecError::path`] 指向出错的位置：根为空字符串，列表与元组元素为 `[i]`，
+/// record 字段为 `.字段名`，variant 载荷为 `.分支名`，`result` 为 `.ok` / `.err`；
+/// [`CodecError::message`] 是 `ciborium` 给出的说明。
 pub fn from_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let mut rest = bytes;
-    let v = ciborium::de::from_reader(&mut rest).map_err(|e| CodecError::new("", e.to_string()))?;
+    LAST_ERROR_PATH.with(|p| p.borrow_mut().clear());
+    let v = ciborium::de::from_reader::<Traced<T>, _>(&mut rest).map_err(|e| {
+        let path = LAST_ERROR_PATH.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        CodecError::new(path, e.to_string())
+    })?;
     if !rest.is_empty() {
         return Err(CodecError::new(
             "",
             format!("数据项之后还有 {} 个多余字节", rest.len()),
         ));
     }
-    Ok(v)
+    Ok(v.0)
+}
+
+thread_local! {
+    /// 最近一次 [`Traced`] 解码失败时的路径。`ciborium` 只接受 `DeserializeOwned`、不提供带种子的入口，
+    /// 路径只能经由线程局部变量交回 [`from_slice`]；解码是同步的，不会跨线程。
+    static LAST_ERROR_PATH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// 用 `serde_path_to_error` 包住 `T` 的反序列化，失败时把路径记进 [`LAST_ERROR_PATH`]，
+/// 错误本身原样返回（成功与失败的判定、错误说明都与直接解码 `T` 相同）。
+struct Traced<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Traced<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut track = serde_path_to_error::Track::new();
+        match T::deserialize(serde_path_to_error::Deserializer::new(d, &mut track)) {
+            Ok(v) => Ok(Traced(v)),
+            Err(e) => {
+                let path = format_path(&track.path());
+                LAST_ERROR_PATH.with(|p| *p.borrow_mut() = path);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// 按 [`CodecError::path`] 的约定格式化路径。`ciborium` 把标签实现成名字以 `@@` 开头的
+/// 伪枚举分支、载荷是 `(标签号, 值)` 二元组；这个分支与紧随其后的元组下标都不属于值的结构，
+/// 不出现在路径里。
+fn format_path(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    let mut out = String::new();
+    let mut in_tag = false;
+    for segment in path.iter() {
+        if std::mem::take(&mut in_tag) && matches!(segment, Segment::Seq { .. }) {
+            continue;
+        }
+        match segment {
+            Segment::Seq { index } => out.push_str(&format!("[{index}]")),
+            Segment::Enum { variant } if variant.starts_with("@@") => in_tag = true,
+            Segment::Map { key } => {
+                out.push('.');
+                out.push_str(key);
+            }
+            Segment::Enum { variant } => {
+                out.push('.');
+                out.push_str(variant);
+            }
+            Segment::Unknown => out.push_str(".?"),
+        }
+    }
+    out
 }
 
 /// 非规范 NaN 改写为 `f9 7e 00`。
@@ -445,6 +509,82 @@ mod tests {
             0x83, 0xf9, 0x7c, 0x00, 0xf9, 0xfc, 0x00, 0xfa, 0x7f, 0x80, 0x00, 0x00,
         ];
         assert_eq!(canonicalize_nan(bytes.clone()).unwrap(), bytes);
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Inner {
+        #[serde(rename = "n")]
+        n: u8,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum Choice {
+        Some(Inner),
+        Handle(HandleIndex),
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Outer {
+        #[serde(rename = "items")]
+        items: Vec<Inner>,
+        #[serde(rename = "choice")]
+        choice: Choice,
+        #[serde(rename = "result")]
+        result: WitResult<Inner, ()>,
+    }
+
+    fn outer_bytes(n: u64, handle: u64, ok_n: u64) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Raw {
+            n: u64,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum RawChoice {
+            Handle(ciborium::tag::Required<u64, HANDLE_TAG>),
+        }
+        #[derive(Serialize)]
+        struct RawOuter {
+            items: Vec<Raw>,
+            choice: RawChoice,
+            result: WitResult<Raw, ()>,
+        }
+        to_vec(&RawOuter {
+            items: vec![Raw { n: 1 }, Raw { n }],
+            choice: RawChoice::Handle(ciborium::tag::Required(handle)),
+            result: WitResult::Ok(Raw { n: ok_n }),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn from_slice_的错误带出错位置的路径() {
+        assert!(from_slice::<Outer>(&outer_bytes(1, 0, 1)).is_ok());
+
+        let e = from_slice::<Outer>(&outer_bytes(300, 0, 1)).unwrap_err();
+        assert_eq!(e.path, ".items[1].n", "{e}");
+
+        let e = from_slice::<Outer>(&outer_bytes(1, u64::MAX, 1)).unwrap_err();
+        assert_eq!(
+            e.path, ".choice.handle",
+            "标签的内部分支不出现在路径里：{e}"
+        );
+
+        let e = from_slice::<Outer>(&outer_bytes(1, 0, 256)).unwrap_err();
+        assert_eq!(e.path, ".result.ok.n", "{e}");
+
+        // 根上的错误（类型不符、尾随字节）路径为空
+        assert_eq!(from_slice::<Outer>(&[0x01]).unwrap_err().path, "");
+        assert_eq!(from_slice::<u8>(&[0x01, 0x02]).unwrap_err().path, "");
+    }
+
+    #[test]
+    fn from_slice_的错误信息与路径无关() {
+        // 路径单独放在 `path` 里，`message` 仍是 ciborium 的原始说明
+        let e = from_slice::<Outer>(&outer_bytes(300, 0, 1)).unwrap_err();
+        assert!(!e.message.contains("items"), "{e}");
+        assert!(e.to_string().starts_with(".items[1].n: "), "{e}");
     }
 
     #[test]

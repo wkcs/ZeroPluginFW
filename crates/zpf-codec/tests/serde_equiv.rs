@@ -40,6 +40,8 @@
 //!     `#[serde(deny_unknown_fields)]`（后者会破坏“未知键忽略”的兼容规则）、
 //!     `#[serde(skip_*)]`、`HashMap` / `BTreeMap`（契约不支持 `map`）。
 
+#![cfg(feature = "dynamic")]
+
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeSeq;

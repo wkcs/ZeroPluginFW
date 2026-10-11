@@ -59,7 +59,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["a
 trybuild = "1"
 wit-parser = "0.261"
 zpf-abi = { path = "crates/zpf-abi" }
-zpf-codec = { path = "crates/zpf-codec" }
+# 默认只开 serde 路径；需要动态路径的成员自己加 `features = ["dynamic"]`
+zpf-codec = { path = "crates/zpf-codec", default-features = false }
 zpf-contract = { path = "crates/zpf-contract" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }

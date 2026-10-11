@@ -1,5 +1,7 @@
 //! 黄金字节测试：十六进制字节串按 RFC 8949 第 4.2 节手算得到。
 
+#![cfg(feature = "dynamic")]
+
 use zpf_codec::{cbor, Value};
 use zpf_contract::{XDef, XType};
 

@@ -7,16 +7,25 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = ["dynamic"]
+# 动态路径：`Value` 与由 `zpf_contract::XType` 驱动的 CBOR/JSON 编解码。
+# 关闭后只剩 serde 路径（`serde_support`），依赖闭包里没有 `zpf-contract` 与 `wit-parser`，
+# 供 bindgen 生成的代码使用。
+dynamic = ["dep:zpf-contract", "dep:base64", "dep:half", "dep:serde_json"]
+
 [dependencies]
-base64.workspace = true
+base64 = { workspace = true, optional = true }
 ciborium.workspace = true
-half.workspace = true
+half = { workspace = true, optional = true }
 serde.workspace = true
 serde_bytes.workspace = true
 # float_roundtrip：保证 JSON 浮点解析与输出严格往返（默认解析器可能差 1 ulp）。
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
+serde_path_to_error.workspace = true
 thiserror.workspace = true
-zpf-contract.workspace = true
+zpf-contract = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+zpf-contract.workspace = true
