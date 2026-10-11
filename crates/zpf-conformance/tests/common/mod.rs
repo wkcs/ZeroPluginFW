@@ -1,0 +1,374 @@
+//! 静态与动态加载**共用**的集成测试环境。
+//!
+//! 结构（C6 的 `dynamic_native.rs` 照此复用）：
+//!
+//! - [`Mode`]：插件是怎样装进内核的。`Static` 直接链接 `echo-provider`/`echo-consumer` 的 `PLUGIN`；
+//!   `Dynamic` 由 C6 实现（见 [`provider_specs`]）。
+//! - [`build_env`]：构造并启动内核，返回 [`Env`]。**这是唯一依赖加载方式的地方**，
+//!   其余代码只通过驱动插件的 `HostCtx` 与内核交互，所以与加载方式无关。
+//! - `cases.rs` 里的 `pub async fn case_xxx(mode: Mode)`：每个用例自己调用 `build_env(mode, ...)`，
+//!   静态与动态两个测试文件各用自己的 `Mode` 把全部用例跑一遍。
+//!
+//! 每个用例构造一个独立的内核，用例之间互不影响（插件的计数器属于实例，不是进程里的静态变量）。
+
+// 静态与动态两个测试 crate 各自只用到其中一部分
+#![allow(dead_code)]
+
+pub mod cases;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use zpf_conformance::manifests::{echo2_manifest, static_spec_with_manifest};
+use zpf_conformance::wait::eventually;
+use zpf_conformance::DriverFactory;
+use zpf_kernel::error::Result;
+use zpf_kernel::host::{HostCtx, ServiceRef};
+use zpf_kernel::instance::{Codec, Reply};
+use zpf_kernel::kernel::{Kernel, KernelConfig, PluginSpec};
+use zpf_kernel::router::{BindMode, InvokeOpts};
+use zpf_kernel::state::{LifecycleEvent, PluginState};
+use zpf_kernel::stream::{StreamEnd, StreamLimits};
+
+/// 插件的加载方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// 静态链接：`PluginSpec::static_native(&PLUGIN)`
+    Static,
+    /// 动态加载（dlopen）。C6 实现。
+    Dynamic,
+}
+
+/// 构造环境时的可选项。
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// 再装一份 `test.echo2`（同一份代码、另一份清单），用来测 rebindable 重新绑定
+    pub second_provider: bool,
+    /// 覆盖内核的流初始额度（`KernelConfig.limits.initial_credit`）
+    pub initial_credit: Option<u32>,
+}
+
+impl Options {
+    pub fn with_second_provider(mut self) -> Self {
+        self.second_provider = true;
+        self
+    }
+
+    pub fn with_initial_credit(mut self, credit: u32) -> Self {
+        self.initial_credit = Some(credit);
+        self
+    }
+}
+
+/// 一个运行中的内核加上与它交互所需的东西。
+pub struct Env {
+    pub mode: Mode,
+    pub kernel: Kernel,
+    pub driver: Arc<DriverFactory>,
+    /// 驱动插件指向 echo 提供者（`test.echo/echo@^1`）的 rebindable 句柄
+    pub echo: ServiceRef,
+    /// 驱动插件指向 consumer（`test.consumer/relay@^1`）的 rebindable 句柄
+    pub relay: ServiceRef,
+    /// 启动之前订阅的生命周期事件，从内核启动的第一个事件开始记录
+    events: Mutex<broadcast::Receiver<LifecycleEvent>>,
+}
+
+/// 返回要装进内核的各个提供者与消费者的 `PluginSpec`，**顺序决定“先激活者优先”**：
+/// echo 在 echo2 之前，所以 rebindable 句柄总是先落在 `test.echo` 上。
+///
+/// 这是 `Mode` 唯一分叉的地方。
+///
+/// # C6 需要补的东西
+///
+/// `Mode::Dynamic`：构建 `echo-provider` 与 `echo-consumer` 的 cdylib（`--features zpf_export`），
+/// 在临时目录里摆好产物，并把各自 `zpf.toml` 的 `[runtime.native.targets]` 改成当前宿主三元组指向的真实路径，
+/// 再通过 `Boot`/`DynamicFactory` 得到同样顺序的 `PluginSpec`。
+/// 第二份 provider 用 `zpf_conformance::manifests::echo2_manifest` 由 echo-provider 的清单派生，
+/// 同一个动态库产物再装一次（`dlopen` 同一路径得到同一个库句柄，两个实例的计数器各自独立）。
+fn provider_specs(mode: Mode, options: &Options) -> Vec<PluginSpec> {
+    match mode {
+        Mode::Static => {
+            let mut specs = vec![PluginSpec::static_native(&echo_provider::PLUGIN)
+                .unwrap_or_else(|e| panic!("装入 echo-provider 失败: {e}"))];
+            if options.second_provider {
+                specs.push(static_spec_with_manifest(
+                    &echo_provider::PLUGIN,
+                    &echo2_manifest(echo_provider::PLUGIN.manifest),
+                ));
+            }
+            specs.push(
+                PluginSpec::static_native(&echo_consumer::PLUGIN)
+                    .unwrap_or_else(|e| panic!("装入 echo-consumer 失败: {e}")),
+            );
+            specs
+        }
+        Mode::Dynamic => unimplemented!("Mode::Dynamic 由 C6 实现，见 provider_specs 的文档"),
+    }
+}
+
+/// 构造并启动内核，确认全部插件都进入 `Active`。
+pub async fn build_env(mode: Mode, options: Options) -> Env {
+    let driver = DriverFactory::new();
+    let mut config = KernelConfig::default();
+    if let Some(credit) = options.initial_credit {
+        config.limits = StreamLimits {
+            initial_credit: credit,
+            ..StreamLimits::default()
+        };
+    }
+    let mut builder = Kernel::builder().config(config);
+    for spec in provider_specs(mode, &options) {
+        builder = builder.plugin(spec);
+    }
+    let kernel = builder
+        .plugin(driver.spec())
+        .build()
+        .unwrap_or_else(|e| panic!("构建内核失败: {e}"));
+    // 先订阅再启动，才能看到启动期的全部事件
+    let events = kernel.subscribe();
+    kernel
+        .start()
+        .await
+        .unwrap_or_else(|e| panic!("启动内核失败: {e}"));
+    for status in kernel.status() {
+        assert_eq!(
+            status.state,
+            PluginState::Active,
+            "插件 {} 没有进入 Active: {:?}",
+            status.name,
+            status.reason
+        );
+    }
+
+    let host = driver.host();
+    let echo = host
+        .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+        .unwrap_or_else(|e| panic!("驱动查找 echo 失败: {e}"));
+    let relay = host
+        .lookup_one("test.consumer/relay@^1", None, BindMode::Rebindable)
+        .unwrap_or_else(|e| panic!("驱动查找 relay 失败: {e}"));
+    Env {
+        mode,
+        kernel,
+        driver,
+        echo,
+        relay,
+        events: Mutex::new(events),
+    }
+}
+
+/// 应答载荷的 UTF-8 文本。
+pub fn text(reply: &Reply) -> String {
+    String::from_utf8(reply.payload.to_vec()).expect("应答载荷应当是 UTF-8")
+}
+
+impl Env {
+    /// 驱动插件的宿主上下文。
+    pub fn host(&self) -> HostCtx {
+        self.driver.host()
+    }
+
+    /// 以驱动插件的身份创建句柄。
+    pub fn bind(&self, req: &str, selector: Option<&str>, mode: BindMode) -> ServiceRef {
+        self.host()
+            .lookup_one(req, selector, mode)
+            .unwrap_or_else(|e| panic!("查找 {req}（选择器 {selector:?}）失败: {e}"))
+    }
+
+    /// 发起一元调用，载荷编码为 `Raw`，不带任何选项。
+    pub async fn call(&self, target: ServiceRef, method: &str, payload: &[u8]) -> Result<Reply> {
+        self.invoke(target, method, payload, Codec::Raw, InvokeOpts::default())
+            .await
+    }
+
+    /// 发起一元调用，可以指定编码与选项。
+    pub async fn invoke(
+        &self,
+        target: ServiceRef,
+        method: &str,
+        payload: &[u8],
+        codec: Codec,
+        opts: InvokeOpts,
+    ) -> Result<Reply> {
+        self.host()
+            .invoke(target, method, Bytes::copy_from_slice(payload), codec, opts)
+            .await
+    }
+
+    /// 发起一次必须成功的调用，返回应答文本。
+    pub async fn call_text(&self, target: ServiceRef, method: &str, payload: &[u8]) -> String {
+        match self.call(target, method, payload).await {
+            Ok(reply) => text(&reply),
+            Err(e) => panic!("调用 {method} 失败: {e}"),
+        }
+    }
+
+    /// 在后台任务里发起调用，用于需要中途丢弃（取消）的场景。
+    pub fn spawn_call(
+        &self,
+        target: ServiceRef,
+        method: &str,
+        payload: &[u8],
+        opts: InvokeOpts,
+    ) -> JoinHandle<Result<Reply>> {
+        let host = self.host();
+        let method = method.to_string();
+        let payload = Bytes::copy_from_slice(payload);
+        tokio::spawn(async move {
+            host.invoke(target, &method, payload, Codec::Raw, opts)
+                .await
+        })
+    }
+
+    /// 打开一条流。
+    pub async fn open_stream(
+        &self,
+        target: ServiceRef,
+        method: &str,
+        payload: &[u8],
+        opts: InvokeOpts,
+    ) -> Result<StreamEnd> {
+        self.host()
+            .open_stream(
+                target,
+                method,
+                Bytes::copy_from_slice(payload),
+                Codec::Raw,
+                opts,
+            )
+            .await
+    }
+
+    /// 读取 echo 提供者的某个计数器（方法名见 echo-provider 的文档）。
+    pub async fn counter(&self, target: ServiceRef, method: &str) -> usize {
+        self.call_text(target, method, b"")
+            .await
+            .parse()
+            .unwrap_or_else(|e| panic!("计数器 {method} 返回的不是数字: {e}"))
+    }
+
+    pub fn state(&self, plugin: &str) -> PluginState {
+        self.kernel
+            .state(plugin)
+            .unwrap_or_else(|| panic!("内核里没有插件 {plugin}"))
+    }
+
+    /// 等待插件进入指定状态。
+    pub async fn wait_state(&self, plugin: &str, expected: PluginState) {
+        eventually(&format!("插件 {plugin} 进入 {expected:?}"), || async {
+            self.kernel.state(plugin) == Some(expected)
+        })
+        .await;
+    }
+
+    /// 取出自上次以来收到的全部生命周期事件。
+    pub fn drain_events(&self) -> Vec<LifecycleEvent> {
+        let mut rx = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    /// 所有已发布能力的提供者槽位上的在途调用总数（流在两个端点都释放之前也算）。
+    pub fn inflight_total(&self) -> usize {
+        self.kernel
+            .registry()
+            .list()
+            .iter()
+            .map(|entry| entry.slot.inflight())
+            .sum()
+    }
+
+    /// 等待所有提供者上的在途调用都结束。
+    pub async fn wait_idle(&self) {
+        eventually("所有提供者上的在途调用都结束", || async {
+            self.inflight_total() == 0
+        })
+        .await;
+    }
+
+    /// 用例结束时的收尾：停止内核，确认每个插件都被卸载。
+    pub async fn finish(self) {
+        self.kernel.shutdown().await;
+        for status in self.kernel.status() {
+            assert_eq!(
+                status.state,
+                PluginState::Unloaded,
+                "关闭后插件 {} 应当已卸载: {:?}",
+                status.name,
+                status.reason
+            );
+        }
+    }
+}
+
+/// 一个事件第一次出现的位置：`plugin` 迁移到 `to`。
+pub fn event_index(events: &[LifecycleEvent], plugin: &str, to: PluginState) -> usize {
+    events
+        .iter()
+        .position(|e| e.plugin == plugin && e.to == to)
+        .unwrap_or_else(|| panic!("没有找到事件 {plugin} -> {to:?}，事件序列: {events:#?}"))
+}
+
+/// echo-provider 的 `whoami` 应答。
+#[derive(Debug)]
+pub struct Whoami {
+    pub caller: String,
+    /// 入口链，每项形如 `名称@版本#发布者指纹`
+    pub origin: Vec<String>,
+    pub traceparent: String,
+}
+
+pub fn parse_whoami(text: &str) -> Whoami {
+    let mut caller = None;
+    let mut origin = None;
+    let mut traceparent = None;
+    for part in text.split(';') {
+        if let Some(v) = part.strip_prefix("caller=") {
+            caller = Some(v.to_string());
+        } else if let Some(v) = part.strip_prefix("origin=") {
+            origin = Some(
+                v.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
+        } else if let Some(v) = part.strip_prefix("traceparent=") {
+            traceparent = Some(v.to_string());
+        }
+    }
+    Whoami {
+        caller: caller.unwrap_or_else(|| panic!("whoami 应答缺少 caller: {text}")),
+        origin: origin.unwrap_or_else(|| panic!("whoami 应答缺少 origin: {text}")),
+        traceparent: traceparent.unwrap_or_else(|| panic!("whoami 应答缺少 traceparent: {text}")),
+    }
+}
+
+/// 断言 `traceparent` 是合法的 W3C Trace Context：`00-<32 位十六进制>-<16 位十六进制>-<2 位十六进制>`。
+pub fn assert_valid_traceparent(traceparent: &str) {
+    let parts: Vec<&str> = traceparent.split('-').collect();
+    let hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    assert!(
+        matches!(parts.as_slice(), [v, trace, parent, flags]
+            if hex(v, 2) && hex(trace, 32) && hex(parent, 16) && hex(flags, 2)),
+        "traceparent 格式不合法: `{traceparent}`"
+    );
+}
+
+/// 一个明显不会撞上内核自己生成的合法 traceparent，用来验证显式指定的值能一路传到末端。
+pub const FIXED_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+/// 距离现在 `millis` 毫秒的 deadline。
+pub fn deadline_in(millis: u64) -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_millis(millis)
+}
