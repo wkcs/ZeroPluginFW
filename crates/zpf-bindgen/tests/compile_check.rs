@@ -47,10 +47,11 @@ fn 生成的类型在只开_serde_路径时能编译() {
     }
 
     let root = workspace_root();
+    // 只编译类型与常量。客户端会引用 zpf-sdk，真实编译留到 B5。
     let generated = generate(&Options {
         contract: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contracts/types-only"),
         package: None,
-        side: Side::Both,
+        side: Side::Server,
     })
     .unwrap();
 

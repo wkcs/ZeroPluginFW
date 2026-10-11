@@ -110,16 +110,33 @@ fn 包模块带模块级_allow() {
 }
 
 #[test]
-fn side_不影响类型与常量的生成() {
-    let base = generate(&opts(fixture("types-only"))).unwrap();
-    for side in [Side::Client, Side::Server] {
-        let out = generate(&Options {
-            side,
-            ..opts(fixture("types-only"))
-        })
-        .unwrap();
-        assert_eq!(out, base, "{side:?}");
+fn side_只决定是否生成客户端_类型与常量始终在() {
+    let server = generate(&Options {
+        side: Side::Server,
+        ..opts(fixture("types-only"))
+    })
+    .unwrap();
+    let client = generate(&Options {
+        side: Side::Client,
+        ..opts(fixture("types-only"))
+    })
+    .unwrap();
+    let both = generate(&opts(fixture("types-only"))).unwrap();
+    for out in [&server, &client, &both] {
+        assert!(out.contains("pub struct Sample {"), "{out}");
+        assert!(out.contains("pub const INTERFACE: &str"), "{out}");
+        assert!(out.contains("pub const REQUIREMENT: &str"), "{out}");
+        assert!(out.contains("pub const FINGERPRINT: &str"), "{out}");
+        assert!(out.contains("fn register_attributes()"), "{out}");
     }
+    assert!(!server.contains("zpf_sdk"), "服务端这一侧还不应生成客户端");
+    assert!(client.contains("struct CatalogClient"));
+    assert!(both.contains("struct CatalogClient"));
+    assert!(
+        client.contains("不会自动重试"),
+        "catalog.lookup 标了 @idempotent，应生成说明而不是自动重试"
+    );
+    assert_eq!(client, both);
 }
 
 #[test]
@@ -522,4 +539,198 @@ fn flags_32_个时位集为全部低_32_位() {
     let out = gen_ok(&flags_wit(32));
     assert!(out.contains("pub const X31: Self = Self { bits: 1 << 31 };"));
     assert!(out.contains("Self { bits: 0xffffffff }"));
+}
+
+// ---------------------------------------------------------------------------
+// 客户端与资源代理
+// ---------------------------------------------------------------------------
+
+fn client_contract() -> String {
+    generate(&Options {
+        contract: fixture("client"),
+        package: None,
+        side: Side::Client,
+    })
+    .unwrap_or_else(|e| panic!("生成客户端失败：{e}"))
+}
+
+/// 取出 `marker` 之后、下一个同缩进的 `fn`/`struct`/`enum`/`impl` 之前的文本。
+fn section_after<'a>(text: &'a str, marker: &str) -> &'a str {
+    let at = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("缺少 `{marker}`"));
+    &text[at..]
+}
+
+#[test]
+fn 客户端生成资源代理_构造函数_静态函数与五种流() {
+    let out = client_contract();
+    let chat = section_after(&out, "pub mod chat {");
+
+    assert!(chat.contains("pub struct ChatClient {"));
+    assert!(chat.contains("ctx: ::zpf_sdk::HostContext,"));
+    assert!(chat.contains("svc: ::zpf_sdk::ServiceRef,"));
+    assert!(chat.contains("BindMode::Rebindable"));
+    assert!(chat.contains("selector.unwrap_or(\"\")"));
+
+    assert!(chat.contains("pub struct Session {"));
+    assert!(chat.contains("::zpf_sdk::contract::Resource<dyn SessionResource>"));
+    assert!(chat.contains("pub fn local("));
+    assert!(chat.contains("Resource::local(\"session\""));
+    assert!(chat.contains("fn handle(&self) -> ::std::option::Option<&::zpf_sdk::Handle>"));
+    assert!(chat.contains("fn service(&self) -> ::std::option::Option<::zpf_sdk::ServiceRef>"));
+    assert!(chat.contains("trait SessionResource"));
+    assert!(chat.contains("async fn on_release(&self) {}"));
+
+    assert!(chat.contains("async fn session_new("));
+    assert!(chat.contains("\"session.new\""));
+    assert!(chat.contains("async fn session_open_default("));
+    assert!(chat.contains("\"session.open-default\""));
+    assert!(chat.contains("\"session.send\""));
+    assert!(chat.contains("\"session.close\""));
+
+    // 五种流形态，调用运行时辅助而不是手写编解码。
+    assert!(chat.contains("::zpf_sdk::contract::open::<"));
+    assert!(chat.contains("::zpf_sdk::contract::open_result::<"));
+    assert!(chat.contains("::zpf_sdk::contract::open_client_stream::<"));
+    assert!(chat.contains("::zpf_sdk::contract::open_duplex::<"));
+    assert!(chat.contains("::zpf_sdk::contract::open_duplex_result::<"));
+    assert!(chat.contains("::zpf_sdk::contract::TypedReceiver<::std::string::String>"));
+    assert!(chat.contains("::zpf_sdk::contract::ClientStream<u8, ::std::string::String>"));
+    assert!(chat.contains(
+        "::zpf_sdk::contract::ClientStream<u8, ::zpf_codec::WitResult<u32, ::std::string::String>>"
+    ));
+    assert!(chat.contains("::zpf_sdk::contract::PendingReceiver<"));
+    assert!(chat.contains("::zpf_sdk::contract::call::<"));
+
+    // 顶层 borrow 传引用；嵌套 borrow 用 Borrowed；own 按值。
+    assert!(chat.contains("s: &'a Session"));
+    assert!(
+        chat.contains("::zpf_sdk::contract::Borrowed<'_, Session>")
+            || chat.contains("::zpf_sdk::contract::Borrowed<'a, Session>")
+    );
+    assert!(chat.contains("s: Session"));
+
+    // @idempotent 只写说明。
+    assert!(chat.contains("不会自动重试"));
+    assert!(!chat.contains("retry"));
+
+    // 无返回值是 Result<()>，业务 result 是 WitResult。
+    assert!(chat.contains("-> ::zpf_sdk::Result<()>"));
+    assert!(chat.contains(
+        "::zpf_sdk::Result<::zpf_codec::WitResult<::std::string::String, ::std::string::String>>"
+    ));
+
+    // 服务端 trait / dispatch 不属于本任务。
+    assert!(!chat.contains("fn serve_"));
+    assert!(!chat.contains("fn dispatch"));
+    assert!(!chat.contains("trait Chat:"));
+}
+
+#[test]
+fn 参数结构体按键序声明而非源码顺序() {
+    let out = client_contract();
+    let keyed = section_after(&out, "struct __ChatKeyedArgs");
+    let end = keyed.find("\n}").expect("结构体结束");
+    let body = &keyed[..=end];
+    let id = body.find("id:").expect("id");
+    let short = body.find("an_exactly_23_chars_key:").expect("23");
+    let long = body.find("a_key_of_exactly_24_char:").expect("24");
+    assert!(id < short && short < long, "键序应先比长度：\n{body}");
+
+    let holder = section_after(&out, "pub struct Holder {");
+    let end = holder.find("\n    }").expect("holder 结束");
+    let body = &holder[..=end];
+    let res = body.find("res:").unwrap();
+    let item = body.find("item:").unwrap();
+    let many = body.find("many:").unwrap();
+    let maybe = body.find("maybe:").unwrap();
+    assert!(
+        res < item && item < many && many < maybe,
+        "holder 字段键序：\n{body}"
+    );
+}
+
+#[test]
+fn 服务端一侧不生成客户端() {
+    let out = generate(&Options {
+        contract: fixture("client"),
+        package: None,
+        side: Side::Server,
+    })
+    .unwrap();
+    assert!(out.contains("pub struct Holder {"));
+    assert!(out.contains("pub const INTERFACE:"));
+    assert!(!out.contains("ChatClient"));
+    assert!(!out.contains("zpf_sdk"));
+}
+
+#[test]
+fn 流的打开请求或数据帧含句柄时报错() {
+    let open = gen_err(
+        "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func(s: borrow<r>) -> stream<u8>;\n}\n",
+    );
+    assert_err(&open, "svc.f", "句柄");
+    let frame = gen_err(
+        "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func(input: stream<u8>) -> own<r>;\n}\n",
+    );
+    assert_err(&frame, "svc.f", "句柄");
+    let err_ty = gen_err(
+        "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func() -> result<stream<u8>, own<r>>;\n}\n",
+    );
+    assert_err(&err_ty, "svc.f", "句柄");
+}
+
+#[test]
+fn 借用记录里的字节与浮点按值拷出() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource r;\n\
+           record box { item: borrow<r>, blob: list<u8>, n: f32, items: list<borrow<r>>, maybe: option<borrow<r>> }\n\
+           variant slot { filled(borrow<r>), empty }\n\
+           use-it: func(b: box, s: slot);\n\
+         }\n",
+    );
+    assert!(
+        out.contains("blob: (&(b).blob).clone()"),
+        "list<u8> 应克隆出 Vec，而不是对临时值取引用：\n{out}"
+    );
+    assert!(out.contains("n: *(&(b).n)"), "f32 应解引用：\n{out}");
+    assert!(
+        out.contains("(&(b).items).iter()"),
+        "嵌套 list 的方法调用要包住引用：\n{out}"
+    );
+    assert!(
+        out.contains("(&(b).maybe).as_ref()"),
+        "嵌套 option 的方法调用要包住引用：\n{out}"
+    );
+    assert!(
+        out.contains(
+            "Slot::Filled(__p0) => __SerSlot::Filled(::zpf_sdk::contract::Borrowed(__p0))"
+        ),
+        "variant 的 borrow 载荷应包成 Borrowed：\n{out}"
+    );
+}
+
+#[test]
+fn 流函数含句柄时仅客户端生成失败() {
+    let text =
+        "package t:p@1.0.0;\ninterface svc {\n  resource r;\n  f: func(s: borrow<r>) -> stream<u8>;\n}\n";
+    let dir = tempdir();
+    let file = dir.join("contract.wit");
+    std::fs::write(&file, text).unwrap();
+    let client = generate(&Options {
+        side: Side::Client,
+        ..opts(file.clone())
+    })
+    .unwrap_err();
+    assert_err(&client, "svc.f", "句柄");
+    let server = generate(&Options {
+        side: Side::Server,
+        ..opts(file)
+    })
+    .unwrap();
+    assert!(server.contains("pub const INTERFACE:"));
+    assert!(!server.contains("zpf_sdk"));
 }

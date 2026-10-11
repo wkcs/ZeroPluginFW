@@ -7,11 +7,15 @@
 //! - 接口里声明的类型（record、variant、enum、flags、别名），serde 表示与 `zpf-codec` 的动态路径
 //!   逐字节一致；其他接口或其他包的类型以 `pub use` 引入；
 //! - 可调用接口（名字不是 `types` 的接口）的 `INTERFACE`、`REQUIREMENT`、`FINGERPRINT`、
-//!   `CONTRACT_TREE` 常量与 `register_attributes()`。
+//!   `CONTRACT_TREE` 常量与 `register_attributes()`；
+//! - `Side::Client` 与 `Side::Both` 再生成客户端、资源代理与资源 trait（服务端 `serve` /
+//!   `dispatch` 不在这里）。
 //!
-//! 生成代码只引用 `::zpf_codec`（`default-features = false` 即可），不含 `#![...]` 内部属性，
+//! 生成代码引用 `::zpf_codec`（`default-features = false` 即可）；含客户端时还引用 `::zpf_sdk`。
+//! 不含 `#![...]` 内部属性，
 //! lint 由包模块上的 `#[allow(...)]` 处理。相同输入产生逐字节相同的输出。
 
+mod client;
 mod emit;
 mod naming;
 mod types;

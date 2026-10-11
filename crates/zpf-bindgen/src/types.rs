@@ -162,7 +162,7 @@ impl Gen<'_> {
     }
 
     /// record 字段位置的 Rust 类型与 `with` 模块。
-    fn field_type(&self, ty: &Type) -> (String, Option<&'static str>) {
+    pub(crate) fn field_type(&self, ty: &Type) -> (String, Option<&'static str>) {
         match ty {
             Type::F32 => (
                 "f32".into(),
@@ -238,8 +238,29 @@ impl Gen<'_> {
         }
     }
 
+    /// 类型里（穿过命名类型）是否含有 `borrow<R>`。`own<R>` 不算。
+    pub(crate) fn contains_borrow(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Borrow(_) => true,
+            Type::List(t) | Type::Option(t) | Type::Stream(t) => self.contains_borrow(t),
+            Type::Tuple(items) => items.iter().any(|t| self.contains_borrow(t)),
+            Type::Result { ok, err } => ok.iter().chain(err).any(|t| self.contains_borrow(t)),
+            Type::Named(r) => match self.contract.resolve_ref(r).map(|d| &d.kind) {
+                Some(TypeDefKind::Record(fields)) => {
+                    fields.iter().any(|f| self.contains_borrow(&f.ty))
+                }
+                Some(TypeDefKind::Variant(cases)) => cases
+                    .iter()
+                    .any(|c| c.ty.as_ref().is_some_and(|t| self.contains_borrow(t))),
+                Some(TypeDefKind::Alias(t)) => self.contains_borrow(t),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// 类型（穿过别名）是否是 `option<T>`：这样的 record 字段缺失时视为 none。
-    fn is_option(&self, ty: &Type) -> bool {
+    pub(crate) fn is_option(&self, ty: &Type) -> bool {
         match ty {
             Type::Option(_) => true,
             Type::Named(r) => match self.contract.resolve_ref(r).map(|d| &d.kind) {

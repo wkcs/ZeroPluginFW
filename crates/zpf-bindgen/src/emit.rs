@@ -12,13 +12,13 @@ use zpf_contract::{
 
 use crate::naming::{escape, pascal, snake, snake_raw, Names};
 use crate::writer::{raw_str, Writer};
-use crate::{BindgenError, Options};
+use crate::{BindgenError, Options, Side};
 
 /// 包模块上的 lint 豁免：生成代码的命名与形状来自契约，不受使用者的 lint 配置约束。
 const ALLOW: &str = "#[allow(dead_code, missing_docs, unused_imports, unused_qualifications, clippy::all, clippy::pedantic, clippy::nursery)]";
 
 /// 不可调用的共享类型接口（08 章 2.2 节）：只生成类型，不生成常量。
-const TYPES_INTERFACE: &str = "types";
+pub(crate) const TYPES_INTERFACE: &str = "types";
 
 pub(crate) fn generate(options: &Options) -> Result<String, BindgenError> {
     let contract = load(&options.contract)?;
@@ -26,6 +26,7 @@ pub(crate) fn generate(options: &Options) -> Result<String, BindgenError> {
         contract: &contract,
         file: options.contract.clone(),
         modules: BTreeMap::new(),
+        side: options.side,
     };
 
     let selected: Vec<&Package> = match &options.package {
@@ -52,7 +53,11 @@ pub(crate) fn generate(options: &Options) -> Result<String, BindgenError> {
 
     let mut out = Writer::new();
     out.line("// 由 zpf-bindgen 生成，请勿手工修改。");
-    out.line("// 依赖 `zpf-codec`（`default-features = false` 即可）。");
+    if matches!(options.side, Side::Client | Side::Both) {
+        out.line("// 依赖 `zpf-codec`（`default-features = false` 即可）与 `zpf-sdk`。");
+    } else {
+        out.line("// 依赖 `zpf-codec`（`default-features = false` 即可）。");
+    }
     for pkg in &selected {
         out.sep();
         gen.package(&mut out, pkg)?;
@@ -97,7 +102,7 @@ fn requirement(v: &semver::Version) -> String {
 }
 
 /// 函数在错误信息里的逻辑路径（与 `zpf-contract` 一致）。
-fn func_path(iface: &str, f: &Function) -> String {
+pub(crate) fn func_path(iface: &str, f: &Function) -> String {
     match &f.kind {
         FuncKind::Free => format!("{iface}.{}", f.name),
         FuncKind::Constructor(r) | FuncKind::Method(r) | FuncKind::Static(r) => {
@@ -112,6 +117,7 @@ pub(crate) struct Gen<'a> {
     file: PathBuf,
     /// 本次生成的包：带版本的包名 → 模块名
     modules: BTreeMap<String, String>,
+    pub(crate) side: Side,
 }
 
 /// 正在生成的接口。
@@ -190,7 +196,12 @@ impl<'a> Gen<'a> {
             .types
             .iter()
             .any(|t| !matches!(t.kind, TypeDefKind::Alias(_)));
-        if derives {
+        let runtime = matches!(self.side, Side::Client | Side::Both);
+        // 参数结构体与资源代理的 Serialize 要用到 serde；只有类型别名时原来不会引入。
+        let needs_serde = derives
+            || (runtime && !iface.resources.is_empty())
+            || (runtime && iface.name != TYPES_INTERFACE && !iface.functions.is_empty());
+        if needs_serde {
             out.line("use ::zpf_codec::serde as __serde;");
         }
         if !imports.is_empty() {
@@ -238,6 +249,9 @@ impl<'a> Gen<'a> {
         for t in &iface.types {
             out.sep();
             self.typedef(out, cx, t)?;
+        }
+        if matches!(self.side, Side::Client | Side::Both) {
+            self.emit_runtime(out, cx)?;
         }
         out.close("}");
         Ok(())

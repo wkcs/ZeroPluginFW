@@ -1,0 +1,409 @@
+// 由 zpf-bindgen 生成，请勿手工修改。
+// 依赖 `zpf-codec`（`default-features = false` 即可）与 `zpf-sdk`。
+
+/// 契约包 `zpf:session@1.2.0`。
+#[allow(dead_code, missing_docs, unused_imports, unused_qualifications, clippy::all, clippy::pedantic, clippy::nursery)]
+pub mod zpf_session {
+    /// 会话：资源、五种流形态、嵌套句柄
+    pub mod chat {
+        use ::zpf_codec::serde as __serde;
+
+        /// 注册用的接口标识（精确版本）。
+        pub const INTERFACE: &str = "zpf.session/chat@1.2.0";
+        /// 查找用的接口要求。
+        pub const REQUIREMENT: &str = "zpf.session/chat@^1.2";
+        /// 接口的结构指纹（规范化契约树的 BLAKE3）。
+        pub const FINGERPRINT: &str = "7cc446383dcafe81ecf46b4fd4fbb6b25f046339b96cc3a5b1b420ced4cc7d32";
+        /// 接口的规范化契约树（JSON）。
+        pub const CONTRACT_TREE: &str = r#"{"functions":[{"idempotent":false,"kind":{"constructor":"session"},"name":"constructor","params":[{"name":"options","type":{"def":{"record":[{"name":"topic","type":"string"}]},"named":"session-options"}}],"result":null},{"idempotent":false,"kind":{"method":"session"},"name":"send","params":[{"name":"msg","type":"string"}],"result":{"stream":"string"}},{"idempotent":false,"kind":{"method":"session"},"name":"close","params":[],"result":null},{"idempotent":false,"kind":{"static":"session"},"name":"open-default","params":[],"result":{"own":"session"}},{"idempotent":true,"kind":"free","name":"complete","params":[{"name":"req","type":"string"}],"result":{"result":{"err":"string","ok":"string"}}},{"idempotent":false,"kind":"free","name":"ping","params":[],"result":null},{"idempotent":false,"kind":"free","name":"watch","params":[{"name":"filter","type":"string"}],"result":{"stream":"string"}},{"idempotent":false,"kind":"free","name":"watch-result","params":[{"name":"filter","type":"string"}],"result":{"result":{"err":"string","ok":{"stream":"string"}}}},{"idempotent":false,"kind":"free","name":"upload","params":[{"name":"name","type":"string"},{"name":"input","type":{"stream":"u8"}}],"result":"string"},{"idempotent":false,"kind":"free","name":"upload-result","params":[{"name":"name","type":"string"},{"name":"input","type":{"stream":"u8"}}],"result":{"result":{"err":"string","ok":"u32"}}},{"idempotent":false,"kind":"free","name":"duplex","params":[{"name":"name","type":"string"},{"name":"input","type":{"stream":"u8"}}],"result":{"stream":"string"}},{"idempotent":false,"kind":"free","name":"duplex-result","params":[{"name":"name","type":"string"},{"name":"input","type":{"stream":"u8"}}],"result":{"result":{"err":"string","ok":{"stream":"string"}}}},{"idempotent":false,"kind":"free","name":"take","params":[{"name":"s","type":{"own":"session"}}],"result":{"own":"session"}},{"idempotent":false,"kind":"free","name":"peek","params":[{"name":"s","type":{"borrow":"session"}}],"result":"u32"},{"idempotent":false,"kind":"free","name":"nested-own","params":[{"name":"h","type":{"def":{"record":[{"name":"item","type":{"own":"session"}},{"name":"maybe","type":{"option":{"own":"session"}}},{"name":"many","type":{"list":{"own":"session"}}},{"name":"res","type":{"result":{"err":"string","ok":{"own":"session"}}}}]},"named":"holder"}}],"result":{"list":{"own":"session"}}},{"idempotent":false,"kind":"free","name":"nested-borrow","params":[{"name":"items","type":{"list":{"borrow":"session"}}},{"name":"maybe","type":{"option":{"borrow":"session"}}},{"name":"pair","type":{"tuple":[{"borrow":"session"},"u32"]}},{"name":"outcome","type":{"result":{"err":"string","ok":{"borrow":"session"}}}},{"name":"boxed","type":{"def":{"record":[{"name":"item","type":{"borrow":"session"}}]},"named":"borrow-box"}}],"result":null},{"idempotent":false,"kind":"free","name":"keyed","params":[{"name":"a-key-of-exactly-24-char","type":"u8"},{"name":"an-exactly-23-chars-key","type":"u8"},{"name":"id","type":"u32"}],"result":null}],"name":"chat","resources":["session"],"types":[{"def":{"record":[{"name":"topic","type":"string"}]},"name":"session-options"},{"def":{"record":[{"name":"item","type":{"own":"session"}},{"name":"maybe","type":{"option":{"own":"session"}}},{"name":"many","type":{"list":{"own":"session"}}},{"name":"res","type":{"result":{"err":"string","ok":{"own":"session"}}}}]},"name":"holder"},{"def":{"record":[{"name":"item","type":{"borrow":"session"}}]},"name":"borrow-box"},{"def":{"variant":[{"name":"filled","type":{"own":"session"}},{"name":"empty","type":null}]},"name":"slot"}]}"#;
+
+        /// 注册接口时附带的属性：`ctx.register(INTERFACE, &register_attributes())`。
+        pub fn register_attributes() -> [(&'static str, &'static str); 2] {
+            [("zpf.fingerprint", FINGERPRINT), ("zpf.contract-tree", CONTRACT_TREE)]
+        }
+
+        #[derive(Debug, Clone, PartialEq, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub struct SessionOptions {
+            #[serde(rename = "topic")]
+            pub topic: ::std::string::String,
+        }
+
+        /// 声明顺序故意与键序不同，用来核对参数与字段的排序。
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub struct Holder {
+            #[serde(rename = "res")]
+            pub res: ::zpf_codec::WitResult<Session, ::std::string::String>,
+            #[serde(rename = "item")]
+            pub item: Session,
+            #[serde(rename = "many")]
+            pub many: ::std::vec::Vec<Session>,
+            #[serde(rename = "maybe", default)]
+            pub maybe: ::std::option::Option<Session>,
+        }
+
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub struct BorrowBox {
+            #[serde(rename = "item")]
+            pub item: Session,
+        }
+
+        #[derive(Debug, __serde::Serialize, __serde::Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        pub enum Slot {
+            #[serde(rename = "filled")]
+            Filled(Session),
+            #[serde(rename = "empty")]
+            Empty,
+        }
+
+        /// `chat.borrow-box` 的客户端参数形式：`borrow` 按借出序列化，不转移句柄。
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __SerBorrowBox<'a> {
+            #[serde(rename = "item")]
+            item: ::zpf_sdk::contract::Borrowed<'a, Session>,
+        }
+
+        /// 资源 `session`：远端代理或本地对象。远端句柄在丢弃时自动释放。
+        #[derive(Debug)]
+        pub struct Session {
+            inner: ::zpf_sdk::contract::Resource<dyn SessionResource>,
+        }
+
+        impl Session {
+            /// 把本地对象包成资源。服务端把它放进返回值，由框架登记为匿名服务。
+            pub fn local(obj: impl SessionResource) -> Self {
+                let object: ::std::sync::Arc<dyn SessionResource> = ::std::sync::Arc::new(obj);
+                Self { inner: ::zpf_sdk::contract::Resource::local("session", object) }
+            }
+
+            /// 远端句柄。本地对象或句柄已经转移时为 `None`。
+            pub fn handle(&self) -> ::std::option::Option<&::zpf_sdk::Handle> {
+                self.inner.handle()
+            }
+
+            /// 远端对象的调用目标。本地对象或句柄已经转移时为 `None`。
+            pub fn service(&self) -> ::std::option::Option<::zpf_sdk::ServiceRef> {
+                self.inner.service()
+            }
+        }
+
+        impl ::zpf_sdk::contract::AsResource for Session {
+            type Object = dyn SessionResource;
+
+            fn as_resource(&self) -> &::zpf_sdk::contract::Resource<Self::Object> {
+                &self.inner
+            }
+        }
+
+        impl __serde::Serialize for Session {
+            fn serialize<S: __serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
+                __serde::Serialize::serialize(&self.inner, serializer)
+            }
+        }
+
+        impl<'de> __serde::Deserialize<'de> for Session {
+            fn deserialize<D: __serde::Deserializer<'de>>(deserializer: D) -> ::std::result::Result<Self, D::Error> {
+                let inner = <::zpf_sdk::contract::Resource<dyn SessionResource> as __serde::Deserialize>::deserialize(deserializer)?;
+                Ok(Self { inner })
+            }
+        }
+
+        /// 资源 `session` 的本地对象。
+        #[::zpf_sdk::async_trait]
+        pub trait SessionResource: ::std::marker::Send + ::std::marker::Sync + 'static {
+            /// 向会话发送一条消息，并持续接收回复。
+            async fn send(&self, msg: ::std::string::String, out: ::zpf_sdk::contract::TypedSender<::std::string::String>) -> ::zpf_sdk::Result<()>;
+            async fn close(&self) -> ::zpf_sdk::Result<()>;
+            /// 对象被释放时调用。默认什么也不做。
+            async fn on_release(&self) {}
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __SessionSendArgs {
+            #[serde(rename = "msg")]
+            msg: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __SessionCloseArgs {}
+
+        impl Session {
+            /// 向会话发送一条消息，并持续接收回复。
+            pub async fn send(&self, msg: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::zpf_sdk::contract::TypedReceiver<::std::string::String>> {
+                if let ::std::option::Option::Some(remote) = self.inner.as_remote() {
+                    let svc = remote.service()?;
+                    let args = __SessionSendArgs {
+                        msg: msg,
+                    };
+                    return ::zpf_sdk::contract::open::<_, ::std::string::String>(remote.ctx(), svc, "session.send", &args, opts).await;
+                }
+                Err(::zpf_sdk::Error::internal("本地对象的流方法不能从代理发起：运行时没有进程内的流端点"))
+            }
+
+            pub async fn close(&self, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<()> {
+                if let ::std::option::Option::Some(remote) = self.inner.as_remote() {
+                    let svc = remote.service()?;
+                    let args = __SessionCloseArgs {};
+                    return ::zpf_sdk::contract::call::<_, ()>(remote.ctx(), svc, "session.close", &args, opts).await;
+                }
+                let object = self.inner.as_local().expect("资源要么是远端代理，要么是本地对象");
+                object.close().await
+            }
+        }
+
+        /// 接口 `chat` 的客户端。
+        pub struct ChatClient {
+            ctx: ::zpf_sdk::HostContext,
+            svc: ::zpf_sdk::ServiceRef,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatSessionNewArgs {
+            #[serde(rename = "options")]
+            options: SessionOptions,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatSessionOpenDefaultArgs {}
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatCompleteArgs {
+            #[serde(rename = "req")]
+            req: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatPingArgs {}
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatWatchArgs {
+            #[serde(rename = "filter")]
+            filter: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatWatchResultArgs {
+            #[serde(rename = "filter")]
+            filter: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatUploadArgs {
+            #[serde(rename = "name")]
+            name: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatUploadResultArgs {
+            #[serde(rename = "name")]
+            name: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatDuplexArgs {
+            #[serde(rename = "name")]
+            name: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatDuplexResultArgs {
+            #[serde(rename = "name")]
+            name: ::std::string::String,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatTakeArgs {
+            #[serde(rename = "s")]
+            s: Session,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatPeekArgs<'a> {
+            #[serde(rename = "s")]
+            s: ::zpf_sdk::contract::Borrowed<'a, Session>,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatNestedOwnArgs {
+            #[serde(rename = "h")]
+            h: Holder,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatNestedBorrowArgs<'a> {
+            #[serde(rename = "pair")]
+            pair: (::zpf_sdk::contract::Borrowed<'a, Session>, u32),
+            #[serde(rename = "boxed")]
+            boxed: __SerBorrowBox<'a>,
+            #[serde(rename = "items")]
+            items: ::std::vec::Vec<::zpf_sdk::contract::Borrowed<'a, Session>>,
+            #[serde(rename = "maybe", default)]
+            maybe: ::std::option::Option<::zpf_sdk::contract::Borrowed<'a, Session>>,
+            #[serde(rename = "outcome")]
+            outcome: ::zpf_codec::WitResult<::zpf_sdk::contract::Borrowed<'a, Session>, ::std::string::String>,
+        }
+
+        #[derive(Debug, __serde::Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct __ChatKeyedArgs {
+            #[serde(rename = "id")]
+            id: u32,
+            #[serde(rename = "an-exactly-23-chars-key")]
+            an_exactly_23_chars_key: u8,
+            #[serde(rename = "a-key-of-exactly-24-char")]
+            a_key_of_exactly_24_char: u8,
+        }
+
+        impl ChatClient {
+            /// 按 [`REQUIREMENT`] 查找一个可重绑定的提供者。
+            ///
+            /// `selector` 为 `None` 或空字符串时不加属性筛选。
+            pub fn lookup(ctx: &::zpf_sdk::HostContext, selector: ::std::option::Option<&str>) -> ::zpf_sdk::Result<Self> {
+                let svc = ctx.lookup_one(REQUIREMENT, selector.unwrap_or(""), ::zpf_sdk::BindMode::Rebindable)?;
+                Ok(Self { ctx: ctx.clone(), svc })
+            }
+
+            /// 绑定已经拿到的服务句柄。
+            pub fn with_service(ctx: &::zpf_sdk::HostContext, svc: ::zpf_sdk::ServiceRef) -> Self {
+                Self { ctx: ctx.clone(), svc }
+            }
+
+            /// 当前绑定的服务句柄。
+            pub fn service(&self) -> ::zpf_sdk::ServiceRef {
+                self.svc
+            }
+
+            pub async fn session_new(&self, options: SessionOptions, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<Session> {
+                let args = __ChatSessionNewArgs {
+                    options: options,
+                };
+                ::zpf_sdk::contract::call::<_, Session>(&self.ctx, self.svc, "session.new", &args, opts).await
+            }
+
+            pub async fn session_open_default(&self, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<Session> {
+                let args = __ChatSessionOpenDefaultArgs {};
+                ::zpf_sdk::contract::call::<_, Session>(&self.ctx, self.svc, "session.open-default", &args, opts).await
+            }
+
+            /// 完成一轮对话。
+            /// @idempotent
+            ///
+            /// 标注了 `@idempotent`：重复调用与调用一次的效果相同。本绑定不会自动重试。
+            pub async fn complete(&self, req: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::zpf_codec::WitResult<::std::string::String, ::std::string::String>> {
+                let args = __ChatCompleteArgs {
+                    req: req,
+                };
+                ::zpf_sdk::contract::call::<_, ::zpf_codec::WitResult<::std::string::String, ::std::string::String>>(&self.ctx, self.svc, "complete", &args, opts).await
+            }
+
+            pub async fn ping(&self, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<()> {
+                let args = __ChatPingArgs {};
+                ::zpf_sdk::contract::call::<_, ()>(&self.ctx, self.svc, "ping", &args, opts).await
+            }
+
+            pub async fn watch(&self, filter: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::zpf_sdk::contract::TypedReceiver<::std::string::String>> {
+                let args = __ChatWatchArgs {
+                    filter: filter,
+                };
+                ::zpf_sdk::contract::open::<_, ::std::string::String>(&self.ctx, self.svc, "watch", &args, opts).await
+            }
+
+            pub async fn watch_result(&self, filter: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::std::result::Result<::zpf_sdk::contract::TypedReceiver<::std::string::String>, ::std::string::String>> {
+                let args = __ChatWatchResultArgs {
+                    filter: filter,
+                };
+                ::zpf_sdk::contract::open_result::<_, ::std::string::String, ::std::string::String>(&self.ctx, self.svc, "watch-result", &args, opts).await
+            }
+
+            pub async fn upload(&self, name: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::zpf_sdk::contract::ClientStream<u8, ::std::string::String>> {
+                let args = __ChatUploadArgs {
+                    name: name,
+                };
+                ::zpf_sdk::contract::open_client_stream::<_, u8, ::std::string::String>(&self.ctx, self.svc, "upload", &args, opts).await
+            }
+
+            pub async fn upload_result(&self, name: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::zpf_sdk::contract::ClientStream<u8, ::zpf_codec::WitResult<u32, ::std::string::String>>> {
+                let args = __ChatUploadResultArgs {
+                    name: name,
+                };
+                ::zpf_sdk::contract::open_client_stream::<_, u8, ::zpf_codec::WitResult<u32, ::std::string::String>>(&self.ctx, self.svc, "upload-result", &args, opts).await
+            }
+
+            pub async fn duplex(&self, name: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<(::zpf_sdk::contract::TypedSender<u8>, ::zpf_sdk::contract::TypedReceiver<::std::string::String>)> {
+                let args = __ChatDuplexArgs {
+                    name: name,
+                };
+                ::zpf_sdk::contract::open_duplex::<_, u8, ::std::string::String>(&self.ctx, self.svc, "duplex", &args, opts).await
+            }
+
+            /// 返回值是 `result<stream<T>, E>` 的双向流：先拿到输入发送端，再调用 `PendingReceiver::ready` 读取首帧，避免双方互相等待。
+            pub async fn duplex_result(&self, name: ::std::string::String, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<(::zpf_sdk::contract::TypedSender<u8>, ::zpf_sdk::contract::PendingReceiver<::std::string::String, ::std::string::String>)> {
+                let args = __ChatDuplexResultArgs {
+                    name: name,
+                };
+                ::zpf_sdk::contract::open_duplex_result::<_, u8, ::std::string::String, ::std::string::String>(&self.ctx, self.svc, "duplex-result", &args, opts).await
+            }
+
+            pub async fn take(&self, s: Session, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<Session> {
+                let args = __ChatTakeArgs {
+                    s: s,
+                };
+                ::zpf_sdk::contract::call::<_, Session>(&self.ctx, self.svc, "take", &args, opts).await
+            }
+
+            pub async fn peek<'a>(&self, s: &'a Session, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<u32> {
+                let args = __ChatPeekArgs {
+                    s: ::zpf_sdk::contract::Borrowed(s),
+                };
+                ::zpf_sdk::contract::call::<_, u32>(&self.ctx, self.svc, "peek", &args, opts).await
+            }
+
+            pub async fn nested_own(&self, h: Holder, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<::std::vec::Vec<Session>> {
+                let args = __ChatNestedOwnArgs {
+                    h: h,
+                };
+                ::zpf_sdk::contract::call::<_, ::std::vec::Vec<Session>>(&self.ctx, self.svc, "nested-own", &args, opts).await
+            }
+
+            pub async fn nested_borrow<'a>(&self, items: ::std::vec::Vec<::zpf_sdk::contract::Borrowed<'a, Session>>, maybe: ::std::option::Option<::zpf_sdk::contract::Borrowed<'a, Session>>, pair: (::zpf_sdk::contract::Borrowed<'a, Session>, u32), outcome: ::zpf_codec::WitResult<::zpf_sdk::contract::Borrowed<'a, Session>, ::std::string::String>, boxed: &'a BorrowBox, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<()> {
+                let args = __ChatNestedBorrowArgs {
+                    pair: pair,
+                    boxed: __SerBorrowBox { item: ::zpf_sdk::contract::Borrowed(&(boxed).item) },
+                    items: items,
+                    maybe: maybe,
+                    outcome: outcome,
+                };
+                ::zpf_sdk::contract::call::<_, ()>(&self.ctx, self.svc, "nested-borrow", &args, opts).await
+            }
+
+            pub async fn keyed(&self, a_key_of_exactly_24_char: u8, an_exactly_23_chars_key: u8, id: u32, opts: ::zpf_sdk::InvokeOpts) -> ::zpf_sdk::Result<()> {
+                let args = __ChatKeyedArgs {
+                    id: id,
+                    an_exactly_23_chars_key: an_exactly_23_chars_key,
+                    a_key_of_exactly_24_char: a_key_of_exactly_24_char,
+                };
+                ::zpf_sdk::contract::call::<_, ()>(&self.ctx, self.svc, "keyed", &args, opts).await
+            }
+        }
+    }
+}

@@ -42,11 +42,24 @@ fn check_snapshot(name: &str, actual: &str) {
 
 #[test]
 fn 全部类型映射的快照() {
+    // 类型快照固定用服务端：不含客户端，才能被 roundtrip 在只依赖 zpf-codec 时 include!。
+    // 客户端代码见 `客户端与资源代理的快照`，真实编译留到 B5。
     let out = generate(&Options {
         contract: manifest_dir().join("tests/contracts/types-only"),
         package: None,
-        side: Side::Both,
+        side: Side::Server,
     })
     .unwrap();
     check_snapshot("types.rs.txt", &out);
+}
+
+#[test]
+fn 客户端与资源代理的快照() {
+    let out = generate(&Options {
+        contract: manifest_dir().join("tests/contracts/client"),
+        package: None,
+        side: Side::Client,
+    })
+    .unwrap();
+    check_snapshot("client.rs.txt", &out);
 }
