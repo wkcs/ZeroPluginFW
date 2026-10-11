@@ -1,0 +1,8 @@
+package test:app@2.1.0;
+
+interface session {
+  use other:shared/types@1.0.0.{item};
+
+  /// 打开会话
+  open: func(first: item) -> list<item>;
+}

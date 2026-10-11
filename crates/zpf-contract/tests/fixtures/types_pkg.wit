@@ -1,0 +1,25 @@
+package test:probe@1.0.0;
+
+interface types {
+  /// 一条消息
+  record msg { id: u32, body: option<string> }
+  variant ev { text(string), done }
+  enum color { red, green }
+  flags perm { read, write }
+}
+
+interface session {
+  use types.{msg, ev};
+  type alias-u32 = u32;
+  resource counter {
+    constructor(start: u32);
+    add: func(n: u32) -> u32;
+    watch: func() -> stream<ev>;
+    merge: func(other: borrow<counter>) -> own<counter>;
+    make: static func() -> own<counter>;
+  }
+  /// @idempotent
+  ping: func(m: msg) -> result<ev, string>;
+  open: func(m: msg) -> result<stream<ev>, string>;
+  feed: func(input: stream<u8>) -> u32;
+}

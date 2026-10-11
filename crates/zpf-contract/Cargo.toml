@@ -1,0 +1,17 @@
+[package]
+name = "zpf-contract"
+description = "zpf 契约工具链：把 WIT 解析为与解析器无关的类型树，并提供结构指纹与演进规则判定"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+semver.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wit-parser.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
