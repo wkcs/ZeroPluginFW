@@ -132,7 +132,7 @@ impl Registry {
     ///
     /// 属性键以 `zpf.` 开头的归内核保留，只有 `zpf.priority`（整数）允许插件设置。
     /// 插件已经发布（`Active`）之后不能再注册。
-    pub fn register(
+    pub(crate) fn register(
         &self,
         instance: InstanceId,
         interface: InterfaceId,
@@ -172,10 +172,16 @@ impl Registry {
         Ok(id)
     }
 
-    /// 发布该实例的全部待发布能力，返回发布的条数。
-    pub fn publish(&self, slot: &Arc<InstanceSlot>) -> usize {
+    /// 发布该实例的全部待发布能力，返回发布的条数。对已经发布的实例是空操作，返回 0。
+    ///
+    /// 事件在持锁时发送：事件顺序与快照的变化顺序一致，订阅者不会先看到 `Removed` 再看到 `Added`。
+    /// 广播通道的发送不会阻塞。
+    pub(crate) fn publish(&self, slot: &Arc<InstanceSlot>) -> usize {
         let added = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.published_instances.contains(&slot.id()) {
+                return 0;
+            }
             let pending = inner.pending.remove(&slot.id()).unwrap_or_default();
             inner.published_instances.insert(slot.id());
             inner.next_activation += 1;
@@ -198,17 +204,17 @@ impl Registry {
                 added.push(entry);
             }
             self.snapshot.store(Arc::new(inner.published.clone()));
-            added
+            for entry in &added {
+                // 没有订阅者时发送失败是正常的
+                let _ = self.events.send(RegistryEvent::Added(entry.clone()));
+            }
+            added.len()
         };
-        for entry in &added {
-            // 没有订阅者时发送失败是正常的
-            let _ = self.events.send(RegistryEvent::Added(entry.clone()));
-        }
-        added.len()
+        added
     }
 
     /// 移除该实例的全部能力（待发布的和已发布的）。可以重复调用。
-    pub fn withdraw(&self, instance: InstanceId) -> Vec<Arc<Entry>> {
+    pub(crate) fn withdraw(&self, instance: InstanceId) -> Vec<Arc<Entry>> {
         let removed = {
             let mut inner = self.inner.lock().unwrap();
             inner.pending.remove(&instance);
@@ -221,11 +227,11 @@ impl Registry {
             if !removed.is_empty() {
                 self.snapshot.store(Arc::new(inner.published.clone()));
             }
+            for entry in &removed {
+                let _ = self.events.send(RegistryEvent::Removed(entry.clone()));
+            }
             removed
         };
-        for entry in &removed {
-            let _ = self.events.send(RegistryEvent::Removed(entry.clone()));
-        }
         removed
     }
 
@@ -250,6 +256,17 @@ impl Registry {
     /// 全部已发布能力的只读快照，用于调试和管理界面。
     pub fn list(&self) -> Vec<Arc<Entry>> {
         self.snapshot.load().as_ref().clone()
+    }
+
+    /// 还没有发布的注册条数。插件初始化失败后应当为 0，用于检查没有残留。
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .pending
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     pub fn watch(&self) -> broadcast::Receiver<RegistryEvent> {
@@ -279,6 +296,13 @@ impl ServiceSet {
             rx: self.registry.watch(),
             query: self.query.clone(),
         }
+    }
+
+    /// 先订阅再取快照，保证“快照 + 之后的事件”不会漏掉任何变化。
+    /// 订阅与取快照之间发生的变化可能同时出现在快照和事件里，持有者按 `reg_id` 去重即可。
+    pub fn watch_with_snapshot(&self) -> (Vec<Arc<Entry>>, ServiceSetWatch) {
+        let watch = self.watch();
+        (self.members(), watch)
     }
 }
 
@@ -394,6 +418,66 @@ mod tests {
                 attrs(&[("zpf.priority", "-3")])
             )
             .is_ok());
+    }
+
+    #[test]
+    fn publish_is_idempotent() {
+        let reg = Registry::new();
+        let slot = provider(&reg, "a", "1.0.0", &[]);
+        let mut rx = reg.watch();
+        assert_eq!(reg.publish(&slot), 0, "重复发布是空操作");
+        assert_eq!(reg.list().len(), 1);
+        assert!(rx.try_recv().is_err(), "重复发布不产生事件");
+    }
+
+    #[test]
+    fn pending_count_tracks_unpublished_registrations() {
+        let reg = Registry::new();
+        let (_m, slot) = mock_slot("a");
+        assert_eq!(reg.pending_count(), 0);
+        reg.register(slot.id(), iface("test.echo/echo@1.0.0"), attrs(&[]))
+            .unwrap();
+        reg.register(slot.id(), iface("test.echo/echo@1.1.0"), attrs(&[]))
+            .unwrap();
+        assert_eq!(reg.pending_count(), 2);
+        reg.withdraw(slot.id());
+        assert_eq!(reg.pending_count(), 0, "撤回会清掉待发布的注册");
+        reg.register(slot.id(), iface("test.echo/echo@1.0.0"), attrs(&[]))
+            .unwrap();
+        reg.publish(&slot);
+        assert_eq!(reg.pending_count(), 0, "发布之后不再是待发布");
+    }
+
+    #[test]
+    fn events_follow_the_order_of_snapshot_changes() {
+        let reg = Registry::new();
+        let mut rx = reg.watch();
+        let a = provider(&reg, "a", "1.0.0", &[]);
+        let _b = provider(&reg, "b", "1.0.0", &[]);
+        reg.withdraw(a.id());
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            seen.push(match event {
+                RegistryEvent::Added(e) => format!("+{}", e.plugin.name),
+                RegistryEvent::Removed(e) => format!("-{}", e.plugin.name),
+            });
+        }
+        assert_eq!(seen, ["+a", "+b", "-a"]);
+    }
+
+    #[tokio::test]
+    async fn watch_with_snapshot_does_not_miss_changes() {
+        let reg = Arc::new(Registry::new());
+        let q = query(&fp(), "test.echo/echo@^1", "");
+        let set = ServiceSet::new(reg.clone(), q);
+        provider(&reg, "a", "1.0.0", &[]);
+        let (snapshot, mut watch) = set.watch_with_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        provider(&reg, "b", "1.0.0", &[]);
+        match watch.next().await {
+            Some(RegistryEvent::Added(e)) => assert_eq!(e.plugin.name, "b"),
+            other => panic!("期望 b 的 Added 事件，实际是 {other:?}"),
+        }
     }
 
     #[test]
