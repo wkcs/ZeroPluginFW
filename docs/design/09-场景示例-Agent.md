@@ -2,6 +2,11 @@
 
 本章用一个完整的 Agent 场景来检验前面各章的设计。需要强调的是：**框架本身对“Agent”一无所知**。下面出现的每一个契约、每一项能力，都由插件定义和提供；内核只负责加载这些插件，并在它们之间路由调用。
 
+本章的插件分属两个发布者：
+
+- **`zero.*` 插件**属于后续基于 zpf 开发的 **Zero Agent** 项目，由发布者 `zero` 发布。
+- **`zpf.*` 插件**是 zpf 框架的官方插件，例如加载器，由发布者 `zpf` 发布。
+
 ## 1. 参与的插件
 
 | 插件 | 运行时 | 拥有的契约 | 提供 | 需要 | 契约依赖 |
@@ -13,12 +18,12 @@
 | `zero.tool.fs` | wasm | 无 | `zero.tool/tool@1.0.0`，注册多次，属性分别为 `name=fs.read`、`name=fs.write` | 无 | `zero.tool ^1` |
 | `zero.tool.shell` | proc（native 进程外） | 无 | `zero.tool/tool@1.0.0`，属性 `name=shell.exec` | 无 | `zero.tool ^1` |
 | `zero.agent` | native | `zero:agent`（types、session、hook） | `zero.agent/session@1.0.0` | `zero.llm/chat@^1.2`；`zero.tool/tool@^1`，many、lazy；`zero.agent/hook@^1`，many、lazy | `zero.llm ^1.2`、`zero.tool ^1` |
-| `zero.hook.audit` | wasm | 无 | `zero.agent/hook@1.0.0`，属性 `zero.priority=100` | 无 | `zero.agent ^1` |
+| `zero.hook.audit` | wasm | 无 | `zero.agent/hook@1.0.0`，属性 `zpf.priority=100` | 无 | `zero.agent ^1` |
 | `zero.sdk.agent` | native | `zero:sdk-agent`（api） | `zero.sdk.agent/api@1.0.0` | `zero.agent/session@^1` | `zero.agent ^1` |
-| `zero.acp` | native | 无 | `zero.agent/hook@1.0.0`，属性 `zero.priority=10`，用来转发权限请求；另外提供 `zero.tool/tool@1.0.0`，属性 `name=editor.fs.read`，用来读取编辑器缓冲区 | `zero.agent/session@^1` | `zero.agent ^1`、`zero.tool ^1` |
-| `zero.loader.wasm` | native | 无 | `zero.kernel/loader@1`，属性 `kind=wasm` | 无 | 无 |
-| `zero.loader.js` | native | 无 | `zero.kernel/loader@1`，属性 `kind=js` | 无 | 无 |
-| `zero.loader.proc` | native | 无 | `zero.kernel/loader@1`，属性 `kind=proc` | 无 | 无 |
+| `zero.acp` | native | 无 | `zero.agent/hook@1.0.0`，属性 `zpf.priority=10`，用来转发权限请求；另外提供 `zero.tool/tool@1.0.0`，属性 `name=editor.fs.read`，用来读取编辑器缓冲区 | `zero.agent/session@^1` | `zero.agent ^1`、`zero.tool ^1` |
+| `zpf.loader.wasm` | native | 无 | `zpf.kernel/loader@1`，属性 `kind=wasm` | 无 | 无 |
+| `zpf.loader.js` | native | 无 | `zpf.kernel/loader@1`，属性 `kind=js` | 无 | 无 |
+| `zpf.loader.proc` | native | 无 | `zpf.kernel/loader@1`，属性 `kind=proc` | 无 | 无 |
 
 这张表体现了用户要求的几条关系：
 
@@ -50,7 +55,7 @@ flowchart TB
 
 **启动顺序**按 04 章第 3 节的规则计算。lazy 依赖不产生边，所以 `zero.llm` 与各供应商、`zero.agent` 与各工具和 hook 之间都没有强制顺序，它们可以并行启动：
 
-1. 第 0 层：`zero.loader.wasm`、`zero.loader.js`、`zero.loader.proc`、`zero.llm`
+1. 第 0 层：`zpf.loader.wasm`、`zpf.loader.js`、`zpf.loader.proc`、`zero.llm`
 2. 第 1 层：`zero.llm.openai`、`zero.llm.anthropic`、`zero.tool.fs`、`zero.tool.shell`、`zero.hook.audit`。它们只依赖加载器。`zero.agent` 也在这一层，因为它在启动时只需要 `zero.llm/chat`
 3. 第 2 层：`zero.sdk.agent`、`zero.acp`
 
@@ -157,7 +162,7 @@ interface session {
   }
 }
 
-/// 扩展点：由其他插件实现，zero.agent 按照 zero.priority 从高到低依次调用
+/// 扩展点：由其他插件实现，zero.agent 按照 zpf.priority 从高到低依次调用
 interface hook {
   use types.{hook-context, tool-decision, agent-event};
   use zero:llm/types@1.2.0.{chat-request, chat-response, tool-call};
@@ -206,7 +211,7 @@ interface api {
 - **预设**：把系统提示词、模型、工具白名单打包成一个具名预设，通过 `config` 配置。
 - **对话持久化**：保存命名对话的历史，下次可以按名称恢复。
 
-除了插件本身，`zero.sdk.agent` 还提供**宿主语言的客户端库**，由 bindgen 根据 `zero:sdk-agent` 生成。一个嵌入了 Zero 的 Rust 业务程序可以这样使用：
+除了插件本身，`zero.sdk.agent` 还提供**宿主语言的客户端库**，由 bindgen 根据 `zero:sdk-agent` 生成。一个嵌入了 zpf 的 Rust 业务程序可以这样使用：
 
 ```rust
 let kernel = Kernel::from_profile("agent-embedded.toml").await?;
@@ -305,7 +310,7 @@ sequenceDiagram
 
 ### 6.1 运行时新增供应商
 
-1. 管理方（例如 `zero.cli` 的 `zero plugin add zero.llm.anthropic`）调用 `lifecycle.install`。
+1. 管理方（例如 `zpf.cli` 的 `zpf plugin add zero.llm.anthropic`）调用 `lifecycle.install`。
 2. 内核做增量解析：`zero.llm.anthropic` 对契约的要求是 `zero.llm ^1.2`，与运行中的 `zero.llm 1.2.3` 兼容，解析通过。
 3. `zero.llm.anthropic` 启动后进入 Active，路由器的 ServiceSet 收到 `added` 事件，`anthropic/*` 的路由立即生效。
 4. 整个过程中，`zero.agent` 和正在进行的会话**都不受影响**。
@@ -340,7 +345,7 @@ sequenceDiagram
 
 - **任何人都可以替换 Agent**：另一个发布者 `acme` 可以发布 `acme.agent`，它实现同一个契约 `zero.agent/session@1`，但采用完全不同的规划算法。应用只需要在 `[plugins]` 中把 `zero.agent` 换成 `acme.agent`，`zero.acp` 和 `zero.sdk.agent` 不需要做任何改动。
 - **任何人都可以定义新规范**：如果 `acme` 认为 `zero:agent` 的契约不够用，它可以发布自己的契约包 `acme:agent`，并配套提供一个适配插件来桥接两份契约。两份规范可以并存竞争，框架不做仲裁。
-- **框架不认可任何“官方”能力**：`zero.` 前缀没有任何特权。`zero.llm` 能成为事实标准，只能是因为它被广泛依赖，而不是因为框架内置了它。
+- **框架不认可任何“官方”能力**：无论是 `zero.` 前缀还是 `zpf.` 前缀，都没有任何特权。`zero.llm` 能成为事实标准，只能是因为它被广泛依赖，而不是因为框架内置了它。
 
 ## 8. 应用配置
 
@@ -349,27 +354,28 @@ schema = 1
 
 [app]
 name = "zero-agent-acp"
-data_dir = "./.zero"
+data_dir = "./.zpf"
 workspace = "."
 
 [publishers]
-zero = { key = "ed25519:7q3kx2ab...", trust = "full" }
+zpf  = { key = "ed25519:p7f2m9qa...", trust = "full" }     # zpf 框架官方发布者：加载器等框架插件
+zero = { key = "ed25519:7q3kx2ab...", trust = "full" }     # Zero Agent 项目发布者：zero.* 插件
 
 [sources]
-catalogs = ["dir:./plugins", "https://zero-mirror.intra.example/catalog.toml"]
+catalogs = ["dir:./plugins", "https://zpf-mirror.intra.example/catalog.toml"]
 
 [plugins]
-"zero.loader.wasm"   = "^1"
-"zero.loader.js"     = { version = "^1", config = { deno = "/usr/local/bin/deno" } }
-"zero.loader.proc"   = "^1"
-"zero.llm"           = { version = "^1.2", config = { default_model = "openai/gpt-4.1" } }
-"zero.llm.openai"    = { version = "^0.4", config = { api_key_env = "OPENAI_API_KEY" } }
-"zero.llm.anthropic" = { version = "^0.2", config = { api_key_env = "ANTHROPIC_API_KEY" } }
-"zero.tool.fs"       = "^1"
-"zero.tool.shell"    = "^1"
-"zero.agent"         = { version = "^1", config = { max_turns = 32 } }
-"zero.hook.audit"    = "^1"
-"zero.acp"           = "^1"
+"zpf.loader.wasm"    = { version = "^1", publisher = "zpf" }
+"zpf.loader.js"      = { version = "^1", publisher = "zpf", config = { deno = "/usr/local/bin/deno" } }
+"zpf.loader.proc"    = { version = "^1", publisher = "zpf" }
+"zero.llm"           = { version = "^1.2", publisher = "zero", config = { default_model = "openai/gpt-4.1" } }
+"zero.llm.openai"    = { version = "^0.4", publisher = "zero", config = { api_key_env = "OPENAI_API_KEY" } }
+"zero.llm.anthropic" = { version = "^0.2", publisher = "zero", config = { api_key_env = "ANTHROPIC_API_KEY" } }
+"zero.tool.fs"       = { version = "^1", publisher = "zero" }
+"zero.tool.shell"    = { version = "^1", publisher = "zero" }
+"zero.agent"         = { version = "^1", publisher = "zero", config = { max_turns = 32 } }
+"zero.hook.audit"    = { version = "^1", publisher = "zero" }
+"zero.acp"           = { version = "^1", publisher = "zero" }
 
 [grants."zero.llm.openai"]
 net = ["api.openai.com:443"]
@@ -391,11 +397,11 @@ env = ["ANTHROPIC_API_KEY"]
 host = ["stdio"]
 ```
 
-编辑器把 `zero run zero-agent-acp.toml` 作为 ACP agent 子进程来启动，就可以使用这个 Agent 了。
+编辑器把 `zpf run zero-agent-acp.toml` 作为 ACP agent 子进程来启动，就可以使用这个 Agent 了。
 
 这份配置没有包含 `zero.sdk.agent`，因为 ACP 场景用不到它。嵌入式场景（第 3.4 节）的配置 `agent-embedded.toml` 与上面的配置基本相同，只是把 `zero.acp` 换成了 `zero.sdk.agent`，并去掉了 `host.stdio` 授权。
 
-上面的配置中，`[plugins]` 的条目都没有写 `publisher`。这是因为应用配置中只定义了一个发布者别名，这时省略 `publisher` 就默认使用这个唯一的别名。如果定义了多个别名，就必须为每个条目显式写明。
+上面的配置定义了两个发布者别名：`zpf` 和 `zero`。所以按照 02 章第 3 节的规则，`[plugins]` 中的每个条目都必须显式写明 `publisher`。框架插件（加载器）来自 `zpf`，Agent 插件来自 `zero`。两者在框架看来地位完全相同。
 
 ## 9. 本场景对框架设计的验证
 

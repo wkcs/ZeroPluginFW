@@ -4,8 +4,8 @@
 
 - **wasm 原生支持**：WIT 是 WebAssembly Component Model 的标准 IDL，wasm 插件可以直接使用。
 - **表达力足够**：record、variant、enum、flags、option、result、resource、`stream<T>` 都有，能覆盖绝大多数服务接口。
-- **有现成的解析器**：`wit-parser` 是现成的 Rust 解析器，`zero-bindgen` 可以在它的基础上构建。
-- **语言中立**：Zero 只把 WIT 当作类型描述语言，**不依赖**组件模型的运行时链接（见 00 章），所以 native 和 JS 插件也能使用同一份 WIT。
+- **有现成的解析器**：`wit-parser` 是现成的 Rust 解析器，`zpf-bindgen` 可以在它的基础上构建。
+- **语言中立**：zpf 只把 WIT 当作类型描述语言，**不依赖**组件模型的运行时链接（见 00 章），所以 native 和 JS 插件也能使用同一份 WIT。
 
 ## 2. 契约包约定
 
@@ -178,7 +178,7 @@ interface session {
 | 把 `option<T>` 改成 `T`，或者把 `T` 改成 `option<T>` | major |
 | 只修改文档注释 | patch |
 
-`zero-pack` 打包契约包时，会拿当前 WIT 与上一个已发布版本做对比。如果发现变更类型与版本号的升级幅度不匹配（例如新增了 variant 分支，却只升了 minor），打包直接失败。
+`zpf-pack` 打包契约包时，会拿当前 WIT 与上一个已发布版本做对比。如果发现变更类型与版本号的升级幅度不匹配（例如新增了 variant 分支，却只升了 minor），打包直接失败。
 
 ## 7. 结构指纹
 
@@ -198,14 +198,14 @@ fingerprint(interface) = BLAKE3(规范化 JSON(interface 的类型树))
 1. bindgen 把“构建时使用的契约版本及各接口的指纹”嵌入到插件中。提供者注册能力时，会附带这些信息。
 2. 内核对比提供者的指纹与当前应用中契约包的指纹（05 章第 5 节）：
    - **相同**：通过。
-   - **不同**：内核调用 `zero-contract` 库，按第 6 节的规则判断“提供者构建时使用的 WIT”是否是“当前契约”的 minor 兼容子集。兼容则通过；不兼容则返回 `Incompatible`。
+   - **不同**：内核调用 `zpf-contract` 库，按第 6 节的规则判断“提供者构建时使用的 WIT”是否是“当前契约”的 minor 兼容子集。兼容则通过；不兼容则返回 `Incompatible`。
 
-## 8. `zero-bindgen`
+## 8. `zpf-bindgen`
 
 ### 8.1 输入与输出
 
 ```
-zero bindgen --contract <包路径、zpk 或 "名称@范围"> --lang rust|ts --side client|server|both --out <目录>
+zpf bindgen --contract <包路径、zpk 或 "名称@范围"> --lang rust|ts --side client|server|both --out <目录>
 ```
 
 | 目标 | 生成内容 |
@@ -213,7 +213,7 @@ zero bindgen --contract <包路径、zpk 或 "名称@范围"> --lang rust|ts --s
 | Rust（native 与 wasm 共用） | 类型定义（serde 加 CBOR）；每个接口一个异步客户端 `XxxClient`（封装 ServiceRef 或 ServiceSet）；一个服务端 trait `Xxx`，再加上分发函数 `serve_xxx(impl Xxx)`；结构指纹常量 |
 | TypeScript | 类型定义；客户端（返回 `Promise` 和 `AsyncIterable`）；`implementXxx({...})` 帮助函数；结构指纹常量 |
 
-wasm guest 使用的 Rust 代码与 native 完全相同，区别只在于 SDK 后端：一个是 `zero-sdk`，另一个是 `zero-sdk-wasm`。
+wasm guest 使用的 Rust 代码与 native 完全相同，区别只在于 SDK 后端：一个是 `zpf-sdk`，另一个是 `zpf-sdk-wasm`。
 
 ### 8.2 生成代码示意（Rust 客户端）
 
@@ -240,7 +240,7 @@ impl ChatClient {
 
 返回类型 `Result<Result<T, E>>` 是**有意**写成两层的：
 
-- 外层是传输错误 `ZeroError`，比如提供者不可用、超时。
+- 外层是传输错误 `ZpfError`，比如提供者不可用、超时。
 - 内层是契约定义的业务错误，比如 `rate-limited`。
 
 两类错误的处理策略不同，所以不合并。
@@ -249,13 +249,13 @@ impl ChatClient {
 
 - **`.zpk` 才是事实来源**：绑定始终可以从 `.zpk` 中的 WIT 重新生成。
 - **预生成绑定**：契约包可以在 `bindings/` 目录中附带预生成的绑定，方便下游直接使用。
-- **内网仓库**：团队可以把生成的绑定发布到内网的 cargo 或 npm 仓库，作为便利手段。但 Zero 本身不依赖这类中心仓库。
+- **内网仓库**：团队可以把生成的绑定发布到内网的 cargo 或 npm 仓库，作为便利手段。但 zpf 本身不依赖这类中心仓库。
 
 ## 9. 动态调用
 
-`zero-dynamic` 库可以在运行时加载 WIT，完成 JSON 与 CBOR 之间的转换，并校验类型。它用于以下场景：
+`zpf-dynamic` 库可以在运行时加载 WIT，完成 JSON 与 CBOR 之间的转换，并校验类型。它用于以下场景：
 
-- **命令行调试**：`zero call 'zero.llm/chat@^1' complete '{"req": {"messages": [...]}}'`。
+- **命令行调试**：`zpf call 'zero.llm/chat@^1' complete '{"req": {"messages": [...]}}'`。
 - **通用桥接插件**：比如需要把任意接口暴露给脚本的插件。
 - **一致性测试框架**：用来驱动被测插件。
 
@@ -265,5 +265,5 @@ impl ChatClient {
 | --- | --- |
 | 编解码往返 | 用属性测试随机生成 WIT 类型和值，验证 `编码 → 解码` 的结果与原值相同；同时比对 CBOR 和 JSON 的结果 |
 | 跨语言一致性 | 用同一份 WIT 生成 Rust 和 TS 绑定，互相编码和解码同一组 golden 值，要求逐字节一致（CBOR 使用确定性编码） |
-| 演进规则 | 为第 6 节的每一条规则准备一对新旧 WIT，验证 `zero-pack` 的判定结果和指纹兼容判定结果都正确 |
+| 演进规则 | 为第 6 节的每一条规则准备一对新旧 WIT，验证 `zpf-pack` 的判定结果和指纹兼容判定结果都正确 |
 | resource 生命周期 | 验证 `own` 的转移、`borrow` 的临时有效性、所有 `own` 释放之后提供者会收到销毁通知 |
