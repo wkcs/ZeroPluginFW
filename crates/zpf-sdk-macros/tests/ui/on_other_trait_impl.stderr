@@ -1,0 +1,5 @@
+error: `#[zpf_plugin]` 只能标注在 `impl Plugin for 类型` 上，这里实现的 trait 是 `Drop`
+ --> tests/ui/on_other_trait_impl.rs:6:6
+  |
+6 | impl Drop for Echo {
+  |      ^^^^

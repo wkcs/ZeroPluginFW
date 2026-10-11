@@ -1,0 +1,5 @@
+error: `#[zpf_plugin]` 只能标注在 `impl Plugin for 类型` 上，这是一个固有 `impl`（没有 trait）
+ --> tests/ui/on_inherent_impl.rs:6:1
+  |
+6 | impl Echo {}
+  | ^^^^

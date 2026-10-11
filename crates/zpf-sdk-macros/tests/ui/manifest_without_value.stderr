@@ -1,0 +1,5 @@
+error: `manifest` 参数的格式应为 `manifest = "zpf.toml"`
+ --> tests/ui/manifest_without_value.rs:5:14
+  |
+5 | #[zpf_plugin(manifest)]
+  |              ^^^^^^^^

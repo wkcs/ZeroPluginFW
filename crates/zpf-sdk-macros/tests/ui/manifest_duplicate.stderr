@@ -1,0 +1,5 @@
+error: `manifest` 参数重复
+ --> tests/ui/manifest_duplicate.rs:5:35
+  |
+5 | #[zpf_plugin(manifest = "a.toml", manifest = "b.toml")]
+  |                                   ^^^^^^^^

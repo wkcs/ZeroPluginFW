@@ -1,0 +1,5 @@
+error: `#[zpf_plugin]` 不支持带泛型参数或 where 子句的 `impl`：入口函数需要一个具体的插件类型
+ --> tests/ui/generic_impl.rs:7:5
+  |
+7 | impl<T: Send + Sync + 'static> Plugin for Echo<T> {
+  |     ^

@@ -1,0 +1,5 @@
+error: `#[zpf_plugin]` 只能标注在 `impl Plugin for 类型` 上，不能标注在其它项上
+ --> tests/ui/on_function.rs:4:1
+  |
+4 | fn not_a_plugin() {}
+  | ^^

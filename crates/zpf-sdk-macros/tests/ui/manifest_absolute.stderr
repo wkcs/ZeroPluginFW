@@ -1,0 +1,5 @@
+error: `manifest` 必须是相对于 `CARGO_MANIFEST_DIR` 的相对路径，不能是绝对路径
+ --> tests/ui/manifest_absolute.rs:5:25
+  |
+5 | #[zpf_plugin(manifest = "/etc/zpf.toml")]
+  |                         ^^^^^^^^^^^^^^^
