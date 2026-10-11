@@ -22,4 +22,6 @@ pub mod state;
 pub mod stream;
 
 #[cfg(test)]
+mod proptests;
+#[cfg(test)]
 mod testutil;
