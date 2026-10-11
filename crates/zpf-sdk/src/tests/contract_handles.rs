@@ -1082,6 +1082,71 @@ fn 借来的代理丢弃时不释放调用方的句柄也不登记匿名服务()
     );
 }
 
+#[test]
+fn 转移代理拿走远端句柄_可以再序列化_原句柄丢弃不释放() {
+    let (h, ctx) = client("t.transferred-proxy@1.0.0");
+    reply_null(&h);
+    let original = remote(&ctx, 7);
+    let kept = id(&original);
+    let proxy = Counter(Resource::transferred_proxy(original.as_resource()).unwrap());
+    assert_eq!(proxy.handle().expect("转移后的句柄还在").id(), kept);
+    assert!(original.handle().is_none(), "原句柄已经转移");
+    drop(original);
+    assert_eq!(h.kernel.release_count(kept), 0, "原句柄丢弃不释放");
+
+    block_on(call::<_, ()>(
+        &ctx,
+        PEER,
+        "pass",
+        &OneArg { r: proxy },
+        InvokeOpts::default(),
+    ))
+    .unwrap();
+    let calls = h.kernel.outbound_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].handles, [kept], "转移代理按 own 交出句柄");
+    settle();
+    assert_eq!(h.kernel.release_count(kept), 0, "序列化后由对方持有");
+}
+
+#[test]
+fn 观察代理不能再转移_再次转移失败_本地转移代理不登记() {
+    let (h, ctx) = client("t.transferred-proxy-view@1.0.0");
+    let original = remote(&ctx, 8);
+    let kept = id(&original);
+    let view = Counter(Resource::borrowed_proxy(original.as_resource()).unwrap());
+    let err = Resource::transferred_proxy(view.as_resource()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(
+        err.message.contains("借来的代理"),
+        "观察代理不能转移：{err}"
+    );
+    drop(view);
+    assert_eq!(h.kernel.release_count(kept), 0, "失败的转移不释放调用方");
+    let taken = Counter(Resource::transferred_proxy(original.as_resource()).unwrap());
+    let again = Resource::transferred_proxy(original.as_resource()).unwrap_err();
+    assert_eq!(again.code, ErrorCode::InvalidArgument);
+    assert!(again.message.contains("转移"), "已经转移：{again}");
+    drop(original);
+    assert_eq!(h.kernel.release_count(kept), 0, "原句柄丢弃不释放");
+    drop(taken);
+    wait_until("转移后的句柄被释放", || {
+        h.kernel.release_count(kept) == 1
+    });
+
+    let (h, _ctx) = client("t.transferred-proxy-local@1.0.0");
+    let e = env("t.transferred-proxy-local@1.0.0");
+    let local = Counter::local(Tally::new(0, &e));
+    let proxy = Counter(Resource::transferred_proxy(local.as_resource()).unwrap());
+    assert!(proxy.handle().is_none(), "本地代理没有句柄");
+    drop(proxy);
+    drop(local);
+    assert!(
+        lock(&h.kernel.anonymous).is_empty(),
+        "本地转移代理不登记匿名服务"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 登记器
 // ---------------------------------------------------------------------------

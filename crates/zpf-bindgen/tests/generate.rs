@@ -820,6 +820,60 @@ fn 本地对象的_borrow_参数直接调用_trait() {
     assert!(!out.contains("引用还原不成拥有的资源"), "{out}");
 }
 
+#[test]
+fn 类型别名上的本地转发调用资源类型而非别名() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource session {\n\
+             peek: func(s: sess, h: holder);\n\
+           }\n\
+           type sess = borrow<session>;\n\
+           record holder { item: sess }\n\
+         }\n",
+    );
+    assert!(
+        out.contains("Session::borrowed_proxy(s)"),
+        "参数别名应调用资源类型：\n{out}"
+    );
+    assert!(
+        out.contains("Session::borrowed_proxy(&(h).item)"),
+        "记录字段的别名应调用资源类型：\n{out}"
+    );
+    assert!(
+        !out.contains("Sess::borrowed_proxy"),
+        "类型别名没有 borrowed_proxy：\n{out}"
+    );
+}
+
+#[test]
+fn 同一记录里的_own_与_borrow_在本地路径上所有权不同() {
+    let out = gen_ok(
+        "package t:p@1.0.0;\n\
+         interface svc {\n\
+           resource session {\n\
+             take: func(p: pack);\n\
+           }\n\
+           record pack {\n\
+             kept: borrow<session>,\n\
+             owned: own<session>,\n\
+           }\n\
+         }\n",
+    );
+    assert!(
+        out.contains("Session::borrowed_proxy(&(p).kept)"),
+        "borrow 字段应是观察代理：\n{out}"
+    );
+    assert!(
+        out.contains("Session::transferred_proxy(&(p).owned)"),
+        "own 字段应是转移代理：\n{out}"
+    );
+    assert!(
+        !out.contains("Session::borrowed_proxy(&(p).owned)"),
+        "own 字段不能建成不释放的观察代理：\n{out}"
+    );
+}
+
 fn 注入名冲突(wit_body: &str, path: &str, rust_name: &str) {
     let e = gen_err(&format!(
         "package t:p@1.0.0;\ninterface svc {{\n{wit_body}\n}}\n"
@@ -875,5 +929,14 @@ fn 资源方法名_borrowed_proxy_与代理方法冲突() {
         "resource r { borrowed-proxy: func(); }",
         "svc.r.borrowed-proxy",
         "borrowed_proxy",
+    );
+}
+
+#[test]
+fn 资源方法名_transferred_proxy_与代理方法冲突() {
+    注入名冲突(
+        "resource r { transferred-proxy: func(); }",
+        "svc.r.transferred-proxy",
+        "transferred_proxy",
     );
 }

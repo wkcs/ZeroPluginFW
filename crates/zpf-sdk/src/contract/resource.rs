@@ -159,16 +159,36 @@ impl Serialize for BorrowSlot<'_> {
 }
 
 impl HandleCell {
-    fn ensure_movable<E: ser::Error>(&self) -> std::result::Result<(), E> {
+    fn unmovable_reason(&self) -> Option<&'static str> {
         if self.view {
-            return Err(E::custom(
-                "借来的代理不能转移或再次借出，否则会释放调用方的句柄",
-            ));
+            Some("借来的代理不能转移或再次借出，否则会释放调用方的句柄")
+        } else if self.transferred.load(Ordering::Acquire) {
+            Some(TRANSFERRED)
+        } else {
+            None
         }
-        if self.transferred.load(Ordering::Acquire) {
-            return Err(E::custom(TRANSFERRED));
+    }
+
+    fn ensure_movable<E: ser::Error>(&self) -> std::result::Result<(), E> {
+        match self.unmovable_reason() {
+            Some(reason) => Err(E::custom(reason)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// 把槽标成已转移，并返回负责释放的那一份句柄。
+    fn take_owned_handle(&self) -> Result<Handle> {
+        if let Some(reason) = self.unmovable_reason() {
+            return Err(Error::invalid_argument(reason));
+        }
+        if self
+            .transferred
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::invalid_argument(TRANSFERRED));
+        }
+        Ok(self.handle.alias())
     }
 }
 
@@ -303,6 +323,26 @@ impl<T: ?Sized + Send + Sync + 'static> Resource<T> {
                     .ok_or_else(|| Error::invalid_argument(TRANSFERRED))?
                     .view();
                 Ok(Resource::Remote(RemoteObject::viewing(
+                    remote.ctx().clone(),
+                    handle,
+                )))
+            }
+            Resource::Local { resource, object } => {
+                Ok(Resource::local(resource, Arc::clone(object)))
+            }
+        }
+    }
+
+    /// 取得所有权的代理。
+    ///
+    /// 远端句柄从调用方转移走：原代理变为已转移，返回的代理负责释放，也可以再序列化。
+    /// 本地对象只是多一个 `Arc` 引用，不登记匿名服务，调用方的本地对象仍可使用。
+    /// 句柄已经转移，或这是借来的观察代理时，返回 `InvalidArgument`。
+    pub fn transferred_proxy(&self) -> Result<Self> {
+        match self {
+            Resource::Remote(remote) => {
+                let handle = remote.slot.cell.take_owned_handle()?;
+                Ok(Resource::Remote(RemoteObject::new(
                     remote.ctx().clone(),
                     handle,
                 )))

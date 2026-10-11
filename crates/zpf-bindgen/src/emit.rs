@@ -543,6 +543,7 @@ impl<'a> Gen<'a> {
                     | "handle"
                     | "on_release"
                     | "borrowed_proxy"
+                    | "transferred_proxy"
             ) {
                 return Err(self.err(
                     fpath.as_str(),

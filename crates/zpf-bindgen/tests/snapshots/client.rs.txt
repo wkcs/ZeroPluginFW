@@ -94,6 +94,11 @@ pub mod zpf_session {
             pub fn borrowed_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {
                 ::zpf_sdk::contract::Resource::borrowed_proxy(src.as_resource()).map(|inner| Self { inner })
             }
+
+            /// 取得所有权的代理。远端句柄从调用方转移走；本地对象只增加一个引用。
+            pub fn transferred_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {
+                ::zpf_sdk::contract::Resource::transferred_proxy(src.as_resource()).map(|inner| Self { inner })
+            }
         }
 
         impl ::zpf_sdk::contract::AsResource for Session {

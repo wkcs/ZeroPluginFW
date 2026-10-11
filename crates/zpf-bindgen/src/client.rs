@@ -3,8 +3,9 @@
 //! 调用形状一律走 `zpf_sdk::contract`（`call` / `open_*` / `Resource`），不在生成代码里重写
 //! 句柄作用域。服务端 trait、`serve_xxx` 与 `dispatch` 留给后续任务。
 //!
-//! 本地对象直接调用资源 trait：流端点用 `zpf_sdk::contract` 的进程内辅助，`borrow` 收成
-//! 不释放调用方句柄的代理。流的数据帧仍不能带句柄；非流参数里的句柄交给打开请求。
+//! 本地对象直接调用资源 trait：流端点用 `zpf_sdk::contract` 的进程内辅助。`borrow` 收成
+//! 不释放调用方句柄的观察代理；与 `borrow` 同处一个容器的 `own` 收成转移代理。
+//! 流的数据帧仍不能带句柄；非流参数里的句柄交给打开请求。
 
 use std::collections::BTreeMap;
 
@@ -382,6 +383,11 @@ impl Gen<'_> {
         out.line("/// 不取得所有权的代理。远端句柄丢弃时不释放，本地对象不登记匿名服务。");
         out.open("pub fn borrowed_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {");
         out.line("::zpf_sdk::contract::Resource::borrowed_proxy(src.as_resource()).map(|inner| Self { inner })");
+        out.close("}");
+        out.sep();
+        out.line("/// 取得所有权的代理。远端句柄从调用方转移走；本地对象只增加一个引用。");
+        out.open("pub fn transferred_proxy(src: &Self) -> ::zpf_sdk::Result<Self> {");
+        out.line("::zpf_sdk::contract::Resource::transferred_proxy(src.as_resource()).map(|inner| Self { inner })");
         out.close("}");
         out.close("}");
 
@@ -1185,7 +1191,7 @@ impl Gen<'_> {
     /// 把客户端参数转成 trait 要的拥有值，表达式的类型是 `zpf_sdk::Result<_>`。
     fn to_local(&self, ty: &Type, place: &str, form: LocalForm, depth: usize) -> String {
         if matches!(form, LocalForm::Param) {
-            if let Some(name) = self.borrow_name(ty) {
+            if let Some((name, false)) = self.proxy_ctor(ty) {
                 return format!("{name}::borrowed_proxy({place})");
             }
             if self.refs_borrow_container(ty) {
@@ -1194,8 +1200,13 @@ impl Gen<'_> {
             return self.to_local(ty, place, LocalForm::Value, depth);
         }
         if matches!(form, LocalForm::Ref) {
-            if let Some(name) = self.proxy_name(ty) {
-                return format!("{name}::borrowed_proxy({place})");
+            if let Some((name, own)) = self.proxy_ctor(ty) {
+                let method = if own {
+                    "transferred_proxy"
+                } else {
+                    "borrowed_proxy"
+                };
+                return format!("{name}::{method}({place})");
             }
             if !self.has_handle(ty) {
                 return format!("::zpf_sdk::Result::Ok(({place}).clone())");
@@ -1369,20 +1380,18 @@ impl Gen<'_> {
         }
     }
 
-    /// 顶层（或别名到）`own<R>` / `borrow<R>` 的 Rust 类型名。
-    fn proxy_name(&self, ty: &Type) -> Option<String> {
+    /// 顶层（或别名展开后）的 `own<R>` / `borrow<R>`。
+    ///
+    /// 返回资源类型的 Rust 名字（不是别名）以及是否为 `own`。
+    /// 固有方法在资源类型上，类型别名上调不到 `borrowed_proxy` / `transferred_proxy`。
+    fn proxy_ctor(&self, ty: &Type) -> Option<(String, bool)> {
         let mut current = ty;
-        let mut alias_name = None;
         loop {
             match current {
-                Type::Own(r) | Type::Borrow(r) => {
-                    return Some(alias_name.unwrap_or_else(|| pascal(r)))
-                }
+                Type::Own(r) => return Some((pascal(r), true)),
+                Type::Borrow(r) => return Some((pascal(r), false)),
                 Type::Named(r) => match self.contract.resolve_ref(r).map(|d| &d.kind) {
-                    Some(TypeDefKind::Alias(inner)) => {
-                        alias_name = Some(pascal(&r.name));
-                        current = inner;
-                    }
+                    Some(TypeDefKind::Alias(inner)) => current = inner,
                     _ => return None,
                 },
                 _ => return None,
