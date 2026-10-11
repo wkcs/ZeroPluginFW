@@ -30,9 +30,18 @@ pub struct Graph {
     names: Vec<String>,
     preds: Vec<BTreeSet<usize>>,
     succs: Vec<BTreeSet<usize>>,
-    /// 只因可选依赖而存在的边；这类边的上游失败时，下游照常启动。
-    optional_edges: BTreeSet<(usize, usize)>,
+    /// 必须依赖：任何一个前驱不可用，该节点就不能启动（必需的硬依赖、加载器依赖）。
+    hard_preds: Vec<BTreeSet<usize>>,
+    /// 必需的能力依赖：存活的提供者少于 `need` 个，该节点就不能启动。
+    /// 同一能力有多个提供者时，一个提供者失败并不一定让消费者无法启动。
+    groups: Vec<Vec<RequirementGroup>>,
     pub unsatisfied: Vec<Unsatisfied>,
+}
+
+#[derive(Debug, Clone)]
+struct RequirementGroup {
+    providers: Vec<usize>,
+    need: usize,
 }
 
 type Provided<'a> = Vec<(InterfaceId, &'a BTreeMap<String, String>)>;
@@ -53,7 +62,8 @@ impl Graph {
             names: manifests.iter().map(|m| m.plugin.name.clone()).collect(),
             preds: vec![BTreeSet::new(); n],
             succs: vec![BTreeSet::new(); n],
-            optional_edges: BTreeSet::new(),
+            hard_preds: vec![BTreeSet::new(); n],
+            groups: vec![Vec::new(); n],
             unsatisfied: Vec::new(),
         };
 
@@ -88,7 +98,10 @@ impl Graph {
                 continue;
             }
             for j in found {
-                self.add_edge(j, i, spec.optional());
+                self.add_edge(j, i);
+                if !spec.optional() {
+                    self.hard_preds[i].insert(j);
+                }
             }
         }
     }
@@ -118,9 +131,15 @@ impl Graph {
                 })
                 .collect();
             for &j in &providers {
-                self.add_edge(j, i, r.optional);
+                self.add_edge(j, i);
             }
             let need = r.effective_min() as usize;
+            if !r.optional && need > 0 {
+                self.groups[i].push(RequirementGroup {
+                    providers: providers.clone(),
+                    need,
+                });
+            }
             if providers.len() < need && !r.optional {
                 let hints: Vec<String> = (0..provided.len())
                     .filter(|&j| {
@@ -177,20 +196,15 @@ impl Graph {
             return;
         }
         for j in loaders {
-            self.add_edge(j, i, false);
+            self.add_edge(j, i);
+            self.hard_preds[i].insert(j);
         }
     }
 
-    /// 加边。同一条边既被必需依赖又被可选依赖引入时，按必需处理。
-    fn add_edge(&mut self, from: usize, to: usize, optional: bool) {
-        let existed = self.succs[from].contains(&to);
+    /// 加一条启动顺序边（`from` 先于 `to`）。是否必须依赖由 `hard_preds` / `groups` 另外记录。
+    fn add_edge(&mut self, from: usize, to: usize) {
         self.succs[from].insert(to);
         self.preds[to].insert(from);
-        if !optional {
-            self.optional_edges.remove(&(from, to));
-        } else if !existed {
-            self.optional_edges.insert((from, to));
-        }
     }
 
     pub fn len(&self) -> usize {
@@ -251,22 +265,37 @@ impl Graph {
         seen
     }
 
-    /// 某节点失败时，**必须跳过**的下游节点：只沿着必需边传播。
-    /// 只因可选依赖而存在的边不传播失败（04 章 3.2 节）。
-    pub fn blocking_downstream(&self, node: usize) -> BTreeSet<usize> {
-        let mut seen = BTreeSet::new();
-        let mut queue = VecDeque::from([node]);
-        while let Some(i) = queue.pop_front() {
-            for &s in &self.succs[i] {
-                if self.optional_edges.contains(&(i, s)) {
-                    continue;
-                }
-                if seen.insert(s) {
-                    queue.push_back(s);
-                }
+    /// 判断 `node` 能否启动。`unavailable` 是已经失败或被跳过的节点。
+    /// 不能启动时返回导致它被阻塞的那个上游节点。
+    ///
+    /// - 必须依赖（必需的硬依赖、加载器）：前驱不可用就阻塞；
+    /// - 必需的能力依赖：存活的提供者少于 `min` 个才阻塞，所以另一个提供者还在时消费者照常启动；
+    /// - 可选依赖、可选的能力依赖永远不阻塞（04 章 3.2 节）。
+    ///
+    /// 所有前驱都在更早的层里，按层启动并把被跳过的节点也并入 `unavailable`，
+    /// 逐节点的一步判断就等价于沿依赖链的传递闭包。
+    pub fn blocked_by(&self, node: usize, unavailable: &BTreeSet<usize>) -> Option<usize> {
+        if let Some(&p) = self.hard_preds[node]
+            .iter()
+            .find(|p| unavailable.contains(p))
+        {
+            return Some(p);
+        }
+        for group in &self.groups[node] {
+            let alive = group
+                .providers
+                .iter()
+                .filter(|p| !unavailable.contains(p))
+                .count();
+            if alive < group.need {
+                return group
+                    .providers
+                    .iter()
+                    .copied()
+                    .find(|p| unavailable.contains(p));
             }
         }
-        seen
+        None
     }
 
     /// Kahn 算法结束后，`indegree > 0` 的节点都至少有一个同样未处理的前驱。
@@ -565,8 +594,12 @@ mod tests {
         );
     }
 
+    fn blocked(g: &Graph, node: usize, unavailable: &[usize]) -> Option<usize> {
+        g.blocked_by(node, &unavailable.iter().copied().collect())
+    }
+
     #[test]
-    fn blocking_downstream_skips_optional_only_edges() {
+    fn hard_dependency_blocks_but_optional_one_does_not() {
         let g = graph_of(&[
             plugin("test.a", ""),
             plugin(
@@ -574,11 +607,22 @@ mod tests {
                 "[dependencies]\n\"test.a\" = { version = \"^1\", optional = true }",
             ),
             plugin("test.c", "[dependencies]\n\"test.a\" = \"^1\""),
-            plugin("test.d", "[dependencies]\n\"test.c\" = \"^1\""),
         ]);
-        assert_eq!(g.downstream(0).len(), 3, "downstream 包含全部下游");
-        let blocked: Vec<usize> = g.blocking_downstream(0).into_iter().collect();
-        assert_eq!(blocked, vec![2, 3], "可选依赖方 test.b 不受影响");
+        assert_eq!(g.downstream(0).len(), 2, "downstream 包含全部下游");
+        assert_eq!(blocked(&g, 1, &[0]), None, "可选依赖方不受影响");
+        assert_eq!(blocked(&g, 2, &[0]), Some(0));
+        assert_eq!(blocked(&g, 2, &[]), None);
+    }
+
+    #[test]
+    fn blocking_propagates_when_skipped_nodes_are_added_to_unavailable() {
+        let g = graph_of(&[
+            plugin("test.a", ""),
+            plugin("test.b", "[dependencies]\n\"test.a\" = \"^1\""),
+            plugin("test.c", "[dependencies]\n\"test.b\" = \"^1\""),
+        ]);
+        assert_eq!(blocked(&g, 1, &[0]), Some(0));
+        assert_eq!(blocked(&g, 2, &[0, 1]), Some(1));
     }
 
     #[test]
@@ -586,17 +630,40 @@ mod tests {
         // test.b 同时通过必需的硬依赖和可选的能力依赖指向 test.a
         let extra = "[dependencies]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"\noptional = true";
         let g = graph_of(&[plugin("test.a", PROVIDES_A), plugin("test.b", extra)]);
-        assert_eq!(
-            g.blocking_downstream(0).into_iter().collect::<Vec<_>>(),
-            vec![1]
-        );
+        assert_eq!(blocked(&g, 1, &[0]), Some(0));
     }
 
     #[test]
     fn optional_requirement_alone_does_not_block_downstream() {
         let extra = "[contracts]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"\noptional = true";
         let g = graph_of(&[plugin("test.a", PROVIDES_A), plugin("test.b", extra)]);
-        assert!(g.blocking_downstream(0).is_empty());
-        assert_eq!(g.downstream(0).len(), 1);
+        assert_eq!(blocked(&g, 1, &[0]), None);
+        assert_eq!(g.downstream(0).len(), 1, "但启动顺序仍然先 a 后 b");
+    }
+
+    const REQUIRES_A_MIN2: &str = "[contracts]\n\"test.a\" = \"^1\"\n[[requires]]\ninterface = \"test.a/svc@^1\"\ncardinality = \"many\"\nmin = 2";
+
+    fn two_providers_and_a_consumer(consumer_extra: &str) -> Graph {
+        let implements_a = format!("[contracts]\n\"test.a\" = \"^1\"\n{PROVIDES_A}");
+        graph_of(&[
+            plugin("test.a1", &implements_a),
+            plugin("test.a2", &implements_a),
+            plugin("test.c", consumer_extra),
+        ])
+    }
+
+    #[test]
+    fn one_of_two_providers_failing_does_not_block_a_consumer_that_needs_one() {
+        let g = two_providers_and_a_consumer(REQUIRES_A);
+        assert_eq!(blocked(&g, 2, &[0]), None, "还有 a2 可用");
+        assert_eq!(blocked(&g, 2, &[1]), None, "还有 a1 可用");
+        assert!(blocked(&g, 2, &[0, 1]).is_some(), "两个都不可用才阻塞");
+    }
+
+    #[test]
+    fn min_decides_how_many_live_providers_are_needed() {
+        let g = two_providers_and_a_consumer(REQUIRES_A_MIN2);
+        assert_eq!(blocked(&g, 2, &[]), None);
+        assert_eq!(blocked(&g, 2, &[0]), Some(0), "min = 2，少一个就阻塞");
     }
 }

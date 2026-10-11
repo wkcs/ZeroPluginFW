@@ -10,7 +10,7 @@
 //!
 //! 每次状态迁移都会通过 [`Kernel::subscribe`] 广播一个 [`LifecycleEvent`]。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -301,8 +301,8 @@ impl Kernel {
         inner.emit_rejected();
 
         // 阶段一：Discovered -> Resolved，不满足的直接 Failed
-        let mut skipped: BTreeMap<usize, String> = BTreeMap::new();
-        let mut failed: Vec<usize> = Vec::new();
+        // `unavailable` 累计失败和被跳过的节点，用来判断后面的节点能否启动
+        let mut unavailable: BTreeSet<usize> = BTreeSet::new();
         for node in 0..inner.nodes.len() {
             let problem = inner
                 .unsatisfied
@@ -312,40 +312,44 @@ impl Kernel {
             match problem {
                 Some(reason) => {
                     inner.fail(node, reason);
-                    failed.push(node);
+                    unavailable.insert(node);
                 }
                 None => inner.transition(node, PluginState::Resolved, None),
             }
         }
-        inner.skip_downstream(&failed, &mut skipped);
 
         // 阶段二：逐层并行启动
         for layer in &inner.layers {
             let mut set: JoinSet<(usize, std::result::Result<(), String>)> = JoinSet::new();
             let mut task_nodes: HashMap<tokio::task::Id, usize> = HashMap::new();
             for &node in layer {
-                if skipped.contains_key(&node) || inner.state_of(node) != PluginState::Resolved {
+                if unavailable.contains(&node) || inner.state_of(node) != PluginState::Resolved {
+                    continue;
+                }
+                if let Some(culprit) = inner.graph.blocked_by(node, &unavailable) {
+                    inner.skip(node, culprit);
+                    unavailable.insert(node);
                     continue;
                 }
                 let inner = inner.clone();
                 let handle = set.spawn(async move { (node, inner.start_node(node).await) });
                 task_nodes.insert(handle.id(), node);
             }
-            let mut failed_here = Vec::new();
             while let Some(joined) = set.join_next().await {
                 match joined {
                     Ok((_, Ok(()))) => {}
-                    Ok((node, Err(_))) => failed_here.push(node),
+                    Ok((node, Err(_))) => {
+                        unavailable.insert(node);
+                    }
                     Err(e) => {
                         // 插件代码 panic：只让它自己失败
                         if let Some(&node) = task_nodes.get(&e.id()) {
                             inner.fail(node, format!("启动期间 panic: {e}"));
-                            failed_here.push(node);
+                            unavailable.insert(node);
                         }
                     }
                 }
             }
-            inner.skip_downstream(&failed_here, &mut skipped);
         }
         Ok(())
     }
@@ -452,19 +456,11 @@ impl Inner {
         }
     }
 
-    /// 把失败节点的必须下游标记为跳过：停在 `Resolved`，记录原因。
-    fn skip_downstream(&self, failed: &[usize], skipped: &mut BTreeMap<usize, String>) {
-        for &f in failed {
-            for d in self.graph.blocking_downstream(f) {
-                if skipped.contains_key(&d) || self.state_of(d) != PluginState::Resolved {
-                    continue;
-                }
-                let reason = format!("因上游插件 {} 失败而跳过", self.name_of(f));
-                tracing::warn!("插件 {}: {reason}", self.name_of(d));
-                self.nodes[d].runtime.lock().unwrap().reason = Some(reason.clone());
-                skipped.insert(d, reason);
-            }
-        }
+    /// 跳过一个无法启动的节点：停在 `Resolved`，记录原因。
+    fn skip(&self, node: usize, culprit: usize) {
+        let reason = format!("因上游插件 {} 不可用而跳过", self.name_of(culprit));
+        tracing::warn!("插件 {}: {reason}", self.name_of(node));
+        self.nodes[node].runtime.lock().unwrap().reason = Some(reason);
     }
 
     fn emit_rejected(&self) {
@@ -829,6 +825,55 @@ mod tests {
         kernel.start().await.unwrap();
         assert_eq!(kernel.state("test.a"), Some(Failed));
         assert_eq!(kernel.state("test.b"), Some(Active));
+    }
+
+    /// 两个提供者实现同一个契约，消费者要求 `min` 个。
+    async fn run_with_two_providers(fail: &[bool; 2], requires: &str) -> Kernel {
+        let log = new_log();
+        let mut builder = Kernel::builder();
+        for (i, name) in ["test.p1", "test.p2"].into_iter().enumerate() {
+            let mut mock = MockInstance::new(name).with_log(&log);
+            mock.fail_start = fail[i];
+            let factory =
+                Arc::new(MockFactory::new(mock).with_init(registers("test.echo/echo@1.0.0")));
+            let extra = format!("[contracts]\n\"test.echo\" = \"^1\"\n{PROVIDES_ECHO}");
+            builder = builder.plugin(spec(name, &extra, &factory));
+        }
+        let consumer = mock_factory("test.consumer", &log);
+        let kernel = builder
+            .plugin(spec("test.consumer", requires, &consumer))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        kernel
+    }
+
+    #[tokio::test]
+    async fn a_consumer_survives_when_another_provider_of_the_capability_is_alive() {
+        let kernel = run_with_two_providers(&[true, false], REQUIRES_ECHO).await;
+        assert_eq!(kernel.state("test.p1"), Some(Failed));
+        assert_eq!(kernel.state("test.p2"), Some(Active));
+        assert_eq!(kernel.state("test.consumer"), Some(Active));
+    }
+
+    #[tokio::test]
+    async fn a_consumer_is_skipped_when_every_provider_failed() {
+        let kernel = run_with_two_providers(&[true, true], REQUIRES_ECHO).await;
+        assert_eq!(kernel.state("test.consumer"), Some(Resolved));
+        assert!(reason_of(&kernel, "test.consumer").contains("test.p"));
+    }
+
+    #[tokio::test]
+    async fn min_requires_that_many_live_providers() {
+        let requires = format!("{REQUIRES_ECHO}\ncardinality = \"many\"\nmin = 2");
+        let kernel = run_with_two_providers(&[true, false], &requires).await;
+        assert_eq!(
+            kernel.state("test.consumer"),
+            Some(Resolved),
+            "只剩 1 个，不足 2 个"
+        );
+        let kernel = run_with_two_providers(&[false, false], &requires).await;
+        assert_eq!(kernel.state("test.consumer"), Some(Active));
     }
 
     #[tokio::test]
