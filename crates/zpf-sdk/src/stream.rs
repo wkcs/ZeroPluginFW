@@ -356,6 +356,19 @@ impl StreamSender {
     pub fn fail(&self, error: Error) -> Result<()> {
         self.shared.send_terminal(Frame::Error(error), true)
     }
+
+    /// 指向同一条流的另一个发送端。只用于提供者一侧（丢弃时不补发 `End`），
+    /// 让框架在处理函数拿走发送端之后仍能补发首帧或返回值。
+    #[cfg(feature = "contract")]
+    pub(crate) fn share(&self) -> StreamSender {
+        StreamSender::new(self.shared.clone())
+    }
+
+    /// 经内核的日志管道输出一条日志。
+    #[cfg(feature = "contract")]
+    pub(crate) fn log(&self, level: crate::types::LogLevel, message: &str) {
+        self.shared.host.log(level, message);
+    }
 }
 
 impl Drop for StreamSender {

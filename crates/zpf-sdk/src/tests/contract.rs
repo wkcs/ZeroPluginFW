@@ -16,11 +16,13 @@ use zpf_codec::WitResult;
 
 use super::fake_kernel::{wait_until, CallSpec, Harness};
 use super::fixture::{env, PEER};
-use crate::contract::{call, decode_args, encode_args, open, reply, TypedReceiver, TypedSender};
+use crate::contract::{
+    call, decode_args, encode_args, open, reply, BorrowSlot, OwnSlot, TypedReceiver, TypedSender,
+};
 use crate::entry::create;
 use crate::wire::lock;
 use crate::{
-    Arg, Call, Codec, ErrorCode, HostContext, InvokeOpts, LogLevel, Plugin, Reply, Result,
+    Call, Codec, ErrorCode, HostContext, InvokeOpts, LogLevel, Metadata, Plugin, Reply, Result,
     StreamEnd,
 };
 
@@ -63,9 +65,43 @@ struct MoveArgs {
     steps: Vec<F64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `move-with: func(p: point, own: own<r>, lent: borrow<r>) -> move-reply`（客户端方向）
+#[derive(Serialize)]
+#[serde(crate = "::zpf_codec::serde")]
+struct MoveWithArgs<'a> {
+    #[serde(rename = "p")]
+    p: Point,
+    #[serde(rename = "own")]
+    own: OwnSlot,
+    #[serde(rename = "lent")]
+    lent: BorrowSlot<'a>,
+}
+
+/// 与 `MoveWithArgs` 同形，句柄写成 `HandleIndex`：对照字节用。
+#[derive(Serialize)]
+#[serde(crate = "::zpf_codec::serde")]
+struct MoveWithArgsIdx {
+    #[serde(rename = "p")]
+    p: Point,
+    #[serde(rename = "own")]
+    own: HandleIndex,
+    #[serde(rename = "lent")]
+    lent: HandleIndex,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(crate = "::zpf_codec::serde")]
 struct MoveReply {
+    #[serde(rename = "moved")]
+    moved: Point,
+    #[serde(rename = "objects")]
+    objects: Vec<OwnSlot>,
+}
+
+/// `MoveReply` 的线上形式（句柄写成 `HandleIndex`）：假内核用它构造应答。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(crate = "::zpf_codec::serde")]
+struct MoveReplyIdx {
     #[serde(rename = "moved")]
     moved: Point,
     #[serde(rename = "objects")]
@@ -191,6 +227,18 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(50));
 }
 
+/// 构造一个入站调用（不带句柄）。
+fn inbound(method: &str, payload: &[u8]) -> Call {
+    Call {
+        method: method.to_string(),
+        payload: payload.to_vec().into(),
+        codec: Codec::Cbor,
+        meta: Metadata::default(),
+        handles: Vec::new(),
+        object_id: 0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 服务端用法的测试插件
 // ---------------------------------------------------------------------------
@@ -205,26 +253,26 @@ impl Plugin for ContractPlugin {
         Ok(ContractPlugin { ctx: ctx.clone() })
     }
 
-    async fn invoke(&self, call: Call) -> Result<Reply> {
+    async fn invoke(&self, mut call: Call) -> Result<Reply> {
         match call.method.as_str() {
             "add" => {
-                let args: AddArgs = decode_args(&call.method, &call.payload)?;
-                reply(&(u64::from(args.a) + u64::from(args.b)), Vec::new())
+                let args: AddArgs = decode_args(&self.ctx, &mut call)?;
+                reply(&(u64::from(args.a) + u64::from(args.b)))
             }
             "anon" => {
-                let args: CountArgs = decode_args(&call.method, &call.payload)?;
+                let args: CountArgs = decode_args(&self.ctx, &mut call)?;
                 let handle = self.ctx.register_anonymous(u64::from(args.n))?;
-                reply(&HandleIndex(0), vec![handle])
+                reply(&OwnSlot::new(handle))
             }
             other => Err(crate::Error::invalid_argument(format!("未知方法 {other}"))),
         }
     }
 
-    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+    async fn open_stream(&self, mut call: Call, end: StreamEnd) -> Result<()> {
         let StreamEnd { tx, rx } = end;
         match call.method.as_str() {
             "count" => {
-                let args: CountArgs = decode_args(&call.method, &call.payload)?;
+                let args: CountArgs = decode_args(&self.ctx, &mut call)?;
                 let out = TypedSender::<Event>::new(tx, &call.method);
                 for seq in 0..args.n {
                     out.send(&event(seq)).await?;
@@ -264,18 +312,20 @@ fn 参数按生成代码的形状往返且与_to_vec_逐字节一致() {
     assert_eq!(bytes.as_ref(), to_vec(&args).unwrap().as_slice());
     // 三个键的 map，第一个键是最短的 "p"
     assert_eq!(&bytes[..3], &[0xa3, 0x61, b'p']);
-    let back: MoveArgs = decode_args("move", &bytes).unwrap();
+    let (_h, ctx) = client("t.contract-args@1.0.0");
+    let back: MoveArgs = decode_args(&ctx, &mut inbound("move", &bytes)).unwrap();
     assert_eq!(back, args);
 }
 
 #[test]
 fn 参数解码失败映射为_invalid_argument_且带方法名与路径() {
+    let (_h, ctx) = client("t.contract-args-bad@1.0.0");
     let bad = to_vec(&BadAddArgs {
         a: 1,
         b: "x".into(),
     })
     .unwrap();
-    let err = decode_args::<AddArgs>("add", &bad).unwrap_err();
+    let err = decode_args::<AddArgs>(&ctx, &mut inbound("add", &bad)).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
     assert!(err.message.contains("add"), "{}", err.message);
     assert!(err.message.contains(".b"), "{}", err.message);
@@ -283,10 +333,10 @@ fn 参数解码失败映射为_invalid_argument_且带方法名与路径() {
     // 尾随字节、根上的类型不符同样是 InvalidArgument
     let mut trailing = to_vec(&AddArgs { a: 1, b: 2 }).unwrap();
     trailing.push(0);
-    let err = decode_args::<AddArgs>("add", &trailing).unwrap_err();
+    let err = decode_args::<AddArgs>(&ctx, &mut inbound("add", &trailing)).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
     assert!(err.message.contains("add"), "{}", err.message);
-    let err = decode_args::<AddArgs>("add", &[0x01]).unwrap_err();
+    let err = decode_args::<AddArgs>(&ctx, &mut inbound("add", &[0x01])).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
 }
 
@@ -297,7 +347,7 @@ fn 参数解码失败映射为_invalid_argument_且带方法名与路径() {
 #[test]
 fn call_编码参数_转交句柄并解码带句柄的应答() {
     let (h, ctx) = client("t.contract-call@1.0.0");
-    let want = MoveReply {
+    let want = MoveReplyIdx {
         moved: point(),
         objects: vec![HandleIndex(0), HandleIndex(1)],
     };
@@ -306,21 +356,28 @@ fn call_编码参数_转交句柄并解码带句柄的应答() {
         done.ok_with_handles(&reply_bytes, codec::CBOR, &[31, 32]);
     });
 
-    let own = ctx.register_anonymous(1).unwrap();
-    let lent = ctx.register_anonymous(2).unwrap();
-    let (own_id, lent_id) = (own.id(), lent.id());
-    let (got, handles): (MoveReply, _) = block_on(call(
+    let own = OwnSlot::new(ctx.register_anonymous(1).unwrap());
+    let lent = OwnSlot::new(ctx.register_anonymous(2).unwrap());
+    let (own_id, lent_id) = (own.handle().unwrap().id(), lent.handle().unwrap().id());
+    let got: MoveReply = block_on(call(
         &ctx,
         PEER,
         "move",
-        &move_args(),
-        vec![Arg::Own(own), Arg::Borrow(&lent)],
+        &MoveWithArgs {
+            p: point(),
+            own,
+            lent: lent.borrow(),
+        },
         InvokeOpts::default(),
     ))
     .unwrap();
 
-    assert_eq!(got, want);
-    let ids: Vec<u64> = handles.iter().map(|h| h.id()).collect();
+    assert_eq!(got.moved, want.moved);
+    let ids: Vec<u64> = got
+        .objects
+        .iter()
+        .map(|s| s.handle().unwrap().id())
+        .collect();
     assert_eq!(ids, [31, 32]);
 
     let calls = h.kernel.outbound_calls();
@@ -328,11 +385,19 @@ fn call_编码参数_转交句柄并解码带句柄的应答() {
     assert_eq!(calls[0].handle, PEER.0);
     assert_eq!(calls[0].method, "move");
     assert_eq!(calls[0].codec, codec::CBOR);
-    assert_eq!(calls[0].payload, to_vec(&move_args()).unwrap());
+    assert_eq!(
+        calls[0].payload,
+        to_vec(&MoveWithArgsIdx {
+            p: point(),
+            own: HandleIndex(0),
+            lent: HandleIndex(1),
+        })
+        .unwrap()
+    );
     assert_eq!(calls[0].handles, [own_id, lent_id | BORROW_FLAG]);
 
     // 应答里的句柄归调用方，丢弃时释放；借出的句柄仍归调用方，转移出去的不再释放
-    drop(handles);
+    drop(got);
     wait_until("应答里的句柄被释放", || {
         h.kernel.release_count(31) == 1 && h.kernel.release_count(32) == 1
     });
@@ -354,7 +419,6 @@ fn call_的传输错误原样返回() {
         PEER,
         "move",
         &move_args(),
-        Vec::new(),
         InvokeOpts::default(),
     ))
     .unwrap_err();
@@ -381,7 +445,6 @@ fn call_的应答解码失败映射为_invalid_argument_且释放应答里的句
         PEER,
         "move",
         &move_args(),
-        Vec::new(),
         InvokeOpts::default(),
     ))
     .unwrap_err();
@@ -396,7 +459,7 @@ fn call_的应答解码失败映射为_invalid_argument_且释放应答里的句
 #[test]
 fn call_的应答不是_cbor_时报错() {
     let (h, ctx) = client("t.contract-call-raw-reply@1.0.0");
-    let bytes = to_vec(&MoveReply {
+    let bytes = to_vec(&MoveReplyIdx {
         moved: point(),
         objects: Vec::new(),
     })
@@ -408,7 +471,6 @@ fn call_的应答不是_cbor_时报错() {
         PEER,
         "move",
         &move_args(),
-        Vec::new(),
         InvokeOpts::default(),
     ))
     .unwrap_err();
@@ -625,7 +687,7 @@ fn typed_receiver_用在服务端的输入流() {
 
 #[test]
 fn 服务端的类型化应答使用_cbor_编码() {
-    let r = reply(&event(9), Vec::new()).unwrap();
+    let r = reply(&event(9)).unwrap();
     assert_eq!(r.codec, Codec::Cbor);
     assert_eq!(from_slice::<Event>(&r.payload).unwrap(), event(9));
 }

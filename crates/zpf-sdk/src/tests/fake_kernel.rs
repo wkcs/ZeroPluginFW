@@ -7,7 +7,8 @@
 //! - 内核收到的 `ZCall`/`ZFrame` 都是借用的缓冲：返回前复制；
 //! - 内核交给插件的 `ZCall` 是带所有者的缓冲，插件必须 `release`：用计数器验证没有泄漏；
 //! - `ZHostApi.invoke`/`open_stream` 的 `done` 可以在函数返回前就被调用（默认就是这样做的）；
-//! - 句柄：`register_anonymous` 分配从 1000 起的编号；`release_handle` 记录每次释放，
+//! - 句柄：`register_anonymous` 分配从 1000 起的编号（对 [`KernelState::anonymous_fail`] 里的 token
+//!   返回 `UNAVAILABLE`）；`release_handle` 记录每次释放，
 //!   对 [`KernelState::release_fail`] 里的编号返回 `NOT_FOUND`（模拟已被内核删除的 borrow 临时条目）。
 
 use std::collections::{HashMap, HashSet};
@@ -273,6 +274,8 @@ pub(crate) struct KernelState {
     /// `register_anonymous` 的记录：（token，分配的句柄）
     pub anonymous: Mutex<Vec<(u64, u64)>>,
     next_anonymous: AtomicU64,
+    /// 对这些 token 的 `register_anonymous` 返回 `UNAVAILABLE`（模拟登记失败）
+    pub anonymous_fail: Mutex<HashSet<u64>>,
     /// 对这些编号的 `release_handle` 返回 `NOT_FOUND`（仍然记进 `released`）
     pub release_fail: Mutex<HashSet<u64>>,
     /// 设置后 `cancel` 只记录、不完成挂起的调用，测试自己决定何时（以何结果）完成
@@ -400,6 +403,13 @@ unsafe extern "C" fn k_register_anonymous(host: *mut c_void, token: u64) -> ZRes
             status::INVALID_ARGUMENT,
             false,
             owned_plain("匿名服务的 token 不能为 0".as_bytes().to_vec()),
+        );
+    }
+    if lock(&st.anonymous_fail).contains(&token) {
+        return ZResult::err(
+            status::UNAVAILABLE,
+            true,
+            owned_plain(format!("登记匿名服务 {token} 失败（测试注入）").into_bytes()),
         );
     }
     let handle = 1000 + st.next_anonymous.fetch_add(1, Ordering::SeqCst);

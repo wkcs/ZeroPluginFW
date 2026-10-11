@@ -171,6 +171,19 @@ impl Handle {
         self.armed = false;
         self.id
     }
+
+    /// 解除 `Drop` 时的释放（不消耗自身）。用于所有权已经经由 [`Handle::alias`] 交出的那一份。
+    #[cfg(feature = "contract")]
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// 同一编号的另一份 `Handle`，由它负责释放。调用方必须保证原来那份随后被 [`Handle::disarm`]，
+    /// 否则会重复释放。
+    #[cfg(feature = "contract")]
+    pub(crate) fn alias(&self) -> Handle {
+        Handle::adopt(self.host.clone(), self.id)
+    }
 }
 
 impl Drop for Handle {

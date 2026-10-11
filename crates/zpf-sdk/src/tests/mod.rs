@@ -6,6 +6,10 @@ pub(crate) mod fixture;
 mod calls;
 #[cfg(feature = "contract")]
 mod contract;
+#[cfg(feature = "contract")]
+mod contract_handles;
+#[cfg(feature = "contract")]
+mod contract_streams;
 mod handles;
 mod host_api;
 mod lifecycle;
