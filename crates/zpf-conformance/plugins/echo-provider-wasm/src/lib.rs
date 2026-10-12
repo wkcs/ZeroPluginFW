@@ -110,6 +110,14 @@ impl exports::zpf::guest::plugin::Guest for Echo {
             zpf::guest::host::log(1, "hold");
             return Ok(plain(call));
         }
+        // 加载器探针（`meta` 等）也会带上非 0 的 object-id，不能在这里全部截走。
+        if call.object_id != 0 && call.method == "obj-whoami" {
+            return Ok(Reply {
+                payload: format!("object={}", call.object_id).into_bytes(),
+                codec: Codec::Raw,
+                handles: Vec::new(),
+            });
+        }
         match call.method.as_str() {
             // 载荷与编码原样返回。不能附加标记，否则和“没进 guest”分不清。
             "echo" => Ok(plain(call)),
@@ -141,6 +149,22 @@ impl exports::zpf::guest::plugin::Guest for Echo {
                 codec: call.codec,
                 handles: vec![1 << 63],
             }),
+            // 应答一个位 63 为 0 的句柄。加载器应写成 8 字节小端。
+            "reply-seven" => Ok(Reply {
+                payload: Vec::new(),
+                codec: call.codec,
+                handles: vec![7],
+            }),
+            // token 原样交给内核；返回的句柄编号与 token 不是同一个数。
+            "obj-new" => {
+                let token = parse_number(&call.payload, "obj-new")?;
+                let handle = zpf::guest::host::register_anonymous(token)?;
+                Ok(Reply {
+                    payload: handle.to_string().into_bytes(),
+                    codec: Codec::Raw,
+                    handles: vec![handle],
+                })
+            }
             "stream_started_count" => Ok(count_reply(&STREAM_STARTED)),
             "stream_sent_count" => Ok(count_reply(&STREAM_SENT)),
             "stream_stopped_count" => Ok(count_reply(&STREAM_STOPPED)),

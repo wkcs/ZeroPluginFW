@@ -148,6 +148,12 @@ struct Seen {
     after_log: AtomicBool,
     released_after_log: AtomicBool,
     canceller: Mutex<Option<CallCanceller>>,
+    /// guest 出站 `invoke` 写进 `ZCall.handles` 的原始字节。
+    outbound_handles: Mutex<Vec<u8>>,
+    /// 非空时，假内核的完成回调按顺序带上这些句柄（可含借用位）。
+    reply_handles: Mutex<Vec<u64>>,
+    /// `register_anonymous` 收到的 token。没调用过是 `u64::MAX`。
+    anon_token: AtomicU64,
 }
 
 impl Default for Seen {
@@ -173,6 +179,9 @@ impl Default for Seen {
             after_log: AtomicBool::new(false),
             released_after_log: AtomicBool::new(false),
             canceller: Mutex::new(None),
+            outbound_handles: Mutex::new(Vec::new()),
+            reply_handles: Mutex::new(Vec::new()),
+            anon_token: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -239,8 +248,13 @@ unsafe extern "C" fn stub_register(
     unavailable("register 桩")
 }
 
-unsafe extern "C" fn stub_register_anonymous(_: *mut c_void, _: u64) -> ZResult {
-    unavailable("register_anonymous 桩")
+unsafe extern "C" fn fake_register_anonymous(host: *mut c_void, token: u64) -> ZResult {
+    if !host.is_null() {
+        let seen = unsafe { &*host.cast::<Seen>() };
+        seen.anon_token.store(token, Ordering::SeqCst);
+    }
+    // 句柄 9 与 token 7 故意不同，避免把登记号误当成 object-id。
+    ZResult::ok(owned_bytes(&9u64.to_le_bytes()), codec::RAW)
 }
 
 unsafe extern "C" fn fake_lookup_one(
@@ -292,16 +306,21 @@ unsafe extern "C" fn fake_invoke(
     seen.target.store(handle, Ordering::SeqCst);
     seen.codec.store(call.codec, Ordering::SeqCst);
     let reply_codec = call.codec;
+    *lock(&seen.outbound_handles) = unsafe { slice_of(&call.handles) }.to_vec();
     seen.entered.store(true, Ordering::SeqCst);
     unsafe { release_call(&mut call) };
     if seen.hold.load(Ordering::SeqCst) {
         *lock(&seen.pending) = Some(done);
         return;
     }
+    let mut ids = lock(&seen.reply_handles).clone();
     let reply_handle = seen.reply_handle.load(Ordering::SeqCst);
-    let handle_bytes = reply_handle.to_le_bytes();
-    let mut result = ZResult::ok(ZBytes::borrowed(b"pong"), reply_codec);
     if reply_handle != 0 {
+        ids.push(reply_handle);
+    }
+    let handle_bytes: Vec<u8> = ids.iter().copied().flat_map(u64::to_le_bytes).collect();
+    let mut result = ZResult::ok(ZBytes::borrowed(b"pong"), reply_codec);
+    if !handle_bytes.is_empty() {
         result.handles = ZBytes::borrowed(&handle_bytes);
     }
     unsafe { (done.complete)(done.ctx, result) };
@@ -373,7 +392,7 @@ fn fake_host(seen: &Seen) -> ZHostApi {
         worker_threads: 0,
         _pad: 0,
         register: stub_register,
-        register_anonymous: stub_register_anonymous,
+        register_anonymous: fake_register_anonymous,
         lookup_one: fake_lookup_one,
         lookup_all: stub_lookup_all,
         invoke: fake_invoke,
@@ -695,5 +714,143 @@ async fn guest_拿到句柄之后取消仍要释放且不交给内核() {
     assert!(
         seen.released_after_log.load(Ordering::SeqCst),
         "释放必须发生在 guest 已经拿到句柄之后"
+    );
+}
+
+fn encode_handles(ids: &[u64]) -> Vec<u8> {
+    ids.iter().copied().flat_map(u64::to_le_bytes).collect()
+}
+
+fn plain_inbound(call_id: u64, object_id: u64, method: &str, payload: &[u8]) -> RawInbound {
+    RawInbound {
+        call_id,
+        object_id,
+        method: method.into(),
+        payload: payload.to_vec(),
+        codec: codec::RAW,
+        caller: Vec::new(),
+        origin: Vec::new(),
+        traceparent: Vec::new(),
+        headers: Vec::new(),
+        handles: Vec::new(),
+        deadline_ms: 0,
+    }
+}
+
+fn wait_outcome(done: std::sync::mpsc::Receiver<GuestOutcome>) -> GuestOutcome {
+    done.recv_timeout(Duration::from_secs(10))
+        .expect("入站调用没有完成")
+}
+
+/// 入站 `ZCall.handles` 里一个普通编号和一个置位 63 的编号，guest 看到的列表保留这一位。
+#[tokio::test]
+async fn 入站句柄列表保留借用位() {
+    let data = temp_data("inbound-handles");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&provider_wasm(), perms.as_bytes(), None, None)
+        .await
+        .expect("装入提供者");
+    let borrowed = 2 | handle::BORROW_FLAG;
+    let mut inbound = plain_inbound(3, 0, "meta", b"");
+    inbound.handles = encode_handles(&[1, borrowed]);
+    let out = wait_outcome(inst.invoke_raw(inbound));
+    assert_eq!(out.code, status::OK, "{}", text(&out));
+    assert!(
+        text(&out).ends_with(&format!("object=0;handles=1,{borrowed}")),
+        "guest 应看到原样句柄，实际 {}",
+        text(&out)
+    );
+}
+
+/// guest 应答 `handles: [7]`。内核完成回调里的句柄是 8 字节小端 `7`。
+#[tokio::test]
+async fn 应答句柄_7_以八字节小端交回内核() {
+    let data = temp_data("reply-seven");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&provider_wasm(), perms.as_bytes(), None, None)
+        .await
+        .expect("装入提供者");
+    let out = wait_outcome(inst.invoke_raw(plain_inbound(4, 0, "reply-seven", b"")));
+    assert_eq!(out.code, status::OK, "{}", text(&out));
+    assert_eq!(
+        out.handles,
+        vec![7],
+        "ZResult.handles 应是 8 字节小端 7，实际 {:?}",
+        out.handles
+    );
+}
+
+/// guest 应答 `handles: [1 << 63]`。内核收到 PluginFault，句柄表不写入 ZResult。
+#[tokio::test]
+async fn 应答借用位句柄是插件故障且不交付列表() {
+    let data = temp_data("reply-borrow");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&provider_wasm(), perms.as_bytes(), None, None)
+        .await
+        .expect("装入提供者");
+    let out = wait_outcome(inst.invoke_raw(plain_inbound(5, 0, "bad-handle", b"")));
+    assert_eq!(out.code, status::PLUGIN_FAULT, "{}", text(&out));
+    assert!(out.retryable, "PluginFault 默认可重试，内核据此标成致命");
+    assert!(
+        out.handles.is_empty(),
+        "置位借用位的句柄表不能写进 ZResult: {:?}",
+        out.handles
+    );
+}
+
+/// guest 调用 `register-anonymous(7)`，假内核返回句柄 9。随后入站 `object_id = 7` 对 guest 可见。
+#[tokio::test]
+async fn 匿名服务_token_与随后的_object_id_原样可见() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let data = temp_data("anon-token");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&provider_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入提供者");
+    let made = wait_outcome(inst.invoke_raw(plain_inbound(6, 0, "obj-new", b"7")));
+    assert_eq!(made.code, status::OK, "{}", text(&made));
+    assert_eq!(seen.anon_token.load(Ordering::SeqCst), 7);
+    assert_eq!(text(&made), "9");
+    assert_eq!(made.handles, vec![9]);
+
+    let who = wait_outcome(inst.invoke_raw(plain_inbound(7, 7, "obj-whoami", b"")));
+    assert_eq!(who.code, status::OK, "{}", text(&who));
+    assert_eq!(text(&who), "object=7");
+}
+
+/// 出站 `invoke` 把句柄原样写入 `ZCall.handles`，借用位不被清掉。内核应答里的借用位同样回到 guest。
+#[tokio::test]
+async fn 出站_invoke_原样传递含借用位的句柄() {
+    let seen = Seen::default();
+    let borrowed_in = 5 | handle::BORROW_FLAG;
+    let borrowed_out = 6 | handle::BORROW_FLAG;
+    *lock(&seen.reply_handles) = vec![8, borrowed_out];
+    let api = fake_host(&seen);
+    let data = temp_data("outbound-handles");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+
+    let mut inbound = plain_inbound(8, 0, "relay-handles", b"body");
+    inbound.handles = encode_handles(&[4, borrowed_in]);
+    let out = wait_outcome(inst.invoke_raw(inbound));
+    assert_eq!(out.code, status::OK, "{}", text(&out));
+    assert_eq!(
+        lock(&seen.outbound_handles).as_slice(),
+        encode_handles(&[4, borrowed_in]).as_slice(),
+        "出站 ZCall.handles 应保留借用位"
+    );
+    assert_eq!(text(&out), format!("8,{borrowed_out}"));
+    assert!(
+        out.handles.is_empty(),
+        "guest 只在载荷里报告内核句柄，不应把借用位写回 ZResult"
     );
 }

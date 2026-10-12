@@ -75,6 +75,9 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
         if call.method == "relay-stream" {
             return relay_stream(&call);
         }
+        if call.method == "relay-handles" {
+            return relay_handles(&call);
+        }
         if call.method != "ping" {
             return Err(guest_error(4, format!("方法不存在: {}", call.method)));
         }
@@ -126,7 +129,7 @@ fn open_sid() -> Result<Reply, Error> {
     })
 }
 
-/// 把载荷写进 echo 的流，再把读到的数据帧拼回来。对象句柄的 `obj-stream` 留到句柄往返。
+/// 把载荷写进 echo 的流，再把读到的数据帧拼回来。对象上的 `obj-stream` 留到双向一致性测试。
 fn relay_stream(call: &Call) -> Result<Reply, Error> {
     let target = echo_handle()?;
     let sid = zpf::guest::host::stream_open(target, 31, "echo", &[], call.codec, None)?;
@@ -142,6 +145,33 @@ fn relay_stream(call: &Call) -> Result<Reply, Error> {
     }
     Ok(Reply {
         payload: got,
+        codec: Codec::Raw,
+        handles: Vec::new(),
+    })
+}
+
+/// 把入站句柄原样交给 `host.invoke`，再把内核应答里的句柄编号写进载荷。
+///
+/// 应答句柄可能带借用位。不能放进这次入站应答的 `handles`，否则加载器会当成插件故障。
+fn relay_handles(call: &Call) -> Result<Reply, Error> {
+    let target = echo_handle()?;
+    let reply = zpf::guest::host::invoke(
+        target,
+        13,
+        "echo",
+        &call.payload,
+        call.codec,
+        &call.handles,
+        None,
+    )?;
+    let text = reply
+        .handles
+        .iter()
+        .map(|handle| handle.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(Reply {
+        payload: text.into_bytes(),
         codec: Codec::Raw,
         handles: Vec::new(),
     })
