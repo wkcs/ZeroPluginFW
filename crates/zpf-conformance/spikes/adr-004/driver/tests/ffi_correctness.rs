@@ -47,7 +47,7 @@ async fn 并发的_ffi_future_互不干扰() {
         let plugin = plugin.clone();
         tasks.push(tokio::spawn(async move {
             let payload = Bytes::from(vec![(i % 256) as u8; 1024 + i as usize]);
-            let out = if i % 2 == 0 {
+            let out = if i.is_multiple_of(2) {
                 plugin.echo(&payload).await
             } else {
                 plugin.echo_yield(&payload).await

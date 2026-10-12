@@ -492,7 +492,7 @@ unsafe extern "C" fn host_open_stream(
     guard_done("open_stream", &state, &cell, || {
         state.ensure_open()?;
         // 插件分配奇数 sid；0 与偶数留给内核
-        if sid % 2 == 0 {
+        if sid.is_multiple_of(2) {
             return Err(invalid(format!("插件分配的 sid 必须是奇数，收到 {sid}")));
         }
         let parsed = call.parse()?;

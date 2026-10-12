@@ -128,7 +128,7 @@ impl Bench {
     fn enabled(&self, name: &str) -> bool {
         self.only
             .as_ref()
-            .map_or(true, |only| name.contains(only.as_str()))
+            .is_none_or(|only| name.contains(only.as_str()))
     }
 
     /// 复制一份 cdylib 到临时目录（每个场景用不同的文件，互不共享映像）。

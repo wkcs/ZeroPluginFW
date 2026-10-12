@@ -1,0 +1,17 @@
+[package]
+name = "zpf-loader-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zpf-sdk.workspace = true
+zpf-abi.workspace = true
+tokio.workspace = true
+wasmtime = { version = "46", features = ["async", "component-model"] }
+wasmtime-wasi = "46"
+wasmtime-wasi-http = "46"

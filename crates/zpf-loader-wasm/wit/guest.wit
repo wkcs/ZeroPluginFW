@@ -1,0 +1,92 @@
+package zpf:guest@1.0.0;
+
+interface types {
+  type handle = u64;
+  type call-id = u64;
+  type stream-id = u64;
+
+  enum codec { cbor, json, raw }
+
+  record metadata {
+    caller: string,
+    origin: list<string>,
+    traceparent: option<string>,
+    deadline-ms: option<u64>,
+    headers: list<tuple<string, string>>,
+  }
+
+  record call {
+    id: call-id,
+    object-id: u64,
+    method: string,
+    payload: list<u8>,
+    codec: codec,
+    handles: list<handle>,
+    meta: metadata,
+  }
+
+  record reply {
+    payload: list<u8>,
+    codec: codec,
+    handles: list<handle>,
+  }
+
+  record error {
+    code: u32,
+    message: string,
+    details: option<list<u8>>,
+    retryable: bool,
+  }
+
+  variant frame {
+    data(list<u8>),
+    end,
+    failed(error),
+  }
+}
+
+interface host {
+  use types.{handle, call-id, reply, error, frame, stream-id, codec, metadata};
+
+  register: func(interface: string, attributes: list<tuple<string, string>>) -> result<handle, error>;
+  register-anonymous: func(token: u64) -> result<handle, error>;
+  unregister: func(h: handle) -> result<_, error>;
+  lookup-one: func(interface-req: string, selector: option<string>) -> result<handle, error>;
+  lookup-all: func(interface-req: string, selector: option<string>) -> result<list<handle>, error>;
+  release: func(h: handle);
+
+  invoke: func(target: handle, id: call-id, method: string, payload: list<u8>, codec: codec,
+               handles: list<handle>, meta: option<metadata>) -> result<reply, error>;
+  cancel: func(id: call-id);
+
+  stream-open: func(target: handle, id: call-id, method: string, payload: list<u8>, codec: codec,
+                    meta: option<metadata>) -> result<stream-id, error>;
+  stream-read: func(sid: stream-id) -> result<frame, error>;
+  stream-write: func(sid: stream-id, f: frame) -> result<_, error>;
+  stream-cancel: func(sid: stream-id);
+
+  log: func(level: u8, message: string);
+}
+
+interface plugin {
+  use types.{call, reply, error, stream-id};
+
+  init: func(config: list<u8>) -> result<_, error>;
+  start: func() -> result<_, error>;
+  stop: func() -> result<_, error>;
+  handle-invoke: func(c: call) -> result<reply, error>;
+  handle-stream: func(c: call, sid: stream-id) -> result<_, error>;
+  export-state: func() -> result<list<u8>, error>;
+  import-state: func(state: list<u8>) -> result<_, error>;
+}
+
+world zpf-plugin {
+  import host;
+  import wasi:http/outgoing-handler@0.2.0;
+  import wasi:sockets/tcp@0.2.0;
+  import wasi:filesystem/preopens@0.2.0;
+  import wasi:cli/environment@0.2.0;
+  import wasi:clocks/monotonic-clock@0.2.0;
+  import wasi:random/random@0.2.0;
+  export plugin;
+}

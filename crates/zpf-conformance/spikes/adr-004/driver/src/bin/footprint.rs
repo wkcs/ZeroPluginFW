@@ -234,7 +234,7 @@ fn orchestrate(args: &[String]) {
         println!("| 轮次 | 基线 RSS (MiB) | 基线线程 | {count} 插件 RSS (MiB) | {count} 插件线程 | RSS 增量 (MiB) | 线程增量 | proc_pidinfo 校验 RSS (MiB，基线/对比) |");
         println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
         for rep in 0..reps {
-            let (base, with) = if rep % 2 == 0 {
+            let (base, with) = if rep.is_multiple_of(2) {
                 let b = measure_child(baseline_app.root(), 0);
                 let w = measure_child(app.root(), count);
                 (b, w)
