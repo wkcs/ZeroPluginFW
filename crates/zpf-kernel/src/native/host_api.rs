@@ -594,24 +594,35 @@ unsafe extern "C" fn host_release_handle(host: *mut c_void, handle: u64) -> ZRes
 const LOADER_NOT_REGISTERED: &str = "加载器尚未登记";
 
 unsafe extern "C" fn host_register_loader(
-    _host: *mut c_void,
-    _kind: ZBytes,
+    host: *mut c_void,
+    kind: ZBytes,
     _this: *mut c_void,
     _vtable: *const ZLoaderVTable,
 ) -> ZResult {
-    ZResult::err(
-        status::UNAVAILABLE,
-        false,
-        ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
-    )
+    guard_result("register_loader", || {
+        // SAFETY: 同 `host_register`；`kind` 是借用的，在返回前有效。
+        let state = unsafe { state_ref(host) };
+        state.ensure_open()?;
+        let _kind = str_arg(&kind, "kind")?;
+        Ok(ZResult::err(
+            status::UNAVAILABLE,
+            false,
+            ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
+        ))
+    })
 }
 
-unsafe extern "C" fn host_unregister(_host: *mut c_void, _registration: u64) -> ZResult {
-    ZResult::err(
-        status::UNAVAILABLE,
-        false,
-        ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
-    )
+unsafe extern "C" fn host_unregister(host: *mut c_void, _registration: u64) -> ZResult {
+    guard_result("unregister", || {
+        // SAFETY: 同 `host_register`。
+        let state = unsafe { state_ref(host) };
+        state.ensure_open()?;
+        Ok(ZResult::err(
+            status::UNAVAILABLE,
+            false,
+            ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
+        ))
+    })
 }
 
 unsafe extern "C" fn host_log(host: *mut c_void, level: u32, message: ZBytes) {

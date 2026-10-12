@@ -430,7 +430,7 @@ pub struct ZHostApi {
     pub release_handle: unsafe extern "C" fn(host: *mut c_void, handle: u64) -> ZResult,
     /// 输出日志。`level`：0 trace、1 debug、2 info、3 warn、4 error；`message` 借用。
     pub log: unsafe extern "C" fn(host: *mut c_void, level: u32, message: ZBytes),
-    /// 登记一种加载器（kind -> [`ZLoaderVTable`]）。成功时 payload 是 8 字节小端的注册号。
+    /// 登记一种加载器（`kind` 借用，`release == None`；成功时 payload 是 8 字节小端的注册号）。
     pub register_loader: unsafe extern "C" fn(
         host: *mut c_void,
         kind: ZBytes,
@@ -942,6 +942,26 @@ mod tests {
         assert_eq!(size_of::<ZInstance>(), 16);
         assert_eq!(align_of::<ZInstance>(), 8);
 
+        // ZLoaderVTable: size + load
+        assert_eq!(size_of::<ZLoaderVTable>(), 16);
+        assert_eq!(align_of::<ZLoaderVTable>(), 8);
+        assert_eq!(offset_of!(ZLoaderVTable, size), 0);
+        assert_eq!(offset_of!(ZLoaderVTable, load), 8);
+
+        // ZLoadRequest: size + host + 4×ZBytes + upgrade/restart/pad + max_restarts
+        assert_eq!(size_of::<ZLoadRequest>(), 152);
+        assert_eq!(align_of::<ZLoadRequest>(), 8);
+        assert_eq!(offset_of!(ZLoadRequest, size), 0);
+        assert_eq!(offset_of!(ZLoadRequest, host), 8);
+        assert_eq!(offset_of!(ZLoadRequest, path), 16);
+        assert_eq!(offset_of!(ZLoadRequest, config), 48);
+        assert_eq!(offset_of!(ZLoadRequest, permissions), 80);
+        assert_eq!(offset_of!(ZLoadRequest, options), 112);
+        assert_eq!(offset_of!(ZLoadRequest, upgrade), 144);
+        assert_eq!(offset_of!(ZLoadRequest, restart), 145);
+        assert_eq!(offset_of!(ZLoadRequest, _pad), 146);
+        assert_eq!(offset_of!(ZLoadRequest, max_restarts), 148);
+
         // ZHostApi: size + host + plugin_id(32) + worker_threads(4) + pad(4) + 13 个函数指针
         assert_eq!(size_of::<ZHostApi>(), 160);
         assert_eq!(align_of::<ZHostApi>(), 8);
@@ -956,7 +976,10 @@ mod tests {
             offset_of!(ZHostApi, register_loader),
             offset_of!(ZHostApi, log) + size_of::<usize>()
         );
-        assert!(offset_of!(ZHostApi, unregister) > offset_of!(ZHostApi, register_loader));
+        assert_eq!(
+            offset_of!(ZHostApi, unregister),
+            offset_of!(ZHostApi, log) + 2 * size_of::<usize>()
+        );
 
         // ZPluginEntry: size + major(2) minor(2) pad(4) + create
         assert_eq!(size_of::<ZPluginEntry>(), 24);

@@ -131,10 +131,14 @@ unsafe extern "C" fn stub_log(_: *mut c_void, _: u32, mut message: ZBytes) {
 
 unsafe extern "C" fn stub_register_loader(
     _: *mut c_void,
-    _: ZBytes,
+    mut kind: ZBytes,
     _: *mut c_void,
     _: *const zpf_abi::ZLoaderVTable,
 ) -> ZResult {
+    // SAFETY: 参数所有权转移给我们，`release` 幂等。
+    unsafe {
+        kind.release();
+    }
     ZResult::err(
         status::UNAVAILABLE,
         false,
