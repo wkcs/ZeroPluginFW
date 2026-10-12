@@ -11,7 +11,7 @@ wit_bindgen::generate!({
 
 use std::sync::Mutex;
 
-use zpf::guest::types::{Call, Codec, Error, Metadata, Reply};
+use zpf::guest::types::{Call, Codec, Error, Frame, Metadata, Reply};
 
 /// native `echo-provider` 在 `init` 里 `register` 的接口，原样复制。
 const ECHO_INTERFACE: &str = "test.echo/echo@1.0.0";
@@ -69,8 +69,14 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
     }
 
     fn handle_invoke(call: Call) -> Result<Reply, Error> {
+        if call.method == "open-sid" {
+            return open_sid();
+        }
+        if call.method == "relay-stream" {
+            return relay_stream(&call);
+        }
         if call.method != "ping" {
-            return Err(guest_error(4, "方法不存在"));
+            return Err(guest_error(4, format!("方法不存在: {}", call.method)));
         }
         let target = echo_handle()?;
         // caller 与 origin 故意填上。加载器必须改成空字节，由内核填写。
@@ -95,8 +101,9 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
         Ok(reply)
     }
 
-    fn handle_stream(_call: Call, _sid: u64) -> Result<(), Error> {
-        Ok(())
+    fn handle_stream(call: Call, _sid: u64) -> Result<(), Error> {
+        // 消费者不提供流。与 native 的默认实现一样，在使用流之前拒绝。
+        Err(guest_error(4, format!("方法不存在: {}", call.method)))
     }
 
     fn export_state() -> Result<Vec<u8>, Error> {
@@ -106,6 +113,38 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
     fn import_state(_state: Vec<u8>) -> Result<(), Error> {
         Ok(())
     }
+}
+
+/// 打开一条流并返回加载器分配的 sid。测试据此核对奇数编号。
+fn open_sid() -> Result<Reply, Error> {
+    let target = echo_handle()?;
+    let sid = zpf::guest::host::stream_open(target, 21, "echo", &[], Codec::Raw, None)?;
+    Ok(Reply {
+        payload: sid.to_string().into_bytes(),
+        codec: Codec::Raw,
+        handles: Vec::new(),
+    })
+}
+
+/// 把载荷写进 echo 的流，再把读到的数据帧拼回来。对象句柄的 `obj-stream` 留到句柄往返。
+fn relay_stream(call: &Call) -> Result<Reply, Error> {
+    let target = echo_handle()?;
+    let sid = zpf::guest::host::stream_open(target, 31, "echo", &[], call.codec, None)?;
+    zpf::guest::host::stream_write(sid, &Frame::Data(call.payload.clone()))?;
+    zpf::guest::host::stream_write(sid, &Frame::End)?;
+    let mut got = Vec::new();
+    loop {
+        match zpf::guest::host::stream_read(sid)? {
+            Frame::Data(data) => got.extend_from_slice(&data),
+            Frame::End => break,
+            Frame::Failed(err) => return Err(err),
+        }
+    }
+    Ok(Reply {
+        payload: got,
+        codec: Codec::Raw,
+        handles: Vec::new(),
+    })
 }
 
 export!(Consumer);

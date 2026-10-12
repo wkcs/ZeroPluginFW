@@ -11,13 +11,14 @@ use tokio::sync::Mutex;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Engine, Store};
 use zpf_abi::{
-    codec, handle, status, HandleList, StrList, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi,
-    ZInstanceVTable, ZResult,
+    codec, frame_kind, handle, status, HandleList, StrList, ZBytes, ZCall, ZCompletion, ZFrame,
+    ZHostApi, ZInstanceVTable, ZResult, ZStreamParams,
 };
 
 use crate::bindings::zpf::guest::types::{self, Call, Codec, Metadata};
 use crate::bindings::ZpfPlugin;
 use crate::state::{HoldGate, HostSlot, State};
+use crate::streams::{decode_in_frame, StreamHub, StreamSlot};
 
 /// 已经实例化的组件。测试和 `ZInstance` 虚表都通过它调用 guest。
 ///
@@ -30,6 +31,7 @@ pub struct Adapter {
     shutdown: Arc<AtomicBool>,
     flights: Arc<Flights>,
     calls: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
+    streams: Arc<StreamHub>,
 }
 
 /// 在途虚表任务的计数。`destroy` 等到它归零。
@@ -84,7 +86,15 @@ impl Adapter {
         let data_dir = prepare_plugin_data(permissions, path)?;
         let busy = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = State::new(&data_dir, Arc::clone(&shutdown), hold, host).map_err(|err| {
+        let streams = Arc::new(StreamHub::new(host.get()));
+        let state = State::new(
+            &data_dir,
+            Arc::clone(&shutdown),
+            hold,
+            host,
+            Arc::clone(&streams),
+        )
+        .map_err(|err| {
             OpenError::new(status::INVALID_ARGUMENT, format!("准备 WASI 失败: {err}"))
         })?;
         let mut linker = Linker::new(engine);
@@ -112,6 +122,7 @@ impl Adapter {
                 cv: Condvar::new(),
             }),
             calls: StdMutex::new(HashMap::new()),
+            streams,
         })
     }
 
@@ -199,6 +210,23 @@ impl Adapter {
                 message: format!("组件陷阱: {err}"),
             }),
         }
+    }
+
+    async fn call_handle_stream(
+        &self,
+        call: Call,
+        sid: u64,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), GuestFail> {
+        let entered = Busy::enter(&self.busy);
+        let mut store = self.store.lock().await;
+        bind_entry(&mut store, stop);
+        let guest = self.guest.zpf_guest_plugin();
+        let result = guest.call_handle_stream(&mut *store, &call, sid).await;
+        unbind_entry(&mut store);
+        drop(store);
+        drop(entered);
+        map_empty(result)
     }
 }
 
@@ -381,6 +409,33 @@ fn finish_empty(guard: DoneGuard, outcome: Result<(), GuestFail>) {
 
 fn guest_zresult(code: u32, retryable: bool, message: &str) -> ZResult {
     ZResult::err(code, retryable, ZBytes::borrowed(message.as_bytes()))
+}
+
+/// 处理函数返回之后补上终止帧，或者在还没接受时让打开失败。
+fn finish_stream(hub: &StreamHub, sid: u64, outcome: Result<(), GuestFail>) {
+    let Some(slot) = hub.get(sid) else {
+        return;
+    };
+    match outcome {
+        Ok(()) => {
+            slot.accept_ok();
+            if slot.begin_terminal() {
+                hub.send_end(sid);
+            }
+            hub.mark_receiver_gone(sid);
+        }
+        Err(err) => {
+            if slot.reject(err.code, err.retryable, &err.message) {
+                hub.remove(sid);
+                return;
+            }
+            if slot.begin_terminal() {
+                hub.send_error(sid, err.code, err.retryable, &err.message);
+            }
+            slot.fail_writers(err.code, err.retryable, err.message);
+            hub.mark_receiver_gone(sid);
+        }
+    }
 }
 
 /// 完成回调的守卫：任务中途丢掉时仍完成一次，避免内核一直等。
@@ -616,21 +671,90 @@ unsafe extern "C" fn vt_cancel(this: *mut c_void, call_id: u64) {
 }
 
 unsafe extern "C" fn vt_stream_open(
-    _this: *mut c_void,
+    this: *mut c_void,
     mut call: ZCall,
-    _sid: u64,
-    _params: zpf_abi::ZStreamParams,
+    sid: u64,
+    params: ZStreamParams,
     done: ZCompletion,
 ) {
-    release_zcall(&mut call);
-    DoneGuard::new(done).finish(guest_zresult(status::INVALID_ARGUMENT, false, "流尚未实现"));
+    if this.is_null() {
+        release_zcall(&mut call);
+        DoneGuard::new(done).finish(guest_zresult(
+            status::INVALID_ARGUMENT,
+            false,
+            "实例已经销毁",
+        ));
+        return;
+    }
+    // SAFETY: 同 `vt_init`。
+    let adapter = unsafe { clone_adapter(this) };
+    if adapter.busy.load(Ordering::SeqCst) {
+        release_zcall(&mut call);
+        DoneGuard::new(done).finish(guest_zresult(status::UNAVAILABLE, true, "没有空闲实例"));
+        return;
+    }
+    let owned = match take_inbound(&mut call) {
+        Ok(owned) => owned,
+        Err(message) => {
+            DoneGuard::new(done).finish(guest_zresult(status::INVALID_ARGUMENT, false, &message));
+            return;
+        }
+    };
+    let call_id = owned.id;
+    let stop = register_call(&adapter, call_id);
+    let slot = StreamSlot::from_kernel(params.initial_credit, params.max_frame_size as usize, done);
+    if !adapter.streams.try_insert(sid, Arc::clone(&slot)) {
+        slot.reject(status::INVALID_ARGUMENT, false, "流编号已经存在");
+        unregister_call(&adapter, call_id);
+        return;
+    }
+    let task = Arc::clone(&adapter);
+    spawn_tracked(&adapter, async move {
+        let inbound = guest_call(owned);
+        let outcome = task
+            .call_handle_stream(inbound, sid, Arc::clone(&stop))
+            .await;
+        unregister_call(&task, call_id);
+        let outcome = if (stop.load(Ordering::SeqCst) || task.shutdown.load(Ordering::SeqCst))
+            && outcome.is_ok()
+        {
+            Err(GuestFail {
+                code: status::CANCELLED,
+                retryable: false,
+                message: "调用被取消".into(),
+            })
+        } else {
+            outcome
+        };
+        finish_stream(&task.streams, sid, outcome);
+    });
 }
 
-unsafe extern "C" fn vt_stream_frame(_this: *mut c_void, _sid: u64, mut frame: ZFrame) {
+unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFrame) {
+    let kind = frame.kind;
+    let code = frame.code;
+    let retryable = frame.retryable;
+    let data = copy_bytes(&frame.data);
     unsafe { frame.data.release() };
+    if this.is_null() {
+        return;
+    }
+    let Some(incoming) = decode_in_frame(kind, code, retryable, data) else {
+        return;
+    };
+    // SAFETY: 同 `vt_init`。内核在 `destroy` 返回之前才调用。
+    let adapter = unsafe { clone_adapter(this) };
+    adapter.streams.push(sid, incoming);
 }
 
-unsafe extern "C" fn vt_stream_grant(_this: *mut c_void, _sid: u64, _credit: u32) {}
+unsafe extern "C" fn vt_stream_grant(this: *mut c_void, sid: u64, credit: u32) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: 同 `vt_stream_frame`。只加额度，不拿 `Store` 锁。
+    let adapter = unsafe { clone_adapter(this) };
+    adapter.streams.grant(sid, credit);
+}
 
 unsafe extern "C" fn vt_destroy(this: *mut c_void) {
     if this.is_null() {
@@ -954,6 +1078,69 @@ impl TestInstance {
         // SAFETY: 同 `begin_call`。
         unsafe { (INSTANCE_VTABLE.invoke)(self.this, call, done) };
         rx
+    }
+
+    /// 内核打开一条流。`sid` 用内核分配的编号；完成时带回 guest 的结果。
+    pub fn begin_stream(
+        &self,
+        call_id: u64,
+        sid: u64,
+        method: &str,
+        payload: &[u8],
+        initial_credit: u32,
+        max_frame_size: u32,
+    ) -> std::sync::mpsc::Receiver<GuestOutcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = ZCompletion {
+            ctx: Box::into_raw(Box::new(tx)).cast(),
+            complete: complete_outcome,
+        };
+        let call = ZCall {
+            call_id,
+            method: owned_zbytes(method.as_bytes()),
+            payload: owned_zbytes(payload),
+            codec: codec::RAW,
+            _pad: [0; 7],
+            caller: ZBytes::EMPTY,
+            origin: ZBytes::EMPTY,
+            traceparent: ZBytes::EMPTY,
+            headers: ZBytes::EMPTY,
+            handles: ZBytes::EMPTY,
+            deadline_ms: 0,
+            object_id: 0,
+        };
+        let params = ZStreamParams {
+            initial_credit,
+            max_frame_size,
+        };
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        unsafe { (INSTANCE_VTABLE.stream_open)(self.this, call, sid, params, done) };
+        rx
+    }
+
+    /// 往这条流的接收队列推一帧数据。缓冲只在本次调用期间有效。
+    pub fn push_data(&self, sid: u64, data: &[u8]) {
+        if self.this.is_null() {
+            return;
+        }
+        let frame = ZFrame {
+            kind: frame_kind::DATA,
+            code: 0,
+            retryable: 0,
+            _pad: [0; 7],
+            data: ZBytes::borrowed(data),
+        };
+        // SAFETY: 同 `begin_stream`。`data` 活过这次同步调用。
+        unsafe { (INSTANCE_VTABLE.stream_frame)(self.this, sid, frame) };
+    }
+
+    /// 归还 guest 的发送额度。
+    pub fn grant(&self, sid: u64, credit: u32) {
+        if self.this.is_null() {
+            return;
+        }
+        // SAFETY: 同 `begin_stream`。
+        unsafe { (INSTANCE_VTABLE.stream_grant)(self.this, sid, credit) };
     }
 
     pub fn canceller(&self) -> CallCanceller {

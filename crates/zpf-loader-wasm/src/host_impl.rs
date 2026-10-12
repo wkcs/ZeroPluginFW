@@ -1,8 +1,8 @@
 //! 把 guest 的宿主导入接到 `ZHostApi`。
 //!
-//! 会挂起 fiber 的只有 `invoke`：在 wasmtime 的 async 宿主函数里 `.await`
-//! `oneshot`，同时看着这次调用的取消标记。不要 `block_on` 当前运行时。
-//! 流相关的导入留到下一步。
+//! 会挂起 fiber 的有 `invoke`、`stream-open`、`stream-read`、`stream-write`：
+//! 在 wasmtime 的 async 宿主函数里 `.await`，同时看着这次调用的取消标记。
+//! 不要 `block_on` 当前运行时。空队列和额度不足都要等，不能当成错误返回。
 
 use std::ffi::c_void;
 use std::mem::offset_of;
@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use zpf_abi::{codec, status, ZBytes, ZCall, ZCompletion, ZHostApi, ZResult};
+use zpf_abi::{codec, status, ZBytes, ZCall, ZCompletion, ZHostApi, ZResult, ZStreamParams};
 
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Codec, Error, Frame, Metadata, Reply};
 use crate::state::State;
+use crate::streams::{InFrame, StreamSlot};
 
 fn host_error(code: u32, message: impl Into<String>, retryable: bool) -> Error {
     Error {
@@ -46,6 +47,7 @@ fn abi_too_old() -> Error {
 type ReleaseFn = unsafe extern "C" fn(*mut c_void, u64) -> ZResult;
 type InvokeFn = unsafe extern "C" fn(*mut c_void, u64, ZCall, ZCompletion);
 type CancelFn = unsafe extern "C" fn(*mut c_void, u64);
+type OpenStreamFn = unsafe extern "C" fn(*mut c_void, u64, ZCall, u64, ZCompletion);
 
 /// 只读过 `size` 的宿主表。不形成 `&ZHostApi`，短表也不会被当成完整结构。
 struct HostView {
@@ -211,18 +213,29 @@ async fn until_stopped(shutdown: Arc<AtomicBool>, call_stop: Arc<AtomicBool>) {
     }
 }
 
+fn cancelled() -> Error {
+    host_error(status::CANCELLED, "调用被取消", false)
+}
+
 /// 标记已置位时把应答留在票里，交给 `Drop` 去 `release_handle`。
 fn take_or_cancel(
     ticket: &InvokeTicket,
     shutdown: &AtomicBool,
     call_stop: &AtomicBool,
 ) -> Result<Reply, Error> {
+    take_value_or_cancel(ticket, shutdown, call_stop).and_then(invoke_reply)
+}
+
+fn take_value_or_cancel(
+    ticket: &InvokeTicket,
+    shutdown: &AtomicBool,
+    call_stop: &AtomicBool,
+) -> Result<HostValue, Error> {
     if call_is_stopped(shutdown, call_stop) {
-        return Err(host_error(status::CANCELLED, "调用被取消", false));
+        return Err(cancelled());
     }
-    let value = lock_ticket(&ticket.inner).value.take();
-    match value {
-        Some(value) => invoke_reply(value),
+    match lock_ticket(&ticket.inner).value.take() {
+        Some(value) => Ok(value),
         None => Err(host_error(status::INTERNAL, "完成回调没有交出应答", false)),
     }
 }
@@ -519,22 +532,161 @@ impl Host for State {
         codec: Codec,
         meta: Option<Metadata>,
     ) -> Result<u64, Error> {
-        let _ = (target, id, method, payload, codec, meta);
-        Err(not_wired())
+        let (open_fn, cancel_fn, host, release_handle) = {
+            let table = open_table(self)?;
+            let open_fn = read_field::<OpenStreamFn>(
+                table.ptr,
+                table.size,
+                offset_of!(ZHostApi, open_stream),
+            )?;
+            let cancel_fn =
+                read_field::<CancelFn>(table.ptr, table.size, offset_of!(ZHostApi, cancel))?;
+            let release_handle = read_field::<ReleaseFn>(
+                table.ptr,
+                table.size,
+                offset_of!(ZHostApi, release_handle),
+            )?;
+            (open_fn, cancel_fn, table.host, release_handle)
+        };
+        let hub = self.stream_hub();
+        let sid = hub.alloc_sid();
+        let slot = StreamSlot::from_guest();
+        if !hub.try_insert(sid, Arc::clone(&slot)) {
+            return Err(host_error(status::INTERNAL, "流编号冲突", false));
+        }
+        let shutdown = self.shutdown_flag();
+        let call_stop = self.call_stop_flag();
+        let trace = meta
+            .as_ref()
+            .and_then(|item| item.traceparent.clone())
+            .unwrap_or_default();
+        let deadline_ms = meta.as_ref().and_then(|item| item.deadline_ms).unwrap_or(0);
+        let header_bytes = encode_list(meta.iter().flat_map(|item| {
+            item.headers
+                .iter()
+                .flat_map(|(key, value)| [key.as_bytes(), value.as_bytes()])
+        }))?;
+        let call = ZCall {
+            call_id: id,
+            method: ZBytes::borrowed(method.as_bytes()),
+            payload: ZBytes::borrowed(&payload),
+            codec: codec_byte(codec),
+            _pad: [0; 7],
+            caller: ZBytes::EMPTY,
+            origin: ZBytes::EMPTY,
+            traceparent: ZBytes::borrowed(trace.as_bytes()),
+            headers: ZBytes::borrowed(&header_bytes),
+            handles: ZBytes::EMPTY,
+            deadline_ms,
+            object_id: 0,
+        };
+        let (tx, rx) = oneshot::channel();
+        let ticket = Arc::new(InvokeTicket {
+            inner: Mutex::new(TicketInner {
+                value: None,
+                wake: Some(tx),
+            }),
+            host,
+            release_handle,
+        });
+        let done = ZCompletion {
+            ctx: Arc::into_raw(Arc::clone(&ticket)).cast_mut().cast(),
+            complete: complete_invoke,
+        };
+        unsafe { open_fn(host.0, target, call, sid, done) };
+        let replied = tokio::select! {
+            biased;
+            () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
+                unsafe { cancel_fn(host.0, id) };
+                Err(cancelled())
+            }
+            outcome = rx => match outcome {
+                Ok(()) => take_value_or_cancel(&ticket, &shutdown, &call_stop),
+                Err(_) => Err(host_error(
+                    status::INTERNAL,
+                    "完成回调在交出结果之前被丢弃",
+                    false,
+                )),
+            },
+        };
+        drop(ticket);
+        let value = match replied {
+            Ok(value) => value,
+            Err(err) => {
+                hub.remove(sid);
+                return Err(err);
+            }
+        };
+        release_reply_handles(host, release_handle, &value.handles);
+        if value.code != status::OK {
+            hub.remove(sid);
+            return Err(into_error(HostValue {
+                handles: Vec::new(),
+                ..value
+            }));
+        }
+        let Some(params) = ZStreamParams::from_le_bytes(&value.payload) else {
+            hub.remove(sid);
+            return Err(host_error(
+                status::INTERNAL,
+                "内核返回的流参数长度不是 8 字节",
+                false,
+            ));
+        };
+        slot.set_params(params);
+        Ok(sid)
     }
 
     async fn stream_read(&mut self, sid: u64) -> Result<Frame, Error> {
-        let _ = sid;
-        Err(not_wired())
+        let slot = lookup_slot(self, sid)?;
+        slot.accept_ok();
+        let shutdown = self.shutdown_flag();
+        let call_stop = self.call_stop_flag();
+        loop {
+            if call_is_stopped(&shutdown, &call_stop) {
+                return Err(cancelled());
+            }
+            if let Some(frame) = slot.pop() {
+                if call_is_stopped(&shutdown, &call_stop) {
+                    slot.push_front(frame);
+                    return Err(cancelled());
+                }
+                return deliver_frame(self, sid, frame);
+            }
+            tokio::select! {
+                biased;
+                () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
+                    return Err(cancelled());
+                }
+                () = slot.wait_readable() => {}
+            }
+        }
     }
 
     async fn stream_write(&mut self, sid: u64, frame: Frame) -> Result<(), Error> {
-        let _ = (sid, frame);
-        Err(not_wired())
+        let slot = lookup_slot(self, sid)?;
+        slot.accept_ok();
+        let shutdown = self.shutdown_flag();
+        let call_stop = self.call_stop_flag();
+        if call_is_stopped(&shutdown, &call_stop) {
+            return Err(cancelled());
+        }
+        match frame {
+            Frame::Data(data) => write_data(self, &slot, sid, &data, &shutdown, &call_stop).await,
+            Frame::End => write_end(self, &slot, sid, &shutdown, &call_stop),
+            Frame::Failed(err) => write_failed(self, &slot, sid, &err, &shutdown, &call_stop),
+        }
     }
 
     async fn stream_cancel(&mut self, sid: u64) {
-        let _ = sid;
+        self.stream_hub().push(
+            sid,
+            InFrame::Failed {
+                code: status::CANCELLED,
+                retryable: false,
+                message: "流被取消".into(),
+            },
+        );
     }
 
     async fn log(&mut self, level: u8, message: String) {
@@ -550,6 +702,144 @@ impl Host for State {
         }
         self.block_if_hold(&message).await;
     }
+}
+
+fn lookup_slot(state: &State, sid: u64) -> Result<Arc<StreamSlot>, Error> {
+    state
+        .stream_hub()
+        .get(sid)
+        .ok_or_else(|| host_error(status::NOT_FOUND, "流不存在", false))
+}
+
+fn deliver_frame(state: &State, sid: u64, frame: InFrame) -> Result<Frame, Error> {
+    match frame {
+        InFrame::Data(data) => {
+            state.stream_hub().grant_peer(sid, 1);
+            Ok(Frame::Data(data))
+        }
+        InFrame::End => Ok(Frame::End),
+        InFrame::Failed {
+            code,
+            retryable,
+            message,
+        } => Ok(Frame::Failed(Error {
+            code,
+            message,
+            details: None,
+            retryable,
+        })),
+    }
+}
+
+fn emit_error(err: crate::streams::EmitFail) -> Error {
+    match err {
+        crate::streams::EmitFail::Missing => not_wired(),
+        crate::streams::EmitFail::TooOld => abi_too_old(),
+    }
+}
+
+fn fault_error(fault: crate::streams::StreamFault) -> Error {
+    host_error(fault.code, fault.message, fault.retryable)
+}
+
+async fn write_data(
+    state: &mut State,
+    slot: &StreamSlot,
+    sid: u64,
+    data: &[u8],
+    shutdown: &Arc<AtomicBool>,
+    call_stop: &Arc<AtomicBool>,
+) -> Result<(), Error> {
+    let max = slot.max_frame();
+    if data.len() > max {
+        return Err(host_error(
+            status::INVALID_ARGUMENT,
+            format!("帧大小 {} 字节超过上限 {max} 字节", data.len()),
+            false,
+        ));
+    }
+    loop {
+        if call_is_stopped(shutdown, call_stop) {
+            return Err(cancelled());
+        }
+        if let Some(fault) = slot.writer_fault() {
+            return Err(fault_error(fault));
+        }
+        tokio::select! {
+            biased;
+            () = until_stopped(Arc::clone(shutdown), Arc::clone(call_stop)) => {
+                return Err(cancelled());
+            }
+            () = slot.wait_failed() => {
+                if let Some(fault) = slot.writer_fault() {
+                    return Err(fault_error(fault));
+                }
+            }
+            permit = slot.credit().acquire() => {
+                let permit = permit.map_err(|_| host_error(status::CANCELLED, "流已经关闭", false))?;
+                if call_is_stopped(shutdown, call_stop) {
+                    drop(permit);
+                    return Err(cancelled());
+                }
+                if let Some(fault) = slot.writer_fault() {
+                    drop(permit);
+                    return Err(fault_error(fault));
+                }
+                permit.forget();
+                if call_is_stopped(shutdown, call_stop) {
+                    slot.add_credit(1);
+                    return Err(cancelled());
+                }
+                return state.stream_hub().send_data(sid, data).map_err(emit_error);
+            }
+        }
+    }
+}
+
+fn write_end(
+    state: &State,
+    slot: &StreamSlot,
+    sid: u64,
+    shutdown: &AtomicBool,
+    call_stop: &AtomicBool,
+) -> Result<(), Error> {
+    if call_is_stopped(shutdown, call_stop) {
+        return Err(cancelled());
+    }
+    if !slot.begin_terminal() {
+        return Err(host_error(
+            status::INVALID_ARGUMENT,
+            "这个方向已经发送过终止帧",
+            false,
+        ));
+    }
+    state.stream_hub().send_end(sid);
+    Ok(())
+}
+
+fn write_failed(
+    state: &State,
+    slot: &StreamSlot,
+    sid: u64,
+    err: &Error,
+    shutdown: &AtomicBool,
+    call_stop: &AtomicBool,
+) -> Result<(), Error> {
+    if call_is_stopped(shutdown, call_stop) {
+        return Err(cancelled());
+    }
+    if !slot.begin_terminal() {
+        return Err(host_error(
+            status::INVALID_ARGUMENT,
+            "这个方向已经发送过终止帧",
+            false,
+        ));
+    }
+    state
+        .stream_hub()
+        .send_error(sid, err.code, err.retryable, &err.message);
+    slot.fail_writers(err.code, err.retryable, err.message.clone());
+    Ok(())
 }
 
 fn invoke_reply(value: HostValue) -> Result<Reply, Error> {

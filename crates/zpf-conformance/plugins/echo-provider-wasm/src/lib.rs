@@ -13,7 +13,14 @@ wit_bindgen::generate!({
     generate_all,
 });
 
-use zpf::guest::types::{Call, Error, Reply};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use zpf::guest::types::{Call, Codec, Error, Frame, Reply};
+
+/// 与 native echo 相同的流计数。每个组件实例一份线性内存，静态量不会串到别的实例。
+static STREAM_STARTED: AtomicUsize = AtomicUsize::new(0);
+static STREAM_SENT: AtomicUsize = AtomicUsize::new(0);
+static STREAM_STOPPED: AtomicUsize = AtomicUsize::new(0);
 
 struct Echo;
 
@@ -134,12 +141,30 @@ impl exports::zpf::guest::plugin::Guest for Echo {
                 codec: call.codec,
                 handles: vec![1 << 63],
             }),
-            _ => Err(guest_error(4, "方法不存在")),
+            "stream_started_count" => Ok(count_reply(&STREAM_STARTED)),
+            "stream_sent_count" => Ok(count_reply(&STREAM_SENT)),
+            "stream_stopped_count" => Ok(count_reply(&STREAM_STOPPED)),
+            _ => Err(guest_error(4, format!("方法不存在: {}", call.method))),
         }
     }
 
-    fn handle_stream(_call: Call, _sid: u64) -> Result<(), Error> {
-        Ok(())
+    fn handle_stream(call: Call, sid: u64) -> Result<(), Error> {
+        if call.object_id != 0 {
+            return match call.method.as_str() {
+                "obj-stream" => {
+                    STREAM_STARTED.fetch_add(1, Ordering::SeqCst);
+                    let text = format!("object={}", call.object_id);
+                    write_data(sid, text.as_bytes())?;
+                    Ok(())
+                }
+                other => Err(guest_error(4, format!("对象流方法不存在: {other}"))),
+            };
+        }
+        match call.method.as_str() {
+            "count" => count_stream(sid, &call.payload),
+            "echo" => echo_stream(sid),
+            other => Err(guest_error(4, format!("方法不存在: {other}"))),
+        }
     }
 
     fn export_state() -> Result<Vec<u8>, Error> {
@@ -148,6 +173,69 @@ impl exports::zpf::guest::plugin::Guest for Echo {
 
     fn import_state(_state: Vec<u8>) -> Result<(), Error> {
         Ok(())
+    }
+}
+
+fn count_reply(counter: &AtomicUsize) -> Reply {
+    Reply {
+        payload: counter.load(Ordering::SeqCst).to_string().into_bytes(),
+        codec: Codec::Raw,
+        handles: Vec::new(),
+    }
+}
+
+fn parse_number(payload: &[u8], what: &str) -> Result<u64, Error> {
+    std::str::from_utf8(payload)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .ok_or_else(|| guest_error(4, format!("{what} 需要十进制数字载荷")))
+}
+
+fn write_data(sid: u64, data: &[u8]) -> Result<(), Error> {
+    zpf::guest::host::stream_write(sid, &Frame::Data(data.to_vec()))
+}
+
+/// 依次发送 `0..n`。额度不足时 `stream-write` 挂起，不在这里返回错误。
+fn count_stream(sid: u64, payload: &[u8]) -> Result<(), Error> {
+    let n = parse_number(payload, "count")?;
+    STREAM_STARTED.fetch_add(1, Ordering::SeqCst);
+    // 测试靠这条日志确认已经进入发送，并且还没有从 `stream-write` 返回。
+    zpf::guest::host::log(1, "before-write");
+    for i in 0..n {
+        if let Err(err) = write_data(sid, i.to_string().as_bytes()) {
+            STREAM_STOPPED.fetch_add(1, Ordering::SeqCst);
+            return Err(err);
+        }
+        STREAM_SENT.fetch_add(1, Ordering::SeqCst);
+        zpf::guest::host::log(1, "wrote");
+    }
+    Ok(())
+}
+
+/// 回显数据帧，直到对端结束。没有帧时停在 `stream-read`。
+fn echo_stream(sid: u64) -> Result<(), Error> {
+    STREAM_STARTED.fetch_add(1, Ordering::SeqCst);
+    zpf::guest::host::log(1, "before-read");
+    loop {
+        match zpf::guest::host::stream_read(sid) {
+            Ok(Frame::Data(data)) => {
+                let text = String::from_utf8_lossy(&data);
+                zpf::guest::host::log(1, &format!("data:{text}"));
+                if let Err(err) = write_data(sid, &data) {
+                    STREAM_STOPPED.fetch_add(1, Ordering::SeqCst);
+                    return Err(err);
+                }
+            }
+            Ok(Frame::End) => return Ok(()),
+            Ok(Frame::Failed(_)) => {
+                STREAM_STOPPED.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            Err(err) => {
+                zpf::guest::host::log(1, &format!("read-err:{}", err.code));
+                return Err(err);
+            }
+        }
     }
 }
 

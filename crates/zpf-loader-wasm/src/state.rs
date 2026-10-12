@@ -9,6 +9,8 @@ use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_http::WasiHttpCtx;
 
+use crate::streams::StreamHub;
+
 /// 测试专用的阻塞门。guest 调用 `host.log` 且消息是 `hold` 时停在这里，
 /// 直到这次调用被 `cancel` 或 `destroy` 取消。
 pub struct HoldGate {
@@ -53,6 +55,7 @@ impl HoldGate {
 ///
 /// 指针在实例存活期间有效，指向的函数表可跨线程调用（`ZHostApi: Sync`）。
 /// 空指针表示这只组件没有宿主。
+#[derive(Clone, Copy)]
 pub(crate) struct HostSlot(*const zpf_abi::ZHostApi);
 
 // SAFETY: 见结构体注释。移动指针不解引用。
@@ -82,6 +85,8 @@ pub struct State {
     /// 测试专用。有它时，`log("hold")` 会停到这次调用被取消。
     block: Option<Arc<HoldGate>>,
     host: HostSlot,
+    /// 与 `Adapter` 共享。帧和额度不经过 `Store` 锁，避免读流时把自己卡住。
+    streams: Arc<StreamHub>,
 }
 
 impl State {
@@ -90,6 +95,7 @@ impl State {
         shutdown: Arc<AtomicBool>,
         block: Option<Arc<HoldGate>>,
         host: HostSlot,
+        streams: Arc<StreamHub>,
     ) -> wasmtime::Result<Self> {
         let guest_path = preopen.to_str().ok_or_else(|| {
             wasmtime::Error::msg(format!("插件数据目录 {} 不是 UTF-8", preopen.display()))
@@ -104,7 +110,12 @@ impl State {
             call_stop: Arc::new(AtomicBool::new(false)),
             block,
             host,
+            streams,
         })
+    }
+
+    pub(crate) fn stream_hub(&self) -> Arc<StreamHub> {
+        Arc::clone(&self.streams)
     }
 
     /// 装上这次入口的取消标记。`invoke` 用这次调用的标记，其它入口用一份新的。

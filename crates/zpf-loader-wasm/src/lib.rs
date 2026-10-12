@@ -9,6 +9,7 @@ mod bindings;
 mod host_impl;
 mod load;
 mod state;
+mod streams;
 
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU8;
