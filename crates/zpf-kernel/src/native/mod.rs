@@ -32,6 +32,8 @@ mod tests;
 pub use factory::NativeFactory;
 pub use instance::NativeInstance;
 
+pub(crate) use factory::{adopt_instance, prepare_guest, reclaim_guest};
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};

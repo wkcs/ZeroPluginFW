@@ -12,6 +12,7 @@ pub mod host;
 pub mod ids;
 pub mod instance;
 pub mod kernel;
+pub mod loader;
 pub mod manifest;
 pub mod native;
 pub mod profile;

@@ -15,6 +15,7 @@ use crate::contract::{ContractRegistry, ContractVerdict, NoContracts, ProviderCo
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::ids::{InterfaceId, InterfaceReq, PluginId};
 use crate::instance::{Codec, Instance, Reply};
+use crate::loader::LoaderTable;
 use crate::manifest::Manifest;
 use crate::registry::{
     validate_fingerprint, Entry, Query, RegistrationId, Registry, ServiceSet, CONTRACT_TREE_KEY,
@@ -46,6 +47,7 @@ pub struct HostCtx {
     registry: Arc<Registry>,
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
+    loaders: Arc<LoaderTable>,
 }
 
 impl HostCtx {
@@ -61,6 +63,8 @@ impl HostCtx {
             registry,
             router,
             contracts: Arc::new(NoContracts),
+            // 单元测试直接 `HostCtx::new` 时用一张空表；内核启动会用 `with_loaders` 换上进程内那张。
+            loaders: Arc::new(LoaderTable::new()),
         }
     }
 
@@ -68,6 +72,17 @@ impl HostCtx {
     pub(crate) fn with_contracts(mut self, contracts: Arc<dyn ContractRegistry>) -> Self {
         self.contracts = contracts;
         self
+    }
+
+    /// 换上内核进程内共享的加载器表。
+    pub(crate) fn with_loaders(mut self, loaders: Arc<LoaderTable>) -> Self {
+        self.loaders = loaders;
+        self
+    }
+
+    /// 加载器在 `init` 里登记 kind，延迟工厂在 `create` 时按 kind 查找。
+    pub fn loaders(&self) -> &Arc<LoaderTable> {
+        &self.loaders
     }
 
     pub fn plugin_id(&self) -> &PluginId {

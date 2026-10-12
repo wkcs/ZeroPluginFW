@@ -18,8 +18,7 @@ use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use zpf_abi::{
-    codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZLoaderVTable, ZResult,
-    ZStreamParams,
+    codec, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZLoaderVTable, ZResult, ZStreamParams,
 };
 
 use super::completion::DoneCell;
@@ -592,24 +591,22 @@ unsafe extern "C" fn host_release_handle(host: *mut c_void, handle: u64) -> ZRes
     })
 }
 
-const LOADER_NOT_REGISTERED: &str = "加载器尚未登记";
-
 unsafe extern "C" fn host_register_loader(
     host: *mut c_void,
     kind: ZBytes,
-    _this: *mut c_void,
-    _vtable: *const ZLoaderVTable,
+    this: *mut c_void,
+    vtable: *const ZLoaderVTable,
 ) -> ZResult {
     guard_result("register_loader", || {
-        // SAFETY: 同 `host_register`；`kind` 是借用的，在返回前有效。
+        // SAFETY: 同 `host_register`；`kind` 是借用的（`release == None`），不要对它调用 `release`。
         let state = unsafe { state_ref(host) };
         state.ensure_open()?;
-        let _kind = str_arg(&kind, "kind")?;
-        Ok(ZResult::err(
-            status::UNAVAILABLE,
-            false,
-            ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
-        ))
+        let kind = str_arg(&kind, "kind")?;
+        state
+            .host
+            .loaders()
+            .register(state.host.instance_id(), kind, this, vtable)?;
+        Ok(ZResult::ok(ZBytes::EMPTY, codec::RAW))
     })
 }
 

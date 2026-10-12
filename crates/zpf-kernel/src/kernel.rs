@@ -31,6 +31,7 @@ use crate::error::{ErrorCode, Result, ZpfError};
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
 use crate::instance::Instance;
+use crate::loader::LoaderTable;
 use crate::manifest::{LoaderKind, Manifest};
 use crate::registry::Registry;
 use crate::router::{Caller, Router};
@@ -171,6 +172,7 @@ impl KernelBuilder {
         }
 
         let registry = Arc::new(Registry::new());
+        let loaders = Arc::new(LoaderTable::new());
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
         let nodes: Vec<Node> = self
@@ -206,6 +208,7 @@ impl KernelBuilder {
                 registry,
                 router,
                 contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
+                loaders,
                 nodes,
                 graph,
                 layers,
@@ -249,6 +252,7 @@ struct Inner {
     registry: Arc<Registry>,
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
+    loaders: Arc<LoaderTable>,
     nodes: Vec<Node>,
     graph: Graph,
     layers: Vec<Vec<usize>>,
@@ -539,9 +543,11 @@ impl Inner {
             ));
         }
         self.router.release_owner(n.instance_id);
+        self.loaders.remove_owner(n.instance_id);
     }
 
-    /// M1 只有 native 加载器；其他加载器的实现是 M3（ADR-012：加载器本身是进程内 native 插件）。
+    /// wasm / js / proc 已经挂上延迟工厂时，kind 缺失留到 `create` 再失败。
+    /// 没有工厂的非 native 加载器在这里拒绝。
     fn loader_problem(&self, node: usize) -> Option<String> {
         let n = &self.nodes[node];
         let name = &n.manifest.plugin.name;
@@ -550,8 +556,9 @@ impl Inner {
                 Some(format!("插件 {name} 是 native 插件，但没有提供装入入口"))
             }
             LoaderKind::Native | LoaderKind::ContractOnly => None,
+            LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc if n.factory.is_some() => None,
             other => Some(format!(
-                "找不到加载器: 插件 {name} 需要 {} 加载器，M1 只支持 native",
+                "找不到加载器: 插件 {name} 需要 {} 加载器",
                 other.as_str()
             )),
         }
@@ -620,7 +627,8 @@ impl Inner {
                 self.registry.clone(),
                 self.router.clone(),
             )
-            .with_contracts(self.contracts.clone());
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
             let created = self
                 .run_callback("装入", async {
                     instance = Some(factory.create(host).await?);
@@ -718,6 +726,7 @@ impl Inner {
         self.transition(node, PluginState::Stopped, None);
         self.transition(node, PluginState::Unloaded, None);
         self.router.release_owner(n.instance_id);
+        self.loaders.remove_owner(n.instance_id);
         self.release_slot(node);
     }
 
@@ -725,6 +734,7 @@ impl Inner {
         let n = &self.nodes[node];
         self.transition(node, PluginState::Unloaded, None);
         self.router.release_owner(n.instance_id);
+        self.loaders.remove_owner(n.instance_id);
         self.release_slot(node);
     }
 

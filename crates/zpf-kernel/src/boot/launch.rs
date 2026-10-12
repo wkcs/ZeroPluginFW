@@ -10,7 +10,7 @@
 //! - **单个插件失败**不会让 `build` 失败，而是通过 [`KernelBuilder::reject`] 记入内核：
 //!   它在 [`Kernel::status`] 里是 `Failed`（带原因），并在内核启动时广播一条生命周期事件。
 //!   这类失败包括：找不到满足版本要求的插件（或它的硬依赖）、清单里没有当前宿主的目标三元组、
-//!   产物路径不合法、动态库无法装入或 ABI 不兼容、配置无法序列化、使用了 M1 不支持的 `loader_override`。
+//!   产物路径不合法、动态库无法装入或 ABI 不兼容、配置无法序列化、加载器未知或 wasm/js/proc 的产物缺失。
 //!
 //! 被拒绝的插件**不进入依赖图**，所以依赖它的插件在启动的第一阶段就会因为“依赖不在应用中”
 //! （硬依赖缺失，或能力依赖的提供者不足）而 `Failed`，而不是走图里的 `blocked_by` 跳过规则
@@ -26,10 +26,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zpf_abi::StaticPlugin;
 
+use super::deferred::DeferredLoaderFactory;
 use super::dynamic::{artifact_path, DynamicFactory};
 use super::HOST_TARGET;
 use crate::contract::ContractRegistry;
-use crate::error::ConfigError;
+use crate::error::{ConfigError, ErrorCode, ZpfError};
 use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec};
 use crate::manifest::{LoaderKind, Manifest};
 use crate::profile::{AppProfile, KernelSection, PluginRequest};
@@ -257,24 +258,20 @@ fn plugin_spec(
     let identity = plugin.manifest.identity();
     let context = |why: String| format!("装入插件 {identity} 失败: {why}");
 
-    if let Some(loader) = &plugin.loader_override {
-        return Err(context(format!(
-            "M1 不支持 loader_override = \"{loader}\"（进程外加载器在 M3）"
-        )));
-    }
+    let loader = effective_loader(plugin).map_err(context)?;
     let config = config_bytes(plugin).map_err(context)?;
 
-    let spec = match &plugin.root {
-        // 静态插件：入口就在可执行文件里，不读目录
-        None => {
-            let static_plugin = static_plugins
-                .iter()
-                .find(|s| is_same_plugin(s, &plugin.manifest))
-                .ok_or_else(|| context("内部错误: 找不到对应的静态插件".into()))?;
-            PluginSpec::static_native(static_plugin).map_err(|e| context(e.to_string()))?
-        }
-        Some(root) => match plugin.manifest.runtime.loader {
-            LoaderKind::Native => {
+    let spec = match loader {
+        LoaderKind::Native => match &plugin.root {
+            // 静态插件：入口就在可执行文件里，不读目录
+            None => {
+                let static_plugin = static_plugins
+                    .iter()
+                    .find(|s| is_same_plugin(s, &plugin.manifest))
+                    .ok_or_else(|| context("内部错误: 找不到对应的静态插件".into()))?;
+                PluginSpec::static_native(static_plugin).map_err(|e| context(e.to_string()))?
+            }
+            Some(root) => {
                 // I-1：缺目标三元组在引导校验阶段就拒绝，而不是等到加载时
                 let relative = plugin
                     .manifest
@@ -284,11 +281,66 @@ fn plugin_spec(
                 let factory = DynamicFactory::load(&path).map_err(|e| context(e.to_string()))?;
                 PluginSpec::new(plugin.manifest.clone(), factory.into_factory())
             }
-            // 没有代码的包，以及 M1 尚无加载器的 wasm/js/proc：交给内核按它的规则处理
-            _ => PluginSpec::contract_only(plugin.manifest.clone()),
         },
+        LoaderKind::ContractOnly => PluginSpec::contract_only(plugin.manifest.clone()),
+        LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc => {
+            let root = plugin
+                .root
+                .as_deref()
+                .ok_or_else(|| context("静态插件的加载器必须是 native".into()))?;
+            let entry = plugin
+                .manifest
+                .runtime
+                .entry
+                .as_deref()
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .ok_or_else(|| context("清单缺少 `entry`".into()))?;
+            let path = artifact_path(root, entry).map_err(|e| context(e.to_string()))?;
+            ensure_artifact_file(&path).map_err(context)?;
+            let absolute = std::path::absolute(&path)
+                .map_err(|e| context(format!("无法确定产物 {} 的绝对路径: {e}", path.display())))?;
+            let factory = Arc::new(DeferredLoaderFactory::new(
+                loader.as_str(),
+                absolute,
+                config.clone(),
+                plugin.manifest.runtime.lifecycle.clone(),
+            ));
+            PluginSpec::new(plugin.manifest.clone(), factory)
+        }
     };
     Ok(spec.with_config(config))
+}
+
+/// 有 `loader_override` 时用它，否则用清单的 `runtime.loader`。
+fn effective_loader(plugin: &ResolvedPlugin) -> Result<LoaderKind, String> {
+    let Some(raw) = plugin.loader_override.as_deref() else {
+        return Ok(plugin.manifest.runtime.loader);
+    };
+    match raw {
+        "native" => Ok(LoaderKind::Native),
+        "wasm" => Ok(LoaderKind::Wasm),
+        "js" => Ok(LoaderKind::Js),
+        "proc" => Ok(LoaderKind::Proc),
+        "none" => Ok(LoaderKind::ContractOnly),
+        other => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("未知的加载器 \"{other}\""),
+        )
+        .to_string()),
+    }
+}
+
+/// `entry` 解析出来的路径必须是插件根目录内已经存在的普通文件。
+fn ensure_artifact_file(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!("产物 {} 不是普通文件", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("NotFound: 产物 {} 不存在", path.display()))
+        }
+        Err(e) => Err(format!("无法访问产物 {}: {e}", path.display())),
+    }
 }
 
 fn is_same_plugin(plugin: &StaticPlugin, manifest: &Manifest) -> bool {
@@ -312,13 +364,25 @@ fn config_bytes(plugin: &ResolvedPlugin) -> Result<Bytes, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
     use std::fs;
+    use std::sync::{Arc, Mutex};
 
-    use zpf_abi::{status, ZHostApi, ZInstance, ZPluginEntry, ABI_MAJOR, ABI_MINOR};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use zpf_abi::{
+        codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZInstance, ZInstanceVTable,
+        ZLoadRequest, ZLoaderVTable, ZPluginEntry, ZResult, ZStreamParams, ABI_MAJOR, ABI_MINOR,
+    };
 
     use super::*;
     use crate::contract::ContractVerdict;
+    use crate::error::{ErrorCode, Result, ZpfError};
+    use crate::host::{HostCtx, PluginFactory};
+    use crate::instance::{Call, Codec, Instance, Reply};
+    use crate::router::{BindMode, InvokeOpts};
     use crate::state::PluginState;
+    use crate::stream::StreamEnd;
     use crate::testutil::{fp, manifest_toml, FakeContracts, InitHook, MockFactory, MockInstance};
 
     /// 一个应用目录：`zpf.app.toml` 加 `plugins/` 目录来源。
@@ -364,6 +428,16 @@ mod tests {
             fs::create_dir_all(&root).unwrap();
             let extra = format!("{extra}\n[runtime.native.targets]\n{targets}\n");
             fs::write(root.join("zpf.toml"), manifest_toml(name, version, &extra)).unwrap();
+        }
+
+        /// 写一个 `loader = "wasm"` 的包，并在旁边放一个空的 `plugin.wasm`。
+        fn write_wasm_guest(&self, folder: &str, name: &str, extra: &str) {
+            let root = self.plugins_dir().join(folder);
+            fs::create_dir_all(&root).unwrap();
+            let text = manifest_toml(name, "1.0.0", extra)
+                .replace("loader = \"native\"", "loader = \"wasm\"");
+            fs::write(root.join("zpf.toml"), text).unwrap();
+            fs::write(root.join("plugin.wasm"), []).unwrap();
         }
 
         /// 写一个没有代码的包（`loader = "none"`），不需要动态库就能启动到 `Active`。
@@ -634,18 +708,387 @@ mod tests {
         assert_eq!(kernel.status().len(), 1, "{:?}", kernel.status());
     }
 
-    #[test]
-    fn loader_override_is_rejected_explicitly() {
-        let app = App::new();
-        app.write_contract_only("a", "test.a", "1.0.0", "");
-        app.write_profile(
-            "\"test.a\" = { version = \"^1\", loader_override = \"proc\" }",
-            "",
-        );
-        let kernel = app.boot().build().unwrap();
-        assert_eq!(status_of(&kernel, "test.a").state, PluginState::Failed);
-        assert!(reason_of(&kernel, "test.a").contains("loader_override"));
+    /// 登记 kind 为 `wasm` 的 native 加载器。`ctrl` 非空时，`load` 记下路径并交回 echo 实例。
+    struct NativeLoaderFactory {
+        kind: &'static str,
+        ctrl: Option<Arc<LoaderCtrl>>,
+        host: Mutex<Option<HostCtx>>,
     }
+
+    struct LoaderCtrl {
+        path: Mutex<Option<String>>,
+    }
+
+    struct NativeLoaderInstance {
+        kind: &'static str,
+        ctrl: Option<Arc<LoaderCtrl>>,
+        host: HostCtx,
+    }
+
+    impl NativeLoaderFactory {
+        fn recording() -> Arc<Self> {
+            Arc::new(Self {
+                kind: "wasm",
+                ctrl: Some(Arc::new(LoaderCtrl {
+                    path: Mutex::new(None),
+                })),
+                host: Mutex::new(None),
+            })
+        }
+
+        fn registering() -> Arc<Self> {
+            Arc::new(Self {
+                kind: "wasm",
+                ctrl: None,
+                host: Mutex::new(None),
+            })
+        }
+
+        fn host(&self) -> HostCtx {
+            self.host.lock().unwrap().clone().expect("实例尚未创建")
+        }
+    }
+
+    #[async_trait]
+    impl PluginFactory for NativeLoaderFactory {
+        async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+            *self.host.lock().unwrap() = Some(host.clone());
+            Ok(Arc::new(NativeLoaderInstance {
+                kind: self.kind,
+                ctrl: self.ctrl.clone(),
+                host,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl Instance for NativeLoaderInstance {
+        async fn init(&self, _config: Bytes) -> Result<()> {
+            let (this, vtable) = match &self.ctrl {
+                Some(ctrl) => (
+                    Arc::as_ptr(ctrl).cast_mut().cast::<c_void>(),
+                    &RECORDING_LOADER as *const ZLoaderVTable,
+                ),
+                None => (std::ptr::null_mut(), &STUB_LOADER as *const ZLoaderVTable),
+            };
+            // 登记发生在 init，而不是 create：加载器要等宿主函数表可用之后才能登记。
+            self.host
+                .loaders()
+                .register(self.host.instance_id(), self.kind, this, vtable)
+        }
+
+        async fn start(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn invoke(&self, _call: Call) -> Result<Reply> {
+            Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "加载器不接受调用",
+            ))
+        }
+
+        async fn open_stream(&self, _call: Call, _end: StreamEnd) -> Result<()> {
+            Err(ZpfError::new(ErrorCode::InvalidArgument, "加载器不接受流"))
+        }
+    }
+
+    fn loader_manifest(name: &str, contracts: &str) -> Manifest {
+        let extra = format!(
+            "[[provides]]\ninterface = \"zpf.kernel/loader@1.0.0\"\n\
+             attributes = {{ kind = \"wasm\" }}\n{contracts}"
+        );
+        Manifest::parse(&manifest_toml(name, "1.0.0", &extra), "t.toml").unwrap()
+    }
+
+    #[tokio::test]
+    async fn wasm_plugin_is_loaded_through_the_registered_loader() {
+        let app = App::new();
+        app.write_wasm_guest(
+            "guest",
+            "test.guest",
+            "entry = \"plugin.wasm\"\n\
+             [[provides]]\ninterface = \"test.guest/echo@1.0.0\"\n",
+        );
+        app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+        let loader = NativeLoaderFactory::recording();
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(PluginSpec::new(
+                loader_manifest("test.loader", "[contracts]\n\"test.guest\" = \"^1\"\n"),
+                loader.clone(),
+            ))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let path = loader
+            .ctrl
+            .as_ref()
+            .unwrap()
+            .path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("load 应当收到路径");
+        assert!(
+            path.ends_with("plugin.wasm"),
+            "load 收到的路径应以 plugin.wasm 结尾: {path}"
+        );
+
+        let host = loader.host();
+        let target = host
+            .lookup_one("test.guest/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+        let reply = host
+            .invoke(
+                target,
+                "echo",
+                Bytes::from_static(b"hi"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&reply.payload[..], b"hi");
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn missing_loader_fails_the_plugin_at_create() {
+        let app = App::new();
+        app.write_wasm_guest("guest", "test.guest", "entry = \"plugin.wasm\"\n");
+        app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+        // 图上有加载器边，但 init 不登记 kind，失败发生在延迟工厂的 create。
+        let provider = Arc::new(MockFactory::new(MockInstance::new("test.loader")));
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(PluginSpec::new(
+                loader_manifest("test.loader", ""),
+                provider,
+            ))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Failed);
+        let reason = reason_of(&kernel, "test.guest");
+        assert!(reason.contains("找不到"), "{reason}");
+        assert!(reason.contains("wasm"), "{reason}");
+        assert!(!reason.contains("M1 不支持"), "{reason}");
+        assert!(
+            reason.contains("装入"),
+            "应当在 create 失败，而不是引导阶段拒绝: {reason}"
+        );
+        assert_eq!(status_of(&kernel, "test.loader").state, PluginState::Active);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_loader_kind_is_rejected() {
+        let app = App::new();
+        app.write_profile("", "");
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(PluginSpec::new(
+                loader_manifest("test.loader.a", ""),
+                NativeLoaderFactory::registering(),
+            ))
+            .plugin(PluginSpec::new(
+                loader_manifest("test.loader.b", ""),
+                NativeLoaderFactory::registering(),
+            ))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let status = kernel.status();
+        let failed: Vec<_> = status
+            .iter()
+            .filter(|s| s.state == PluginState::Failed)
+            .collect();
+        let active: Vec<_> = status
+            .iter()
+            .filter(|s| s.state == PluginState::Active)
+            .collect();
+        assert_eq!(failed.len(), 1, "{status:?}");
+        assert_eq!(active.len(), 1, "{status:?}");
+        let reason = failed[0].reason.as_deref().unwrap_or("");
+        assert!(reason.contains("InvalidArgument"), "{reason}");
+        assert!(reason.contains("wasm"), "{reason}");
+        kernel.shutdown().await;
+    }
+
+    struct EchoInst {
+        api: *const ZHostApi,
+    }
+
+    unsafe fn release_bytes(bytes: &ZBytes) {
+        // SAFETY: 按值复制出一份 `ZBytes` 再释放。调用方保证这份所有权尚未释放。
+        let mut owned = unsafe { std::ptr::read(bytes) };
+        unsafe { owned.release() };
+    }
+
+    unsafe fn release_call(mut call: ZCall) {
+        unsafe {
+            call.method.release();
+            call.payload.release();
+            call.caller.release();
+            call.origin.release();
+            call.traceparent.release();
+            call.headers.release();
+            call.handles.release();
+        }
+    }
+
+    unsafe fn release_result(mut result: ZResult) {
+        unsafe {
+            result.payload.release();
+            result.details.release();
+            result.handles.release();
+        }
+    }
+
+    fn complete_ok(done: &ZCompletion, payload: &[u8], codec_id: u8) {
+        let result = ZResult::ok(ZBytes::borrowed(payload), codec_id);
+        // SAFETY: `done` 由内核提供；借用的载荷在 `complete` 返回前被复制。
+        unsafe { (done.complete)(done.ctx, result) };
+    }
+
+    unsafe extern "C" fn recording_load(
+        this: *mut c_void,
+        req: *const ZLoadRequest,
+        out: *mut ZInstance,
+    ) -> u32 {
+        // SAFETY: `this` 是 `LoaderCtrl` 的 `Arc` 指针，工厂持有另一份引用；
+        // `req` 由内核填写，拥有的缓冲在返回前释放。
+        let req = unsafe { &*req };
+        let path = std::str::from_utf8(unsafe { req.path.as_slice() })
+            .unwrap_or("")
+            .to_string();
+        let ctrl = unsafe { &*this.cast::<LoaderCtrl>() };
+        *ctrl.path.lock().unwrap() = Some(path);
+        unsafe {
+            release_bytes(&req.path);
+            release_bytes(&req.config);
+            release_bytes(&req.permissions);
+            release_bytes(&req.options);
+            *out = ZInstance {
+                this: Box::into_raw(Box::new(EchoInst { api: req.host })).cast::<c_void>(),
+                vtable: &ECHO_VTABLE,
+            };
+        }
+        status::OK
+    }
+
+    unsafe extern "C" fn stub_load(
+        _this: *mut c_void,
+        req: *const ZLoadRequest,
+        _out: *mut ZInstance,
+    ) -> u32 {
+        // SAFETY: 同 `recording_load`，只释放拥有的缓冲。
+        let req = unsafe { &*req };
+        unsafe {
+            release_bytes(&req.path);
+            release_bytes(&req.config);
+            release_bytes(&req.permissions);
+            release_bytes(&req.options);
+        }
+        status::INTERNAL
+    }
+
+    unsafe extern "C" fn echo_init(this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
+        // SAFETY: `this` 是 `load` 交出的 `EchoInst`，`config` 的所有权已转移过来。
+        unsafe { config.release() };
+        let me = unsafe { &*this.cast::<EchoInst>() };
+        let api = unsafe { &*me.api };
+        let result = unsafe {
+            (api.register)(
+                api.host,
+                ZBytes::borrowed(b"test.guest/echo@1.0.0"),
+                ZBytes::EMPTY,
+            )
+        };
+        let code = result.code;
+        unsafe { release_result(result) };
+        if code == status::OK {
+            complete_ok(&done, b"", codec::RAW);
+        } else {
+            let err = ZResult::err(code, false, ZBytes::borrowed(b"register failed"));
+            unsafe { (done.complete)(done.ctx, err) };
+        }
+    }
+
+    unsafe extern "C" fn echo_start(_this: *mut c_void, done: ZCompletion) {
+        complete_ok(&done, b"", codec::RAW);
+    }
+
+    unsafe extern "C" fn echo_stop(_this: *mut c_void, done: ZCompletion) {
+        complete_ok(&done, b"", codec::RAW);
+    }
+
+    unsafe extern "C" fn echo_invoke(_this: *mut c_void, call: ZCall, done: ZCompletion) {
+        // SAFETY: `call` 的缓冲所有权已转移过来，复制载荷后再释放。
+        let payload = unsafe { call.payload.as_slice() }.to_vec();
+        let codec_id = call.codec;
+        unsafe { release_call(call) };
+        complete_ok(&done, &payload, codec_id);
+    }
+
+    unsafe extern "C" fn echo_cancel(_this: *mut c_void, _call_id: u64) {}
+
+    unsafe extern "C" fn echo_stream_open(
+        _this: *mut c_void,
+        call: ZCall,
+        _sid: u64,
+        _params: ZStreamParams,
+        done: ZCompletion,
+    ) {
+        unsafe { release_call(call) };
+        complete_ok(&done, b"", codec::RAW);
+    }
+
+    unsafe extern "C" fn echo_stream_frame(_this: *mut c_void, _sid: u64, mut frame: ZFrame) {
+        unsafe { frame.data.release() };
+    }
+
+    unsafe extern "C" fn echo_stream_grant(_this: *mut c_void, _sid: u64, _credit: u32) {}
+
+    unsafe extern "C" fn echo_destroy(this: *mut c_void) {
+        // SAFETY: `destroy` 只调用一次，`this` 来自 `Box::into_raw`。
+        drop(unsafe { Box::from_raw(this.cast::<EchoInst>()) });
+    }
+
+    static RECORDING_LOADER: ZLoaderVTable = ZLoaderVTable {
+        size: std::mem::size_of::<ZLoaderVTable>(),
+        load: recording_load,
+    };
+
+    static STUB_LOADER: ZLoaderVTable = ZLoaderVTable {
+        size: std::mem::size_of::<ZLoaderVTable>(),
+        load: stub_load,
+    };
+
+    static ECHO_VTABLE: ZInstanceVTable = ZInstanceVTable {
+        size: std::mem::size_of::<ZInstanceVTable>(),
+        init: echo_init,
+        start: echo_start,
+        stop: echo_stop,
+        invoke: echo_invoke,
+        cancel: echo_cancel,
+        stream_open: echo_stream_open,
+        stream_frame: echo_stream_frame,
+        stream_grant: echo_stream_grant,
+        destroy: echo_destroy,
+    };
 
     #[tokio::test]
     async fn dependents_of_a_rejected_plugin_fail_with_an_unsatisfied_dependency() {

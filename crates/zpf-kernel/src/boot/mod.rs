@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+mod deferred;
 pub mod dynamic;
 mod launch;
 
