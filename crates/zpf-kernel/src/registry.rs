@@ -4,7 +4,8 @@
 //! - 写路径用一把互斥锁串行化，每次变更后原子地替换快照；
 //! - 插件在 `init` 阶段注册能力，此时能力处于“待发布”状态，对查找不可见；
 //!   插件进入 `Active` 时由生命周期编排调用 [`Registry::publish`] 一次性发布；
-//! - 停止前调用 [`Registry::withdraw`]，能力从快照中原子移除。
+//! - 停止前调用 [`Registry::withdraw`]，能力从快照中原子移除；
+//!   [`Registry::unregister`] 只撤回其中一条注册。
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -244,6 +245,45 @@ impl Registry {
             added.len()
         };
         added
+    }
+
+    /// 撤回该实例名下的一条注册。
+    ///
+    /// 待发布表和已发布索引都会删掉这一条，查找不再返回它；同实例的其他注册保留。
+    /// 找不到该注册号，或它属于别的实例时返回 `NotFound`。重复撤回同样返回 `NotFound`。
+    pub(crate) fn unregister(&self, instance: InstanceId, id: RegistrationId) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut found_pending = false;
+        if let Some(pending) = inner.pending.get_mut(&instance) {
+            let before = pending.len();
+            pending.retain(|item| item.id != id);
+            found_pending = pending.len() != before;
+        }
+        if found_pending {
+            if inner
+                .pending
+                .get(&instance)
+                .is_some_and(|pending| pending.is_empty())
+            {
+                inner.pending.remove(&instance);
+            }
+            return Ok(());
+        }
+
+        let Some(pos) = inner
+            .published
+            .iter()
+            .position(|entry| entry.reg_id == id && entry.instance_id() == instance)
+        else {
+            return Err(ZpfError::new(
+                ErrorCode::NotFound,
+                format!("注册号 {id} 不存在，或不属于实例 {instance}"),
+            ));
+        };
+        let removed = inner.published.remove(pos);
+        self.snapshot.store(Arc::new(inner.published.clone()));
+        let _ = self.events.send(RegistryEvent::Removed(removed));
+        Ok(())
     }
 
     /// 移除该实例的全部能力（待发布的和已发布的）。可以重复调用。
@@ -607,6 +647,57 @@ mod tests {
         assert_eq!(reg.lookup_all(&q).len(), 1);
         assert!(reg.withdraw(a.id()).is_empty());
         assert_eq!(reg.list().len(), 1);
+    }
+
+    #[test]
+    fn unregister_removes_only_that_registration() {
+        let reg = Registry::new();
+        let (_mock, slot) = mock_slot("a");
+        let a = reg
+            .register(slot.id(), iface("test.echo/alpha@1.0.0"), attrs(&[]))
+            .unwrap();
+        let b = reg
+            .register(slot.id(), iface("test.echo/beta@1.0.0"), attrs(&[]))
+            .unwrap();
+        reg.publish(&slot);
+
+        reg.unregister(slot.id(), a).unwrap();
+        let listed = reg.list();
+        assert!(
+            listed
+                .iter()
+                .all(|e| e.interface.to_string() != "test.echo/alpha@1.0.0"),
+            "撤回后列表不再包含第一条"
+        );
+        assert!(
+            reg.lookup_all(&query(&fp(), "test.echo/alpha@^1", ""))
+                .is_empty(),
+            "撤回后查找不再返回第一条"
+        );
+        assert!(listed.iter().any(|e| e.reg_id == b), "第二条仍在列表中");
+        assert_eq!(
+            reg.lookup_one(&query(&fp(), "test.echo/beta@^1", ""))
+                .unwrap()
+                .reg_id,
+            b
+        );
+
+        assert_eq!(
+            reg.unregister(slot.id(), a).unwrap_err().code,
+            ErrorCode::NotFound,
+            "重复撤回同一注册号"
+        );
+        let other = InstanceId::next();
+        assert_ne!(other, slot.id());
+        assert_eq!(
+            reg.unregister(other, b).unwrap_err().code,
+            ErrorCode::NotFound,
+            "别的实例不能撤回这条注册"
+        );
+        assert!(
+            reg.list().iter().any(|e| e.reg_id == b),
+            "错误的实例撤回后第二条仍在"
+        );
     }
 
     #[test]

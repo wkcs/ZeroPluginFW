@@ -113,6 +113,11 @@ impl HostCtx {
         self.registry.register(self.caller.instance, id, merged)
     }
 
+    /// 按注册号撤回本实例的一条能力。找不到、或注册号属于别的实例时返回 `NotFound`。
+    pub fn unregister(&self, registration: u64) -> Result<()> {
+        self.registry.unregister(self.caller.instance, registration)
+    }
+
     /// 取走 `zpf.fingerprint` 与 `zpf.contract-tree`（它们不进入注册表），交给 [`ContractRegistry`] 校验。
     ///
     /// - 指纹格式非法：`InvalidArgument`；

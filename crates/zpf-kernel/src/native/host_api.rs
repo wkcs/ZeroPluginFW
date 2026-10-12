@@ -613,16 +613,13 @@ unsafe extern "C" fn host_register_loader(
     })
 }
 
-unsafe extern "C" fn host_unregister(host: *mut c_void, _registration: u64) -> ZResult {
+unsafe extern "C" fn host_unregister(host: *mut c_void, registration: u64) -> ZResult {
     guard_result("unregister", || {
         // SAFETY: 同 `host_register`。
         let state = unsafe { state_ref(host) };
         state.ensure_open()?;
-        Ok(ZResult::err(
-            status::UNAVAILABLE,
-            false,
-            ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
-        ))
+        state.host.unregister(registration)?;
+        Ok(ZResult::ok(ZBytes::EMPTY, codec::RAW))
     })
 }
 
