@@ -144,6 +144,10 @@ impl KernelBuilder {
     }
 
     /// 构建依赖图。有环或有重复插件时拒绝，不会启动任何东西。
+    ///
+    /// 必须在 tokio 运行时内调用。路由在这里捕获 `Handle::try_current()`，
+    /// 供最后一份 `own` 引用丢弃时发送 `$release`。不在运行时内创建时，
+    /// `$release` 只记一条 `tracing::debug!`，不会发给提供者。
     pub fn build(self) -> std::result::Result<Kernel, KernelError> {
         let mut seen = HashSet::new();
         for spec in &self.plugins {

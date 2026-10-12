@@ -345,12 +345,23 @@ impl Env {
 
     /// 通过内核路由调用第 `index` 个插件的 `method`，载荷编码为 `Raw`。
     pub async fn call(&self, index: usize, method: &str, payload: Bytes) -> KernelResult<Reply> {
+        self.call_with(index, method, payload, Codec::Raw).await
+    }
+
+    /// 通过内核路由调用第 `index` 个插件的 `method`，载荷使用给定编码。
+    pub async fn call_with(
+        &self,
+        index: usize,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+    ) -> KernelResult<Reply> {
         self.host()
             .invoke(
                 self.targets[index],
                 method,
                 payload,
-                Codec::Raw,
+                codec,
                 InvokeOpts::default(),
             )
             .await

@@ -68,6 +68,9 @@ pub mod zpf_session {
         }
 
         /// 资源 `session`：远端代理或本地对象。远端句柄在丢弃时自动释放。
+        ///
+        /// 调用在内核接手前失败（参数非法或准入失败）时，`own` 句柄仍留在调用方名下，不会被回收。
+        /// 句柄作为调用目标或 `release` 参数无效时返回 `NotFound`；作为本次请求的 `handles` 参数无效时返回 `InvalidArgument`。
         #[derive(Debug)]
         pub struct Session {
             inner: ::zpf_sdk::contract::Resource<dyn SessionResource>,
@@ -175,6 +178,9 @@ pub mod zpf_session {
         }
 
         /// 接口 `chat` 的客户端。
+        ///
+        /// 调用在内核接手前失败（参数非法或准入失败）时，`own` 句柄仍留在调用方名下，不会被回收。
+        /// 句柄作为调用目标或 `release` 参数无效时返回 `NotFound`；作为本次请求的 `handles` 参数无效时返回 `InvalidArgument`。
         pub struct ChatClient {
             ctx: ::zpf_sdk::HostContext,
             svc: ::zpf_sdk::ServiceRef,

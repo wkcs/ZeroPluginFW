@@ -1,4 +1,4 @@
-//! 跨边界调用延迟基准（ADR-004）：1 KiB 载荷、`Raw` 编码、不含 CBOR。
+//! 跨边界调用延迟基准（ADR-004）：1 KiB 载荷。`a_full_wt*` 是 `Raw`、不含 CBOR；`a_full_cbor_wt*` 含 CBOR 编解码。
 //!
 //! 运行（在仓库根目录，**release**，只在 `cargo bench` 时运行，不进入 `cargo test`）：
 //!
@@ -19,6 +19,7 @@
 //! | `floor_thread_roundtrip` | 下限参照：两个普通线程用 `mpsc` 往返一次 1 KiB（不涉及 SDK、tokio、FFI），即操作系统的“唤醒另一个线程再被唤醒回来”的开销 |
 //! | `floor_tokio_spawn_hop` | 下限参照：向另一个 1 工作线程的 tokio 运行时 `spawn` 一个立即完成的任务并 `await` 它（SDK 跨运行时调度的模式，不含 FFI） |
 //! | `a_full_wt{1,2}` | **(a)** 方案 A 全链路：内核 `Router` -> `NativeInstance` -> dlopen 的 cdylib（SDK 自建运行时，工作线程处理）-> `ZCompletion` -> 返回 |
+//! | `a_full_cbor_wt{1,2}` | 与 `a_full_wt*` 同一条全链路，载荷是 1024 字节的 CBOR 字节串。计时含调用方编码、插件解码后再编码、调用方解码 |
 //! | `b_ffi_echo`、`b_ffi_yield` | **(b)** 方案 B 原型：dlopen 的 cdylib 导出返回 `FfiFuture` 的函数，宿主 tokio 运行时 `.await` |
 //! | `c_boundary_wt{1,2}_tokio` | **(c)** A 的“仅边界”原型：直接 `ZInstanceVTable.invoke` + `ZCompletion`，调用方是 tokio 任务（oneshot 唤醒） |
 //! | `c_boundary_wt1_sync` | (c) 的变体：调用方是普通线程，用 `mpsc` 阻塞等待（与 tokio 唤醒路径对照，帮助分析时间花在哪里） |
@@ -357,6 +358,44 @@ impl Bench {
         });
         self.rt.block_on(env.shutdown());
     }
+
+    /// 与 `a_full` 同一条内核路径，把 1024 字节编成 CBOR 字节串再调用 `echo_cbor`。
+    ///
+    /// 计时包含调用方 `to_vec`、插件 `from_slice` 后再 `to_vec`、调用方 `from_slice`。
+    /// 线上长度是 1027 字节（`0x59 0x04 0x00` 加 1024 字节）。
+    fn a_full_cbor(&mut self, worker_threads: u32) {
+        let name = format!("a_full_cbor_wt{worker_threads}");
+        if !self.enabled(&name) {
+            return;
+        }
+        let app = AppDir::create(&self.libs, Kind::Echo, 1, Some(worker_threads));
+        let env = self.rt.block_on(Env::start(app));
+        let raw = self.payload.clone();
+        let encode = move || {
+            let body = zpf_codec::serde_support::serde_bytes::Bytes::new(raw.as_ref());
+            Bytes::from(zpf_codec::serde_support::to_vec(&body).expect("CBOR 编码"))
+        };
+        let reply = self
+            .rt
+            .block_on(env.call_with(0, "echo_cbor", encode(), zpf_kernel::instance::Codec::Cbor))
+            .unwrap();
+        let decoded: zpf_codec::serde_support::serde_bytes::ByteBuf =
+            zpf_codec::serde_support::from_slice(&reply.payload).unwrap();
+        assert_eq!(decoded.as_ref(), self.payload.as_ref());
+        let raw = self.payload.clone();
+        self.run(&name, || async {
+            let body = zpf_codec::serde_support::serde_bytes::Bytes::new(raw.as_ref());
+            let payload = Bytes::from(zpf_codec::serde_support::to_vec(&body).unwrap());
+            let reply = env
+                .call_with(0, "echo_cbor", payload, zpf_kernel::instance::Codec::Cbor)
+                .await
+                .unwrap();
+            let decoded: zpf_codec::serde_support::serde_bytes::ByteBuf =
+                zpf_codec::serde_support::from_slice(&reply.payload).unwrap();
+            assert_eq!(black_box(decoded.len()), 1024);
+        });
+        self.rt.block_on(env.shutdown());
+    }
 }
 
 fn print_report(rows: &[Row]) {
@@ -386,7 +425,7 @@ fn main() {
         eprintln!("必须用 release 编译运行：cargo bench -p adr004-driver --bench boundary");
         std::process::exit(2);
     }
-    println!("# 跨边界调用延迟（1 KiB，Raw）\n\n## 测量环境\n");
+    println!("# 跨边界调用延迟（1 KiB；Raw 与 CBOR）\n\n## 测量环境\n");
     adr004_driver::sysinfo::print_environment();
     println!("- 插件构建 profile: release（由 build_plugin_libs(Profile::Release) 构建）");
 
@@ -420,6 +459,8 @@ fn main() {
     bench.c_boundary(2);
     bench.a_full(1);
     bench.a_full(2);
+    bench.a_full_cbor(1);
+    bench.a_full_cbor(2);
 
     bench.criterion.final_summary();
     print_report(&bench.rows);

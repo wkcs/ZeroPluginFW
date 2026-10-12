@@ -111,6 +111,8 @@ impl Boot {
     }
 
     /// 构建内核。失败语义见模块文档。
+    ///
+    /// 必须在 tokio 运行时内调用，否则对象的 `$release` 不会发出。见 [`KernelBuilder::build`](crate::kernel::KernelBuilder::build)。
     pub fn build(self) -> Result<Kernel, BootError> {
         Ok(self.into_builder()?.build()?)
     }

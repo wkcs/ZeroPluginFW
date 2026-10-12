@@ -17,4 +17,5 @@ zpf_export = []
 
 [dependencies]
 async-trait.workspace = true
+zpf-codec.workspace = true
 zpf-sdk.workspace = true

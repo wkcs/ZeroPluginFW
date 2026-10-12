@@ -405,6 +405,7 @@ impl Gen<'_> {
         out.line(format!(
             "/// 资源 `{resource}`：远端代理或本地对象。远端句柄在丢弃时自动释放。"
         ));
+        self.emit_handle_caller_notes(out);
         out.line("#[derive(Debug)]");
         out.open(format!("pub struct {rust} {{"));
         out.line(format!(
@@ -537,6 +538,7 @@ impl Gen<'_> {
         }
 
         out.line(format!("/// 接口 `{}` 的客户端。", iface.name));
+        self.emit_handle_caller_notes(out);
         out.open(format!("pub struct {client} {{"));
         out.line("ctx: ::zpf_sdk::HostContext,");
         out.line("svc: ::zpf_sdk::ServiceRef,");
@@ -1011,6 +1013,13 @@ impl Gen<'_> {
     /// 服务端 trait 的参数：record 字段规则，`borrow` 收到拥有的 `R`。
     fn server_ty(&self, ty: &Type) -> String {
         self.field_type(ty).0
+    }
+
+    /// 调用方必须知道的句柄失败语义（M2-3、M2-5）。
+    fn emit_handle_caller_notes(&self, out: &mut Writer) {
+        out.line("///");
+        out.line("/// 调用在内核接手前失败（参数非法或准入失败）时，`own` 句柄仍留在调用方名下，不会被回收。");
+        out.line("/// 句柄作为调用目标或 `release` 参数无效时返回 `NotFound`；作为本次请求的 `handles` 参数无效时返回 `InvalidArgument`。");
     }
 
     pub(crate) fn emit_docs(&self, out: &mut Writer, f: &Function, extra: Option<&str>) {

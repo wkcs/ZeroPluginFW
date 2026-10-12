@@ -94,7 +94,7 @@ interface chat {
 | 版本号 | `package` 必须带版本，这个版本就是契约版本（见 01 章和 05 章） |
 | 共享类型 | 放在名为 `types` 的 interface 中。`types` 不是可调用的接口，不能出现在 `[[provides]]` 中 |
 | 跨包引用 | 一个契约引用另一个契约的类型时，使用 WIT 的 `use other:pkg/types@1.x.{t}` 语法，并且必须在清单 `[contracts]` 中声明对方 |
-| 方法语义标注 | 写在文档注释中，例如 `/// @idempotent`。被标注为幂等的方法，SDK 在遇到 `Unavailable` 时可以自动重试 |
+| 方法语义标注 | 写在文档注释中，例如 `/// @idempotent`。生成的绑定只把这条标注写成文档注释（「本绑定不会自动重试」）。遇到 `Unavailable` 时不会自动重试 |
 | 禁止嵌套 option | `option<option<T>>` 无法用 CBOR 无歧义地表达，bindgen 遇到它会报错 |
 
 ## 3. 方法到内核调用的映射
@@ -273,7 +273,9 @@ impl ChatClient {
 }
 ```
 
-客户端方法是 `pub async fn`。下表是这些方法的返回类型（外层 `Result` 是传输错误）。`lookup` 仍是同步的 `pub fn`：
+客户端方法是 `pub async fn`。下表是这些方法的返回类型（外层 `Result` 是传输错误）。`lookup` 仍是同步的 `pub fn`。
+
+生成的客户端与资源类型还写明两条约定。调用在内核接手前失败（参数非法或准入失败）时，`own` 句柄仍留在调用方名下，不会被回收。句柄作为调用目标或 `release` 参数无效时返回 `NotFound`；作为本次请求的 `handles` 参数无效时返回 `InvalidArgument`。
 
 | WIT | 方法返回类型 |
 | --- | --- |

@@ -19,6 +19,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "zpf-abi",
+ "zpf-codec",
  "zpf-conformance",
  "zpf-kernel",
  "zpf-sdk",
@@ -1336,6 +1337,7 @@ name = "spike-echo"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "zpf-codec",
  "zpf-sdk",
 ]
 

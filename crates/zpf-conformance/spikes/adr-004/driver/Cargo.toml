@@ -19,6 +19,7 @@ spike-ffi = { path = "../plugins/spike-ffi" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 zpf-abi.workspace = true
+zpf-codec.workspace = true
 zpf-conformance = { path = "../../.." }
 zpf-kernel = { path = "../../../../zpf-kernel" }
 zpf-sdk.workspace = true

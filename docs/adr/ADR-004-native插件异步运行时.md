@@ -132,12 +132,29 @@ tokio 的全局状态（reactor、定时器）是按 crate 实例存在的。动
 
 **A 的生态兼容性达标**，reqwest 无需任何改造。
 
+### 测量四：含 CBOR 的全链路（M2 校准）
+
+定义与测量二的 (a) 相同：内核 `Router` → `NativeInstance` → dlopen 的 `spike-echo` → `ZCompletion`。差别只在载荷。`echo_cbor` 收到 1024 字节的 CBOR 字节串（线上 1027 字节，`0x59 0x04 0x00` 加数据），插件用 `zpf-codec` 的 serde 路径解码后再编码返回；计时包含调用方编码、这次调用、调用方解码。同一次运行里的 `echo` 仍是 1024 字节 `Raw`，用来对照。方法不变：release、`ADR004_SAMPLES=200000`、criterion `--warm-up-time 1 --measurement-time 3`，只跑名字含 `a_full` 的场景。
+
+环境：rustc 1.93.0，Darwin 25.3.0 arm64，Mac16,10，Apple M4，macOS 26.3，16 GiB。测量开始时 load average 9.13 / 5.89 / 4.98，机器不是空闲的。
+
+逐次计时 p50（200000 个样本）：
+
+| 场景 | 逐次 p50 | criterion slope |
+| --- | --- | --- |
+| `a_full_wt1`（Raw） | 5.8 µs | 6.5 µs |
+| `a_full_wt2`（Raw） | 8.5 µs | 9.2 µs |
+| `a_full_cbor_wt1` | 6.9 µs | 7.5 µs |
+| `a_full_cbor_wt2` | 8.7 µs | 9.1 µs |
+
+默认 `worker_threads = 2` 时，含 CBOR 的全链路 p50 是 8.7 µs，仍低于 10 章的 20 µs。同一次运行里 CBOR 比 Raw 多约 0.2 µs（`worker_threads = 2`）或约 1.1 µs（`worker_threads = 1`）。20 µs 的目标维持不变。
+
 ### 局限
 
 - 只在一台 macOS（Apple M4）上测量，没有 Linux 和 Windows 的数据；线程调度开销是平台相关的，Linux 上 A 的跨线程唤醒耗时可能不同。
 - 机器不是空闲的，没有绑核，数据带有真实的干扰。三轮之间 slope 的相对波动在约 3% 以内，结论（约 50 倍）远大于这个波动。
 - B 原型测量的是“宿主 tokio 任务直接 `.await` 插件返回的 `FfiFuture`”，没有包含 B 真实落地时可能增加的开销（例如宿主为每个调用 `spawn` 一个任务、`ZHostApi.spawn` 的回调）。即便加上一次宿主运行时内的任务调度，也远低于 A 的跨线程唤醒，因此不影响“数量级”的判断，但具体的 B 全链路数值需要在实现时重新测。
-- 只测了一元调用，没有测流；负载是 1 KiB 的 `Raw`，不含 CBOR 的编解码。
+- 测量二只测了一元调用，没有测流；负载是 1 KiB 的 `Raw`。含 CBOR 的一元全链路见测量四。流仍然没有测。
 
 ### 复现
 
@@ -153,6 +170,6 @@ cargo test -p adr004-driver --test reqwest_compat
 
 - `docs/design/03-运行时与加载器.md` 第 2.4 节。
 - **不做的事**：不实现 `[runtime.native] executor = "host"`，不为它追加 `ZHostApi.spawn`；`worker_threads` 默认值不改，仍是 2。
-- **性能目标已放宽**：A 的全链路 p50 实测为 8.9 µs（默认 `worker_threads = 2`）或 5.6 µs（`worker_threads = 1`），都高于原来 10 章“native 之间调用小于 5 µs”的目标。负责人决定放宽目标，10 章第 4 节已改为“小于 20 µs（含 CBOR）”。20 µs 是按实测值留出余量定的，没有 CBOR 编解码的实测数据支撑，M2 实现 `zpf-codec` 后需要用含 CBOR 的基准校准。
+- **性能目标已放宽，并已用 CBOR 校准**：测量二里不含 CBOR 的全链路 p50 为 8.9 µs（默认 `worker_threads = 2`）或 5.6 µs（`worker_threads = 1`），高于原来 10 章“小于 5 µs”的目标，因此放宽到“小于 20 µs（含 CBOR）”。测量四在同一条路径上补了 CBOR：默认 `worker_threads = 2` 的逐次 p50 为 8.7 µs，`worker_threads = 1` 为 6.9 µs。目标维持 20 µs。
 - **与实测相关的提示**：`worker_threads = 1` 比 2 更快、线程数减半、内存几乎相同。保持默认 2 是负责人的决定；如果将来对延迟敏感，可以按插件把 `[runtime.native] worker_threads` 配成 1，不需要改默认值。
 - **可逆**：选项 B 只需要在 `ZHostApi` 中追加一个 `spawn` 函数，通过 `abi_minor` 向后兼容，不会破坏已有的插件。
