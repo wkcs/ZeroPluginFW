@@ -419,21 +419,24 @@ fn finish_stream(hub: &StreamHub, sid: u64, outcome: Result<(), GuestFail>) {
     match outcome {
         Ok(()) => {
             slot.accept_ok();
-            if slot.begin_terminal() {
+            let send = slot.begin_terminal();
+            // 先封住接收端再发终止帧。测试看到终止帧时，流槽已经按两端结束摘掉。
+            hub.mark_receiver_gone(sid);
+            if send {
                 hub.send_end(sid);
             }
-            hub.mark_receiver_gone(sid);
         }
         Err(err) => {
             if slot.reject(err.code, err.retryable, &err.message) {
                 hub.remove(sid);
                 return;
             }
-            if slot.begin_terminal() {
+            let send = slot.begin_terminal();
+            slot.fail_writers(err.code, err.retryable, err.message.clone());
+            hub.mark_receiver_gone(sid);
+            if send {
                 hub.send_error(sid, err.code, err.retryable, &err.message);
             }
-            slot.fail_writers(err.code, err.retryable, err.message);
-            hub.mark_receiver_gone(sid);
         }
     }
 }
@@ -1134,6 +1137,22 @@ impl TestInstance {
         unsafe { (INSTANCE_VTABLE.stream_frame)(self.this, sid, frame) };
     }
 
+    /// 往这条流送一个结束帧。
+    pub fn push_end(&self, sid: u64) {
+        if self.this.is_null() {
+            return;
+        }
+        let frame = ZFrame {
+            kind: frame_kind::END,
+            code: 0,
+            retryable: 0,
+            _pad: [0; 7],
+            data: ZBytes::EMPTY,
+        };
+        // SAFETY: 同 `push_data`。
+        unsafe { (INSTANCE_VTABLE.stream_frame)(self.this, sid, frame) };
+    }
+
     /// 归还 guest 的发送额度。
     pub fn grant(&self, sid: u64, credit: u32) {
         if self.this.is_null() {
@@ -1141,6 +1160,16 @@ impl TestInstance {
         }
         // SAFETY: 同 `begin_stream`。
         unsafe { (INSTANCE_VTABLE.stream_grant)(self.this, sid, credit) };
+    }
+
+    /// 这条流是否还在表里。两端都结束后应为 false；sink 只还额度，不算还在。
+    pub fn has_stream(&self, sid: u64) -> bool {
+        if self.this.is_null() {
+            return false;
+        }
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        let adapter = unsafe { clone_adapter(self.this) };
+        adapter.streams.contains(sid)
     }
 
     pub fn canceller(&self) -> CallCanceller {

@@ -217,6 +217,14 @@ fn cancelled() -> Error {
     host_error(status::CANCELLED, "调用被取消", false)
 }
 
+/// 只查看完成码，不把应答从票里拿走。取消时句柄必须留到 `Drop`。
+fn ticket_has_ok(ticket: &InvokeTicket) -> bool {
+    lock_ticket(&ticket.inner)
+        .value
+        .as_ref()
+        .is_some_and(|value| value.code == status::OK)
+}
+
 /// 标记已置位时把应答留在票里，交给 `Drop` 去 `release_handle`。
 fn take_or_cancel(
     ticket: &InvokeTicket,
@@ -609,11 +617,17 @@ impl Host for State {
                 )),
             },
         };
+        // 先看内核有没有已经以成功完成，再丢掉票。取消时句柄留在票里，由 Drop 释放。
+        let kernel_accepted = replied.is_err() && ticket_has_ok(&ticket);
         drop(ticket);
         let value = match replied {
             Ok(value) => value,
             Err(err) => {
-                hub.remove(sid);
+                if kernel_accepted {
+                    hub.abandon_after_accept(sid, status::CANCELLED, "流打开被取消");
+                } else {
+                    hub.remove(sid);
+                }
                 return Err(err);
             }
         };
@@ -626,7 +640,7 @@ impl Host for State {
             }));
         }
         let Some(params) = ZStreamParams::from_le_bytes(&value.payload) else {
-            hub.remove(sid);
+            hub.abandon_after_accept(sid, status::INTERNAL, "内核返回的流参数长度不是 8 字节");
             return Err(host_error(
                 status::INTERNAL,
                 "内核返回的流参数长度不是 8 字节",
@@ -648,7 +662,9 @@ impl Host for State {
             }
             if let Some(frame) = slot.pop() {
                 if call_is_stopped(&shutdown, &call_stop) {
-                    slot.push_front(frame);
+                    if slot.unpop(frame) {
+                        self.stream_hub().grant_peer(sid, 1);
+                    }
                     return Err(cancelled());
                 }
                 return deliver_frame(self, sid, frame);
@@ -679,14 +695,9 @@ impl Host for State {
     }
 
     async fn stream_cancel(&mut self, sid: u64) {
-        self.stream_hub().push(
-            sid,
-            InFrame::Failed {
-                code: status::CANCELLED,
-                retryable: false,
-                message: "流被取消".into(),
-            },
-        );
+        // 调用级 `cancel` 仍返回 code 7。这里是 guest 主动取消一条流，
+        // 与 SDK 的 `StreamSender::fail` 一样通知内核。
+        self.stream_hub().guest_cancel(sid);
     }
 
     async fn log(&mut self, level: u8, message: String) {
@@ -790,7 +801,14 @@ async fn write_data(
                     slot.add_credit(1);
                     return Err(cancelled());
                 }
-                return state.stream_hub().send_data(sid, data).map_err(emit_error);
+                // 内核没收到这帧，窗口不能少 1。
+                return match state.stream_hub().send_data(sid, data) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        slot.add_credit(1);
+                        Err(emit_error(err))
+                    }
+                };
             }
         }
     }

@@ -12,10 +12,11 @@ use wasmtime_wasi_http::WasiHttpCtx;
 use crate::streams::StreamHub;
 
 /// 测试专用的阻塞门。guest 调用 `host.log` 且消息是 `hold` 时停在这里，
-/// 直到这次调用被 `cancel` 或 `destroy` 取消。
+/// 直到这次调用被 `cancel` 或 `destroy` 取消，或测试调用 [`HoldGate::release`]。
 pub struct HoldGate {
     entered: AtomicBool,
     exited: AtomicBool,
+    released: AtomicBool,
 }
 
 impl HoldGate {
@@ -23,7 +24,13 @@ impl HoldGate {
         Arc::new(Self {
             entered: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         })
+    }
+
+    /// 让停在 `hold` 上的 guest 继续执行，不把这次调用标成取消。
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
     }
 
     pub fn wait_entered(&self) {
@@ -144,7 +151,7 @@ impl State {
         self.host.get()
     }
 
-    /// 测试门：`log("hold")` 停到这次调用被取消。没有测试门时立刻返回。
+    /// 测试门：`log("hold")` 停到这次调用被取消，或测试放开这道门。没有测试门时立刻返回。
     pub(crate) async fn block_if_hold(&mut self, message: &str) {
         let Some(gate) = self.block.clone() else {
             return;
@@ -154,7 +161,7 @@ impl State {
         }
         gate.mark_entered();
         loop {
-            if self.call_stopped() {
+            if self.call_stopped() || gate.released.load(Ordering::SeqCst) {
                 gate.mark_exited();
                 return;
             }

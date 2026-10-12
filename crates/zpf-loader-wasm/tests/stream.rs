@@ -125,7 +125,9 @@ struct Seen {
     open_call_id: AtomicU64,
     open_entered: AtomicBool,
     hold_open: AtomicBool,
+    complete_on_cancel: AtomicBool,
     pending: Mutex<Option<ZCompletion>>,
+    grants: Mutex<Vec<(u64, u32)>>,
 }
 
 impl Default for Seen {
@@ -137,7 +139,9 @@ impl Default for Seen {
             open_call_id: AtomicU64::new(u64::MAX),
             open_entered: AtomicBool::new(false),
             hold_open: AtomicBool::new(false),
+            complete_on_cancel: AtomicBool::new(false),
             pending: Mutex::new(None),
+            grants: Mutex::new(Vec::new()),
         }
     }
 }
@@ -208,7 +212,19 @@ unsafe extern "C" fn stub_invoke(_: *mut c_void, _: u64, mut call: ZCall, done: 
     unsafe { (done.complete)(done.ctx, unavailable("invoke 桩")) };
 }
 
-unsafe extern "C" fn stub_cancel(_: *mut c_void, _: u64) {}
+unsafe extern "C" fn fake_cancel(host: *mut c_void, _call_id: u64) {
+    if host.is_null() {
+        return;
+    }
+    let seen = unsafe { &*host.cast::<Seen>() };
+    if !seen.complete_on_cancel.load(Ordering::SeqCst) {
+        return;
+    }
+    // 模拟内核在取消返回之前已经用成功完成了 open_stream，桥接已经起来。
+    if let Some(done) = lock(&seen.pending).take() {
+        finish_open(done);
+    }
+}
 
 unsafe extern "C" fn fake_open_stream(
     host: *mut c_void,
@@ -244,7 +260,13 @@ unsafe extern "C" fn record_frame(host: *mut c_void, _: u64, mut frame: ZFrame) 
     lock(&seen.frames).push(recorded);
 }
 
-unsafe extern "C" fn stub_stream_grant(_: *mut c_void, _: u64, _: u32) {}
+unsafe extern "C" fn record_grant(host: *mut c_void, sid: u64, credit: u32) {
+    if host.is_null() || credit == 0 {
+        return;
+    }
+    let seen = unsafe { &*host.cast::<Seen>() };
+    lock(&seen.grants).push((sid, credit));
+}
 
 unsafe extern "C" fn stub_release_handle(_: *mut c_void, _: u64) -> ZResult {
     ZResult::ok(ZBytes::EMPTY, codec::RAW)
@@ -286,10 +308,10 @@ fn fake_host(seen: &Seen) -> ZHostApi {
         lookup_one: fake_lookup_one,
         lookup_all: stub_lookup_all,
         invoke: stub_invoke,
-        cancel: stub_cancel,
+        cancel: fake_cancel,
         open_stream: fake_open_stream,
         stream_frame: record_frame,
-        stream_grant: stub_stream_grant,
+        stream_grant: record_grant,
         release_handle: stub_release_handle,
         log: record_log,
         register_loader: stub_register_loader,
@@ -595,6 +617,140 @@ fn wait_open(seen: &Seen, done: &std::sync::mpsc::Receiver<GuestOutcome>) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn grants_of(seen: &Seen, sid: u64) -> u32 {
+    lock(&seen.grants)
+        .iter()
+        .filter(|(item, _)| *item == sid)
+        .map(|(_, credit)| *credit)
+        .sum()
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool, what: &str) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("没有等到{what}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[tokio::test]
+async fn 接收端离开后再推入的数据帧归还额度() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let inst = open_provider("gone", &api).await;
+    let done = inst.begin_stream(10, 6, "count", b"0", 0, 1024);
+    let mut early = None;
+    wait_log(&seen, &done, "before-write", &mut early);
+    wait_until(
+        || {
+            lock(&seen.frames)
+                .iter()
+                .any(|frame| frame.kind == frame_kind::END)
+        },
+        "本端结束帧",
+    );
+    inst.push_data(6, b"late");
+    wait_until(|| grants_of(&seen, 6) >= 1, "离开后的额度归还");
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn stream_open_在内核成功之后被取消_随后的数据帧归还额度() {
+    let seen = Seen::default();
+    seen.hold_open.store(true, Ordering::SeqCst);
+    seen.complete_on_cancel.store(true, Ordering::SeqCst);
+    let api = fake_host(&seen);
+    let data = temp_data("open-cancel");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+    let opened = inst.invoke_raw(open_sid_call(8));
+    wait_open(&seen, &opened);
+    let sid = seen.open_sid.load(Ordering::SeqCst);
+    inst.cancel(8);
+    let out = opened
+        .recv_timeout(Duration::from_secs(10))
+        .expect("取消后 stream-open 没有结束");
+    assert_eq!(out.code, status::CANCELLED, "{}", text(&out));
+    inst.push_data(sid, b"late");
+    wait_until(
+        || grants_of(&seen, sid) >= 1,
+        "内核已接受后取消，迟到数据帧的额度归还",
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn stream_cancel_调用内核取消路径且已排队的数据帧仍可读() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let gate = zpf_loader_wasm::HoldGate::new();
+    let data = temp_data("stream-cancel");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(
+        &provider_wasm(),
+        perms.as_bytes(),
+        Some(std::sync::Arc::clone(&gate)),
+        Some(&api),
+    )
+    .await
+    .expect("装入提供者");
+    let done = inst.begin_stream(11, 8, "cancel-queued", b"", 0, 1024);
+    gate.wait_entered();
+    inst.push_data(8, b"hi");
+    gate.release();
+    let mut early = None;
+    wait_log(&seen, &done, "data:hi", &mut early);
+    wait_until(
+        || {
+            lock(&seen.frames)
+                .iter()
+                .any(|frame| frame.kind == frame_kind::ERROR && frame.code == status::CANCELLED)
+        },
+        "内核收到取消错误帧",
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 两端结束后表里不再留着这条流且数据帧归还额度() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let inst = open_provider("finished", &api).await;
+    let done = inst.begin_stream(12, 10, "echo", b"", 1, 1024);
+    let mut early = None;
+    wait_log(&seen, &done, "before-read", &mut early);
+    inst.push_data(10, b"hi");
+    wait_log(&seen, &done, "data:hi", &mut early);
+    inst.push_end(10);
+    wait_until(
+        || {
+            lock(&seen.frames)
+                .iter()
+                .any(|frame| frame.kind == frame_kind::END)
+        },
+        "本端结束帧",
+    );
+    assert!(!inst.has_stream(10), "两端都结束后表里不能再留着这条流");
+    let before = grants_of(&seen, 10);
+    assert!(before >= 1, "结束前到达的数据帧要还额度，实际 {before}");
+    inst.push_data(10, b"late");
+    wait_until(
+        || grants_of(&seen, 10) > before,
+        "摘掉之后的数据帧仍要还额度",
+    );
+    inst.destroy();
 }
 
 fn finish_pending(seen: &Seen) {

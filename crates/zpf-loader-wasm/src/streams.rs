@@ -3,10 +3,10 @@
 //! 内核的 `stream_frame` / `stream_grant` 不能阻塞，也不能去拿 `Store` 锁：
 //! guest 正卡在 `stream-read` 时，那把锁在宿主函数手里。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, Semaphore};
@@ -49,11 +49,28 @@ pub(crate) struct StreamFault {
     pub message: String,
 }
 
+/// 内核帧进入本端之后的处置。额度归还必须在放下流槽锁之后做，避免宿主回调再进来时把自己卡住。
+enum Ingest {
+    Quiet,
+    /// 这帧不再交给读者，调用方归还 1 点额度。
+    Grant,
+    /// 两端都已结束且没有读者，调用方摘掉流槽。
+    DropSlot,
+    PeerFailed {
+        code: u32,
+        retryable: bool,
+        message: String,
+        drop_slot: bool,
+    },
+}
+
 /// 全部流。奇数 sid 从 1 开始，由 guest 的 `stream-open` 分配。
 pub(crate) struct StreamHub {
     /// 下一次 guest 打开流要用的 sid。
     next_sid: AtomicU64,
     table: Mutex<HashMap<u64, Arc<StreamSlot>>>,
+    /// 已经摘掉、但内核仍可能送来扣过额度的数据帧。终止帧不占额度，条目留到实例结束。
+    sinks: Mutex<HashSet<u64>>,
     /// 调用 `stream_frame` / `stream_grant` 用。不形成 `&ZHostApi`。
     host: *const ZHostApi,
 }
@@ -68,6 +85,7 @@ impl StreamHub {
         Self {
             next_sid: AtomicU64::new(1),
             table: Mutex::new(HashMap::new()),
+            sinks: Mutex::new(HashSet::new()),
             host,
         }
     }
@@ -90,29 +108,74 @@ impl StreamHub {
         lock_map(&self.table).get(&sid).cloned()
     }
 
+    /// 内核还没把流建起来。摘掉即可，不必替不存在的窗口还额度。
     pub(crate) fn remove(&self, sid: u64) {
         lock_map(&self.table).remove(&sid);
     }
 
+    pub(crate) fn contains(&self, sid: u64) -> bool {
+        lock_map(&self.table).contains_key(&sid)
+    }
+
+    /// 还在队列里、尚未交给读者的数据帧数量。流已经摘掉时是 0。
+    #[cfg(test)]
+    pub(crate) fn queued_data(&self, sid: u64) -> usize {
+        self.get(sid).map(|slot| slot.queued_data()).unwrap_or(0)
+    }
+
     pub(crate) fn push(&self, sid: u64, frame: InFrame) {
         let Some(slot) = self.get(sid) else {
-            return;
-        };
-        if slot.receiver_gone.load(Ordering::SeqCst) {
-            if matches!(frame, InFrame::Data(_)) {
+            // 流槽可以先摘掉。对端已经扣过额度的数据帧不能因为 sid 不在表里就丢掉。
+            if matches!(frame, InFrame::Data(_)) && self.is_sink(sid) {
                 self.grant_peer(sid, 1);
             }
             return;
+        };
+        match slot.ingest(frame) {
+            Ingest::Quiet => {}
+            Ingest::Grant => self.grant_peer(sid, 1),
+            Ingest::DropSlot => self.forget_live(sid, &slot),
+            Ingest::PeerFailed {
+                code,
+                retryable,
+                message,
+                drop_slot,
+            } => {
+                slot.fail_writers(code, retryable, message);
+                if drop_slot {
+                    self.forget_live(sid, &slot);
+                }
+            }
         }
-        if let InFrame::Failed {
-            code,
-            retryable,
-            ref message,
-        } = frame
-        {
-            slot.fail_writers(code, retryable, message.clone());
+    }
+
+    /// guest 的 `stream-cancel`。与 `zpf-sdk` 的 `StreamSender::fail` 一样，
+    /// 用 `ZHostApi.stream_frame` 发一条取消错误帧通知内核。已经排在前面的数据帧仍留给 `stream-read`。
+    pub(crate) fn guest_cancel(&self, sid: u64) {
+        let Some(slot) = self.get(sid) else {
+            return;
+        };
+        if !slot.begin_terminal() {
+            return;
         }
-        slot.enqueue(frame);
+        slot.push_cancel_marker();
+        slot.fail_writers(status::CANCELLED, false, "流被取消".into());
+        self.send_error(sid, status::CANCELLED, false, "流被取消");
+    }
+
+    /// 内核已经接受这条流，但 guest 不会再读。先还掉排队的数据帧，再摘掉。
+    /// 之后迟到的数据帧走 sink，仍然还额度。
+    pub(crate) fn abandon_after_accept(&self, sid: u64, code: u32, message: &str) {
+        let Some(slot) = self.get(sid) else {
+            self.remember_sink(sid);
+            return;
+        };
+        if slot.begin_terminal() {
+            self.send_error(sid, code, false, message);
+        }
+        let (grants, _) = slot.seal_receiver();
+        self.grant_peer(sid, grants);
+        self.forget_live(sid, &slot);
     }
 
     pub(crate) fn grant(&self, sid: u64, credit: u32) {
@@ -122,16 +185,33 @@ impl StreamHub {
     }
 
     /// 处理函数返回后不再读。已经排队的数据帧立刻把额度还回去。
+    /// 两端都结束时摘掉流槽；摘掉之后的数据帧由 sink 继续还额度。
     pub(crate) fn mark_receiver_gone(&self, sid: u64) {
         let Some(slot) = self.get(sid) else {
             return;
         };
-        slot.receiver_gone.store(true, Ordering::SeqCst);
-        while let Some(frame) = slot.pop() {
-            if matches!(frame, InFrame::Data(_)) {
-                self.grant_peer(sid, 1);
-            }
+        let (grants, drop_slot) = slot.seal_receiver();
+        self.grant_peer(sid, grants);
+        if drop_slot {
+            self.forget_live(sid, &slot);
         }
+    }
+
+    /// 在表锁里先摘槽再记 sink，避免中间有一帧两边都看不见。
+    fn forget_live(&self, sid: u64, slot: &Arc<StreamSlot>) {
+        let mut table = lock_map(&self.table);
+        if table.get(&sid).is_some_and(|cur| Arc::ptr_eq(cur, slot)) {
+            table.remove(&sid);
+            lock_sinks(&self.sinks).insert(sid);
+        }
+    }
+
+    fn is_sink(&self, sid: u64) -> bool {
+        lock_sinks(&self.sinks).contains(&sid)
+    }
+
+    fn remember_sink(&self, sid: u64) {
+        lock_sinks(&self.sinks).insert(sid);
     }
 
     pub(crate) fn send_data(&self, sid: u64, data: &[u8]) -> Result<(), EmitFail> {
@@ -181,16 +261,23 @@ impl StreamHub {
     }
 }
 
+/// 接收端是否还在、队列、以及两端是否已经结束。这三件事必须同一把锁，
+/// 否则 `mark_receiver_gone` 排空之后，`push` 仍可能把数据帧放进去。
+struct SlotState {
+    queue: VecDeque<InFrame>,
+    receiver_gone: bool,
+    recv_done: bool,
+    send_done: bool,
+}
+
 pub(crate) struct StreamSlot {
-    queue: Mutex<VecDeque<InFrame>>,
+    state: Mutex<SlotState>,
     readable: Notify,
     credit: Semaphore,
     /// 对端错误或本端取消。发送端拿不到额度时返回这个，而不是一直等。
     failed: Notify,
     writer_fault: Mutex<Option<StreamFault>>,
     max_frame: AtomicUsize,
-    send_done: AtomicBool,
-    receiver_gone: AtomicBool,
     pending: PendingDone,
 }
 
@@ -201,28 +288,24 @@ impl StreamSlot {
         done: ZCompletion,
     ) -> Arc<Self> {
         Arc::new(Self {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(SlotState::fresh()),
             readable: Notify::new(),
             credit: permits(initial_credit),
             failed: Notify::new(),
             writer_fault: Mutex::new(None),
             max_frame: AtomicUsize::new(max_frame),
-            send_done: AtomicBool::new(false),
-            receiver_gone: AtomicBool::new(false),
             pending: PendingDone::inbound(done),
         })
     }
 
     pub(crate) fn from_guest() -> Arc<Self> {
         Arc::new(Self {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(SlotState::fresh()),
             readable: Notify::new(),
             credit: permits(0),
             failed: Notify::new(),
             writer_fault: Mutex::new(None),
             max_frame: AtomicUsize::new(0),
-            send_done: AtomicBool::new(false),
-            receiver_gone: AtomicBool::new(false),
             pending: PendingDone::outbound(),
         })
     }
@@ -247,18 +330,113 @@ impl StreamSlot {
     }
 
     pub(crate) fn pop(&self) -> Option<InFrame> {
-        lock_queue(&self.queue).pop_front()
+        lock_state(&self.state).queue.pop_front()
     }
 
-    /// 取消已经把帧取出时放回去，不交给 guest。
-    pub(crate) fn push_front(&self, frame: InFrame) {
-        lock_queue(&self.queue).push_front(frame);
+    /// 取消已经把帧取出时放回去。接收端已经离开则数据帧不再入队，调用方要还额度。
+    pub(crate) fn unpop(&self, frame: InFrame) -> bool {
+        let mut state = lock_state(&self.state);
+        if state.receiver_gone && matches!(frame, InFrame::Data(_)) {
+            return true;
+        }
+        state.queue.push_front(frame);
+        drop(state);
+        self.readable.notify_one();
+        false
+    }
+
+    #[cfg(test)]
+    fn queued_data(&self) -> usize {
+        lock_state(&self.state)
+            .queue
+            .iter()
+            .filter(|frame| matches!(frame, InFrame::Data(_)))
+            .count()
+    }
+
+    /// 检查、入队、以及「不再交给读者就还额度」都在 `state` 这把锁里决定。
+    fn ingest(&self, frame: InFrame) -> Ingest {
+        let mut state = lock_state(&self.state);
+        match frame {
+            InFrame::Data(_) if state.receiver_gone || state.recv_done => Ingest::Grant,
+            InFrame::Data(data) => {
+                state.queue.push_back(InFrame::Data(data));
+                drop(state);
+                self.readable.notify_one();
+                Ingest::Quiet
+            }
+            InFrame::End => {
+                if state.recv_done {
+                    return Ingest::Quiet;
+                }
+                state.recv_done = true;
+                if state.receiver_gone {
+                    return if state.send_done {
+                        Ingest::DropSlot
+                    } else {
+                        Ingest::Quiet
+                    };
+                }
+                state.queue.push_back(InFrame::End);
+                drop(state);
+                self.readable.notify_one();
+                Ingest::Quiet
+            }
+            InFrame::Failed {
+                code,
+                retryable,
+                message,
+            } => {
+                let first = !state.recv_done;
+                state.recv_done = true;
+                state.send_done = true;
+                let drop_slot = state.receiver_gone;
+                if first && !drop_slot {
+                    state.queue.push_back(InFrame::Failed {
+                        code,
+                        retryable,
+                        message: message.clone(),
+                    });
+                    drop(state);
+                    self.readable.notify_one();
+                }
+                Ingest::PeerFailed {
+                    code,
+                    retryable,
+                    message,
+                    drop_slot,
+                }
+            }
+        }
+    }
+
+    /// 挂到已有数据帧后面。不把接收方向标成结束，读者还能把前面的数据读走。
+    fn push_cancel_marker(&self) {
+        let mut state = lock_state(&self.state);
+        if state.receiver_gone || state.recv_done {
+            return;
+        }
+        state.queue.push_back(InFrame::Failed {
+            code: status::CANCELLED,
+            retryable: false,
+            message: "流被取消".into(),
+        });
+        drop(state);
         self.readable.notify_one();
     }
 
-    pub(crate) fn enqueue(&self, frame: InFrame) {
-        lock_queue(&self.queue).push_back(frame);
-        self.readable.notify_one();
+    /// 不再有人读。返回要归还的额度，以及能否摘掉这条流。
+    fn seal_receiver(&self) -> (u32, bool) {
+        let mut state = lock_state(&self.state);
+        state.receiver_gone = true;
+        let mut grants = 0u32;
+        for frame in state.queue.drain(..) {
+            if matches!(frame, InFrame::Data(_)) {
+                grants = grants.saturating_add(1);
+            }
+        }
+        let drop_slot = state.send_done && state.recv_done;
+        (grants, drop_slot)
     }
 
     pub(crate) async fn wait_readable(&self) {
@@ -306,7 +484,23 @@ impl StreamSlot {
 
     /// 这个方向的终止帧只能发一次。
     pub(crate) fn begin_terminal(&self) -> bool {
-        !self.send_done.swap(true, Ordering::SeqCst)
+        let mut state = lock_state(&self.state);
+        if state.send_done {
+            return false;
+        }
+        state.send_done = true;
+        true
+    }
+}
+
+impl SlotState {
+    fn fresh() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            receiver_gone: false,
+            recv_done: false,
+            send_done: false,
+        }
     }
 }
 
@@ -412,8 +606,12 @@ fn lock_map(
     table.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn lock_queue(queue: &Mutex<VecDeque<InFrame>>) -> std::sync::MutexGuard<'_, VecDeque<InFrame>> {
-    queue.lock().unwrap_or_else(|err| err.into_inner())
+fn lock_state(state: &Mutex<SlotState>) -> std::sync::MutexGuard<'_, SlotState> {
+    state.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn lock_sinks(sinks: &Mutex<HashSet<u64>>) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+    sinks.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn lock_fault(
@@ -469,4 +667,242 @@ fn read_copy<T: Copy>(api: *const ZHostApi, size: usize, offset: usize) -> Resul
     }
     // SAFETY: `size` 盖住了这段字节。只复制字段，不形成 `&ZHostApi`。
     Ok(unsafe { api.byte_add(offset).cast::<T>().read() })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use zpf_abi::{
+        codec, frame_kind, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZLoaderVTable,
+        ZResult,
+    };
+
+    use super::*;
+
+    struct Probe {
+        grants: AtomicU32,
+        frames: Mutex<Vec<(u32, u32)>>,
+    }
+
+    fn lock_frames(probe: &Probe) -> Vec<(u32, u32)> {
+        probe
+            .frames
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    unsafe extern "C" fn stub_result(_: *mut c_void, mut a: ZBytes, mut b: ZBytes) -> ZResult {
+        unsafe {
+            a.release();
+            b.release();
+        }
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    }
+
+    unsafe extern "C" fn stub_anon(_: *mut c_void, _: u64) -> ZResult {
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    }
+
+    unsafe extern "C" fn stub_lookup(
+        _: *mut c_void,
+        mut a: ZBytes,
+        mut b: ZBytes,
+        _: u8,
+    ) -> ZResult {
+        unsafe {
+            a.release();
+            b.release();
+        }
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    }
+
+    unsafe extern "C" fn stub_invoke(_: *mut c_void, _: u64, mut call: ZCall, _: ZCompletion) {
+        unsafe {
+            call.method.release();
+            call.payload.release();
+            call.caller.release();
+            call.origin.release();
+            call.traceparent.release();
+            call.headers.release();
+            call.handles.release();
+        }
+    }
+
+    unsafe extern "C" fn stub_cancel(_: *mut c_void, _: u64) {}
+
+    unsafe extern "C" fn stub_open(
+        _: *mut c_void,
+        _: u64,
+        mut call: ZCall,
+        _: u64,
+        _: ZCompletion,
+    ) {
+        unsafe {
+            call.method.release();
+            call.payload.release();
+            call.caller.release();
+            call.origin.release();
+            call.traceparent.release();
+            call.headers.release();
+            call.handles.release();
+        }
+    }
+
+    unsafe extern "C" fn record_frame(host: *mut c_void, _: u64, mut frame: ZFrame) {
+        let probe = unsafe { &*host.cast::<Probe>() };
+        probe
+            .frames
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((frame.kind, frame.code));
+        unsafe { frame.data.release() };
+    }
+
+    unsafe extern "C" fn record_grant(host: *mut c_void, _: u64, credit: u32) {
+        let probe = unsafe { &*host.cast::<Probe>() };
+        probe.grants.fetch_add(credit, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn stub_release(_: *mut c_void, _: u64) -> ZResult {
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    }
+
+    unsafe extern "C" fn stub_log(_: *mut c_void, _: u32, mut message: ZBytes) {
+        unsafe { message.release() };
+    }
+
+    unsafe extern "C" fn stub_loader(
+        _: *mut c_void,
+        mut kind: ZBytes,
+        _: *mut c_void,
+        _: *const ZLoaderVTable,
+    ) -> ZResult {
+        unsafe { kind.release() };
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    }
+
+    fn api_for(probe: &Probe) -> ZHostApi {
+        ZHostApi {
+            size: std::mem::size_of::<ZHostApi>(),
+            host: std::ptr::from_ref(probe).cast_mut().cast(),
+            plugin_id: ZBytes::EMPTY,
+            worker_threads: 0,
+            _pad: 0,
+            register: stub_result,
+            register_anonymous: stub_anon,
+            lookup_one: stub_lookup,
+            lookup_all: stub_result,
+            invoke: stub_invoke,
+            cancel: stub_cancel,
+            open_stream: stub_open,
+            stream_frame: record_frame,
+            stream_grant: record_grant,
+            release_handle: stub_release,
+            log: stub_log,
+            register_loader: stub_loader,
+            unregister: stub_anon,
+        }
+    }
+
+    fn hub_with(api: &ZHostApi, sid: u64) -> StreamHub {
+        let hub = StreamHub::new(api);
+        assert!(hub.try_insert(sid, StreamSlot::from_guest()));
+        hub
+    }
+
+    #[test]
+    fn 接收端离开后再入队的数据帧归还额度且不留在队列() {
+        let probe = Probe {
+            grants: AtomicU32::new(0),
+            frames: Mutex::new(Vec::new()),
+        };
+        let api = api_for(&probe);
+        let hub = hub_with(&api, 2);
+        hub.mark_receiver_gone(2);
+        hub.push(2, InFrame::Data(b"late".to_vec()));
+        assert_eq!(hub.queued_data(2), 0);
+        assert_eq!(probe.grants.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn 离开与入队交错时数据帧不会留在队列() {
+        let probe = Probe {
+            grants: AtomicU32::new(0),
+            frames: Mutex::new(Vec::new()),
+        };
+        let api = api_for(&probe);
+        let hub = hub_with(&api, 2);
+        let stop = AtomicBool::new(false);
+        let pushed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    hub.push(2, InFrame::Data(vec![1]));
+                    pushed.fetch_add(1, Ordering::SeqCst);
+                }
+                for _ in 0..128 {
+                    hub.push(2, InFrame::Data(vec![1]));
+                    pushed.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(10));
+            hub.mark_receiver_gone(2);
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(hub.queued_data(2), 0, "离开之后的数据帧不能留在队列里");
+        assert_eq!(
+            probe.grants.load(Ordering::SeqCst) as usize,
+            pushed.load(Ordering::SeqCst),
+            "每一帧数据都要还额度"
+        );
+    }
+
+    #[test]
+    fn 两端结束后摘掉流且结束前的数据帧归还额度() {
+        let probe = Probe {
+            grants: AtomicU32::new(0),
+            frames: Mutex::new(Vec::new()),
+        };
+        let api = api_for(&probe);
+        let hub = hub_with(&api, 4);
+        hub.push(4, InFrame::Data(b"early".to_vec()));
+        let slot = hub.get(4).expect("流还在");
+        assert!(slot.begin_terminal());
+        hub.push(4, InFrame::End);
+        assert!(hub.contains(4), "读者还在时结束帧仍要留在这条流上");
+        hub.mark_receiver_gone(4);
+        assert!(!hub.contains(4), "两端都结束后表里不能再留着这条流");
+        assert_eq!(hub.queued_data(4), 0);
+        assert_eq!(probe.grants.load(Ordering::SeqCst), 1);
+        hub.push(4, InFrame::Data(b"late".to_vec()));
+        assert_eq!(probe.grants.load(Ordering::SeqCst), 2);
+        assert_eq!(hub.queued_data(4), 0);
+    }
+
+    #[test]
+    fn stream_cancel_用错误帧通知内核并保留已排队的数据帧() {
+        let probe = Probe {
+            grants: AtomicU32::new(0),
+            frames: Mutex::new(Vec::new()),
+        };
+        let api = api_for(&probe);
+        let hub = hub_with(&api, 6);
+        hub.push(6, InFrame::Data(b"queued".to_vec()));
+        hub.guest_cancel(6);
+        assert!(
+            lock_frames(&probe)
+                .iter()
+                .any(|(kind, code)| *kind == frame_kind::ERROR && *code == status::CANCELLED),
+            "要调用 ZHostApi.stream_frame 发送取消错误帧"
+        );
+        let slot = hub.get(6).expect("取消后已排队的数据还要能读");
+        match slot.pop() {
+            Some(InFrame::Data(data)) => assert_eq!(data, b"queued"),
+            _ => panic!("排在前面的数据帧应先被读到"),
+        }
+    }
 }

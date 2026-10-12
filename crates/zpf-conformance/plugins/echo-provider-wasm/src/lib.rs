@@ -163,6 +163,7 @@ impl exports::zpf::guest::plugin::Guest for Echo {
         match call.method.as_str() {
             "count" => count_stream(sid, &call.payload),
             "echo" => echo_stream(sid),
+            "cancel-queued" => cancel_queued(sid),
             other => Err(guest_error(4, format!("方法不存在: {other}"))),
         }
     }
@@ -210,6 +211,30 @@ fn count_stream(sid: u64, payload: &[u8]) -> Result<(), Error> {
         zpf::guest::host::log(1, "wrote");
     }
     Ok(())
+}
+
+/// 先停住，等测试把数据帧放进队列，再取消这条流，然后把排在前面的数据帧读出来。
+fn cancel_queued(sid: u64) -> Result<(), Error> {
+    zpf::guest::host::log(1, "before-cancel");
+    zpf::guest::host::log(1, "hold");
+    zpf::guest::host::stream_cancel(sid);
+    zpf::guest::host::log(1, "after-cancel");
+    match zpf::guest::host::stream_read(sid) {
+        Ok(Frame::Data(data)) => {
+            let text = String::from_utf8_lossy(&data);
+            zpf::guest::host::log(1, &format!("data:{text}"));
+            Ok(())
+        }
+        Ok(Frame::End) => {
+            zpf::guest::host::log(1, "saw-end");
+            Ok(())
+        }
+        Ok(Frame::Failed(err)) => {
+            zpf::guest::host::log(1, &format!("cancel-frame:{}", err.code));
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// 回显数据帧，直到对端结束。没有帧时停在 `stream-read`。
