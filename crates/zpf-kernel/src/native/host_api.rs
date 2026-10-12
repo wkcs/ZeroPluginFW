@@ -660,3 +660,193 @@ pub(crate) fn build_host_api(host: *mut c_void, plugin_id: &str, worker_threads:
         unregister: host_unregister,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    use zpf_abi::{codec, status, ZBytes, ZInstance, ZLoadRequest, ZLoaderVTable};
+
+    use super::super::NativeResult;
+    use super::{build_host_api, HostState};
+    use crate::host::HostCtx;
+    use crate::loader::LoaderTable;
+    use crate::manifest::Manifest;
+    use crate::registry::Registry;
+    use crate::router::{Caller, Router};
+    use crate::slot::InstanceId;
+    use crate::stream::StreamLimits;
+    use crate::testutil::manifest_toml;
+
+    unsafe extern "C" fn unused_load(
+        _this: *mut c_void,
+        _req: *const ZLoadRequest,
+        _out: *mut ZInstance,
+    ) -> u32 {
+        status::OK
+    }
+
+    static LOADER_VT: ZLoaderVTable = ZLoaderVTable {
+        size: std::mem::size_of::<ZLoaderVTable>(),
+        load: unused_load,
+    };
+
+    /// 直接拿 `build_host_api` 造出的函数表。`host_raw` 是多出来的那份 `Arc`，丢弃时收回。
+    struct Fixture {
+        table: Arc<LoaderTable>,
+        state: Arc<HostState>,
+        api: zpf_abi::ZHostApi,
+        host_raw: *const HostState,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let table = Arc::new(LoaderTable::new());
+            let registry = Arc::new(Registry::new());
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let router = Arc::new(Router::new(registry.clone(), StreamLimits::default(), tx));
+            let manifest = Arc::new(
+                Manifest::parse(&manifest_toml("test.loader", "1.0.0", ""), "t.toml").unwrap(),
+            );
+            let host = HostCtx::new(
+                Caller {
+                    plugin: manifest.identity(),
+                    instance: InstanceId::next(),
+                },
+                manifest,
+                registry,
+                router,
+            )
+            .with_loaders(table.clone());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let state = Arc::new(HostState::new(host, rt.handle().clone()));
+            let host_raw = Arc::into_raw(state.clone());
+            let api = build_host_api(host_raw.cast_mut().cast::<c_void>(), &state.plugin_id, 0);
+            Self {
+                table,
+                state,
+                api,
+                host_raw,
+                _rt: rt,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: `host_raw` 来自 `Arc::into_raw`，这里收回放进函数表的那一份。
+            unsafe { drop(Arc::from_raw(self.host_raw)) };
+        }
+    }
+
+    fn text(result: &NativeResult) -> String {
+        String::from_utf8_lossy(&result.payload).into_owned()
+    }
+
+    /// 走 `ZHostApi.register_loader` 函数指针，不经过 `LoaderTable::register`。
+    fn register(
+        fix: &Fixture,
+        kind: &[u8],
+        this: *mut c_void,
+        vtable: *const ZLoaderVTable,
+    ) -> NativeResult {
+        let kind = ZBytes::borrowed(kind);
+        assert!(kind.release.is_none());
+        // SAFETY: `api.host` 是本夹具放进去的 `HostState`，调用期间仍然存活。
+        NativeResult::from_raw(unsafe {
+            (fix.api.register_loader)(fix.api.host, kind, this, vtable)
+        })
+    }
+
+    #[test]
+    fn register_loader_rejects_blank_kind() {
+        let fix = Fixture::new();
+        let this = std::ptr::null_mut();
+        for kind in [b"".as_slice(), b"   ".as_slice(), b" \t\n".as_slice()] {
+            let result = register(&fix, kind, this, &LOADER_VT);
+            assert_eq!(
+                result.code,
+                status::INVALID_ARGUMENT,
+                "{kind:?} {}",
+                text(&result)
+            );
+        }
+        assert!(fix.table.get("").is_none());
+    }
+
+    #[test]
+    fn register_loader_rejects_duplicate_kind() {
+        let fix = Fixture::new();
+        let mut token = 1u8;
+        let this = &mut token as *mut u8 as *mut c_void;
+        let first = register(&fix, b"wasm", this, &LOADER_VT);
+        assert_eq!(first.code, status::OK, "{}", text(&first));
+        let second = register(&fix, b"wasm", this, &LOADER_VT);
+        assert_eq!(second.code, status::INVALID_ARGUMENT, "{}", text(&second));
+        assert!(
+            text(&second).contains("wasm"),
+            "重复登记的消息应带上 kind: {}",
+            text(&second)
+        );
+    }
+
+    #[test]
+    fn register_loader_rejects_null_or_short_vtable() {
+        let fix = Fixture::new();
+        let this = std::ptr::null_mut();
+        let null = register(&fix, b"wasm", this, std::ptr::null());
+        assert_eq!(null.code, status::INCOMPATIBLE, "{}", text(&null));
+
+        let short = ZLoaderVTable {
+            size: 1,
+            load: unused_load,
+        };
+        let short_result = register(&fix, b"js", this, &short);
+        assert_eq!(
+            short_result.code,
+            status::INCOMPATIBLE,
+            "{}",
+            text(&short_result)
+        );
+        assert!(fix.table.get("wasm").is_none());
+        assert!(fix.table.get("js").is_none());
+    }
+
+    #[test]
+    fn register_loader_keeps_a_borrowed_kind_and_stores_the_vtable() {
+        let fix = Fixture::new();
+        let raw = *b"wasm";
+        let kind = ZBytes {
+            ptr: raw.as_ptr(),
+            len: raw.len(),
+            owner: std::ptr::null_mut(),
+            release: None,
+        };
+        let mut token = 7u8;
+        let this = &mut token as *mut u8 as *mut c_void;
+        // SAFETY: 同 `register`。`kind` 是借用的，实现不得对它调用 `release`。
+        let result = NativeResult::from_raw(unsafe {
+            (fix.api.register_loader)(fix.api.host, kind, this, &LOADER_VT)
+        });
+        assert_eq!(result.code, status::OK, "{}", text(&result));
+        assert_eq!(result.codec, codec::RAW);
+        assert!(result.payload.is_empty(), "成功结果应是空的 RAW");
+        assert_eq!(&raw, b"wasm", "借用的 kind 在返回后仍然可读");
+        let registration = fix.table.get("wasm").expect("应当登记进 HostState 上的表");
+        assert!(std::ptr::eq(registration.vtable, &LOADER_VT));
+        assert_eq!(registration.this, this);
+    }
+
+    #[test]
+    fn register_loader_on_a_closed_host_is_unavailable() {
+        let fix = Fixture::new();
+        fix.state.close_and_cancel_all();
+        let result = register(&fix, b"wasm", std::ptr::null_mut(), &LOADER_VT);
+        assert_eq!(result.code, status::UNAVAILABLE, "{}", text(&result));
+        assert!(fix.table.get("wasm").is_none());
+    }
+}

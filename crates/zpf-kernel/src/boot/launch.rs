@@ -720,6 +720,8 @@ mod tests {
 
     struct LoaderCtrl {
         path: Mutex<Option<String>>,
+        /// 为真时 `load` 交回的实例不注册能力。`loader = "none"` 不能声明 `[[provides]]`。
+        idle: bool,
     }
 
     struct NativeLoaderInstance {
@@ -734,6 +736,19 @@ mod tests {
                 kind: "wasm",
                 ctrl: Some(Arc::new(LoaderCtrl {
                     path: Mutex::new(None),
+                    idle: false,
+                })),
+                host: Mutex::new(None),
+            })
+        }
+
+        /// 同 [`Self::recording`]，但交回的实例不注册能力，所以没有 `[[provides]]` 也能到 `Active`。
+        fn recording_idle() -> Arc<Self> {
+            Arc::new(Self {
+                kind: "wasm",
+                ctrl: Some(Arc::new(LoaderCtrl {
+                    path: Mutex::new(None),
+                    idle: true,
                 })),
                 host: Mutex::new(None),
             })
@@ -958,7 +973,7 @@ mod tests {
             "\"test.guest\" = { version = \"^1\", loader_override = \"wasm\" }",
             "",
         );
-        let loader = NativeLoaderFactory::recording();
+        let loader = NativeLoaderFactory::recording_idle();
         let kernel = app
             .boot()
             .into_builder()
@@ -982,6 +997,29 @@ mod tests {
         assert!(
             path.ends_with("plugin.wasm"),
             "load 收到的路径应以 plugin.wasm 结尾: {path}"
+        );
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Active);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wasm_override_without_a_loader_fails_before_create() {
+        let app = App::new();
+        // 清单本身不是 wasm：边只能来自写回后的生效加载器。
+        app.write_contract_only("guest", "test.guest", "1.0.0", "entry = \"plugin.wasm\"\n");
+        fs::write(app.plugins_dir().join("guest").join("plugin.wasm"), []).unwrap();
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"wasm\" }",
+            "",
+        );
+        let kernel = app.boot().build().unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Failed);
+        let reason = reason_of(&kernel, "test.guest");
+        assert!(reason.contains("找不到 kind = wasm"), "{reason}");
+        assert!(
+            !reason.contains("装入"),
+            "应当在启动第一阶段失败，而不是进入 create: {reason}"
         );
         kernel.shutdown().await;
     }
@@ -1053,6 +1091,11 @@ mod tests {
             .to_string();
         let ctrl = unsafe { &*this.cast::<LoaderCtrl>() };
         *ctrl.path.lock().unwrap() = Some(path);
+        let vtable = if ctrl.idle {
+            &IDLE_VTABLE
+        } else {
+            &ECHO_VTABLE
+        };
         unsafe {
             release_bytes(&req.path);
             release_bytes(&req.config);
@@ -1060,7 +1103,7 @@ mod tests {
             release_bytes(&req.options);
             *out = ZInstance {
                 this: Box::into_raw(Box::new(EchoInst { api: req.host })).cast::<c_void>(),
-                vtable: &ECHO_VTABLE,
+                vtable,
             };
         }
         status::OK
@@ -1080,6 +1123,12 @@ mod tests {
             release_bytes(&req.options);
         }
         status::INTERNAL
+    }
+
+    unsafe extern "C" fn idle_init(_this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
+        // SAFETY: `config` 的所有权已转移过来。这个实例不注册能力。
+        unsafe { config.release() };
+        complete_ok(&done, b"", codec::RAW);
     }
 
     unsafe extern "C" fn echo_init(this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
@@ -1152,6 +1201,19 @@ mod tests {
     static STUB_LOADER: ZLoaderVTable = ZLoaderVTable {
         size: std::mem::size_of::<ZLoaderVTable>(),
         load: stub_load,
+    };
+
+    static IDLE_VTABLE: ZInstanceVTable = ZInstanceVTable {
+        size: std::mem::size_of::<ZInstanceVTable>(),
+        init: idle_init,
+        start: echo_start,
+        stop: echo_stop,
+        invoke: echo_invoke,
+        cancel: echo_cancel,
+        stream_open: echo_stream_open,
+        stream_frame: echo_stream_frame,
+        stream_grant: echo_stream_grant,
+        destroy: echo_destroy,
     };
 
     static ECHO_VTABLE: ZInstanceVTable = ZInstanceVTable {
