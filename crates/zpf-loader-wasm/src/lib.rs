@@ -39,5 +39,5 @@ fn loader_this() -> *mut c_void {
 }
 
 pub use crate::state::HoldGate;
-pub use adapter::{GuestOutcome, RawInbound, TestInstance};
+pub use adapter::{CallCanceller, GuestOutcome, RawInbound, TestInstance};
 pub use load::{load_for_test, LoadedComponent};

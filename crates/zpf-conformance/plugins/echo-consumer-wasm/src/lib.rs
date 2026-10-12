@@ -81,7 +81,7 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
             deadline_ms: Some(42),
             headers: Vec::new(),
         };
-        zpf::guest::host::invoke(
+        let reply = zpf::guest::host::invoke(
             target,
             PING_CALL_ID,
             "echo",
@@ -89,7 +89,10 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
             call.codec,
             &[],
             Some(&meta),
-        )
+        )?;
+        // 出站已经成功、句柄已在应答里。测试可在这条日志里取消入站调用。
+        zpf::guest::host::log(0, "after-invoke");
+        Ok(reply)
     }
 
     fn handle_stream(_call: Call, _sid: u64) -> Result<(), Error> {

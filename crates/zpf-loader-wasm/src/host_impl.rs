@@ -194,13 +194,36 @@ fn codec_from_byte(value: u8) -> Codec {
     }
 }
 
+fn call_is_stopped(shutdown: &AtomicBool, call_stop: &AtomicBool) -> bool {
+    shutdown.load(Ordering::SeqCst) || call_stop.load(Ordering::SeqCst)
+}
+
 /// 取消标记已经置位时立刻结束，否则每隔几毫秒再看一次。
+///
+/// 睡眠期间标记可能已经置位，但这次 `sleep` 结束前 future 仍是 `Pending`。
+/// 完成回调会先唤醒 `rx`。取应答的一边必须再看一次标记，不能靠缩短睡眠。
 async fn until_stopped(shutdown: Arc<AtomicBool>, call_stop: Arc<AtomicBool>) {
     loop {
-        if shutdown.load(Ordering::SeqCst) || call_stop.load(Ordering::SeqCst) {
+        if call_is_stopped(&shutdown, &call_stop) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 标记已置位时把应答留在票里，交给 `Drop` 去 `release_handle`。
+fn take_or_cancel(
+    ticket: &InvokeTicket,
+    shutdown: &AtomicBool,
+    call_stop: &AtomicBool,
+) -> Result<Reply, Error> {
+    if call_is_stopped(shutdown, call_stop) {
+        return Err(host_error(status::CANCELLED, "调用被取消", false));
+    }
+    let value = lock_ticket(&ticket.inner).value.take();
+    match value {
+        Some(value) => invoke_reply(value),
+        None => Err(host_error(status::INTERNAL, "完成回调没有交出应答", false)),
     }
 }
 
@@ -239,6 +262,25 @@ fn deliver(ticket: &InvokeTicket, value: HostValue) {
     };
     if let Some(wake) = wake {
         let _ = wake.send(());
+    }
+}
+
+/// 这些句柄已经在本实例名下。不交给 guest 或内核时，逐个 `release_handle`。
+pub(crate) fn release_owned_ids(state: &State, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let Ok(table) = open_table(state) else {
+        return;
+    };
+    let Ok(release) =
+        read_field::<ReleaseFn>(table.ptr, table.size, offset_of!(ZHostApi, release_handle))
+    else {
+        return;
+    };
+    for id in ids {
+        let result = unsafe { release(table.host.0, *id) };
+        let _ = take_result(result);
     }
 }
 
@@ -442,17 +484,7 @@ impl Host for State {
                 Err(host_error(status::CANCELLED, "调用被取消", false))
             }
             outcome = rx => match outcome {
-                Ok(()) => {
-                    let value = lock_ticket(&ticket.inner).value.take();
-                    match value {
-                        Some(value) => invoke_reply(value),
-                        None => Err(host_error(
-                            status::INTERNAL,
-                            "完成回调没有交出应答",
-                            false,
-                        )),
-                    }
-                }
+                Ok(()) => take_or_cancel(&ticket, &shutdown, &call_stop),
                 Err(_) => Err(host_error(
                     status::INTERNAL,
                     "完成回调在交出结果之前被丢弃",
@@ -530,4 +562,79 @@ fn invoke_reply(value: HostValue) -> Result<Reply, Error> {
         codec: codec_from_byte(value.codec),
         handles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rec(Mutex<Vec<u64>>);
+
+    unsafe extern "C" fn record(host: *mut c_void, id: u64) -> ZResult {
+        let rec = unsafe { &*host.cast::<Rec>() };
+        rec.0.lock().unwrap_or_else(|err| err.into_inner()).push(id);
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    }
+
+    /// 完成回调已经把应答放进票里，相当于 `rx` 先于取消分支就绪。
+    fn arrived(host: *mut c_void) -> Arc<InvokeTicket> {
+        let (tx, _rx) = oneshot::channel::<()>();
+        let ticket = Arc::new(InvokeTicket {
+            inner: Mutex::new(TicketInner {
+                value: None,
+                wake: Some(tx),
+            }),
+            host: HostCtx(host),
+            release_handle: record,
+        });
+        deliver(
+            &ticket,
+            HostValue {
+                code: status::OK,
+                retryable: false,
+                codec: codec::RAW,
+                payload: b"pong".to_vec(),
+                details: Vec::new(),
+                handles: 77u64.to_le_bytes().to_vec(),
+            },
+        );
+        ticket
+    }
+
+    fn recorded(rec: &Rec) -> Vec<u64> {
+        rec.0.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    #[test]
+    fn 标记已置位时已到达的应答句柄留在票里() {
+        let rec = Rec(Mutex::new(Vec::new()));
+        let ticket = arrived(std::ptr::from_ref(&rec).cast_mut().cast());
+        let shutdown = AtomicBool::new(false);
+        let call_stop = AtomicBool::new(true);
+
+        let err = take_or_cancel(&ticket, &shutdown, &call_stop).expect_err("应该取消");
+        assert_eq!(err.code, status::CANCELLED);
+        assert!(
+            lock_ticket(&ticket.inner).value.is_some(),
+            "句柄必须留在票里，不能交给 guest"
+        );
+        drop(ticket);
+        assert_eq!(recorded(&rec), vec![77]);
+    }
+
+    #[test]
+    fn 标记未置位时把已到达的应答句柄交给_guest() {
+        let rec = Rec(Mutex::new(Vec::new()));
+        let ticket = arrived(std::ptr::from_ref(&rec).cast_mut().cast());
+        let shutdown = AtomicBool::new(false);
+        let call_stop = AtomicBool::new(false);
+
+        let reply = take_or_cancel(&ticket, &shutdown, &call_stop).expect("应该成功");
+        assert_eq!(reply.handles, vec![77]);
+        drop(ticket);
+        assert!(
+            recorded(&rec).is_empty(),
+            "交给 guest 的句柄不能再 release_handle"
+        );
+    }
 }

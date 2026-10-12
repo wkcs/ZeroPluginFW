@@ -12,7 +12,7 @@ use std::time::Duration;
 use zpf_abi::{
     codec, handle, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZLoaderVTable, ZResult,
 };
-use zpf_loader_wasm::{GuestOutcome, RawInbound, TestInstance};
+use zpf_loader_wasm::{CallCanceller, GuestOutcome, RawInbound, TestInstance};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -142,6 +142,12 @@ struct Seen {
     hold: AtomicBool,
     pending: Mutex<Option<ZCompletion>>,
     released: Mutex<Vec<u64>>,
+    /// 非 0 时，假内核的完成回调带上这个句柄。
+    reply_handle: AtomicU64,
+    inbound_id: AtomicU64,
+    after_log: AtomicBool,
+    released_after_log: AtomicBool,
+    canceller: Mutex<Option<CallCanceller>>,
 }
 
 impl Default for Seen {
@@ -162,6 +168,11 @@ impl Default for Seen {
             hold: AtomicBool::new(false),
             pending: Mutex::new(None),
             released: Mutex::new(Vec::new()),
+            reply_handle: AtomicU64::new(0),
+            inbound_id: AtomicU64::new(0),
+            after_log: AtomicBool::new(false),
+            released_after_log: AtomicBool::new(false),
+            canceller: Mutex::new(None),
         }
     }
 }
@@ -287,7 +298,12 @@ unsafe extern "C" fn fake_invoke(
         *lock(&seen.pending) = Some(done);
         return;
     }
-    let result = ZResult::ok(ZBytes::borrowed(b"pong"), reply_codec);
+    let reply_handle = seen.reply_handle.load(Ordering::SeqCst);
+    let handle_bytes = reply_handle.to_le_bytes();
+    let mut result = ZResult::ok(ZBytes::borrowed(b"pong"), reply_codec);
+    if reply_handle != 0 {
+        result.handles = ZBytes::borrowed(&handle_bytes);
+    }
     unsafe { (done.complete)(done.ctx, result) };
 }
 
@@ -314,12 +330,25 @@ unsafe extern "C" fn stub_release_handle(host: *mut c_void, handle: u64) -> ZRes
     if !host.is_null() {
         let seen = unsafe { &*host.cast::<Seen>() };
         lock(&seen.released).push(handle);
+        if seen.after_log.load(Ordering::SeqCst) {
+            seen.released_after_log.store(true, Ordering::SeqCst);
+        }
     }
     ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
-unsafe extern "C" fn stub_log(_: *mut c_void, _: u32, mut message: ZBytes) {
+unsafe extern "C" fn stub_log(host: *mut c_void, _: u32, mut message: ZBytes) {
+    let text = String::from_utf8_lossy(unsafe { slice_of(&message) }).into_owned();
     unsafe { message.release() };
+    if text != "after-invoke" || host.is_null() {
+        return;
+    }
+    let seen = unsafe { &*host.cast::<Seen>() };
+    seen.after_log.store(true, Ordering::SeqCst);
+    let call_id = seen.inbound_id.load(Ordering::SeqCst);
+    if let Some(cancel) = lock(&seen.canceller).as_ref() {
+        cancel.cancel(call_id);
+    }
 }
 
 unsafe extern "C" fn stub_register_loader(
@@ -618,5 +647,53 @@ async fn 取消后_stop_里的_invoke_会等到完成回调() {
         stop.recv_timeout(Duration::from_secs(10))
             .expect("stop 没有在完成回调之后结束"),
         status::OK
+    );
+}
+
+#[tokio::test]
+async fn guest_拿到句柄之后取消仍要释放且不交给内核() {
+    let seen = Seen::default();
+    seen.reply_handle.store(77, Ordering::SeqCst);
+    seen.inbound_id.store(9, Ordering::SeqCst);
+    let api = fake_host(&seen);
+    let data = temp_data("release-after-reply");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    *lock(&seen.canceller) = Some(inst.canceller());
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+    let done = inst.invoke_raw(RawInbound {
+        call_id: 9,
+        object_id: 0,
+        method: "ping".into(),
+        payload: b"hi".to_vec(),
+        codec: codec::RAW,
+        caller: Vec::new(),
+        origin: Vec::new(),
+        traceparent: Vec::new(),
+        headers: Vec::new(),
+        handles: Vec::new(),
+        deadline_ms: 0,
+    });
+    let out = done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("入站调用没有完成");
+    assert_eq!(out.code, status::CANCELLED, "{}", text(&out));
+    assert!(
+        out.handles.is_empty(),
+        "取消后的应答不能把句柄交给内核: {:?}",
+        out.handles
+    );
+    assert!(seen.after_log.load(Ordering::SeqCst), "guest 应先拿到句柄");
+    assert_eq!(lock(&seen.released).as_slice(), &[77]);
+    assert!(
+        seen.released_after_log.load(Ordering::SeqCst),
+        "释放必须发生在 guest 已经拿到句柄之后"
     );
 }

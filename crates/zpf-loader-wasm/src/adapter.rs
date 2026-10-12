@@ -580,6 +580,12 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
         let outcome = task.call_invoke(inbound, Arc::clone(&stop)).await;
         unregister_call(&task, call_id);
         if stop.load(Ordering::SeqCst) || task.shutdown.load(Ordering::SeqCst) {
+            // 出站调用已经成功，guest 把句柄放进了应答，这时才看到取消。
+            // 整份换成 `Cancelled` 之前要把这些句柄还回去，不能直接丢掉。
+            if let Ok(reply) = &outcome {
+                let store = task.store.lock().await;
+                crate::host_impl::release_owned_ids(store.data(), &reply.handles);
+            }
             guard.finish(guest_zresult(status::CANCELLED, false, "调用被取消"));
             return;
         }
@@ -831,6 +837,26 @@ pub struct TestInstance {
 // SAFETY: `this` 指向 `Arc<Adapter>`，`Adapter` 是 `Send`。只在 `destroy` 前跨线程使用。
 unsafe impl Send for TestInstance {}
 
+/// 测试用的取消器。`this` 在 `destroy` 之前可从宿主回调线程调用。
+pub struct CallCanceller {
+    this: *mut c_void,
+}
+
+// SAFETY: 与 `TestInstance` 相同，只复制指针。`cancel` 在销毁前可跨线程调用。
+unsafe impl Send for CallCanceller {}
+// SAFETY: 同上。并发 `cancel` 只置位原子标记。
+unsafe impl Sync for CallCanceller {}
+
+impl CallCanceller {
+    pub fn cancel(&self, call_id: u64) {
+        if self.this.is_null() {
+            return;
+        }
+        // SAFETY: `this` 来自仍活着的 `TestInstance`，`destroy` 还没调用。
+        unsafe { (INSTANCE_VTABLE.cancel)(self.this, call_id) };
+    }
+}
+
 impl TestInstance {
     pub async fn open(
         path: &Path,
@@ -930,9 +956,12 @@ impl TestInstance {
         rx
     }
 
+    pub fn canceller(&self) -> CallCanceller {
+        CallCanceller { this: self.this }
+    }
+
     pub fn cancel(&self, call_id: u64) {
-        // SAFETY: 同 `begin_hold`。
-        unsafe { (INSTANCE_VTABLE.cancel)(self.this, call_id) };
+        self.canceller().cancel(call_id);
     }
 
     pub fn destroy(mut self) {
