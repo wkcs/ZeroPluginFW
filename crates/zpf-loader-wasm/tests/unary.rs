@@ -141,6 +141,7 @@ struct Seen {
     entered: AtomicBool,
     hold: AtomicBool,
     pending: Mutex<Option<ZCompletion>>,
+    released: Mutex<Vec<u64>>,
 }
 
 impl Default for Seen {
@@ -160,6 +161,7 @@ impl Default for Seen {
             entered: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             pending: Mutex::new(None),
+            released: Mutex::new(Vec::new()),
         }
     }
 }
@@ -308,7 +310,11 @@ unsafe extern "C" fn stub_stream_frame(_: *mut c_void, _: u64, mut frame: ZFrame
 
 unsafe extern "C" fn stub_stream_grant(_: *mut c_void, _: u64, _: u32) {}
 
-unsafe extern "C" fn stub_release_handle(_: *mut c_void, _: u64) -> ZResult {
+unsafe extern "C" fn stub_release_handle(host: *mut c_void, handle: u64) -> ZResult {
+    if !host.is_null() {
+        let seen = unsafe { &*host.cast::<Seen>() };
+        lock(&seen.released).push(handle);
+    }
     ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
@@ -520,4 +526,97 @@ async fn 出站_invoke_等待期间_destroy_以取消结束() {
         let result = ZResult::err(status::CANCELLED, false, ZBytes::borrowed(b"late"));
         unsafe { (pending.complete)(pending.ctx, result) };
     }
+}
+
+fn wait_entered(seen: &Seen) {
+    let start = std::time::Instant::now();
+    while !seen.entered.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("guest 没有进入 host.invoke");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn finish_pending(seen: &Seen, result: ZResult) {
+    let pending = lock(&seen.pending).take().expect("完成回调还在");
+    unsafe { (pending.complete)(pending.ctx, result) };
+}
+
+#[tokio::test]
+async fn 取消出站_invoke_时释放应答句柄() {
+    let seen = Seen::default();
+    seen.hold.store(true, Ordering::SeqCst);
+    let api = fake_host(&seen);
+    let data = temp_data("release-on-cancel");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+    let done = inst.begin_call(9, "ping", b"wait");
+    wait_entered(&seen);
+    inst.cancel(9);
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("取消后入站调用没有结束"),
+        status::CANCELLED
+    );
+    let handle_bytes = 77u64.to_le_bytes();
+    let mut result = ZResult::ok(ZBytes::borrowed(b"late"), codec::RAW);
+    result.handles = ZBytes::borrowed(&handle_bytes);
+    finish_pending(&seen, result);
+    assert_eq!(lock(&seen.released).as_slice(), &[77]);
+}
+
+#[tokio::test]
+async fn 取消后_stop_里的_invoke_会等到完成回调() {
+    let seen = Seen::default();
+    seen.hold.store(true, Ordering::SeqCst);
+    let api = fake_host(&seen);
+    let data = temp_data("stop-after-cancel");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+    let ping = inst.begin_call(9, "ping", b"wait");
+    wait_entered(&seen);
+    inst.cancel(9);
+    assert_eq!(
+        ping.recv_timeout(Duration::from_secs(10))
+            .expect("取消后入站调用没有结束"),
+        status::CANCELLED
+    );
+    finish_pending(
+        &seen,
+        ZResult::err(status::CANCELLED, false, ZBytes::borrowed(b"late")),
+    );
+
+    seen.entered.store(false, Ordering::SeqCst);
+    let stop = inst.begin_stop();
+    wait_entered(&seen);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "stop 的 host.invoke 不应在完成回调之前变成取消"
+    );
+    assert_eq!(seen.call_id.load(Ordering::SeqCst), 12);
+    assert_eq!(lock(&seen.payload).as_slice(), b"from-stop");
+    finish_pending(&seen, ZResult::ok(ZBytes::borrowed(b"pong"), codec::RAW));
+    assert_eq!(
+        stop.recv_timeout(Duration::from_secs(10))
+            .expect("stop 没有在完成回调之后结束"),
+        status::OK
+    );
 }

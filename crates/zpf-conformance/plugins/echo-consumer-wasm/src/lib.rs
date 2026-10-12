@@ -11,7 +11,7 @@ wit_bindgen::generate!({
 
 use std::sync::Mutex;
 
-use zpf::guest::types::{Call, Error, Metadata, Reply};
+use zpf::guest::types::{Call, Codec, Error, Metadata, Reply};
 
 /// native `echo-provider` 在 `init` 里 `register` 的接口，原样复制。
 const ECHO_INTERFACE: &str = "test.echo/echo@1.0.0";
@@ -21,6 +21,8 @@ static ECHO: Mutex<u64> = Mutex::new(0);
 
 /// 出站调用号。测试据此确认加载器使用 guest 传入的 id。
 const PING_CALL_ID: u64 = 11;
+/// `stop` 里另一次出站调用，用来确认上一次取消不会串过来。
+const STOP_CALL_ID: u64 = 12;
 
 struct Consumer;
 
@@ -53,6 +55,16 @@ impl exports::zpf::guest::plugin::Guest for Consumer {
     }
 
     fn stop() -> Result<(), Error> {
+        let target = echo_handle()?;
+        zpf::guest::host::invoke(
+            target,
+            STOP_CALL_ID,
+            "echo",
+            b"from-stop",
+            Codec::Raw,
+            &[],
+            None,
+        )?;
         Ok(())
     }
 

@@ -150,30 +150,40 @@ impl Adapter {
     pub async fn call_init(&self, config: Vec<u8>) -> Result<(), GuestFail> {
         let _entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
+        bind_entry(&mut store, fresh_stop());
         let guest = self.guest.zpf_guest_plugin();
-        map_empty(guest.call_init(&mut *store, &config).await)
+        let result = map_empty(guest.call_init(&mut *store, &config).await);
+        unbind_entry(&mut store);
+        result
     }
 
     pub async fn call_start(&self) -> Result<(), GuestFail> {
         let _entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
+        bind_entry(&mut store, fresh_stop());
         let guest = self.guest.zpf_guest_plugin();
-        map_empty(guest.call_start(&mut *store).await)
+        let result = map_empty(guest.call_start(&mut *store).await);
+        unbind_entry(&mut store);
+        result
     }
 
     pub async fn call_stop(&self) -> Result<(), GuestFail> {
         let _entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
+        bind_entry(&mut store, fresh_stop());
         let guest = self.guest.zpf_guest_plugin();
-        map_empty(guest.call_stop(&mut *store).await)
+        let result = map_empty(guest.call_stop(&mut *store).await);
+        unbind_entry(&mut store);
+        result
     }
 
     async fn call_invoke(&self, call: Call, stop: Arc<AtomicBool>) -> Result<GuestOk, GuestFail> {
         let entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
-        store.data_mut().bind_call_stop(stop);
+        bind_entry(&mut store, stop);
         let guest = self.guest.zpf_guest_plugin();
         let result = guest.call_handle_invoke(&mut *store, &call).await;
+        unbind_entry(&mut store);
         drop(store);
         drop(entered);
         match result {
@@ -412,6 +422,18 @@ fn spawn_tracked(adapter: &Arc<Adapter>, fut: impl Future<Output = ()> + Send + 
         // 任务里的 `Arc` 在 `fut` 结束时已经放下。计数归零后再让 `destroy` 继续。
         drop(flight);
     });
+}
+
+fn fresh_stop() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+fn bind_entry(store: &mut Store<State>, stop: Arc<AtomicBool>) {
+    store.data_mut().bind_call_stop(stop);
+}
+
+fn unbind_entry(store: &mut Store<State>) {
+    store.data_mut().unbind_call_stop();
 }
 
 fn register_call(adapter: &Adapter, call_id: u64) -> Arc<AtomicBool> {
@@ -833,6 +855,17 @@ impl TestInstance {
         };
         // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
         unsafe { (INSTANCE_VTABLE.init)(self.this, ZBytes::EMPTY, done) };
+        rx
+    }
+
+    pub fn begin_stop(&self) -> std::sync::mpsc::Receiver<u32> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = ZCompletion {
+            ctx: Box::into_raw(Box::new(tx)).cast(),
+            complete: complete_status,
+        };
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        unsafe { (INSTANCE_VTABLE.stop)(self.this, done) };
         rx
     }
 

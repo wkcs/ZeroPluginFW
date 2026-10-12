@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -31,35 +31,65 @@ fn not_wired() -> Error {
 }
 
 /// 内核上下文指针。裸指针不是 `Send`，包一层才能跨过 `.await`。
+#[derive(Clone, Copy)]
 struct HostCtx(*mut c_void);
 
 // SAFETY: 指针在实例存活期间有效，内核允许在任意线程调用宿主函数。
 unsafe impl Send for HostCtx {}
+// SAFETY: 同上。`ZHostApi` 本身是 `Sync`，这个指针只是把它的 `host` 字段带过 `.await`。
+unsafe impl Sync for HostCtx {}
 
 fn abi_too_old() -> Error {
     host_error(status::INCOMPATIBLE, "宿主 ABI 过旧", false)
 }
 
-fn covers(api: &ZHostApi, offset: usize) -> bool {
-    api.size >= offset + std::mem::size_of::<usize>()
+type ReleaseFn = unsafe extern "C" fn(*mut c_void, u64) -> ZResult;
+type InvokeFn = unsafe extern "C" fn(*mut c_void, u64, ZCall, ZCompletion);
+type CancelFn = unsafe extern "C" fn(*mut c_void, u64);
+
+/// 只读过 `size` 的宿主表。不形成 `&ZHostApi`，短表也不会被当成完整结构。
+struct HostView {
+    ptr: *const ZHostApi,
+    size: usize,
+    host: HostCtx,
 }
 
-/// 非空且实例还活着时返回函数表。调用方只在这次同步借用里读函数指针。
-fn api<'a>(state: &State) -> Result<&'a ZHostApi, Error> {
+/// 非空表的第一个字段是 `size: usize`。先只读这一个字，再按它复制后面的字段。
+fn open_table(state: &State) -> Result<HostView, Error> {
     let ptr = state.host_api();
     if ptr.is_null() {
         return Err(not_wired());
     }
-    // SAFETY: 装入时保存的非空指针指向完整的 `ZHostApi`，实例存活期间有效。
-    Ok(unsafe { &*ptr })
+    // SAFETY: 调用方保证非空指针至少指向开头的 `size: usize`。
+    // 这里不读其它字段，表比 `ZHostApi` 短时也不会越界。
+    let size = unsafe { ptr.cast::<usize>().read() };
+    let host = read_field::<*mut c_void>(ptr, size, offset_of!(ZHostApi, host))?;
+    Ok(HostView {
+        ptr,
+        size,
+        host: HostCtx(host),
+    })
 }
 
-fn require<'a>(state: &State, offset: usize) -> Result<&'a ZHostApi, Error> {
-    let table = api(state)?;
-    if !covers(table, offset) {
+/// `size` 盖住 `offset` 处的 `T` 时，只复制这一段。
+fn read_field<T: Copy>(ptr: *const ZHostApi, size: usize, offset: usize) -> Result<T, Error> {
+    let width = std::mem::size_of::<T>();
+    if size < offset + width {
         return Err(abi_too_old());
     }
-    Ok(table)
+    // SAFETY: `size` 已经盖住这段字节。只复制字段，不把短表变成 `&ZHostApi`。
+    // `offset` 来自 `offset_of!`，对齐与该字段一致。
+    Ok(unsafe { ptr.byte_add(offset).cast::<T>().read() })
+}
+
+fn call_host<T: Copy>(
+    state: &State,
+    offset: usize,
+    call: impl FnOnce(*mut c_void, T) -> ZResult,
+) -> Result<HostValue, Error> {
+    let table = open_table(state)?;
+    let func = read_field::<T>(table.ptr, table.size, offset)?;
+    Ok(take_result(call(table.host.0, func)))
 }
 
 struct HostValue {
@@ -164,15 +194,6 @@ fn codec_from_byte(value: u8) -> Codec {
     }
 }
 
-fn call_sync(
-    state: &State,
-    offset: usize,
-    call: impl FnOnce(&ZHostApi) -> ZResult,
-) -> Result<HostValue, Error> {
-    let table = require(state, offset)?;
-    Ok(take_result(call(table)))
-}
-
 /// 取消标记已经置位时立刻结束，否则每隔几毫秒再看一次。
 async fn until_stopped(shutdown: Arc<AtomicBool>, call_stop: Arc<AtomicBool>) {
     loop {
@@ -183,11 +204,60 @@ async fn until_stopped(shutdown: Arc<AtomicBool>, call_stop: Arc<AtomicBool>) {
     }
 }
 
+/// 出站 `invoke` 的应答。完成回调把结果放进 `value`，唤醒等待方。
+/// 等待方不要时（取消，或 future 被丢），最后一份 `Arc` 释放应答里的句柄。
+struct InvokeTicket {
+    inner: Mutex<TicketInner>,
+    host: HostCtx,
+    release_handle: ReleaseFn,
+}
+
+struct TicketInner {
+    value: Option<HostValue>,
+    wake: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for InvokeTicket {
+    fn drop(&mut self) {
+        let value = lock_ticket(&self.inner).value.take();
+        // 句柄已经交给 guest 时，这里是 `None`，不再 `release_handle`。
+        if let Some(value) = value {
+            release_reply_handles(self.host, self.release_handle, &value.handles);
+        }
+    }
+}
+
+fn lock_ticket(inner: &Mutex<TicketInner>) -> std::sync::MutexGuard<'_, TicketInner> {
+    inner.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn deliver(ticket: &InvokeTicket, value: HostValue) {
+    let wake = {
+        let mut inner = lock_ticket(&ticket.inner);
+        inner.value = Some(value);
+        inner.wake.take()
+    };
+    if let Some(wake) = wake {
+        let _ = wake.send(());
+    }
+}
+
+/// 应答里的每个句柄都已经转到本实例名下。不交给 guest 时必须逐个还回去。
+fn release_reply_handles(host: HostCtx, release_handle: ReleaseFn, handles: &[u8]) {
+    let Ok(ids) = decode_u64s(handles) else {
+        return;
+    };
+    for id in ids {
+        let result = unsafe { release_handle(host.0, id) };
+        let _ = take_result(result);
+    }
+}
+
 unsafe extern "C" fn complete_invoke(ctx: *mut c_void, result: ZResult) {
-    // SAFETY: `ctx` 是下面 `Box<oneshot::Sender<_>>`，完成回调只触发一次。
-    // 接收端已经丢掉时发送失败，缓冲仍然在 `take_result` 里释放。
-    let tx = unsafe { Box::from_raw(ctx.cast::<oneshot::Sender<HostValue>>()) };
-    let _ = tx.send(take_result(result));
+    // SAFETY: `ctx` 是 `Arc::into_raw` 得到的 `InvokeTicket`，完成回调只触发一次。
+    // `take_result` 只释放 `ZBytes`。句柄留在票里，等交给 guest，或在票丢掉时释放。
+    let ticket = unsafe { Arc::from_raw(ctx.cast::<InvokeTicket>()) };
+    deliver(&ticket, take_result(result));
 }
 
 impl Host for State {
@@ -201,29 +271,39 @@ impl Host for State {
                 .iter()
                 .flat_map(|(key, value)| [key.as_bytes(), value.as_bytes()]),
         )?;
-        let value = call_sync(self, offset_of!(ZHostApi, register), |api| unsafe {
-            (api.register)(
-                api.host,
-                ZBytes::borrowed(interface.as_bytes()),
-                ZBytes::borrowed(&attrs),
-            )
-        })?;
+        let value = call_host(
+            self,
+            offset_of!(ZHostApi, register),
+            |host, register: unsafe extern "C" fn(*mut c_void, ZBytes, ZBytes) -> ZResult| unsafe {
+                register(
+                    host,
+                    ZBytes::borrowed(interface.as_bytes()),
+                    ZBytes::borrowed(&attrs),
+                )
+            },
+        )?;
         expect_u64(value)
     }
 
     async fn register_anonymous(&mut self, token: u64) -> Result<u64, Error> {
-        let value = call_sync(
+        let value = call_host(
             self,
             offset_of!(ZHostApi, register_anonymous),
-            |api| unsafe { (api.register_anonymous)(api.host, token) },
+            |host, register_anonymous: unsafe extern "C" fn(*mut c_void, u64) -> ZResult| unsafe {
+                register_anonymous(host, token)
+            },
         )?;
         expect_u64(value)
     }
 
     async fn unregister(&mut self, h: u64) -> Result<(), Error> {
-        let value = call_sync(self, offset_of!(ZHostApi, unregister), |api| unsafe {
-            (api.unregister)(api.host, h)
-        })?;
+        let value = call_host(
+            self,
+            offset_of!(ZHostApi, unregister),
+            |host, unregister: unsafe extern "C" fn(*mut c_void, u64) -> ZResult| unsafe {
+                unregister(host, h)
+            },
+        )?;
         if value.code == status::OK {
             Ok(())
         } else {
@@ -237,14 +317,18 @@ impl Host for State {
         selector: Option<String>,
     ) -> Result<u64, Error> {
         let selector = selector.unwrap_or_default();
-        let value = call_sync(self, offset_of!(ZHostApi, lookup_one), |api| unsafe {
-            (api.lookup_one)(
-                api.host,
-                ZBytes::borrowed(interface_req.as_bytes()),
-                ZBytes::borrowed(selector.as_bytes()),
-                0,
-            )
-        })?;
+        let value = call_host(
+            self,
+            offset_of!(ZHostApi, lookup_one),
+            |host, lookup_one: unsafe extern "C" fn(*mut c_void, ZBytes, ZBytes, u8) -> ZResult| unsafe {
+                lookup_one(
+                    host,
+                    ZBytes::borrowed(interface_req.as_bytes()),
+                    ZBytes::borrowed(selector.as_bytes()),
+                    0,
+                )
+            },
+        )?;
         expect_u64(value)
     }
 
@@ -254,13 +338,17 @@ impl Host for State {
         selector: Option<String>,
     ) -> Result<Vec<u64>, Error> {
         let selector = selector.unwrap_or_default();
-        let value = call_sync(self, offset_of!(ZHostApi, lookup_all), |api| unsafe {
-            (api.lookup_all)(
-                api.host,
-                ZBytes::borrowed(interface_req.as_bytes()),
-                ZBytes::borrowed(selector.as_bytes()),
-            )
-        })?;
+        let value = call_host(
+            self,
+            offset_of!(ZHostApi, lookup_all),
+            |host, lookup_all: unsafe extern "C" fn(*mut c_void, ZBytes, ZBytes) -> ZResult| unsafe {
+                lookup_all(
+                    host,
+                    ZBytes::borrowed(interface_req.as_bytes()),
+                    ZBytes::borrowed(selector.as_bytes()),
+                )
+            },
+        )?;
         if value.code != status::OK {
             return Err(into_error(value));
         }
@@ -268,12 +356,15 @@ impl Host for State {
     }
 
     async fn release(&mut self, h: u64) {
-        let Ok(table) = require(self, offset_of!(ZHostApi, release_handle)) else {
+        let Ok(table) = open_table(self) else {
             return;
         };
-        let release = table.release_handle;
-        let host = table.host;
-        let result = unsafe { release(host, h) };
+        let Ok(release) =
+            read_field::<ReleaseFn>(table.ptr, table.size, offset_of!(ZHostApi, release_handle))
+        else {
+            return;
+        };
+        let result = unsafe { release(table.host.0, h) };
         let _ = take_result(result);
     }
 
@@ -287,21 +378,21 @@ impl Host for State {
         handles: Vec<u64>,
         meta: Option<Metadata>,
     ) -> Result<Reply, Error> {
-        let (invoke_fn, cancel_fn, host) = {
-            let table = require(self, offset_of!(ZHostApi, invoke))?;
-            if !covers(table, offset_of!(ZHostApi, cancel)) {
-                return Err(abi_too_old());
-            }
-            (table.invoke, table.cancel, HostCtx(table.host))
+        let (invoke_fn, cancel_fn, host, release_handle) = {
+            let table = open_table(self)?;
+            let invoke_fn =
+                read_field::<InvokeFn>(table.ptr, table.size, offset_of!(ZHostApi, invoke))?;
+            let cancel_fn =
+                read_field::<CancelFn>(table.ptr, table.size, offset_of!(ZHostApi, cancel))?;
+            let release_handle = read_field::<ReleaseFn>(
+                table.ptr,
+                table.size,
+                offset_of!(ZHostApi, release_handle),
+            )?;
+            (invoke_fn, cancel_fn, table.host, release_handle)
         };
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
-
-        let (tx, rx) = oneshot::channel();
-        let done = ZCompletion {
-            ctx: Box::into_raw(Box::new(tx)).cast(),
-            complete: complete_invoke,
-        };
         let trace = meta
             .as_ref()
             .and_then(|item| item.traceparent.clone())
@@ -328,33 +419,63 @@ impl Host for State {
             deadline_ms,
             object_id: 0,
         };
+        let (tx, rx) = oneshot::channel();
+        let ticket = Arc::new(InvokeTicket {
+            inner: Mutex::new(TicketInner {
+                value: None,
+                wake: Some(tx),
+            }),
+            host,
+            release_handle,
+        });
+        let done = ZCompletion {
+            ctx: Arc::into_raw(Arc::clone(&ticket)).cast_mut().cast(),
+            complete: complete_invoke,
+        };
         // 内核在这次调用返回前复制借用的缓冲。完成发生在之后，用 oneshot 等。
         unsafe { invoke_fn(host.0, target, call, done) };
 
-        tokio::select! {
+        let replied = tokio::select! {
             biased;
             () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
                 unsafe { cancel_fn(host.0, id) };
                 Err(host_error(status::CANCELLED, "调用被取消", false))
             }
             outcome = rx => match outcome {
-                Ok(value) => invoke_reply(value),
+                Ok(()) => {
+                    let value = lock_ticket(&ticket.inner).value.take();
+                    match value {
+                        Some(value) => invoke_reply(value),
+                        None => Err(host_error(
+                            status::INTERNAL,
+                            "完成回调没有交出应答",
+                            false,
+                        )),
+                    }
+                }
                 Err(_) => Err(host_error(
                     status::INTERNAL,
                     "完成回调在交出结果之前被丢弃",
                     false,
                 )),
             },
-        }
+        };
+        // 取消时不取走应答。这份 `Arc` 若是最后一份，`Drop` 会释放还在票里的句柄。
+        // 完成回调若还没到，等它结束丢掉最后一份时再释放，句柄不交给 guest。
+        drop(ticket);
+        replied
     }
 
     async fn cancel(&mut self, id: u64) {
-        let Ok(table) = require(self, offset_of!(ZHostApi, cancel)) else {
+        let Ok(table) = open_table(self) else {
             return;
         };
-        let cancel = table.cancel;
-        let host = table.host;
-        unsafe { cancel(host, id) };
+        let Ok(cancel) =
+            read_field::<CancelFn>(table.ptr, table.size, offset_of!(ZHostApi, cancel))
+        else {
+            return;
+        };
+        unsafe { cancel(table.host.0, id) };
     }
 
     async fn stream_open(
@@ -385,11 +506,15 @@ impl Host for State {
     }
 
     async fn log(&mut self, level: u8, message: String) {
-        if let Ok(table) = require(self, offset_of!(ZHostApi, log)) {
-            let log = table.log;
-            let host = table.host;
-            let bytes = ZBytes::borrowed(message.as_bytes());
-            unsafe { log(host, u32::from(level), bytes) };
+        if let Ok(table) = open_table(self) {
+            if let Ok(log) = read_field::<unsafe extern "C" fn(*mut c_void, u32, ZBytes)>(
+                table.ptr,
+                table.size,
+                offset_of!(ZHostApi, log),
+            ) {
+                let bytes = ZBytes::borrowed(message.as_bytes());
+                unsafe { log(table.host.0, u32::from(level), bytes) };
+            }
         }
         self.block_if_hold(&message).await;
     }

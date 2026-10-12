@@ -77,7 +77,7 @@ pub struct State {
     http: WasiHttpCtx,
     /// `destroy` 置位后，阻塞中的宿主导入应当返回。
     shutdown: Arc<AtomicBool>,
-    /// 当前 `invoke` 的取消标记。`cancel(call_id)` 置位这一份。
+    /// 当前 guest 入口的取消标记。入口结束就换掉，不能留到下一次。
     call_stop: Arc<AtomicBool>,
     /// 测试专用。有它时，`log("hold")` 会停到这次调用被取消。
     block: Option<Arc<HoldGate>>,
@@ -107,9 +107,14 @@ impl State {
         })
     }
 
-    /// 把这次 `invoke` 的取消标记装到宿主函数能看见的地方。
+    /// 装上这次入口的取消标记。`invoke` 用这次调用的标记，其它入口用一份新的。
     pub(crate) fn bind_call_stop(&mut self, stop: Arc<AtomicBool>) {
         self.call_stop = stop;
+    }
+
+    /// 入口结束。丢掉这次的标记，换一份未置位的，避免取消串到下一次入口。
+    pub(crate) fn unbind_call_stop(&mut self) {
+        self.call_stop = Arc::new(AtomicBool::new(false));
     }
 
     pub(crate) fn call_stopped(&self) -> bool {
