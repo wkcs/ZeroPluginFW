@@ -3812,6 +3812,7 @@ name = "zpf-loader-wasm"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "toml 0.8.23",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",

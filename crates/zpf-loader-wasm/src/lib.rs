@@ -1,11 +1,40 @@
 //! Wasm 组件加载器。
 //!
-//! 这里只提供会失败的装入占位，保证本 crate 可以单独检查通过。
-//! 插件入口与组件实例化不在本任务范围内。
+//! `init` 登记 `kind = wasm`。`load` 实例化实现 `zpf:guest@1` 的组件，
+//! 把适配对象填成 `ZInstance`。池大小固定为 1：guest 重入而没有空闲实例时，
+//! 宿主函数返回可重试的 `Unavailable`，不排队。
 
-/// 装入一个 wasm 组件。
-///
-/// 当前尚未实现，调用一律失败。
-pub fn load() -> Result<(), &'static str> {
-    Err("wasm 组件装入尚未实现")
+mod adapter;
+mod bindings;
+mod load;
+mod state;
+
+use std::ffi::c_void;
+use std::sync::atomic::AtomicU8;
+
+use zpf_sdk::prelude::*;
+
+use crate::load::LOADER_VTABLE;
+
+struct WasmLoader;
+
+#[zpf_plugin(manifest = "zpf.toml")]
+#[zpf_sdk::async_trait]
+impl Plugin for WasmLoader {
+    async fn init(ctx: &HostContext) -> Result<Self> {
+        ctx.register_loader("wasm", loader_this(), &LOADER_VTABLE)?;
+        Ok(Self)
+    }
+
+    async fn invoke(&self, _call: Call) -> Result<Reply> {
+        Err(Error::invalid_argument("wasm 加载器不接受调用"))
+    }
 }
+
+/// 加载器函数表的 `this`。装入逻辑不读它，引擎是进程内全局的一份。
+fn loader_this() -> *mut c_void {
+    static MARKER: AtomicU8 = AtomicU8::new(0);
+    MARKER.as_ptr().cast()
+}
+
+pub use load::{load_for_test, LoadedComponent};

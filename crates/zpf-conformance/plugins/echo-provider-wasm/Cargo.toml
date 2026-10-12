@@ -1,0 +1,15 @@
+# 独立于上层工作区：宿主目标不能编译这个 wasm guest。
+[workspace]
+
+[package]
+name = "echo-provider-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "zpf:guest@1 的最小回显组件，供加载器实例化测试使用"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.58"

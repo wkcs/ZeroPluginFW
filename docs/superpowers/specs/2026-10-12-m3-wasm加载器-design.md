@@ -133,6 +133,7 @@ guest 回调 `register`、`invoke`、`release_handle` 时使用 `ZLoadRequest.ho
 | `lookup-all` 返回 ServiceSet，另有 `set-snapshot`、`set-version` | `lookup-all` 直接返回 `list<handle>`，成员是 sticky 快照。活集合留到 M5 |
 | 没有一元调用的取消 | 宿主增加 `cancel(id)`，取消 guest 自己发出的、尚未完成的 `invoke` 或 `stream-open` |
 | 流帧可以扩展出句柄 | 流帧只有 `data` / `end` / `failed`，与 `ZFrame` 一致 |
+| `register` 的参数名写成 `interface` | wit-parser 0.251 把 `interface` 当作关键字，参数名仍是 `interface`，源文件写成 `%interface` |
 
 ```wit
 package zpf:guest@1.0.0;
@@ -185,7 +186,7 @@ interface types {
 interface host {
   use types.{handle, call-id, reply, error, frame, stream-id, codec, metadata};
 
-  register: func(interface: string, attributes: list<tuple<string, string>>) -> result<handle, error>;
+  register: func(%interface: string, attributes: list<tuple<string, string>>) -> result<handle, error>;
   register-anonymous: func(token: u64) -> result<handle, error>;
   unregister: func(h: handle) -> result<_, error>;
   lookup-one: func(interface-req: string, selector: option<string>) -> result<handle, error>;

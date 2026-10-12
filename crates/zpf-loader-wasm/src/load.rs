@@ -1,0 +1,154 @@
+//! 登记 `kind = wasm` 的加载器，并按 `ZLoadRequest` 装入组件。
+
+use std::ffi::c_void;
+use std::future::Future;
+use std::mem::size_of;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use zpf_abi::{status, ZBytes, ZInstance, ZLoadRequest, ZLoaderVTable};
+
+use crate::adapter::{Adapter, OpenError, INSTANCE_VTABLE};
+
+/// 集成测试用的装入入口。不是内核 API。
+pub async fn load_for_test(path: &Path) -> Result<LoadedComponent, String> {
+    let adapter = Adapter::open(engine(), path, &[])
+        .await
+        .map_err(|err| err.message)?;
+    Ok(LoadedComponent { adapter })
+}
+
+/// `load_for_test` 交回的组件，可以做一元调用。
+pub struct LoadedComponent {
+    adapter: Adapter,
+}
+
+impl LoadedComponent {
+    pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.adapter.invoke(payload).await
+    }
+}
+
+pub(crate) static LOADER_VTABLE: ZLoaderVTable = ZLoaderVTable {
+    size: size_of::<ZLoaderVTable>(),
+    load: load_entry,
+};
+
+pub(crate) fn engine() -> &'static wasmtime::Engine {
+    static ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        // wasmtime 46 里 `async_support` 已无效果。异步由 bindgen 的
+        // `imports` / `exports` async 和 `async` feature 决定。
+        let config = wasmtime::Config::new();
+        wasmtime::Engine::new(&config).expect("创建 wasm 引擎失败")
+    })
+}
+
+/// 没有调用方运行时时，虚表回调落到这里。多线程运行时才能在外部 `spawn`。
+pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .thread_name("zpf-loader-wasm")
+            .build()
+            .expect("创建加载器运行时失败")
+    })
+}
+
+/// 在独立线程上跑异步装入。内核的 `load` 是同步的，而且往往已经在另一个运行时里。
+fn block_off_runtime<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("zpf-loader-wasm-load".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("创建装入运行时失败");
+            let _ = tx.send(runtime.block_on(fut));
+        })
+        .expect("启动装入线程失败");
+    rx.recv().expect("装入线程在返回前退出")
+}
+
+unsafe extern "C" fn load_entry(
+    _this: *mut c_void,
+    req: *const ZLoadRequest,
+    out: *mut ZInstance,
+) -> u32 {
+    if req.is_null() {
+        return status::INVALID_ARGUMENT;
+    }
+    // SAFETY: 调用方保证 req 非空，且至少能读 size。
+    let request_size = unsafe { (*req).size };
+    if request_size < size_of::<ZLoadRequest>() {
+        return status::INCOMPATIBLE;
+    }
+    // SAFETY: size 已经盖住整个 ZLoadRequest。这四段缓冲的所有权交给本次调用，返回前释放。
+    let path_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).path) });
+    let config_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).config) });
+    let permission_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).permissions) });
+    let option_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).options) });
+    if out.is_null() {
+        return status::INVALID_ARGUMENT;
+    }
+    let path = match String::from_utf8(path_bytes.copy()) {
+        Ok(path) if !path.is_empty() => path,
+        _ => return status::INVALID_ARGUMENT,
+    };
+    let permissions = permission_bytes.copy();
+    drop(config_bytes);
+    drop(option_bytes);
+
+    let opened = catch_unwind(AssertUnwindSafe(move || {
+        block_off_runtime(
+            async move { Adapter::open(engine(), Path::new(&path), &permissions).await },
+        )
+    }));
+    // 所有权缓冲在函数返回前由 Drop 释放，包括失败路径。
+    drop(path_bytes);
+    drop(permission_bytes);
+
+    match opened {
+        Ok(Ok(adapter)) => {
+            let boxed = Box::new(adapter);
+            // SAFETY: out 非空，指向调用方提供的 ZInstance。
+            unsafe {
+                (*out).this = Box::into_raw(boxed).cast();
+                (*out).vtable = &INSTANCE_VTABLE;
+            }
+            status::OK
+        }
+        Ok(Err(err)) => err.status,
+        Err(_) => status::PLUGIN_FAULT,
+    }
+}
+
+/// 接管 `ZLoadRequest` 上的一段所有权缓冲，离开作用域时 `release`。
+struct OwnedZBytes(ZBytes);
+
+impl OwnedZBytes {
+    fn copy(&self) -> Vec<u8> {
+        if self.0.len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: len > 0 时 ptr 在 release 之前指向 len 字节。
+            unsafe { std::slice::from_raw_parts(self.0.ptr, self.0.len).to_vec() }
+        }
+    }
+}
+
+impl Drop for OwnedZBytes {
+    fn drop(&mut self) {
+        unsafe { self.0.release() };
+    }
+}
+
+impl std::fmt::Debug for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}

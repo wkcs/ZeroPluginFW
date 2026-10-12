@@ -1,0 +1,17 @@
+schema = 1
+
+[plugin]
+name = "zpf.loader.wasm"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+# 静态链接不读这条路径。占位目标让 loader = "native" 的清单形状完整。
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_loader_wasm"
+
+[[provides]]
+interface = "zpf.kernel/loader@1.0.0"
+attributes = { kind = "wasm" }
