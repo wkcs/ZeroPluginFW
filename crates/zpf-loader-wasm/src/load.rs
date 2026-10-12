@@ -9,13 +9,21 @@ use std::sync::OnceLock;
 
 use std::sync::Arc;
 
-use zpf_abi::{status, ZBytes, ZInstance, ZLoadRequest, ZLoaderVTable};
+use zpf_abi::{status, ZBytes, ZHostApi, ZInstance, ZLoadRequest, ZLoaderVTable};
 
-use crate::adapter::{Adapter, OpenError, INSTANCE_VTABLE};
+use crate::adapter::{Adapter, GuestOutcome, OpenError, INSTANCE_VTABLE};
+use crate::state::HostSlot;
 
 /// 集成测试用的装入入口。不是内核 API。
-pub async fn load_for_test(path: &Path, permissions: &[u8]) -> Result<LoadedComponent, String> {
-    let adapter = Adapter::open(engine(), path, permissions)
+///
+/// `host` 在实例存活期间必须一直有效。空指针表示这只组件不会调用宿主。
+pub async fn load_for_test(
+    path: &Path,
+    permissions: &[u8],
+    host: Option<&ZHostApi>,
+) -> Result<LoadedComponent, String> {
+    let host = HostSlot::new(host.map(std::ptr::from_ref).unwrap_or(std::ptr::null()));
+    let adapter = Adapter::open(engine(), path, permissions, host)
         .await
         .map_err(|err| err.message)?;
     Ok(LoadedComponent { adapter })
@@ -29,6 +37,14 @@ pub struct LoadedComponent {
 impl LoadedComponent {
     pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         self.adapter.invoke(payload).await
+    }
+
+    pub async fn init(&self, config: &[u8]) -> GuestOutcome {
+        self.adapter.init_outcome(config.to_vec()).await
+    }
+
+    pub async fn call(&self, method: &str, payload: &[u8], codec: u8) -> GuestOutcome {
+        self.adapter.call_method(method, payload, codec).await
     }
 }
 
@@ -102,6 +118,7 @@ unsafe extern "C" fn load_entry(
         return status::INCOMPATIBLE;
     }
     // SAFETY: size 已经盖住整个 ZLoadRequest。这四段缓冲的所有权交给本次调用，返回前释放。
+    let host = HostSlot::new(unsafe { (*req).host });
     let path_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).path) });
     let config_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).config) });
     let permission_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).permissions) });
@@ -118,9 +135,9 @@ unsafe extern "C" fn load_entry(
     drop(option_bytes);
 
     let opened = catch_unwind(AssertUnwindSafe(move || {
-        block_off_runtime(
-            async move { Adapter::open(engine(), Path::new(&path), &permissions).await },
-        )
+        block_off_runtime(async move {
+            Adapter::open(engine(), Path::new(&path), &permissions, host).await
+        })
     }));
     // 所有权缓冲在函数返回前由 Drop 释放，包括失败路径。
     drop(path_bytes);

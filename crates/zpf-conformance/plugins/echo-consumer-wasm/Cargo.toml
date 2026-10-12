@@ -1,0 +1,15 @@
+# 独立于上层工作区：宿主目标不能编译这个 wasm guest。
+[workspace]
+
+[package]
+name = "echo-consumer-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "zpf:guest@1 的最小消费者组件，供加载器出站一元调用测试使用"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.58"

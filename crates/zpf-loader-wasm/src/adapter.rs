@@ -10,11 +10,14 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Engine, Store};
-use zpf_abi::{codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZResult};
+use zpf_abi::{
+    codec, handle, status, HandleList, StrList, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi,
+    ZInstanceVTable, ZResult,
+};
 
 use crate::bindings::zpf::guest::types::{self, Call, Codec, Metadata};
 use crate::bindings::ZpfPlugin;
-use crate::state::{HoldGate, State};
+use crate::state::{HoldGate, HostSlot, State};
 
 /// 已经实例化的组件。测试和 `ZInstance` 虚表都通过它调用 guest。
 ///
@@ -56,8 +59,13 @@ impl Drop for Flight {
 }
 
 impl Adapter {
-    pub async fn open(engine: &Engine, path: &Path, permissions: &[u8]) -> Result<Self, OpenError> {
-        Self::open_with(engine, path, permissions, None).await
+    pub async fn open(
+        engine: &Engine,
+        path: &Path,
+        permissions: &[u8],
+        host: HostSlot,
+    ) -> Result<Self, OpenError> {
+        Self::open_with(engine, path, permissions, None, host).await
     }
 
     pub async fn open_with(
@@ -65,6 +73,7 @@ impl Adapter {
         path: &Path,
         permissions: &[u8],
         hold: Option<Arc<HoldGate>>,
+        host: HostSlot,
     ) -> Result<Self, OpenError> {
         let component = Component::from_file(engine, path).map_err(|err| {
             OpenError::new(
@@ -75,10 +84,9 @@ impl Adapter {
         let data_dir = prepare_plugin_data(permissions, path)?;
         let busy = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state =
-            State::new(&data_dir, busy.clone(), Arc::clone(&shutdown), hold).map_err(|err| {
-                OpenError::new(status::INVALID_ARGUMENT, format!("准备 WASI 失败: {err}"))
-            })?;
+        let state = State::new(&data_dir, Arc::clone(&shutdown), hold, host).map_err(|err| {
+            OpenError::new(status::INVALID_ARGUMENT, format!("准备 WASI 失败: {err}"))
+        })?;
         let mut linker = Linker::new(engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|err| OpenError::new(status::INTERNAL, format!("链接 WASI 失败: {err}")))?;
@@ -107,15 +115,36 @@ impl Adapter {
         })
     }
 
-    /// 一元调用，载荷原样走 `handle-invoke`。
+    /// 走 `probe`。该方法会在载荷后附加 `|zpf-guest`，用来确认调用进了 guest。
+    /// `echo` 原样返回，不能用来做这个判断。
     pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
-        let call = inbound_call(1, 0, "echo", payload.to_vec(), codec::RAW, 0);
+        let outcome = self.call_method("probe", payload, codec::RAW).await;
+        if outcome.code == status::OK {
+            Ok(outcome.payload)
+        } else {
+            Err(String::from_utf8_lossy(&outcome.payload).into_owned())
+        }
+    }
+
+    pub(crate) async fn init_outcome(&self, config: Vec<u8>) -> GuestOutcome {
+        match self.call_init(config).await {
+            Ok(()) => GuestOutcome::success(Vec::new(), codec::RAW, Vec::new()),
+            Err(err) => GuestOutcome::from_fail(err),
+        }
+    }
+
+    pub(crate) async fn call_method(
+        &self,
+        method: &str,
+        payload: &[u8],
+        codec_byte: u8,
+    ) -> GuestOutcome {
+        let call = inbound_call(1, 0, method, payload.to_vec(), codec_byte, 0);
         let stop = Arc::new(AtomicBool::new(false));
-        let (payload, _codec) = self
-            .call_invoke(call, stop)
-            .await
-            .map_err(|err| err.message)?;
-        Ok(payload)
+        match self.call_invoke(call, stop).await {
+            Ok(reply) => GuestOutcome::success(reply.payload, reply.codec, reply.handles),
+            Err(err) => GuestOutcome::from_fail(err),
+        }
     }
 
     pub async fn call_init(&self, config: Vec<u8>) -> Result<(), GuestFail> {
@@ -139,11 +168,7 @@ impl Adapter {
         map_empty(guest.call_stop(&mut *store).await)
     }
 
-    pub async fn call_invoke(
-        &self,
-        call: Call,
-        stop: Arc<AtomicBool>,
-    ) -> Result<(Vec<u8>, u8), GuestFail> {
+    async fn call_invoke(&self, call: Call, stop: Arc<AtomicBool>) -> Result<GuestOk, GuestFail> {
         let entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
         store.data_mut().bind_call_stop(stop);
@@ -152,7 +177,7 @@ impl Adapter {
         drop(store);
         drop(entered);
         match result {
-            Ok(Ok(reply)) => Ok((reply.payload, codec_to_u8(reply.codec))),
+            Ok(Ok(reply)) => classify_reply(reply),
             Ok(Err(err)) => Err(GuestFail {
                 code: err.code,
                 retryable: err.retryable,
@@ -167,10 +192,82 @@ impl Adapter {
     }
 }
 
+struct GuestOk {
+    payload: Vec<u8>,
+    codec: u8,
+    handles: Vec<u64>,
+}
+
+/// 应答句柄必须全是 own。出现借用位就当成插件故障，并且不把这张表交回内核。
+fn classify_reply(reply: crate::bindings::zpf::guest::types::Reply) -> Result<GuestOk, GuestFail> {
+    if reply
+        .handles
+        .iter()
+        .any(|item| item & handle::BORROW_FLAG != 0)
+    {
+        return Err(GuestFail {
+            code: status::PLUGIN_FAULT,
+            retryable: true,
+            message: "应答句柄不允许置位借用标志".into(),
+        });
+    }
+    Ok(GuestOk {
+        payload: reply.payload,
+        codec: codec_to_u8(reply.codec),
+        handles: reply.handles,
+    })
+}
+
 pub struct GuestFail {
     pub code: u32,
     pub retryable: bool,
     pub message: String,
+}
+
+/// 测试看到的一次 guest 调用结果。失败时 `payload` 是错误消息。
+pub struct GuestOutcome {
+    pub code: u32,
+    pub retryable: bool,
+    pub codec: u8,
+    pub payload: Vec<u8>,
+    pub handles: Vec<u64>,
+}
+
+impl GuestOutcome {
+    fn success(payload: Vec<u8>, codec: u8, handles: Vec<u64>) -> Self {
+        Self {
+            code: status::OK,
+            retryable: false,
+            codec,
+            payload,
+            handles,
+        }
+    }
+
+    fn from_fail(err: GuestFail) -> Self {
+        Self {
+            code: err.code,
+            retryable: err.retryable,
+            codec: codec::RAW,
+            payload: err.message.into_bytes(),
+            handles: Vec::new(),
+        }
+    }
+}
+
+/// 测试直接填进 `ZCall` 的入站字段。字节串按 ABI 编码，不在这里再解释。
+pub struct RawInbound {
+    pub call_id: u64,
+    pub object_id: u64,
+    pub method: String,
+    pub payload: Vec<u8>,
+    pub codec: u8,
+    pub caller: Vec<u8>,
+    pub origin: Vec<u8>,
+    pub traceparent: Vec<u8>,
+    pub headers: Vec<u8>,
+    pub handles: Vec<u8>,
+    pub deadline_ms: u64,
 }
 
 pub struct OpenError {
@@ -436,23 +533,28 @@ unsafe extern "C" fn vt_stop(this: *mut c_void, done: ZCompletion) {
 }
 
 unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZCompletion) {
-    let owned = take_zcall(&mut call);
     // SAFETY: 同 `vt_init`。克隆在 `spawn` 之前完成，任务持有的 `Arc` 保证
     // 后续解引用时对象还活着；`destroy` 会等这个任务结束才释放 `Store`。
     let adapter = unsafe { clone_adapter(this) };
+    // 池大小为 1。正在执行 guest 时再进来会把自己堵住，直接拒绝，不排队。
+    if adapter.busy.load(Ordering::SeqCst) {
+        release_zcall(&mut call);
+        DoneGuard::new(done).finish(guest_zresult(status::UNAVAILABLE, true, "没有空闲实例"));
+        return;
+    }
+    let owned = match take_inbound(&mut call) {
+        Ok(owned) => owned,
+        Err(message) => {
+            DoneGuard::new(done).finish(guest_zresult(status::INVALID_ARGUMENT, false, &message));
+            return;
+        }
+    };
     let call_id = owned.id;
     let stop = register_call(&adapter, call_id);
     let task = Arc::clone(&adapter);
     spawn_tracked(&adapter, async move {
         let guard = DoneGuard::new(done);
-        let inbound = inbound_call(
-            owned.id,
-            owned.object_id,
-            &owned.method,
-            owned.payload,
-            owned.codec,
-            owned.deadline_ms,
-        );
+        let inbound = guest_call(owned);
         let outcome = task.call_invoke(inbound, Arc::clone(&stop)).await;
         unregister_call(&task, call_id);
         if stop.load(Ordering::SeqCst) || task.shutdown.load(Ordering::SeqCst) {
@@ -460,8 +562,12 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
             return;
         }
         match &outcome {
-            Ok((payload, reply_codec)) => {
-                let result = ZResult::ok(ZBytes::borrowed(payload), *reply_codec);
+            Ok(reply) => {
+                let encoded = encode_handles(&reply.handles);
+                let mut result = ZResult::ok(ZBytes::borrowed(&reply.payload), reply.codec);
+                if !encoded.is_empty() {
+                    result.handles = ZBytes::borrowed(&encoded);
+                }
                 guard.finish(result);
             }
             Err(err) => {
@@ -515,20 +621,113 @@ struct OwnedCall {
     method: String,
     payload: Vec<u8>,
     codec: u8,
+    caller: String,
+    origin: Vec<String>,
+    traceparent: Option<String>,
+    headers: Vec<(String, String)>,
+    handles: Vec<u64>,
     deadline_ms: u64,
 }
 
-fn take_zcall(call: &mut ZCall) -> OwnedCall {
-    let owned = OwnedCall {
-        id: call.call_id,
-        object_id: call.object_id,
-        method: String::from_utf8_lossy(&copy_bytes(&call.method)).into_owned(),
-        payload: copy_bytes(&call.payload),
-        codec: call.codec,
-        deadline_ms: call.deadline_ms,
-    };
+fn take_inbound(call: &mut ZCall) -> Result<OwnedCall, String> {
+    let method_bytes = copy_bytes(&call.method);
+    let payload = copy_bytes(&call.payload);
+    let caller_bytes = copy_bytes(&call.caller);
+    let origin_bytes = copy_bytes(&call.origin);
+    let trace_bytes = copy_bytes(&call.traceparent);
+    let header_bytes = copy_bytes(&call.headers);
+    let handle_bytes = copy_bytes(&call.handles);
+    let id = call.call_id;
+    let object_id = call.object_id;
+    let codec_byte = call.codec;
+    let deadline_ms = call.deadline_ms;
     release_zcall(call);
-    owned
+
+    let method = utf8(&method_bytes, "方法名")?;
+    let caller = utf8(&caller_bytes, "caller")?;
+    let origin = decode_strings(&origin_bytes, "origin")?;
+    let traceparent = if trace_bytes.is_empty() {
+        None
+    } else {
+        Some(utf8(&trace_bytes, "traceparent")?)
+    };
+    let header_items = decode_strings(&header_bytes, "headers")?;
+    if header_items.len() % 2 != 0 {
+        return Err("headers 的项数必须是偶数".into());
+    }
+    let headers = header_items
+        .chunks(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
+    let handles = decode_raw_handles(&handle_bytes)?;
+    Ok(OwnedCall {
+        id,
+        object_id,
+        method,
+        payload,
+        codec: codec_byte,
+        caller,
+        origin,
+        traceparent,
+        headers,
+        handles,
+        deadline_ms,
+    })
+}
+
+fn guest_call(owned: OwnedCall) -> Call {
+    Call {
+        id: owned.id,
+        object_id: owned.object_id,
+        method: owned.method,
+        payload: owned.payload,
+        codec: codec_from_u8(owned.codec),
+        handles: owned.handles,
+        meta: Metadata {
+            caller: owned.caller,
+            origin: owned.origin,
+            traceparent: owned.traceparent,
+            deadline_ms: (owned.deadline_ms != 0).then_some(owned.deadline_ms),
+            headers: owned.headers,
+        },
+    }
+}
+
+fn utf8(bytes: &[u8], what: &str) -> Result<String, String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| format!("{what} 不是 UTF-8"))
+}
+
+fn decode_strings(bytes: &[u8], what: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in StrList::new(bytes) {
+        let item = item.map_err(|err| format!("{what} 的字符串列表编码错误: {err:?}"))?;
+        out.push(utf8(item, what)?);
+    }
+    Ok(out)
+}
+
+/// 用 `HandleList` 解码，再把位 63 原样拼回去。
+fn decode_raw_handles(bytes: &[u8]) -> Result<Vec<u64>, String> {
+    let mut out = Vec::new();
+    for item in HandleList::new(bytes) {
+        match item {
+            Ok((id, borrowed)) => {
+                out.push(if borrowed {
+                    id | handle::BORROW_FLAG
+                } else {
+                    id
+                });
+            }
+            Err(_) => return Err("handles 的长度不是 8 的倍数".into()),
+        }
+    }
+    Ok(out)
+}
+
+fn encode_handles(ids: &[u64]) -> Vec<u8> {
+    ids.iter().copied().flat_map(u64::to_le_bytes).collect()
 }
 
 fn release_zcall(call: &mut ZCall) {
@@ -615,8 +814,10 @@ impl TestInstance {
         path: &Path,
         permissions: &[u8],
         hold: Option<Arc<HoldGate>>,
+        host: Option<&ZHostApi>,
     ) -> Result<Self, String> {
-        let adapter = Adapter::open_with(crate::load::engine(), path, permissions, hold)
+        let host = HostSlot::new(host.map(std::ptr::from_ref).unwrap_or(std::ptr::null()));
+        let adapter = Adapter::open_with(crate::load::engine(), path, permissions, hold, host)
             .await
             .map_err(|err| err.message)?;
         Ok(Self {
@@ -624,8 +825,28 @@ impl TestInstance {
         })
     }
 
+    pub fn begin_init(&self) -> std::sync::mpsc::Receiver<u32> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = ZCompletion {
+            ctx: Box::into_raw(Box::new(tx)).cast(),
+            complete: complete_status,
+        };
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        unsafe { (INSTANCE_VTABLE.init)(self.this, ZBytes::EMPTY, done) };
+        rx
+    }
+
     /// 发起一次方法名为 `hold` 的调用。guest 会进入阻塞的 `host.log`。
     pub fn begin_hold(&self, call_id: u64, payload: &[u8]) -> std::sync::mpsc::Receiver<u32> {
+        self.begin_call(call_id, "hold", payload)
+    }
+
+    pub fn begin_call(
+        &self,
+        call_id: u64,
+        method: &str,
+        payload: &[u8],
+    ) -> std::sync::mpsc::Receiver<u32> {
         let (tx, rx) = std::sync::mpsc::channel();
         let done = ZCompletion {
             ctx: Box::into_raw(Box::new(tx)).cast(),
@@ -633,7 +854,7 @@ impl TestInstance {
         };
         let call = ZCall {
             call_id,
-            method: owned_zbytes(b"hold"),
+            method: owned_zbytes(method.as_bytes()),
             payload: owned_zbytes(payload),
             codec: codec::RAW,
             _pad: [0; 7],
@@ -646,6 +867,32 @@ impl TestInstance {
             object_id: 0,
         };
         // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        unsafe { (INSTANCE_VTABLE.invoke)(self.this, call, done) };
+        rx
+    }
+
+    /// 用调用方准备好的 ABI 字节发起入站调用，完成时带回载荷与句柄。
+    pub fn invoke_raw(&self, inbound: RawInbound) -> std::sync::mpsc::Receiver<GuestOutcome> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = ZCompletion {
+            ctx: Box::into_raw(Box::new(tx)).cast(),
+            complete: complete_outcome,
+        };
+        let call = ZCall {
+            call_id: inbound.call_id,
+            method: owned_zbytes(inbound.method.as_bytes()),
+            payload: owned_zbytes(&inbound.payload),
+            codec: inbound.codec,
+            _pad: [0; 7],
+            caller: owned_zbytes(&inbound.caller),
+            origin: owned_zbytes(&inbound.origin),
+            traceparent: owned_zbytes(&inbound.traceparent),
+            headers: owned_zbytes(&inbound.headers),
+            handles: owned_zbytes(&inbound.handles),
+            deadline_ms: inbound.deadline_ms,
+            object_id: inbound.object_id,
+        };
+        // SAFETY: 同 `begin_call`。
         unsafe { (INSTANCE_VTABLE.invoke)(self.this, call, done) };
         rx
     }
@@ -678,6 +925,36 @@ unsafe extern "C" fn complete_status(ctx: *mut c_void, result: ZResult) {
     // SAFETY: `ctx` 是 `begin_hold` 放进去的 `Box<Sender<u32>>`，完成回调只触发一次。
     let tx = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<u32>>()) };
     let _ = tx.send(result.code);
+}
+
+unsafe extern "C" fn complete_outcome(ctx: *mut c_void, mut result: ZResult) {
+    // SAFETY: `ctx` 是 `invoke_raw` 放进去的发送端，完成回调只触发一次。
+    let tx = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<GuestOutcome>>()) };
+    let payload = copy_bytes(&result.payload);
+    let handles = decode_handle_bytes(&result.handles);
+    let outcome = GuestOutcome {
+        code: result.code,
+        retryable: result.retryable != 0,
+        codec: result.codec,
+        payload,
+        handles,
+    };
+    unsafe {
+        result.payload.release();
+        result.details.release();
+        result.handles.release();
+    }
+    let _ = tx.send(outcome);
+}
+
+fn decode_handle_bytes(bytes: &ZBytes) -> Vec<u64> {
+    let raw = copy_bytes(bytes);
+    if !raw.len().is_multiple_of(8) {
+        return Vec::new();
+    }
+    raw.chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("8 字节")))
+        .collect()
 }
 
 fn owned_zbytes(bytes: &[u8]) -> ZBytes {

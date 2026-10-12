@@ -114,7 +114,7 @@ async fn 回显载荷带有_guest_标记() {
     let wasm = wasm_path();
     let (decoy, data) = temp_pair("echo");
     let perms = permissions(&decoy, &data);
-    let loaded = zpf_loader_wasm::load_for_test(&wasm, perms.as_bytes())
+    let loaded = zpf_loader_wasm::load_for_test(&wasm, perms.as_bytes(), None)
         .await
         .expect("装入组件");
     assert!(data.is_dir(), "fs.write 的最后一项应被创建");
@@ -132,7 +132,7 @@ async fn 销毁前等待阻塞的宿主导入() {
     let (decoy, data) = temp_pair("destroy");
     let perms = permissions(&decoy, &data);
     let gate = HoldGate::new();
-    let inst = TestInstance::open(&wasm, perms.as_bytes(), Some(gate.clone()))
+    let inst = TestInstance::open(&wasm, perms.as_bytes(), Some(gate.clone()), None)
         .await
         .expect("装入组件");
     assert!(data.is_dir(), "测试不应落到 crate 目录下的 .zpf");
@@ -164,7 +164,7 @@ async fn cancel_让阻塞调用以_cancelled_结束() {
     let (decoy, data) = temp_pair("cancel");
     let perms = permissions(&decoy, &data);
     let gate = HoldGate::new();
-    let inst = TestInstance::open(&wasm, perms.as_bytes(), Some(gate.clone()))
+    let inst = TestInstance::open(&wasm, perms.as_bytes(), Some(gate.clone()), None)
         .await
         .expect("装入组件");
     let done = inst.begin_hold(9, b"block");

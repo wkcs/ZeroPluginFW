@@ -13,50 +13,140 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+use zpf::guest::types::{Call, Error, Reply};
+
 struct Echo;
 
+/// 与内核 `ErrorCode::default_retryable` 相同：
+/// 只有 2（Unavailable）和 9（PluginFault）默认可重试。
+fn default_retryable(code: u32) -> bool {
+    matches!(code, 2 | 9)
+}
+
+fn guest_error(code: u32, message: impl Into<String>) -> Error {
+    Error {
+        code,
+        message: message.into(),
+        details: None,
+        retryable: default_retryable(code),
+    }
+}
+
+fn plain(call: Call) -> Reply {
+    Reply {
+        payload: call.payload,
+        codec: call.codec,
+        handles: Vec::new(),
+    }
+}
+
+/// 载荷是十进制错误码（1..=10）。`retryable` 按上面的默认表硬编码。
+fn fail(payload: &[u8]) -> Result<Reply, Error> {
+    let text = std::str::from_utf8(payload).unwrap_or("");
+    let code = text.trim().parse::<u32>().unwrap_or(0);
+    if !(1..=10).contains(&code) {
+        return Err(guest_error(4, "无效的错误码"));
+    }
+    Err(Error {
+        code,
+        message: "fail 方法按请求失败".into(),
+        details: None,
+        retryable: default_retryable(code),
+    })
+}
+
+/// 把入站元数据打成一行，供加载器测试核对解码结果。
+fn meta_line(call: &Call) -> String {
+    let deadline = call
+        .meta
+        .deadline_ms
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let trace = call.meta.traceparent.clone().unwrap_or_default();
+    let headers = call
+        .meta
+        .headers
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let handles = call
+        .handles
+        .iter()
+        .map(|handle| handle.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "caller={};origin={};trace={trace};deadline={deadline};headers={headers};object={};handles={handles}",
+        call.meta.caller,
+        call.meta.origin.join(","),
+        call.object_id,
+    )
+}
+
 impl exports::zpf::guest::plugin::Guest for Echo {
-    fn init(_config: Vec<u8>) -> Result<(), zpf::guest::types::Error> {
+    fn init(_config: Vec<u8>) -> Result<(), Error> {
         Ok(())
     }
 
-    fn start() -> Result<(), zpf::guest::types::Error> {
+    fn start() -> Result<(), Error> {
         Ok(())
     }
 
-    fn stop() -> Result<(), zpf::guest::types::Error> {
+    fn stop() -> Result<(), Error> {
         Ok(())
     }
 
-    fn handle_invoke(
-        call: zpf::guest::types::Call,
-    ) -> Result<zpf::guest::types::Reply, zpf::guest::types::Error> {
+    fn handle_invoke(call: Call) -> Result<Reply, Error> {
         // `hold` 让装入测试停在宿主导入里，用来观察 destroy / cancel。
         if call.method == "hold" {
             zpf::guest::host::log(1, "hold");
+            return Ok(plain(call));
         }
-        let mut payload = call.payload;
-        // 只有真正执行了 guest 才会出现这个后缀。
-        payload.extend_from_slice(b"|zpf-guest");
-        Ok(zpf::guest::types::Reply {
-            payload,
-            codec: call.codec,
-            handles: Vec::new(),
-        })
+        match call.method.as_str() {
+            // 载荷与编码原样返回。不能附加标记，否则和“没进 guest”分不清。
+            "echo" => Ok(plain(call)),
+            // 只有这条会附加标记。实例化测试靠它确认调用进了 guest。
+            "probe" => {
+                let mut payload = call.payload;
+                payload.extend_from_slice(b"|zpf-guest");
+                Ok(Reply {
+                    payload,
+                    codec: call.codec,
+                    handles: Vec::new(),
+                })
+            }
+            "fail" => fail(&call.payload),
+            "meta" => Ok(Reply {
+                payload: meta_line(&call).into_bytes(),
+                codec: zpf::guest::types::Codec::Raw,
+                handles: Vec::new(),
+            }),
+            // 应答里带一个普通句柄，加载器应原样写进 ZResult。
+            "give-handle" => Ok(Reply {
+                payload: Vec::new(),
+                codec: call.codec,
+                handles: vec![5],
+            }),
+            // 位 63 置位。加载器应向内核返回 PluginFault，且不要把这张表写进 ZResult。
+            "bad-handle" => Ok(Reply {
+                payload: Vec::new(),
+                codec: call.codec,
+                handles: vec![1 << 63],
+            }),
+            _ => Err(guest_error(4, "方法不存在")),
+        }
     }
 
-    fn handle_stream(
-        _call: zpf::guest::types::Call,
-        _sid: u64,
-    ) -> Result<(), zpf::guest::types::Error> {
+    fn handle_stream(_call: Call, _sid: u64) -> Result<(), Error> {
         Ok(())
     }
 
-    fn export_state() -> Result<Vec<u8>, zpf::guest::types::Error> {
+    fn export_state() -> Result<Vec<u8>, Error> {
         Ok(Vec::new())
     }
 
-    fn import_state(_state: Vec<u8>) -> Result<(), zpf::guest::types::Error> {
+    fn import_state(_state: Vec<u8>) -> Result<(), Error> {
         Ok(())
     }
 }

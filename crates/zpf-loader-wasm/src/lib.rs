@@ -6,6 +6,7 @@
 
 mod adapter;
 mod bindings;
+mod host_impl;
 mod load;
 mod state;
 
@@ -38,5 +39,5 @@ fn loader_this() -> *mut c_void {
 }
 
 pub use crate::state::HoldGate;
-pub use adapter::TestInstance;
+pub use adapter::{GuestOutcome, RawInbound, TestInstance};
 pub use load::{load_for_test, LoadedComponent};
