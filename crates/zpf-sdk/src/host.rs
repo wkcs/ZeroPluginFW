@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::{offset_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError, Weak};
@@ -19,7 +20,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use zpf_abi::handle::BORROW_FLAG;
-use zpf_abi::{ZBytes, ZCall, ZCompletion, ZHostApi, ZResult};
+use zpf_abi::{status, ZBytes, ZCall, ZCompletion, ZHostApi, ZLoaderVTable, ZResult};
 
 use crate::error::{Error, Result};
 use crate::stream::{StreamEnd, StreamShared};
@@ -228,6 +229,11 @@ struct ApiPtr(*const ZHostApi);
 unsafe impl Send for ApiPtr {}
 unsafe impl Sync for ApiPtr {}
 
+type RegisterLoaderFn =
+    unsafe extern "C" fn(*mut c_void, ZBytes, *mut c_void, *const ZLoaderVTable) -> ZResult;
+
+type UnregisterFn = unsafe extern "C" fn(*mut c_void, u64) -> ZResult;
+
 /// 一个插件实例与内核之间的全部共享状态。
 pub(crate) struct HostInner {
     api: ApiPtr,
@@ -347,6 +353,62 @@ impl HostInner {
             }
         })?;
         le_u64(&payload, "注册号")
+    }
+
+    /// `ZHostApi.size` 至少要盖住 `field` 处那个函数指针，否则字段还不在宿主声明的 ABI 里。
+    fn slot_covered<F>(api: &ZHostApi, field: usize) -> bool {
+        api.size >= field + size_of::<F>()
+    }
+
+    fn register_loader(
+        &self,
+        kind: &str,
+        this: *mut c_void,
+        vtable: *const ZLoaderVTable,
+    ) -> Result<()> {
+        let field = offset_of!(ZHostApi, register_loader);
+        self.call_sync(|api| {
+            if !Self::slot_covered::<RegisterLoaderFn>(api, field) {
+                // 不够长时不能读、也不能调用函数指针：旧宿主的分配可能就到 size 为止。
+                return ZResult::err(
+                    status::INCOMPATIBLE,
+                    false,
+                    ZBytes::borrowed("宿主函数表过短，ABI 不包含 register_loader".as_bytes()),
+                );
+            }
+            // SAFETY: `&&` 短路，空指针不会被解引用。非空时调用方保证至少能读 `size`。
+            let vtable_ok =
+                !vtable.is_null() && unsafe { (*vtable).size } >= size_of::<ZLoaderVTable>();
+            if !vtable_ok {
+                return ZResult::err(
+                    status::INVALID_ARGUMENT,
+                    false,
+                    ZBytes::borrowed("加载器函数表为空或过小".as_bytes()),
+                );
+            }
+            // SAFETY: 闸门内 `api` 有效；`kind` 借用（`release == None`），内核在返回前复制；
+            // `vtable` 非空且 size 已检查。
+            unsafe {
+                (api.register_loader)(api.host, ZBytes::borrowed(kind.as_bytes()), this, vtable)
+            }
+        })
+        .map(|_| ())
+    }
+
+    fn unregister(&self, registration: u64) -> Result<()> {
+        let field = offset_of!(ZHostApi, unregister);
+        self.call_sync(|api| {
+            if !Self::slot_covered::<UnregisterFn>(api, field) {
+                return ZResult::err(
+                    status::INCOMPATIBLE,
+                    false,
+                    ZBytes::borrowed("宿主函数表过短，ABI 不包含 unregister".as_bytes()),
+                );
+            }
+            // SAFETY: 同 `register`；`size` 已经盖住这个函数指针。
+            unsafe { (api.unregister)(api.host, registration) }
+        })
+        .map(|_| ())
     }
 
     fn lookup_one(&self, req: &str, selector: &str, mode: BindMode) -> Result<ServiceRef> {
@@ -576,6 +638,29 @@ impl HostContext {
     /// 注册一个能力，返回注册号。`attrs` 是该能力的属性键值对。
     pub fn register(&self, interface: &str, attrs: &[(&str, &str)]) -> Result<u64> {
         self.inner.register(interface, attrs)
+    }
+
+    /// 登记一种加载器。`kind` 以借用传给内核；`this` 与 `vtable` 在登记有效期间必须保持有效。
+    ///
+    /// 宿主 `ZHostApi.size` 盖不住 `register_loader` 时返回 `Incompatible`（消息含「ABI」），
+    /// 不调用函数指针。`vtable` 为空，或 `size` 小于 [`ZLoaderVTable`](crate::abi::ZLoaderVTable)
+    /// 时返回 `InvalidArgument`（消息含「函数表」），也不调用函数指针。成功时忽略内核返回的载荷
+    /// （包括空载荷）。
+    pub fn register_loader(
+        &self,
+        kind: &str,
+        this: *mut c_void,
+        vtable: *const ZLoaderVTable,
+    ) -> Result<()> {
+        self.inner.register_loader(kind, this, vtable)
+    }
+
+    /// 撤回一条 [`register`](Self::register) 或 [`register_loader`](Self::register_loader) 的注册号。
+    ///
+    /// 宿主 `ZHostApi.size` 盖不住 `unregister` 时返回 `Incompatible`（消息含「ABI」），
+    /// 不调用函数指针。
+    pub fn unregister(&self, registration: u64) -> Result<()> {
+        self.inner.unregister(registration)
     }
 
     /// 查找一个提供者，返回句柄。`selector` 为空字符串表示不加属性筛选。

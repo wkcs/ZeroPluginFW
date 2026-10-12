@@ -9,7 +9,9 @@
 //! - `ZHostApi.invoke`/`open_stream` 的 `done` 可以在函数返回前就被调用（默认就是这样做的）；
 //! - 句柄：`register_anonymous` 分配从 1000 起的编号（对 [`KernelState::anonymous_fail`] 里的 token
 //!   返回 `UNAVAILABLE`）；`release_handle` 记录每次释放，
-//!   对 [`KernelState::release_fail`] 里的编号返回 `NOT_FOUND`（模拟已被内核删除的 borrow 临时条目）。
+//!   对 [`KernelState::release_fail`] 里的编号返回 `NOT_FOUND`（模拟已被内核删除的 borrow 临时条目）；
+//! - `register_loader` 记录 `(kind, vtable_size)`。`kind` 是借用的，假内核不 `release` 它；
+//! - `unregister` 把注册号记入已撤回集合。`register` 记下的接口若其注册号都已撤回，`lookup_one` 返回 `NOT_FOUND`。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -247,6 +249,18 @@ pub(crate) struct FrameRec {
 
 type InvokeHook = Arc<dyn Fn(&KernelState, &OutCall, Completer) + Send + Sync>;
 
+/// 假内核记下的一次 `register_loader`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoaderRec {
+    pub kind: String,
+    pub vtable_size: usize,
+    /// `kind` 的 `release` 是否为 `None`（借用，不需要释放）。
+    pub kind_borrowed: bool,
+}
+
+/// `register` 固定返回的注册号。测试据此撤回。
+const FAKE_REGISTRATION: u64 = 7;
+
 #[derive(Default)]
 pub(crate) struct KernelState {
     /// `destroy` 已经返回。之后任何对假内核的调用（含完成回调）都算违规。
@@ -280,6 +294,12 @@ pub(crate) struct KernelState {
     pub release_fail: Mutex<HashSet<u64>>,
     /// 设置后 `cancel` 只记录、不完成挂起的调用，测试自己决定何时（以何结果）完成
     pub quiet_cancel: AtomicBool,
+    /// `register_loader` 收到的记录。`kind` 只复制，不 `release`。
+    pub loaders: Mutex<Vec<LoaderRec>>,
+    /// `register` 记下的（注册号，接口名），供 `lookup_one` 识别已撤回的接口。
+    registrations: Mutex<Vec<(u64, String)>>,
+    /// `unregister` 记入的注册号。
+    pub withdrawn: Mutex<HashSet<u64>>,
 }
 
 impl KernelState {
@@ -346,6 +366,20 @@ impl KernelState {
             .filter(|h| **h == handle)
             .count()
     }
+
+    /// 该接口有过登记，且每一条登记的注册号都已撤回。
+    fn interface_withdrawn(&self, interface: &str) -> bool {
+        let ids: Vec<u64> = lock(&self.registrations)
+            .iter()
+            .filter(|(_, name)| name == interface)
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let withdrawn = lock(&self.withdrawn);
+        ids.iter().all(|id| withdrawn.contains(id))
+    }
 }
 
 fn state<'a>(host: *mut c_void) -> &'a KernelState {
@@ -391,8 +425,9 @@ unsafe extern "C" fn k_register(host: *mut c_void, interface: ZBytes, attrs: ZBy
     st.touch();
     // SAFETY: 借用缓冲，调用期间有效。
     let interface = String::from_utf8(unsafe { interface.as_slice() }.to_vec()).unwrap();
+    lock(&st.registrations).push((FAKE_REGISTRATION, interface.clone()));
     lock(&st.registers).push((interface, decode(&attrs)));
-    ok_result(7u64.to_le_bytes().to_vec())
+    ok_result(FAKE_REGISTRATION.to_le_bytes().to_vec())
 }
 
 unsafe extern "C" fn k_register_anonymous(host: *mut c_void, token: u64) -> ZResult {
@@ -432,7 +467,7 @@ unsafe extern "C" fn k_lookup_one(
             String::from_utf8(selector.as_slice().to_vec()).unwrap(),
         )
     };
-    if req.contains("missing") {
+    if req.contains("missing") || st.interface_withdrawn(&req) {
         return ZResult::err(
             status::NOT_FOUND,
             false,
@@ -467,25 +502,32 @@ unsafe extern "C" fn k_release_handle(host: *mut c_void, handle: u64) -> ZResult
 
 unsafe extern "C" fn k_register_loader(
     host: *mut c_void,
-    _kind: ZBytes,
+    kind: ZBytes,
     _this: *mut c_void,
-    _vtable: *const ZLoaderVTable,
+    vtable: *const ZLoaderVTable,
 ) -> ZResult {
-    state(host).touch();
-    ZResult::err(
-        status::UNAVAILABLE,
-        false,
-        owned_plain("加载器尚未登记".as_bytes().to_vec()),
-    )
+    let st = state(host);
+    st.touch();
+    // `kind` 是借用（`release == None`）。只复制，不 `release`。
+    let kind_borrowed = kind.release.is_none();
+    // SAFETY: 借用缓冲在本次调用期间有效。
+    let kind = String::from_utf8(unsafe { kind.as_slice() }.to_vec()).unwrap();
+    // SAFETY: SDK 在调用前已经排除空指针并检查过 `size`；这里只读取它。
+    let vtable_size = unsafe { (*vtable).size };
+    lock(&st.loaders).push(LoaderRec {
+        kind,
+        vtable_size,
+        kind_borrowed,
+    });
+    // 空载荷：SDK 成功时忽略 payload。
+    ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
-unsafe extern "C" fn k_unregister(host: *mut c_void, _registration: u64) -> ZResult {
-    state(host).touch();
-    ZResult::err(
-        status::UNAVAILABLE,
-        false,
-        owned_plain("加载器尚未登记".as_bytes().to_vec()),
-    )
+unsafe extern "C" fn k_unregister(host: *mut c_void, registration: u64) -> ZResult {
+    let st = state(host);
+    st.touch();
+    lock(&st.withdrawn).insert(registration);
+    ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
 unsafe extern "C" fn k_log(host: *mut c_void, level: u32, message: ZBytes) {
@@ -878,6 +920,12 @@ impl Harness {
 
     pub(crate) fn api(&self) -> &ZHostApi {
         &self.api
+    }
+
+    /// 缩小 `ZHostApi.size`，模拟旧宿主的函数表还没有末尾的新字段。
+    /// 实际分配仍是完整结构，SDK 只能按 `size` 判断字段在不在。
+    pub(crate) fn set_api_size(&mut self, size: usize) {
+        self.api.size = size;
     }
 }
 
