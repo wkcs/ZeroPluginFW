@@ -1,9 +1,11 @@
 //! 把一个 wasm 组件实例适配成 `ZInstance`。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -12,17 +14,58 @@ use zpf_abi::{codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable
 
 use crate::bindings::zpf::guest::types::{self, Call, Codec, Metadata};
 use crate::bindings::ZpfPlugin;
-use crate::state::State;
+use crate::state::{HoldGate, State};
 
 /// 已经实例化的组件。测试和 `ZInstance` 虚表都通过它调用 guest。
+///
+/// 虚表里的 `this` 是 `Arc::into_raw` 的指针。在途任务各自再持有一份 `Arc`，
+/// `destroy` 必须先取消并等这些任务结束，才能丢掉 `Store`。
 pub struct Adapter {
     store: Mutex<Store<State>>,
     guest: ZpfPlugin,
     busy: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    flights: Arc<Flights>,
+    calls: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+/// 在途虚表任务的计数。`destroy` 等到它归零。
+struct Flights {
+    count: StdMutex<usize>,
+    cv: Condvar,
+}
+
+struct Flight(Arc<Flights>);
+
+impl Flight {
+    fn enter(flights: &Arc<Flights>) -> Self {
+        let mut count = flights.count.lock().unwrap_or_else(|err| err.into_inner());
+        *count += 1;
+        Self(Arc::clone(flights))
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock().unwrap_or_else(|err| err.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.0.cv.notify_all();
+        }
+    }
 }
 
 impl Adapter {
     pub async fn open(engine: &Engine, path: &Path, permissions: &[u8]) -> Result<Self, OpenError> {
+        Self::open_with(engine, path, permissions, None).await
+    }
+
+    pub async fn open_with(
+        engine: &Engine,
+        path: &Path,
+        permissions: &[u8],
+        hold: Option<Arc<HoldGate>>,
+    ) -> Result<Self, OpenError> {
         let component = Component::from_file(engine, path).map_err(|err| {
             OpenError::new(
                 status::INVALID_ARGUMENT,
@@ -31,9 +74,11 @@ impl Adapter {
         })?;
         let data_dir = prepare_plugin_data(permissions, path)?;
         let busy = Arc::new(AtomicBool::new(false));
-        let state = State::new(&data_dir, busy.clone()).map_err(|err| {
-            OpenError::new(status::INVALID_ARGUMENT, format!("准备 WASI 失败: {err}"))
-        })?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let state =
+            State::new(&data_dir, busy.clone(), Arc::clone(&shutdown), hold).map_err(|err| {
+                OpenError::new(status::INVALID_ARGUMENT, format!("准备 WASI 失败: {err}"))
+            })?;
         let mut linker = Linker::new(engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|err| OpenError::new(status::INTERNAL, format!("链接 WASI 失败: {err}")))?;
@@ -53,13 +98,23 @@ impl Adapter {
             store: Mutex::new(store),
             guest,
             busy,
+            shutdown,
+            flights: Arc::new(Flights {
+                count: StdMutex::new(0),
+                cv: Condvar::new(),
+            }),
+            calls: StdMutex::new(HashMap::new()),
         })
     }
 
     /// 一元调用，载荷原样走 `handle-invoke`。
     pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let call = inbound_call(1, 0, "echo", payload.to_vec(), codec::RAW, 0);
-        let (payload, _codec) = self.call_invoke(call).await.map_err(|err| err.message)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (payload, _codec) = self
+            .call_invoke(call, stop)
+            .await
+            .map_err(|err| err.message)?;
         Ok(payload)
     }
 
@@ -84,9 +139,14 @@ impl Adapter {
         map_empty(guest.call_stop(&mut *store).await)
     }
 
-    pub async fn call_invoke(&self, call: Call) -> Result<(Vec<u8>, u8), GuestFail> {
+    pub async fn call_invoke(
+        &self,
+        call: Call,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(Vec<u8>, u8), GuestFail> {
         let entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
+        store.data_mut().bind_call_stop(stop);
         let guest = self.guest.zpf_guest_plugin();
         let result = guest.call_handle_invoke(&mut *store, &call).await;
         drop(store);
@@ -246,12 +306,87 @@ impl Drop for DoneGuard {
     }
 }
 
-fn spawn_detached(fut: impl std::future::Future<Output = ()> + Send + 'static) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(fut);
-        return;
+fn spawn_tracked(adapter: &Arc<Adapter>, fut: impl Future<Output = ()> + Send + 'static) {
+    let flight = Flight::enter(&adapter.flights);
+    // 任务放在加载器自己的运行时上。`destroy` 是同步的，而且内核往往已经
+    // 在另一个运行时里调用它；若任务跟调用方挤在同一个运行时，等待会把自己卡住。
+    crate::load::loader_runtime().spawn(async move {
+        fut.await;
+        // 任务里的 `Arc` 在 `fut` 结束时已经放下。计数归零后再让 `destroy` 继续。
+        drop(flight);
+    });
+}
+
+fn register_call(adapter: &Adapter, call_id: u64) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    adapter
+        .calls
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(call_id, Arc::clone(&flag));
+    flag
+}
+
+fn unregister_call(adapter: &Adapter, call_id: u64) {
+    adapter
+        .calls
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&call_id);
+}
+
+impl Adapter {
+    fn cancel_call(&self, call_id: u64) {
+        if let Some(flag) = self
+            .calls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&call_id)
+            .cloned()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
-    crate::load::loader_runtime().spawn(fut);
+
+    /// 取消全部在途调用，并等到它们的任务退出。返回之后才能释放 `Store`。
+    fn shutdown_and_wait(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let flags: Vec<_> = self
+            .calls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for flag in flags {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let mut count = self
+            .flights
+            .count
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        while *count > 0 {
+            count = self
+                .flights
+                .cv
+                .wait(count)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+    }
+}
+
+/// 从虚表 `this` 再拿一份 `Arc`。
+///
+/// # Safety
+///
+/// `this` 必须是 `Arc::into_raw` 得到的指针，而且那份 `Arc` 还活着
+/// （`destroy` 还没归还最后一份所有权）。这里只增加强引用计数。
+/// 返回的 `Arc` 离开作用域后，指针本身仍然有效，直到 `destroy` 回收它。
+unsafe fn clone_adapter(this: *mut c_void) -> Arc<Adapter> {
+    let ptr = this.cast::<Adapter>().cast_const();
+    Arc::increment_strong_count(ptr);
+    Arc::from_raw(ptr)
 }
 
 pub static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
@@ -270,39 +405,46 @@ pub static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
 unsafe extern "C" fn vt_init(this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
     let bytes = copy_bytes(&config);
     unsafe { config.release() };
-    let guard = DoneGuard::new(done);
-    let this = this as usize;
-    spawn_detached(async move {
-        let adapter = unsafe { &*(this as *const Adapter) };
-        let outcome = adapter.call_init(bytes).await;
+    // SAFETY: 内核在 `destroy` 之前调用。`this` 指向仍活着的 `Arc<Adapter>`。
+    let adapter = unsafe { clone_adapter(this) };
+    let task = Arc::clone(&adapter);
+    spawn_tracked(&adapter, async move {
+        let guard = DoneGuard::new(done);
+        let outcome = task.call_init(bytes).await;
         finish_empty(guard, outcome);
     });
 }
 
 unsafe extern "C" fn vt_start(this: *mut c_void, done: ZCompletion) {
-    let guard = DoneGuard::new(done);
-    let this = this as usize;
-    spawn_detached(async move {
-        let adapter = unsafe { &*(this as *const Adapter) };
-        finish_empty(guard, adapter.call_start().await);
+    // SAFETY: 同 `vt_init`。
+    let adapter = unsafe { clone_adapter(this) };
+    let task = Arc::clone(&adapter);
+    spawn_tracked(&adapter, async move {
+        let guard = DoneGuard::new(done);
+        finish_empty(guard, task.call_start().await);
     });
 }
 
 unsafe extern "C" fn vt_stop(this: *mut c_void, done: ZCompletion) {
-    let guard = DoneGuard::new(done);
-    let this = this as usize;
-    spawn_detached(async move {
-        let adapter = unsafe { &*(this as *const Adapter) };
-        finish_empty(guard, adapter.call_stop().await);
+    // SAFETY: 同 `vt_init`。
+    let adapter = unsafe { clone_adapter(this) };
+    let task = Arc::clone(&adapter);
+    spawn_tracked(&adapter, async move {
+        let guard = DoneGuard::new(done);
+        finish_empty(guard, task.call_stop().await);
     });
 }
 
 unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZCompletion) {
     let owned = take_zcall(&mut call);
-    let guard = DoneGuard::new(done);
-    let this = this as usize;
-    spawn_detached(async move {
-        let adapter = unsafe { &*(this as *const Adapter) };
+    // SAFETY: 同 `vt_init`。克隆在 `spawn` 之前完成，任务持有的 `Arc` 保证
+    // 后续解引用时对象还活着；`destroy` 会等这个任务结束才释放 `Store`。
+    let adapter = unsafe { clone_adapter(this) };
+    let call_id = owned.id;
+    let stop = register_call(&adapter, call_id);
+    let task = Arc::clone(&adapter);
+    spawn_tracked(&adapter, async move {
+        let guard = DoneGuard::new(done);
         let inbound = inbound_call(
             owned.id,
             owned.object_id,
@@ -311,7 +453,12 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
             owned.codec,
             owned.deadline_ms,
         );
-        let outcome = adapter.call_invoke(inbound).await;
+        let outcome = task.call_invoke(inbound, Arc::clone(&stop)).await;
+        unregister_call(&task, call_id);
+        if stop.load(Ordering::SeqCst) || task.shutdown.load(Ordering::SeqCst) {
+            guard.finish(guest_zresult(status::CANCELLED, false, "调用被取消"));
+            return;
+        }
         match &outcome {
             Ok((payload, reply_codec)) => {
                 let result = ZResult::ok(ZBytes::borrowed(payload), *reply_codec);
@@ -325,7 +472,14 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
     });
 }
 
-unsafe extern "C" fn vt_cancel(_this: *mut c_void, _call_id: u64) {}
+unsafe extern "C" fn vt_cancel(this: *mut c_void, call_id: u64) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: 同 `vt_init`。`destroy` 之后内核不再调用 `cancel`。
+    let adapter = unsafe { clone_adapter(this) };
+    adapter.cancel_call(call_id);
+}
 
 unsafe extern "C" fn vt_stream_open(
     _this: *mut c_void,
@@ -348,7 +502,11 @@ unsafe extern "C" fn vt_destroy(this: *mut c_void) {
     if this.is_null() {
         return;
     }
-    drop(unsafe { Box::from_raw(this.cast::<Adapter>()) });
+    // SAFETY: `this` 是 `load` 里 `Arc::into_raw` 的那一份所有权，只在这里回收一次。
+    // 在途任务还持有其它克隆时，先取消并等待它们结束，再丢弃 `Store`。
+    // 指针只在这份 `Arc` 还活着时解引用；等待返回后任务已经放下自己的克隆。
+    let adapter = unsafe { Arc::from_raw(this.cast::<Adapter>().cast_const()) };
+    adapter.shutdown_and_wait();
 }
 
 struct OwnedCall {
@@ -409,9 +567,11 @@ fn prepare_plugin_data(
     Ok(dir)
 }
 
-/// 权限 TOML 里 `fs.write` 最后一项包含 `/plugins/` 的路径。解析失败则用当前目录下的固定位置。
+/// `fs.write` 的最后一项是要创建并预打开的插件数据根目录。
+/// 计划 A 把 `$PLUGIN_DATA` 追加在最后。前面的预打开路径这里不创建。
+/// 解析失败时用当前目录下的 `.zpf/plugins/<组件名>`。
 fn plugin_data_dir(permissions: &[u8], component: &Path) -> std::path::PathBuf {
-    if let Some(dir) = last_plugin_write(permissions) {
+    if let Some(dir) = last_fs_write(permissions) {
         return dir;
     }
     let name = component
@@ -426,16 +586,114 @@ fn plugin_data_dir(permissions: &[u8], component: &Path) -> std::path::PathBuf {
         .join(name)
 }
 
-fn last_plugin_write(permissions: &[u8]) -> Option<std::path::PathBuf> {
+fn last_fs_write(permissions: &[u8]) -> Option<std::path::PathBuf> {
     if permissions.is_empty() {
         return None;
     }
     let text = std::str::from_utf8(permissions).ok()?;
     let table: toml::Table = toml::from_str(text).ok()?;
     let writes = table.get("fs.write")?.as_array()?;
-    writes.iter().rev().find_map(|item| {
-        let path = item.as_str()?;
-        path.contains("/plugins/")
-            .then(|| std::path::PathBuf::from(path))
-    })
+    let path = writes.last()?.as_str()?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(path))
+}
+
+/// 虚表上的实例，给装入测试调用 `invoke` / `cancel` / `destroy`。
+///
+/// `this` 与内核拿到的一样，是 `Arc::into_raw` 的指针。
+pub struct TestInstance {
+    this: *mut c_void,
+}
+
+// SAFETY: `this` 指向 `Arc<Adapter>`，`Adapter` 是 `Send`。只在 `destroy` 前跨线程使用。
+unsafe impl Send for TestInstance {}
+
+impl TestInstance {
+    pub async fn open(
+        path: &Path,
+        permissions: &[u8],
+        hold: Option<Arc<HoldGate>>,
+    ) -> Result<Self, String> {
+        let adapter = Adapter::open_with(crate::load::engine(), path, permissions, hold)
+            .await
+            .map_err(|err| err.message)?;
+        Ok(Self {
+            this: Arc::into_raw(Arc::new(adapter)).cast_mut().cast(),
+        })
+    }
+
+    /// 发起一次方法名为 `hold` 的调用。guest 会进入阻塞的 `host.log`。
+    pub fn begin_hold(&self, call_id: u64, payload: &[u8]) -> std::sync::mpsc::Receiver<u32> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = ZCompletion {
+            ctx: Box::into_raw(Box::new(tx)).cast(),
+            complete: complete_status,
+        };
+        let call = ZCall {
+            call_id,
+            method: owned_zbytes(b"hold"),
+            payload: owned_zbytes(payload),
+            codec: codec::RAW,
+            _pad: [0; 7],
+            caller: ZBytes::EMPTY,
+            origin: ZBytes::EMPTY,
+            traceparent: ZBytes::EMPTY,
+            headers: ZBytes::EMPTY,
+            handles: ZBytes::EMPTY,
+            deadline_ms: 0,
+            object_id: 0,
+        };
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        unsafe { (INSTANCE_VTABLE.invoke)(self.this, call, done) };
+        rx
+    }
+
+    pub fn cancel(&self, call_id: u64) {
+        // SAFETY: 同 `begin_hold`。
+        unsafe { (INSTANCE_VTABLE.cancel)(self.this, call_id) };
+    }
+
+    pub fn destroy(mut self) {
+        self.destroy_in_place();
+    }
+
+    fn destroy_in_place(&mut self) {
+        let this = std::mem::replace(&mut self.this, std::ptr::null_mut());
+        if !this.is_null() {
+            // SAFETY: 归还 `Arc::into_raw` 的那一份所有权，只调用一次。
+            unsafe { (INSTANCE_VTABLE.destroy)(this) };
+        }
+    }
+}
+
+impl Drop for TestInstance {
+    fn drop(&mut self) {
+        self.destroy_in_place();
+    }
+}
+
+unsafe extern "C" fn complete_status(ctx: *mut c_void, result: ZResult) {
+    // SAFETY: `ctx` 是 `begin_hold` 放进去的 `Box<Sender<u32>>`，完成回调只触发一次。
+    let tx = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<u32>>()) };
+    let _ = tx.send(result.code);
+}
+
+fn owned_zbytes(bytes: &[u8]) -> ZBytes {
+    if bytes.is_empty() {
+        return ZBytes::EMPTY;
+    }
+    let boxed = bytes.to_vec().into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_ptr();
+    unsafe extern "C" fn release(owner: *mut c_void) {
+        drop(unsafe { Box::from_raw(owner.cast::<Box<[u8]>>()) });
+    }
+    ZBytes {
+        ptr,
+        len,
+        owner: Box::into_raw(Box::new(boxed)).cast(),
+        release: Some(release),
+    }
 }

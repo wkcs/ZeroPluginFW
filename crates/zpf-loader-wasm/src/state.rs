@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use wasmtime::component::ResourceTable;
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxView, WasiView};
@@ -12,16 +13,65 @@ use zpf_abi::status;
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Error, Frame, Metadata, Reply};
 
+/// 测试专用的阻塞门。guest 调用 `host.log` 且消息是 `hold` 时停在这里，
+/// 直到这次调用被 `cancel` 或 `destroy` 取消。
+pub struct HoldGate {
+    entered: AtomicBool,
+    exited: AtomicBool,
+}
+
+impl HoldGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+        })
+    }
+
+    pub fn wait_entered(&self) {
+        let start = std::time::Instant::now();
+        while !self.entered.load(Ordering::SeqCst) {
+            if start.elapsed() > Duration::from_secs(10) {
+                panic!("guest 没有进入会阻塞的宿主导入");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
+    fn mark_entered(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_exited(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+    }
+}
+
 /// 实例的宿主状态。`busy` 与适配对象共享：池大小为 1，正在执行 guest 时没有第二份实例。
 pub struct State {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     pub busy: Arc<AtomicBool>,
+    /// `destroy` 置位后，阻塞中的宿主导入应当返回。
+    shutdown: Arc<AtomicBool>,
+    /// 当前 `invoke` 的取消标记。`cancel(call_id)` 置位这一份。
+    call_stop: Arc<AtomicBool>,
+    /// 测试专用。有它时，`log("hold")` 会停到这次调用被取消。
+    block: Option<Arc<HoldGate>>,
 }
 
 impl State {
-    pub fn new(preopen: &std::path::Path, busy: Arc<AtomicBool>) -> wasmtime::Result<Self> {
+    pub fn new(
+        preopen: &std::path::Path,
+        busy: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+        block: Option<Arc<HoldGate>>,
+    ) -> wasmtime::Result<Self> {
         let guest_path = preopen.to_str().ok_or_else(|| {
             wasmtime::Error::msg(format!("插件数据目录 {} 不是 UTF-8", preopen.display()))
         })?;
@@ -32,7 +82,19 @@ impl State {
             wasi: builder.build(),
             http: WasiHttpCtx::new(),
             busy,
+            shutdown,
+            call_stop: Arc::new(AtomicBool::new(false)),
+            block,
         })
+    }
+
+    /// 把这次 `invoke` 的取消标记装到宿主函数能看见的地方。
+    pub(crate) fn bind_call_stop(&mut self, stop: Arc<AtomicBool>) {
+        self.call_stop = stop;
+    }
+
+    fn call_stopped(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst) || self.call_stop.load(Ordering::SeqCst)
     }
 }
 
@@ -165,6 +227,22 @@ impl Host for State {
     }
 
     async fn log(&mut self, level: u8, message: String) {
-        let _ = (level, message);
+        let _ = level;
+        // 只有装了测试门、并且 guest 用约定的消息进来时才阻塞。
+        // 生产路径上的 log 仍然立刻返回。
+        let Some(gate) = self.block.clone() else {
+            return;
+        };
+        if message != "hold" {
+            return;
+        }
+        gate.mark_entered();
+        loop {
+            if self.call_stopped() {
+                gate.mark_exited();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }

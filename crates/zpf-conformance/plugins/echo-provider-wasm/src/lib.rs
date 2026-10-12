@@ -31,8 +31,15 @@ impl exports::zpf::guest::plugin::Guest for Echo {
     fn handle_invoke(
         call: zpf::guest::types::Call,
     ) -> Result<zpf::guest::types::Reply, zpf::guest::types::Error> {
+        // `hold` 让装入测试停在宿主导入里，用来观察 destroy / cancel。
+        if call.method == "hold" {
+            zpf::guest::host::log(1, "hold");
+        }
+        let mut payload = call.payload;
+        // 只有真正执行了 guest 才会出现这个后缀。
+        payload.extend_from_slice(b"|zpf-guest");
         Ok(zpf::guest::types::Reply {
-            payload: call.payload,
+            payload,
             codec: call.codec,
             handles: Vec::new(),
         })

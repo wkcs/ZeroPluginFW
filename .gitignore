@@ -1,3 +1,6 @@
 /target
 /.zpf
 /.worktrees
+# 权限解析失败时，加载器会在进程当前目录下创建这个后备目录。
+# 集成测试的当前目录是 crate 目录，根上的 `/.zpf` 盖不住它。
+crates/zpf-loader-wasm/.zpf/

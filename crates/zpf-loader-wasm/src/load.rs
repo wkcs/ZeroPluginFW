@@ -7,13 +7,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use std::sync::Arc;
+
 use zpf_abi::{status, ZBytes, ZInstance, ZLoadRequest, ZLoaderVTable};
 
 use crate::adapter::{Adapter, OpenError, INSTANCE_VTABLE};
 
 /// 集成测试用的装入入口。不是内核 API。
-pub async fn load_for_test(path: &Path) -> Result<LoadedComponent, String> {
-    let adapter = Adapter::open(engine(), path, &[])
+pub async fn load_for_test(path: &Path, permissions: &[u8]) -> Result<LoadedComponent, String> {
+    let adapter = Adapter::open(engine(), path, permissions)
         .await
         .map_err(|err| err.message)?;
     Ok(LoadedComponent { adapter })
@@ -45,16 +47,28 @@ pub(crate) fn engine() -> &'static wasmtime::Engine {
     })
 }
 
-/// 没有调用方运行时时，虚表回调落到这里。多线程运行时才能在外部 `spawn`。
+/// 虚表上的 guest 调用跑在这里，不占用内核或测试自己的运行时。
+///
+/// `destroy` 要同步等到这些任务结束。若任务跟调用方挤在同一个运行时里，
+/// 等待的那条线程就没法再驱动任务。运行时在单独的线程上创建，
+/// 这样即使调用方已经在别的运行时里也不会冲突。
 pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_time()
-            .thread_name("zpf-loader-wasm")
-            .build()
-            .expect("创建加载器运行时失败")
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("zpf-loader-wasm-rt".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_time()
+                    .thread_name("zpf-loader-wasm")
+                    .build()
+                    .expect("创建加载器运行时失败");
+                let _ = tx.send(runtime);
+            })
+            .expect("启动加载器运行时线程失败");
+        rx.recv().expect("加载器运行时线程在返回前退出")
     })
 }
 
@@ -114,10 +128,11 @@ unsafe extern "C" fn load_entry(
 
     match opened {
         Ok(Ok(adapter)) => {
-            let boxed = Box::new(adapter);
+            let adapter = Arc::new(adapter);
             // SAFETY: out 非空，指向调用方提供的 ZInstance。
+            // `this` 是 `Arc::into_raw`，由 `vt_destroy` 归还；在途任务另持有克隆。
             unsafe {
-                (*out).this = Box::into_raw(boxed).cast();
+                (*out).this = Arc::into_raw(adapter).cast_mut().cast();
                 (*out).vtable = &INSTANCE_VTABLE;
             }
             status::OK
