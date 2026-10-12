@@ -8,7 +8,7 @@
 //!   必需的能力依赖只在存活的提供者少于 `min` 个时才阻塞，无关插件照常启动。
 //! - **停止**：按分层逆序并行。每个插件先从注册表移除能力，再排空在途调用（超时则取消），
 //!   然后调用 `stop`，最后卸载实例并回收句柄。
-//! - **故障**：提供者返回 `PluginFault` 时，路由通知这里把它从 `Active` 标记为 `Failed`。
+//! - **故障**：提供者返回 fatal 的 `PluginFault` 时，路由通知这里把它从 `Active` 标记为 `Failed`。
 //!   重启策略在 M5。
 //!
 //! `start` 与 `shutdown` 把编排放到独立的任务里执行：调用方丢弃它们返回的 Future 不会让
@@ -1410,6 +1410,34 @@ mod tests {
             Some(Unloaded),
             "Failed 的插件在关闭时被卸载"
         );
+    }
+
+    #[tokio::test]
+    async fn nonfatal_plugin_fault_keeps_the_plugin_active() {
+        let bad = MockInstance::new("test.echo").with_nonfatal_plugin_fault();
+        let (kernel, consumer, _) = echo_pair(bad, Default::default()).await;
+        let host = consumer.host();
+        let target = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+        let err = host
+            .invoke(
+                target,
+                "echo",
+                Bytes::from_static(b"x"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault);
+        assert!(!err.fatal);
+        // 故障上报是异步的：让出执行权，确认非 fatal 的 PluginFault 不会把插件标成 Failed
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(kernel.state("test.echo"), Some(Active));
+        kernel.shutdown().await;
     }
 
     // ---- 评审修复的回归测试 ----

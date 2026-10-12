@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,6 +59,7 @@ pub fn plugin_id(name: &str) -> PluginId {
 ///
 /// - `invoke`：方法 `echo`（默认）返回 `"<name>:<payload>"`；`sleep` 睡眠 `delay`；
 ///   `fail` 返回 `fail_code`。
+///   [`MockInstance::with_nonfatal_plugin_fault`] 让下一次调用返回非 fatal 的 `PluginFault`。
 /// - `open_stream`：方法 `count` 按载荷中的数字 n 依次发送 n 个数据帧再 `End`；
 ///   `echo` 把收到的数据帧原样回送，直到收到 `End`；
 ///   `hold` 立刻接受并返回，端点由后台任务持有，直到 [`MockInstance::with_stream_hold`] 的接收端结束。
@@ -90,6 +91,8 @@ pub struct MockInstance {
     pub releases: Mutex<Vec<u64>>,
     /// `hold` 流的端点守到这个接收端结束。用来把“已经接受”和“处理函数还在跑”拆开。
     stream_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// 下一次普通 `invoke` 返回非 fatal 的 `PluginFault`。
+    nonfatal_plugin_fault: AtomicBool,
 }
 
 impl MockInstance {
@@ -112,6 +115,7 @@ impl MockInstance {
             reply_handles: Mutex::new(Vec::new()),
             releases: Mutex::new(Vec::new()),
             stream_hold: Mutex::new(None),
+            nonfatal_plugin_fault: AtomicBool::new(false),
         }
     }
 
@@ -149,6 +153,12 @@ impl MockInstance {
 
     pub fn with_fail_code(mut self, code: ErrorCode) -> Self {
         self.fail_code = code;
+        self
+    }
+
+    /// 下一次 `invoke` 返回 `ZpfError::new(ErrorCode::PluginFault, "trap").non_fatal()`。
+    pub fn with_nonfatal_plugin_fault(self) -> Self {
+        self.nonfatal_plugin_fault.store(true, Ordering::SeqCst);
         self
     }
 
@@ -226,6 +236,10 @@ impl Instance for MockInstance {
             counter: &self.cancelled,
             armed: true,
         };
+        if self.nonfatal_plugin_fault.swap(false, Ordering::SeqCst) {
+            guard.armed = false;
+            return Err(ZpfError::new(ErrorCode::PluginFault, "trap").non_fatal());
+        }
         match call.method.as_str() {
             "sleep" => tokio::time::sleep(self.delay).await,
             "fail" => {

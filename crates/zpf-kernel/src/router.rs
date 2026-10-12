@@ -205,7 +205,7 @@ pub struct Router {
     limits: StreamLimits,
     bindings: Arc<Mutex<Bindings>>,
     next_handle: AtomicU64,
-    /// 提供者返回 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
+    /// 提供者返回 fatal 的 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
     /// 创建路由时所在的运行时，`$release` 在它上面发送
     runtime: Option<Handle>,
@@ -741,7 +741,7 @@ impl Router {
 
     fn report_fault<T>(&self, slot: &InstanceSlot, result: &Result<T>) {
         if let Err(e) = result {
-            if e.code == ErrorCode::PluginFault {
+            if e.code == ErrorCode::PluginFault && e.fatal {
                 tracing::warn!("插件 {} 报告 PluginFault: {}", slot.plugin(), e.message);
                 // 接收端已关闭只意味着内核正在关闭，忽略即可
                 let _ = self.faults.send(slot.id());

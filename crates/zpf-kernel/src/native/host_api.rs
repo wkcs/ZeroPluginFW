@@ -208,6 +208,7 @@ fn translate_downstream(err: ZpfError) -> ZpfError {
             message: format!("下游插件故障: {}", err.message),
             details: None,
             retryable: true,
+            fatal: false,
         }
     } else {
         err

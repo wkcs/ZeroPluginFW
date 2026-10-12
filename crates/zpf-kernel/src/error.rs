@@ -63,6 +63,9 @@ pub struct ZpfError {
     /// CBOR 编码的附加信息（M2 之后才会使用）
     pub details: Option<Bytes>,
     pub retryable: bool,
+    /// 为 true 时，路由把返回 `PluginFault` 的提供者标为 `Failed`。
+    /// `new` 对 `PluginFault` 默认 true，其余默认 false。
+    pub fatal: bool,
 }
 
 impl ZpfError {
@@ -72,7 +75,14 @@ impl ZpfError {
             message: message.into(),
             details: None,
             retryable: code.default_retryable(),
+            fatal: code == ErrorCode::PluginFault,
         }
+    }
+
+    /// 把这次错误标成非致命。路由不会因此把插件标为 `Failed`。
+    pub fn non_fatal(mut self) -> Self {
+        self.fatal = false;
+        self
     }
 
     pub fn with_details(mut self, details: Bytes) -> Self {

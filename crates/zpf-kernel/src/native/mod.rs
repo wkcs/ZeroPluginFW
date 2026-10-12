@@ -188,6 +188,8 @@ impl NativeResult {
                 message,
                 details: (!self.details.is_empty()).then_some(self.details),
                 retryable: self.retryable,
+                // ABI 没有 fatal 位。`PluginFault` 与 `ZpfError::new` 一样默认致命。
+                fatal: code == ErrorCode::PluginFault,
             },
             // 未知状态码说明两边版本不一致或插件有 bug，不让它冒充任何已知的错误
             None => ZpfError::new(
@@ -471,6 +473,7 @@ impl RawFrame {
                         message,
                         details: None,
                         retryable: self.0.retryable != 0,
+                        fatal: code == ErrorCode::PluginFault,
                     },
                     None => ZpfError::new(
                         ErrorCode::Internal,
