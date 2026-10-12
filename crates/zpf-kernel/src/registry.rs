@@ -701,6 +701,96 @@ mod tests {
     }
 
     #[test]
+    fn unregister_one_pending_keeps_the_other() {
+        let reg = Registry::new();
+        let (_mock, slot) = mock_slot("a");
+        let dropped = reg
+            .register(slot.id(), iface("test.echo/alpha@1.0.0"), attrs(&[]))
+            .unwrap();
+        let kept = reg
+            .register(slot.id(), iface("test.echo/beta@1.0.0"), attrs(&[]))
+            .unwrap();
+        assert_eq!(reg.pending_count(), 2);
+
+        reg.unregister(slot.id(), dropped).unwrap();
+        assert_eq!(reg.pending_count(), 1, "另一条待发布记录还在");
+
+        assert_eq!(reg.publish(&slot), 1);
+        assert!(
+            reg.list().iter().all(|e| e.reg_id != dropped),
+            "列表不返回被撤回的那条"
+        );
+        assert!(
+            reg.lookup_all(&query(&fp(), "test.echo/alpha@^1", ""))
+                .is_empty(),
+            "查找不返回被撤回的那条"
+        );
+        assert_eq!(
+            reg.lookup_one(&query(&fp(), "test.echo/beta@^1", ""))
+                .unwrap()
+                .reg_id,
+            kept
+        );
+        assert_eq!(
+            reg.unregister(slot.id(), dropped).unwrap_err().code,
+            ErrorCode::NotFound,
+            "发布之后再撤回同一注册号"
+        );
+    }
+
+    #[test]
+    fn unregister_last_pending_publishes_nothing() {
+        let reg = Registry::new();
+        let (_mock, slot) = mock_slot("a");
+        let id = reg
+            .register(slot.id(), iface("test.echo/echo@1.0.0"), attrs(&[]))
+            .unwrap();
+        reg.unregister(slot.id(), id).unwrap();
+        assert_eq!(reg.pending_count(), 0);
+        assert_eq!(reg.publish(&slot), 0, "最后一条待发布记录已被撤回");
+    }
+
+    #[test]
+    fn unregister_pending_of_another_instance_is_not_found() {
+        let reg = Registry::new();
+        let (_owner, owner) = mock_slot("owner");
+        let (_other, other) = mock_slot("other");
+        let id = reg
+            .register(owner.id(), iface("test.echo/echo@1.0.0"), attrs(&[]))
+            .unwrap();
+
+        assert_eq!(
+            reg.unregister(other.id(), id).unwrap_err().code,
+            ErrorCode::NotFound,
+            "注册号只在另一个实例的待发布表里"
+        );
+        assert_eq!(reg.publish(&owner), 1, "原实例的这条记录仍能发布");
+        assert_eq!(
+            reg.lookup_one(&query(&fp(), "test.echo/echo@^1", ""))
+                .unwrap()
+                .reg_id,
+            id
+        );
+    }
+
+    #[tokio::test]
+    async fn unregister_published_entry_emits_removed() {
+        let reg = Registry::new();
+        let (_mock, slot) = mock_slot("a");
+        let id = reg
+            .register(slot.id(), iface("test.echo/echo@1.0.0"), attrs(&[]))
+            .unwrap();
+        reg.publish(&slot);
+        // 先订阅再撤回，否则 Removed 已经发出，接收端看不到。
+        let mut rx = reg.watch();
+        reg.unregister(slot.id(), id).unwrap();
+        match rx.recv().await.unwrap() {
+            RegistryEvent::Removed(entry) => assert_eq!(entry.reg_id, id),
+            other => panic!("期望 Removed，实际是 {other:?}"),
+        }
+    }
+
+    #[test]
     fn withdraw_drops_pending_registrations() {
         let reg = Registry::new();
         let (_mock, slot) = mock_slot("a");
