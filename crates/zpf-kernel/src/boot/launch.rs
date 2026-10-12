@@ -260,6 +260,10 @@ fn plugin_spec(
 
     let loader = effective_loader(plugin).map_err(context)?;
     let config = config_bytes(plugin).map_err(context)?;
+    // 依赖图和 `loader_problem` 读的是放进 `PluginSpec` 的清单，所以把生效加载器写回去。
+    // 静态插件仍走 `PluginSpec::static_native`，它自己检查静态清单必须是 native。
+    let mut manifest = plugin.manifest.clone();
+    manifest.runtime.loader = loader;
 
     let spec = match loader {
         LoaderKind::Native => match &plugin.root {
@@ -273,23 +277,21 @@ fn plugin_spec(
             }
             Some(root) => {
                 // I-1：缺目标三元组在引导校验阶段就拒绝，而不是等到加载时
-                let relative = plugin
-                    .manifest
+                let relative = manifest
                     .native_artifact(HOST_TARGET)
                     .map_err(|e| context(e.to_string()))?;
                 let path = artifact_path(root, relative).map_err(|e| context(e.to_string()))?;
                 let factory = DynamicFactory::load(&path).map_err(|e| context(e.to_string()))?;
-                PluginSpec::new(plugin.manifest.clone(), factory.into_factory())
+                PluginSpec::new(manifest, factory.into_factory())
             }
         },
-        LoaderKind::ContractOnly => PluginSpec::contract_only(plugin.manifest.clone()),
+        LoaderKind::ContractOnly => PluginSpec::contract_only(manifest),
         LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc => {
             let root = plugin
                 .root
                 .as_deref()
                 .ok_or_else(|| context("静态插件的加载器必须是 native".into()))?;
-            let entry = plugin
-                .manifest
+            let entry = manifest
                 .runtime
                 .entry
                 .as_deref()
@@ -300,13 +302,14 @@ fn plugin_spec(
             ensure_artifact_file(&path).map_err(context)?;
             let absolute = std::path::absolute(&path)
                 .map_err(|e| context(format!("无法确定产物 {} 的绝对路径: {e}", path.display())))?;
+            let lifecycle = manifest.runtime.lifecycle.clone();
             let factory = Arc::new(DeferredLoaderFactory::new(
                 loader.as_str(),
                 absolute,
                 config.clone(),
-                plugin.manifest.runtime.lifecycle.clone(),
+                lifecycle,
             ));
-            PluginSpec::new(plugin.manifest.clone(), factory)
+            PluginSpec::new(manifest, factory)
         }
     };
     Ok(spec.with_config(config))
@@ -925,6 +928,80 @@ mod tests {
         assert!(reason.contains("InvalidArgument"), "{reason}");
         assert!(reason.contains("wasm"), "{reason}");
         kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wasm_overridden_to_none_starts_without_a_loader() {
+        let app = App::new();
+        app.write_wasm_guest("guest", "test.guest", "");
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"none\" }",
+            "",
+        );
+        let kernel = app.boot().build().unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Active);
+        assert!(
+            !reason_of(&kernel, "test.guest").contains("找不到 kind = wasm"),
+            "{}",
+            reason_of(&kernel, "test.guest")
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn contract_only_overridden_to_wasm_is_loaded_by_the_registered_loader() {
+        let app = App::new();
+        app.write_contract_only("guest", "test.guest", "1.0.0", "entry = \"plugin.wasm\"\n");
+        fs::write(app.plugins_dir().join("guest").join("plugin.wasm"), []).unwrap();
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"wasm\" }",
+            "",
+        );
+        let loader = NativeLoaderFactory::recording();
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(PluginSpec::new(
+                loader_manifest("test.loader", ""),
+                loader.clone(),
+            ))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let path = loader
+            .ctrl
+            .as_ref()
+            .unwrap()
+            .path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("load 应当被调用");
+        assert!(
+            path.ends_with("plugin.wasm"),
+            "load 收到的路径应以 plugin.wasm 结尾: {path}"
+        );
+        kernel.shutdown().await;
+    }
+
+    #[test]
+    fn wasm_overridden_to_native_reports_a_missing_native_artifact() {
+        let app = App::new();
+        app.write_wasm_guest("guest", "test.guest", "");
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"native\" }",
+            "",
+        );
+        let kernel = app.boot().build().unwrap();
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Failed);
+        let reason = reason_of(&kernel, "test.guest");
+        assert!(
+            reason.contains("targets") || reason.contains("不存在"),
+            "{reason}"
+        );
+        assert!(!reason.contains("不是 native"), "{reason}");
     }
 
     struct EchoInst {
