@@ -588,7 +588,7 @@ impl Host for State {
             deadline_ms,
             object_id: 0,
         };
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let ticket = Arc::new(InvokeTicket {
             inner: Mutex::new(TicketInner {
                 value: None,
@@ -602,20 +602,31 @@ impl Host for State {
             complete: complete_invoke,
         };
         unsafe { open_fn(host.0, target, call, sid, done) };
-        let replied = tokio::select! {
+        // 内核的打开在另一个运行时上。取消标记先到时，它的 `select` 可能已经选中成功，
+        // 但 `finish` 还没把结果写进票。这时不能摘 sid，要等这次完成回调落地。
+        let decision = tokio::select! {
             biased;
-            () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
+            () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => None,
+            outcome = &mut rx => Some(outcome),
+        };
+        let replied = match decision {
+            None => {
                 unsafe { cancel_fn(host.0, id) };
-                Err(cancelled())
+                match rx.await {
+                    Ok(()) => Err(cancelled()),
+                    Err(_) => Err(host_error(
+                        status::INTERNAL,
+                        "完成回调在交出结果之前被丢弃",
+                        false,
+                    )),
+                }
             }
-            outcome = rx => match outcome {
-                Ok(()) => take_value_or_cancel(&ticket, &shutdown, &call_stop),
-                Err(_) => Err(host_error(
-                    status::INTERNAL,
-                    "完成回调在交出结果之前被丢弃",
-                    false,
-                )),
-            },
+            Some(Ok(())) => take_value_or_cancel(&ticket, &shutdown, &call_stop),
+            Some(Err(_)) => Err(host_error(
+                status::INTERNAL,
+                "完成回调在交出结果之前被丢弃",
+                false,
+            )),
         };
         // 先看内核有没有已经以成功完成，再丢掉票。取消时句柄留在票里，由 Drop 释放。
         let kernel_accepted = replied.is_err() && ticket_has_ok(&ticket);

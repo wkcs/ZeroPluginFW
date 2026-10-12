@@ -126,6 +126,7 @@ struct Seen {
     open_entered: AtomicBool,
     hold_open: AtomicBool,
     complete_on_cancel: AtomicBool,
+    cancel_entered: AtomicBool,
     pending: Mutex<Option<ZCompletion>>,
     grants: Mutex<Vec<(u64, u32)>>,
 }
@@ -140,6 +141,7 @@ impl Default for Seen {
             open_entered: AtomicBool::new(false),
             hold_open: AtomicBool::new(false),
             complete_on_cancel: AtomicBool::new(false),
+            cancel_entered: AtomicBool::new(false),
             pending: Mutex::new(None),
             grants: Mutex::new(Vec::new()),
         }
@@ -217,6 +219,7 @@ unsafe extern "C" fn fake_cancel(host: *mut c_void, _call_id: u64) {
         return;
     }
     let seen = unsafe { &*host.cast::<Seen>() };
+    seen.cancel_entered.store(true, Ordering::SeqCst);
     if !seen.complete_on_cancel.load(Ordering::SeqCst) {
         return;
     }
@@ -687,6 +690,45 @@ async fn stream_open_在内核成功之后被取消_随后的数据帧归还额�
     wait_until(
         || grants_of(&seen, sid) >= 1,
         "内核已接受后取消，迟到数据帧的额度归还",
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 打开取消后完成回调才落地_随后的数据帧归还额度() {
+    let seen = Seen::default();
+    seen.hold_open.store(true, Ordering::SeqCst);
+    let api = fake_host(&seen);
+    let data = temp_data("open-cancel-late");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+    let opened = inst.invoke_raw(open_sid_call(8));
+    wait_open(&seen, &opened);
+    let sid = seen.open_sid.load(Ordering::SeqCst);
+    inst.cancel(8);
+    wait_until(
+        || seen.cancel_entered.load(Ordering::SeqCst),
+        "取消进入宿主",
+    );
+    // 旧实现看到票里还没有 OK 就会摘掉 sid 并返回。留出这段时间。
+    std::thread::sleep(Duration::from_millis(50));
+    finish_pending(&seen);
+    let out = opened
+        .recv_timeout(Duration::from_secs(10))
+        .expect("取消后 stream-open 没有结束");
+    assert_eq!(out.code, status::CANCELLED, "{}", text(&out));
+    inst.push_data(sid, b"late");
+    wait_until(
+        || grants_of(&seen, sid) >= 1,
+        "完成回调晚于取消时，数据帧仍要还额度",
     );
     inst.destroy();
 }
