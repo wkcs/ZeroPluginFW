@@ -249,11 +249,16 @@ mod tests {
         let reason = check_dynamic_entry(&entry_with_minor(0)).unwrap_err();
         assert!(reason.contains("重新构建"), "{reason}");
         assert!(reason.contains("次版本"), "{reason}");
+        assert!(
+            reason.contains("需要用当前版本的 zpf-sdk 重新构建"),
+            "{reason}"
+        );
     }
 
     #[test]
     fn dynamic_entry_with_abi_minor_1_or_newer_is_accepted() {
         assert_eq!(check_dynamic_entry(&entry_with_minor(1)), Ok(()));
+        assert_eq!(check_dynamic_entry(&entry_with_minor(2)), Ok(()));
         assert_eq!(check_dynamic_entry(&entry_with_minor(ABI_MINOR)), Ok(()));
         // 比内核更新的次版本靠 size 字段兼容，不拒绝
         assert_eq!(

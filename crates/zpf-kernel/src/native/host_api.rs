@@ -17,7 +17,10 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
-use zpf_abi::{codec, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZResult, ZStreamParams};
+use zpf_abi::{
+    codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZLoaderVTable, ZResult,
+    ZStreamParams,
+};
 
 use super::completion::DoneCell;
 use super::instance::{cancelled_result, PluginGate};
@@ -588,6 +591,29 @@ unsafe extern "C" fn host_release_handle(host: *mut c_void, handle: u64) -> ZRes
     })
 }
 
+const LOADER_NOT_REGISTERED: &str = "加载器尚未登记";
+
+unsafe extern "C" fn host_register_loader(
+    _host: *mut c_void,
+    _kind: ZBytes,
+    _this: *mut c_void,
+    _vtable: *const ZLoaderVTable,
+) -> ZResult {
+    ZResult::err(
+        status::UNAVAILABLE,
+        false,
+        ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
+    )
+}
+
+unsafe extern "C" fn host_unregister(_host: *mut c_void, _registration: u64) -> ZResult {
+    ZResult::err(
+        status::UNAVAILABLE,
+        false,
+        ZBytes::borrowed(LOADER_NOT_REGISTERED.as_bytes()),
+    )
+}
+
 unsafe extern "C" fn host_log(host: *mut c_void, level: u32, message: ZBytes) {
     guard_unit("log", || {
         // SAFETY: 同 `host_register`；`message` 是借用的，在返回前有效。
@@ -624,5 +650,7 @@ pub(crate) fn build_host_api(host: *mut c_void, plugin_id: &str, worker_threads:
         stream_grant: host_stream_grant,
         release_handle: host_release_handle,
         log: host_log,
+        register_loader: host_register_loader,
+        unregister: host_unregister,
     }
 }

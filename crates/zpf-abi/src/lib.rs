@@ -17,6 +17,7 @@
 //!   本 crate 只提供无堆分配的遍历器 [`HandleList`]。
 //! - ABI 次版本 1 起 [`ZCall`]、[`ZResult`] 增加了 `handles` 等字段、`register_anonymous` 多了 `token` 参数，
 //!   与次版本 0 的结构布局不兼容，所以内核会拒绝 `abi_minor < 1` 的动态库（需要重新构建插件）。
+//! - ABI 次版本 2 只在 [`ZHostApi`] 末尾追加 `register_loader` 与 `unregister`；内核仍拒绝 `abi_minor < 1`。
 
 #![no_std]
 
@@ -29,7 +30,9 @@ pub const ABI_MAJOR: u16 = 1;
 /// 次版本 1：`ZCall` 增加 `handles`、`object_id`，`ZResult` 增加 `handles`，
 /// `ZHostApi.register_anonymous` 增加 `token` 参数。这些改动改变了既有结构的布局，
 /// 因此内核拒绝 `abi_minor < 1` 的动态库。
-pub const ABI_MINOR: u16 = 1;
+///
+/// 次版本 2：在 [`ZHostApi`] 末尾追加 `register_loader` 与 `unregister`（仅追加，与次版本 1 兼容）。
+pub const ABI_MINOR: u16 = 2;
 /// 动态库必须导出的唯一符号（以 NUL 结尾，便于传给 `dlsym`）。
 pub const ENTRY_SYMBOL: &[u8] = b"zpf_plugin_entry_v1\0";
 
@@ -341,6 +344,44 @@ pub struct ZInstance {
 unsafe impl Send for ZInstance {}
 unsafe impl Sync for ZInstance {}
 
+/// 加载器插件的函数表（加载器 -> 被装插件）。
+#[repr(C)]
+pub struct ZLoaderVTable {
+    /// 本结构的字节数；读取新增字段前先检查。
+    pub size: usize,
+    /// 按 [`ZLoadRequest`] 装入一个插件实例。
+    pub load: unsafe extern "C" fn(
+        this: *mut c_void,
+        req: *const ZLoadRequest,
+        out: *mut ZInstance,
+    ) -> u32,
+}
+
+/// 加载器 `load` 的入参：路径、配置与生命周期选项。
+#[repr(C)]
+pub struct ZLoadRequest {
+    /// 本结构的字节数；读取新增字段前先检查。
+    pub size: usize,
+    /// 被装插件将使用的 [`ZHostApi`]（调用者身份是该插件，不是加载器）。
+    pub host: *const ZHostApi,
+    /// 被装插件产物路径（UTF-8 等，由加载器解释）。
+    pub path: ZBytes,
+    /// 被装插件配置（TOML 文本等）。
+    pub config: ZBytes,
+    /// 权限描述（编码由内核与加载器约定）。
+    pub permissions: ZBytes,
+    /// 加载器专用选项。
+    pub options: ZBytes,
+    /// 升级模式：0 = stateless，1 = stateful。
+    pub upgrade: u8,
+    /// 重启策略：0 = never，1 = on-failure，2 = always。
+    pub restart: u8,
+    /// 对齐填充，必须为 0。
+    pub _pad: [u8; 2],
+    /// `restart` 非 never 时的最大重启次数。
+    pub max_restarts: u32,
+}
+
 /// 内核提供给插件的反向函数表，每个实例一份，实例身份绑在 `host` 里。
 ///
 /// 同步函数返回 [`ZResult`]；异步函数通过 `done` 完成。**字符串参数是借用的**（`release == None`）。
@@ -389,6 +430,15 @@ pub struct ZHostApi {
     pub release_handle: unsafe extern "C" fn(host: *mut c_void, handle: u64) -> ZResult,
     /// 输出日志。`level`：0 trace、1 debug、2 info、3 warn、4 error；`message` 借用。
     pub log: unsafe extern "C" fn(host: *mut c_void, level: u32, message: ZBytes),
+    /// 登记一种加载器（kind -> [`ZLoaderVTable`]）。成功时 payload 是 8 字节小端的注册号。
+    pub register_loader: unsafe extern "C" fn(
+        host: *mut c_void,
+        kind: ZBytes,
+        this: *mut c_void,
+        vtable: *const ZLoaderVTable,
+    ) -> ZResult,
+    /// 撤回一条 `register` 或 `register_loader` 返回的注册号。
+    pub unregister: unsafe extern "C" fn(host: *mut c_void, registration: u64) -> ZResult,
 }
 
 unsafe impl Send for ZHostApi {}
@@ -786,7 +836,7 @@ mod tests {
         assert_eq!(codec::RAW, 2);
         assert_eq!(frame_kind::ERROR, 2);
         assert_eq!(ABI_MAJOR, 1);
-        assert_eq!(ABI_MINOR, 1);
+        assert_eq!(ABI_MINOR, 2);
         assert_eq!(handle::BORROW_FLAG, 1 << 63);
     }
 
@@ -892,8 +942,8 @@ mod tests {
         assert_eq!(size_of::<ZInstance>(), 16);
         assert_eq!(align_of::<ZInstance>(), 8);
 
-        // ZHostApi: size + host + plugin_id(32) + worker_threads(4) + pad(4) + 11 个函数指针
-        assert_eq!(size_of::<ZHostApi>(), 144);
+        // ZHostApi: size + host + plugin_id(32) + worker_threads(4) + pad(4) + 13 个函数指针
+        assert_eq!(size_of::<ZHostApi>(), 160);
         assert_eq!(align_of::<ZHostApi>(), 8);
         assert_eq!(offset_of!(ZHostApi, host), 8);
         assert_eq!(offset_of!(ZHostApi, plugin_id), 16);
@@ -901,6 +951,12 @@ mod tests {
         assert_eq!(offset_of!(ZHostApi, register), 56);
         assert_eq!(offset_of!(ZHostApi, register_anonymous), 64);
         assert_eq!(offset_of!(ZHostApi, log), 136);
+        assert_eq!(ABI_MINOR, 2);
+        assert_eq!(
+            offset_of!(ZHostApi, register_loader),
+            offset_of!(ZHostApi, log) + size_of::<usize>()
+        );
+        assert!(offset_of!(ZHostApi, unregister) > offset_of!(ZHostApi, register_loader));
 
         // ZPluginEntry: size + major(2) minor(2) pad(4) + create
         assert_eq!(size_of::<ZPluginEntry>(), 24);

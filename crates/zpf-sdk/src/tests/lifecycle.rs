@@ -163,6 +163,8 @@ fn create_拒绝空指针与过小的函数表() {
         stream_grant: h.api().stream_grant,
         release_handle: h.api().release_handle,
         log: h.api().log,
+        register_loader: h.api().register_loader,
+        unregister: h.api().unregister,
     });
     // SAFETY: `small` 有效；`out` 可写。
     unsafe {

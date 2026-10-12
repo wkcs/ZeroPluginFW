@@ -129,6 +129,27 @@ unsafe extern "C" fn stub_log(_: *mut c_void, _: u32, mut message: ZBytes) {
     unsafe { message.release() }
 }
 
+unsafe extern "C" fn stub_register_loader(
+    _: *mut c_void,
+    _: ZBytes,
+    _: *mut c_void,
+    _: *const zpf_abi::ZLoaderVTable,
+) -> ZResult {
+    ZResult::err(
+        status::UNAVAILABLE,
+        false,
+        ZBytes::borrowed("加载器尚未登记".as_bytes()),
+    )
+}
+
+unsafe extern "C" fn stub_unregister(_: *mut c_void, _: u64) -> ZResult {
+    ZResult::err(
+        status::UNAVAILABLE,
+        false,
+        ZBytes::borrowed("加载器尚未登记".as_bytes()),
+    )
+}
+
 fn stub_host_api(worker_threads: u32) -> ZHostApi {
     ZHostApi {
         size: std::mem::size_of::<ZHostApi>(),
@@ -147,6 +168,8 @@ fn stub_host_api(worker_threads: u32) -> ZHostApi {
         stream_grant: stub_stream_grant,
         release_handle: stub_release_handle,
         log: stub_log,
+        register_loader: stub_register_loader,
+        unregister: stub_unregister,
     }
 }
 

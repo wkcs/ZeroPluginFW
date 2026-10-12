@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use zpf_abi::{
     codec, frame_kind, status, HandleList, StrList, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi,
-    ZInstance, ZInstanceVTable, ZResult, ZStreamParams,
+    ZInstance, ZInstanceVTable, ZLoaderVTable, ZResult, ZStreamParams,
 };
 
 use crate::entry::create;
@@ -465,6 +465,29 @@ unsafe extern "C" fn k_release_handle(host: *mut c_void, handle: u64) -> ZResult
     ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
+unsafe extern "C" fn k_register_loader(
+    host: *mut c_void,
+    _kind: ZBytes,
+    _this: *mut c_void,
+    _vtable: *const ZLoaderVTable,
+) -> ZResult {
+    state(host).touch();
+    ZResult::err(
+        status::UNAVAILABLE,
+        false,
+        owned_plain("加载器尚未登记".as_bytes().to_vec()),
+    )
+}
+
+unsafe extern "C" fn k_unregister(host: *mut c_void, _registration: u64) -> ZResult {
+    state(host).touch();
+    ZResult::err(
+        status::UNAVAILABLE,
+        false,
+        owned_plain("加载器尚未登记".as_bytes().to_vec()),
+    )
+}
+
 unsafe extern "C" fn k_log(host: *mut c_void, level: u32, message: ZBytes) {
     let st = state(host);
     st.touch();
@@ -700,6 +723,8 @@ impl Harness {
             stream_grant: k_stream_grant,
             release_handle: k_release_handle,
             log: k_log,
+            register_loader: k_register_loader,
+            unregister: k_unregister,
         });
         let mut out = std::mem::MaybeUninit::<ZInstance>::uninit();
         // SAFETY: `api` 在整个实例生命期内有效（`Harness` 持有，`destroy` 之后才释放）；`out` 可写。
