@@ -42,7 +42,7 @@ pub struct Manifest {
     pub provides: Vec<Provide>,
     #[serde(default)]
     pub requires: Vec<Require>,
-    /// M1 只解析、不生效（M4 才做权限）
+    /// 声明的权限。装入 wasm / js / proc 时与应用配置的 `[grants]` 取交集；native 仍只是声明。
     #[serde(default)]
     pub permissions: toml::Table,
     pub config: Option<ConfigSection>,
@@ -403,7 +403,20 @@ impl Manifest {
                 ));
             }
         }
+        if let Some(message) = self.reject_wasm_process_spawn() {
+            return Err(err("permissions", message.to_string()));
+        }
         Ok(())
+    }
+
+    /// wasm 清单里出现 `process.spawn`（哪怕列表为空）就失败。native / js / proc 不在这里拒绝。
+    pub(crate) fn reject_wasm_process_spawn(&self) -> Option<&'static str> {
+        if self.runtime.loader == LoaderKind::Wasm && self.permissions.contains_key("process.spawn")
+        {
+            Some("wasm 不支持启动进程，不能声明 process.spawn")
+        } else {
+            None
+        }
     }
 
     /// `[runtime]` 下除固定字段外，只允许 [`PASSTHROUGH_LOADERS`] 命名的表；其余视为拼写错误。
@@ -495,6 +508,35 @@ mod tests {
 
     fn parse(extra: &str) -> Result<Manifest, ConfigError> {
         Manifest::parse(&manifest_toml("zero.agent", "1.0.0", extra), "zpf.toml")
+    }
+
+    fn wasm_manifest_with(extra: &str) -> String {
+        manifest_toml("p", "1.0.0", extra).replace("loader = \"native\"", "loader = \"wasm\"")
+    }
+
+    #[test]
+    fn wasm_manifest_rejects_process_spawn() {
+        let err = Manifest::parse(
+            &wasm_manifest_with("\n[permissions]\n\"process.spawn\" = []\n"),
+            "p.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "permissions");
+        assert!(err.to_string().contains("process.spawn"));
+        assert!(err.to_string().contains("启动进程"), "{err}");
+    }
+
+    #[test]
+    fn native_manifest_keeps_process_spawn() {
+        let manifest = parse("[permissions]\n\"process.spawn\" = []\n").unwrap();
+        assert!(manifest.permissions.contains_key("process.spawn"));
+    }
+
+    #[test]
+    fn js_manifest_allows_process_spawn() {
+        let text = manifest_toml("p", "1.0.0", "[permissions]\n\"process.spawn\" = []\n")
+            .replace("loader = \"native\"", "loader = \"js\"");
+        Manifest::parse(&text, "p.toml").unwrap();
     }
 
     #[test]

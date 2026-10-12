@@ -1,6 +1,7 @@
 //! 应用配置 `zpf.app.toml`：一个应用 = 一组插件 + 配置 + 权限授予。
 //!
-//! M1 限制：`[sources].catalogs` 只支持 `dir:` 本地目录；`trust` 与 `[grants]` 只解析，不生效。
+//! M1 限制：`[sources].catalogs` 只支持 `dir:` 本地目录；`trust` 只解析，信任级别尚未实现。
+//! `[grants]` 在装入 wasm、js、proc 时生效；native 插件的权限仍然只是声明。
 
 use std::collections::BTreeMap;
 use std::fmt;

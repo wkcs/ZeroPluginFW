@@ -1,0 +1,543 @@
+//! 生效权限：清单 `[permissions]` 与应用配置 `[grants]` 的交集。
+//!
+//! 只用于 wasm / js / proc 的装入。native 插件不走这里，权限仍然只是声明。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::{ErrorCode, ZpfError};
+use crate::ids::short_fingerprint;
+use crate::profile::parse_plugin_key;
+
+/// 展开路径变量时用的绝对路径。本模块不读文件系统，相对路径接到 [`Paths::config_dir`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Paths {
+    pub data: PathBuf,
+    pub workspace: PathBuf,
+    pub plugin_data: PathBuf,
+    /// 配置文件所在目录。权限列表里的相对路径接到这里。
+    pub config_dir: PathBuf,
+}
+
+const PERMISSION_KEYS: [&str; 4] = ["net", "fs.read", "fs.write", "env"];
+
+/// 按应用配置算出传给加载器的路径。
+///
+/// `data_dir` 缺省为 `<配置目录>/.zpf`，`workspace` 缺省为配置目录。
+/// 相对路径相对配置目录解析。`plugin_data` 是 `$DATA/plugins/<插件名>`。
+/// 结果做词法规范化（展开 `.` 与 `..`），不要求目录存在。
+pub(crate) fn paths_for(
+    config_dir: &Path,
+    data_dir: Option<&str>,
+    workspace: Option<&str>,
+    plugin_name: &str,
+) -> Result<Paths, String> {
+    let config_dir = absolute_lexical(config_dir)?;
+    let data = match data_dir {
+        Some(raw) => resolve_against(&config_dir, raw)?,
+        None => lexical_normalize(&config_dir.join(".zpf")),
+    };
+    let workspace = match workspace {
+        Some(raw) => resolve_against(&config_dir, raw)?,
+        None => config_dir.clone(),
+    };
+    let plugin_data = lexical_normalize(&data.join("plugins").join(plugin_name));
+    Ok(Paths {
+        data,
+        workspace,
+        plugin_data,
+        config_dir,
+    })
+}
+
+/// 找出这个插件的授予表。
+///
+/// 键用 [`parse_plugin_key`] 解析。先按插件名匹配；键里有短指纹时，还得对上发布者指纹。
+/// 没有相符条目时返回空表（调用方仍然会补上 `$PLUGIN_DATA`）。
+/// 同名时，短指纹相符的条目优先于只写插件名的条目。
+pub(crate) fn grant_for(
+    grants: &BTreeMap<String, toml::Table>,
+    name: &str,
+    publisher: &str,
+) -> toml::Table {
+    let short = short_fingerprint(publisher);
+    let mut by_name = None;
+    let mut by_fingerprint = None;
+    for (key, table) in grants {
+        let Ok(parsed) = parse_plugin_key(key) else {
+            continue;
+        };
+        if parsed.name != name {
+            continue;
+        }
+        match parsed.short_fp.as_deref() {
+            Some(fp) if fp == short => by_fingerprint = Some(table),
+            Some(_) => {}
+            None => by_name = Some(table),
+        }
+    }
+    by_fingerprint.or(by_name).cloned().unwrap_or_default()
+}
+
+/// 计算生效权限 TOML，以及授予超出声明的警告。
+///
+/// 只输出 `net`、`fs.read`、`fs.write`、`env`。列表按展开后的字符串精确求交。
+/// `net` 和 `env` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后追加 `$PLUGIN_DATA`。
+/// 授予了但没有声明的条目只出现在警告里，不让函数失败。
+pub(crate) fn effective_permissions_toml(
+    declared: &toml::Table,
+    granted: &toml::Table,
+    paths: &Paths,
+) -> Result<(String, Vec<String>), ZpfError> {
+    let roots = RootText::from_paths(paths)?;
+    let mut table = toml::Table::new();
+    let mut warnings = Vec::new();
+    for key in PERMISSION_KEYS {
+        let expand = key == "fs.read" || key == "fs.write";
+        let declared_items = entries(declared, key, expand, &roots)?;
+        let granted_items = entries(granted, key, expand, &roots)?;
+        let (mut kept, extra) = intersect(&declared_items, &granted_items);
+        if expand {
+            push_unique(&mut kept, roots.plugin_data.clone());
+        }
+        for (original, expanded) in extra {
+            warnings.push(extra_warning(key, &original, &expanded));
+        }
+        if !kept.is_empty() {
+            let array = kept.into_iter().map(toml::Value::String).collect();
+            table.insert(key.to_string(), toml::Value::Array(array));
+        }
+    }
+    let text = emit_toml(&table)?;
+    Ok((text, warnings))
+}
+
+struct RootText {
+    data: String,
+    workspace: String,
+    plugin_data: String,
+    config_dir: PathBuf,
+}
+
+impl RootText {
+    fn from_paths(paths: &Paths) -> Result<Self, ZpfError> {
+        Ok(Self {
+            data: utf8_path(&paths.data, "$DATA")?,
+            workspace: utf8_path(&paths.workspace, "$WORKSPACE")?,
+            plugin_data: utf8_path(&paths.plugin_data, "$PLUGIN_DATA")?,
+            config_dir: paths.config_dir.clone(),
+        })
+    }
+}
+
+struct Entry {
+    original: String,
+    expanded: String,
+}
+
+fn entries(
+    table: &toml::Table,
+    key: &str,
+    expand: bool,
+    roots: &RootText,
+) -> Result<Vec<Entry>, ZpfError> {
+    string_list(table, key)?
+        .into_iter()
+        .map(|original| {
+            let expanded = if expand {
+                expand_path(&original, roots)?
+            } else {
+                original.clone()
+            };
+            Ok(Entry { original, expanded })
+        })
+        .collect()
+}
+
+fn string_list(table: &toml::Table, key: &str) -> Result<Vec<String>, ZpfError> {
+    let Some(value) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("权限 `{key}` 必须是字符串数组"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("权限 `{key}` 的第 {} 项必须是字符串", i + 1),
+            ));
+        };
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
+/// 先替换 `$PLUGIN_DATA`，再替换 `$DATA`，避免较长的变量名被 `$DATA` 前缀改写。
+fn expand_path(raw: &str, roots: &RootText) -> Result<String, ZpfError> {
+    let replaced = raw
+        .replace("$PLUGIN_DATA", &roots.plugin_data)
+        .replace("$DATA", &roots.data)
+        .replace("$WORKSPACE", &roots.workspace);
+    let path = Path::new(&replaced);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        roots.config_dir.join(path)
+    };
+    utf8_path(&lexical_normalize(&joined), "权限路径")
+}
+
+/// 交集保留声明顺序。返回值是展开后的字符串，以及授予超出声明的 `(原文, 展开后)`。
+fn intersect(declared: &[Entry], granted: &[Entry]) -> (Vec<String>, Vec<(String, String)>) {
+    let declared_set: BTreeSet<&str> = declared.iter().map(|item| item.expanded.as_str()).collect();
+    let granted_set: BTreeSet<&str> = granted.iter().map(|item| item.expanded.as_str()).collect();
+    let mut kept = Vec::new();
+    let mut seen_kept = BTreeSet::new();
+    for item in declared {
+        if granted_set.contains(item.expanded.as_str()) && seen_kept.insert(item.expanded.clone()) {
+            kept.push(item.expanded.clone());
+        }
+    }
+    let mut extra = Vec::new();
+    let mut seen_extra = BTreeSet::new();
+    for item in granted {
+        if !declared_set.contains(item.expanded.as_str())
+            && seen_extra.insert(item.original.clone())
+        {
+            extra.push((item.original.clone(), item.expanded.clone()));
+        }
+    }
+    (kept, extra)
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.iter().any(|existing| existing == &item) {
+        list.push(item);
+    }
+}
+
+fn extra_warning(key: &str, original: &str, expanded: &str) -> String {
+    if original == expanded {
+        format!("授予了未声明的权限 {key} = \"{original}\"")
+    } else {
+        format!("授予了未声明的权限 {key} = \"{original}\"（展开后为 {expanded}）")
+    }
+}
+
+/// 带点的键写成 `"fs.read"`，避免被解析成嵌套表。
+fn emit_toml(table: &toml::Table) -> Result<String, ZpfError> {
+    let mut out = String::new();
+    for (key, value) in table {
+        let Some(items) = value.as_array() else {
+            continue;
+        };
+        let encoded = items
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(quote_toml)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("{} = [{encoded}]\n", quote_toml(key)));
+    }
+    Ok(out)
+}
+
+fn quote_toml(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' | '"' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn utf8_path(path: &Path, what: &str) -> Result<String, ZpfError> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("{what} 不是 UTF-8: {}", path.display()),
+        )
+    })
+}
+
+fn absolute_lexical(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path)
+            .map_err(|err| format!("无法解析路径 {}: {err}", path.display()))?
+    };
+    Ok(lexical_normalize(&abs))
+}
+
+fn resolve_against(config_dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        config_dir.join(path)
+    };
+    Ok(lexical_normalize(&joined))
+}
+
+/// 解析 `.` 与 `..`，不访问文件系统，也不要求目录存在。
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::ids::short_fingerprint;
+    use crate::testutil::{fp, fp2};
+
+    fn toml_table(text: &str) -> toml::Table {
+        toml::from_str(text).unwrap()
+    }
+
+    /// 把该键的数组收成 `Vec<String>`；键不存在时当作空数组。
+    fn strings(value: &toml::Value, key: &str) -> Vec<String> {
+        value
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn demo_paths() -> Paths {
+        Paths {
+            data: "/var/app/.zpf".into(),
+            workspace: "/work".into(),
+            plugin_data: "/var/app/.zpf/plugins/demo".into(),
+            config_dir: "/var/app".into(),
+        }
+    }
+
+    #[test]
+    fn effective_permissions_are_the_intersection_after_expansion() {
+        let declared = toml_table(
+            r#"
+        net = ["a.example:443", "b.example:80"]
+        "fs.read" = ["$DATA/cache", "$WORKSPACE/src"]
+        env = ["OPENAI_API_KEY", "OTHER"]
+    "#,
+        );
+        let granted = toml_table(
+            r#"
+        net = ["a.example:443", "not-declared:1"]
+        "fs.read" = ["$DATA/cache"]
+        env = ["OPENAI_API_KEY"]
+        "fs.write" = ["/tmp/extra"]
+    "#,
+        );
+        let (text, warnings) = effective_permissions_toml(
+            &declared,
+            &granted,
+            &Paths {
+                data: "/var/app/.zpf".into(),
+                workspace: "/work".into(),
+                plugin_data: "/var/app/.zpf/plugins/demo".into(),
+                config_dir: "/var/app".into(),
+            },
+        )
+        .unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        // 键是 "fs.read" 这种带点的字符串，不是嵌套表 fs.read
+        assert_eq!(strings(&value, "net"), vec!["a.example:443"]);
+        assert_eq!(
+            strings(&value, "fs.read"),
+            vec!["/var/app/.zpf/cache", "/var/app/.zpf/plugins/demo"]
+        );
+        assert_eq!(
+            strings(&value, "fs.write"),
+            vec!["/var/app/.zpf/plugins/demo"]
+        );
+        assert_eq!(strings(&value, "env"), vec!["OPENAI_API_KEY"]);
+        assert!(!text.contains("OTHER"));
+        assert!(!text.contains("/tmp/extra"));
+        assert!(warnings.iter().any(|w| w.contains("not-declared")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("fs.write") && w.contains("/tmp/extra")));
+    }
+
+    #[test]
+    fn missing_grant_still_includes_plugin_data() {
+        let (text, warnings) =
+            effective_permissions_toml(&toml::Table::new(), &toml::Table::new(), &demo_paths())
+                .unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            strings(&value, "fs.read"),
+            vec!["/var/app/.zpf/plugins/demo"]
+        );
+        assert_eq!(
+            strings(&value, "fs.write"),
+            vec!["/var/app/.zpf/plugins/demo"]
+        );
+        assert!(strings(&value, "net").is_empty());
+        assert!(strings(&value, "env").is_empty());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn relative_paths_are_joined_and_lexically_normalized() {
+        let declared = toml_table(
+            r#"
+        "fs.read" = ["$PLUGIN_DATA/logs", "rel/./dir", "../outside", "$DATA/../cache"]
+    "#,
+        );
+        let (text, warnings) =
+            effective_permissions_toml(&declared, &declared, &demo_paths()).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            strings(&value, "fs.read"),
+            vec![
+                "/var/app/.zpf/plugins/demo/logs",
+                "/var/app/rel/dir",
+                "/var/outside",
+                "/var/app/cache",
+                "/var/app/.zpf/plugins/demo",
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn net_and_env_are_not_path_expanded() {
+        let declared = toml_table(
+            r#"
+        net = ["$DATA:443"]
+        env = ["$DATA"]
+    "#,
+        );
+        let (text, _) = effective_permissions_toml(&declared, &declared, &demo_paths()).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(strings(&value, "net"), vec!["$DATA:443"]);
+        assert_eq!(strings(&value, "env"), vec!["$DATA"]);
+    }
+
+    #[test]
+    fn keys_other_than_the_four_are_omitted() {
+        let declared = toml_table(
+            r#"
+        "process.spawn" = ["git"]
+        net = ["a:1"]
+    "#,
+        );
+        let (text, warnings) =
+            effective_permissions_toml(&declared, &declared, &demo_paths()).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(strings(&value, "net"), vec!["a:1"]);
+        assert!(!text.contains("process.spawn"));
+        assert!(!text.contains("git"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn paths_for_defaults_and_relative_app_dirs() {
+        let paths = paths_for(Path::new("/work/app"), None, None, "demo").unwrap();
+        assert_eq!(paths.data, PathBuf::from("/work/app/.zpf"));
+        assert_eq!(paths.workspace, PathBuf::from("/work/app"));
+        assert_eq!(
+            paths.plugin_data,
+            PathBuf::from("/work/app/.zpf/plugins/demo")
+        );
+        assert_eq!(paths.config_dir, PathBuf::from("/work/app"));
+
+        let paths = paths_for(
+            Path::new("/work/app"),
+            Some("var/data"),
+            Some("/abs/ws"),
+            "demo.plugin",
+        )
+        .unwrap();
+        assert_eq!(paths.data, PathBuf::from("/work/app/var/data"));
+        assert_eq!(paths.workspace, PathBuf::from("/abs/ws"));
+        assert_eq!(
+            paths.plugin_data,
+            PathBuf::from("/work/app/var/data/plugins/demo.plugin")
+        );
+    }
+
+    #[test]
+    fn grant_matches_name_and_optional_short_fingerprint() {
+        let mut grants = BTreeMap::new();
+        grants.insert("demo".into(), toml_table("env = [\"PLAIN\"]"));
+        assert_eq!(
+            grant_for(&grants, "demo", &fp())["env"][0].as_str(),
+            Some("PLAIN")
+        );
+
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            format!("demo#{}", short_fingerprint(&fp())),
+            toml_table("env = [\"MATCH\"]"),
+        );
+        grants.insert(
+            format!("demo#{}", short_fingerprint(&fp2())),
+            toml_table("env = [\"OTHER\"]"),
+        );
+        assert_eq!(
+            grant_for(&grants, "demo", &fp())["env"][0].as_str(),
+            Some("MATCH")
+        );
+        assert_eq!(
+            grant_for(&grants, "demo", &fp2())["env"][0].as_str(),
+            Some("OTHER")
+        );
+
+        let only_other = BTreeMap::from([(
+            format!("demo#{}", short_fingerprint(&fp2())),
+            toml_table("env = [\"OTHER\"]"),
+        )]);
+        assert!(
+            grant_for(&only_other, "demo", &fp()).is_empty(),
+            "短指纹不符时应按空授予"
+        );
+
+        let mut both = BTreeMap::new();
+        both.insert("demo".into(), toml_table("env = [\"PLAIN\"]"));
+        both.insert(
+            format!("demo#{}", short_fingerprint(&fp())),
+            toml_table("env = [\"MATCH\"]"),
+        );
+        assert_eq!(
+            grant_for(&both, "demo", &fp())["env"][0].as_str(),
+            Some("MATCH"),
+            "短指纹相符的条目优先于只写插件名的条目"
+        );
+    }
+}

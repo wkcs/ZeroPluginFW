@@ -7,6 +7,7 @@ pub mod acl;
 pub mod boot;
 pub mod contract;
 pub mod error;
+pub mod grants;
 pub mod graph;
 pub mod host;
 pub mod ids;

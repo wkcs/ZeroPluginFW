@@ -23,6 +23,8 @@ pub(crate) struct DeferredLoaderFactory {
     kind: &'static str,
     path: PathBuf,
     config: Bytes,
+    /// 引导时算好的生效权限 TOML。
+    permissions: Bytes,
     lifecycle: LifecycleOptions,
 }
 
@@ -31,12 +33,14 @@ impl DeferredLoaderFactory {
         kind: &'static str,
         path: PathBuf,
         config: Bytes,
+        permissions: Bytes,
         lifecycle: LifecycleOptions,
     ) -> Self {
         Self {
             kind,
             path,
             config,
+            permissions,
             lifecycle,
         }
     }
@@ -57,13 +61,13 @@ impl DeferredLoaderFactory {
         let restart = restart_flag(self.lifecycle.restart.as_deref())?;
         let slot = prepare_guest(host)?;
         // `path`、`config`、`permissions`、`options` 的所有权交给 `load`，由它在返回前 `release`。
-        // 本任务的权限与加载器选项还是空字符串。
+        // `permissions` 是引导时算好的生效权限 TOML。`options` 仍为空，不携带 `[runtime.wasm]`。
         let request = ZLoadRequest {
             size: size_of::<ZLoadRequest>(),
             host: slot.api(),
             path: owned_bytes(Bytes::from(path.to_string())),
             config: owned_bytes(self.config.clone()),
-            permissions: owned_bytes(Bytes::new()),
+            permissions: owned_bytes(self.permissions.clone()),
             options: owned_bytes(Bytes::new()),
             upgrade: upgrade_flag(self.lifecycle.upgrade.as_deref()),
             restart,

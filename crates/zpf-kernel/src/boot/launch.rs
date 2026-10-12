@@ -31,6 +31,7 @@ use super::dynamic::{artifact_path, DynamicFactory};
 use super::HOST_TARGET;
 use crate::contract::ContractRegistry;
 use crate::error::{ConfigError, ErrorCode, ZpfError};
+use crate::grants::{effective_permissions_toml, grant_for, paths_for};
 use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec};
 use crate::manifest::{LoaderKind, Manifest};
 use crate::profile::{AppProfile, KernelSection, PluginRequest};
@@ -176,7 +177,7 @@ impl Boot {
 
         for plugin in resolved {
             let name = plugin.manifest.plugin.name.clone();
-            match plugin_spec(&plugin, &static_plugins) {
+            match plugin_spec(&plugin, &static_plugins, &profile, base) {
                 Ok(spec) => builder = builder.plugin(spec),
                 Err(reason) => builder = builder.reject(name, reason),
             }
@@ -254,6 +255,8 @@ fn resolve_each(
 fn plugin_spec(
     plugin: &ResolvedPlugin,
     static_plugins: &[&'static StaticPlugin],
+    profile: &AppProfile,
+    config_dir: &Path,
 ) -> Result<PluginSpec, String> {
     let identity = plugin.manifest.identity();
     let context = |why: String| format!("装入插件 {identity} 失败: {why}");
@@ -264,6 +267,10 @@ fn plugin_spec(
     // 静态插件仍走 `PluginSpec::static_native`，它自己检查静态清单必须是 native。
     let mut manifest = plugin.manifest.clone();
     manifest.runtime.loader = loader;
+    // `loader_override = "wasm"` 时清单本身可能仍是 native。写回之后再查一次。
+    if let Some(message) = manifest.reject_wasm_process_spawn() {
+        return Err(context(message.to_string()));
+    }
 
     let spec = match loader {
         LoaderKind::Native => match &plugin.root {
@@ -303,10 +310,13 @@ fn plugin_spec(
             let absolute = std::path::absolute(&path)
                 .map_err(|e| context(format!("无法确定产物 {} 的绝对路径: {e}", path.display())))?;
             let lifecycle = manifest.runtime.lifecycle.clone();
+            let permissions =
+                deferred_permissions(&manifest, profile, config_dir).map_err(context)?;
             let factory = Arc::new(DeferredLoaderFactory::new(
                 loader.as_str(),
                 absolute,
                 config.clone(),
+                permissions,
                 lifecycle,
             ));
             PluginSpec::new(manifest, factory)
@@ -353,6 +363,31 @@ fn is_same_plugin(plugin: &StaticPlugin, manifest: &Manifest) -> bool {
             && m.plugin.version == manifest.plugin.version
             && m.plugin.publisher == manifest.plugin.publisher
     })
+}
+
+/// wasm / js / proc 的生效权限。native 不调用这里。
+fn deferred_permissions(
+    manifest: &Manifest,
+    profile: &AppProfile,
+    config_dir: &Path,
+) -> Result<Bytes, String> {
+    let paths = paths_for(
+        config_dir,
+        profile.app.data_dir.as_deref(),
+        profile.app.workspace.as_deref(),
+        &manifest.plugin.name,
+    )?;
+    let granted = grant_for(
+        &profile.grants,
+        &manifest.plugin.name,
+        &manifest.plugin.publisher,
+    );
+    let (text, warnings) = effective_permissions_toml(&manifest.permissions, &granted, &paths)
+        .map_err(|err| err.message)?;
+    for warning in warnings {
+        tracing::warn!(plugin = %manifest.identity(), "{warning}");
+    }
+    Ok(Bytes::from(text))
 }
 
 /// 应用配置里该插件的 `config` 表，序列化成 TOML 文本；没有配置时为空。
@@ -720,6 +755,8 @@ mod tests {
 
     struct LoaderCtrl {
         path: Mutex<Option<String>>,
+        permissions: Mutex<Option<String>>,
+        options: Mutex<Option<String>>,
         /// 为真时 `load` 交回的实例不注册能力。`loader = "none"` 不能声明 `[[provides]]`。
         idle: bool,
     }
@@ -736,6 +773,8 @@ mod tests {
                 kind: "wasm",
                 ctrl: Some(Arc::new(LoaderCtrl {
                     path: Mutex::new(None),
+                    permissions: Mutex::new(None),
+                    options: Mutex::new(None),
                     idle: false,
                 })),
                 host: Mutex::new(None),
@@ -748,6 +787,8 @@ mod tests {
                 kind: "wasm",
                 ctrl: Some(Arc::new(LoaderCtrl {
                     path: Mutex::new(None),
+                    permissions: Mutex::new(None),
+                    options: Mutex::new(None),
                     idle: true,
                 })),
                 host: Mutex::new(None),
@@ -830,9 +871,14 @@ mod tests {
             "guest",
             "test.guest",
             "entry = \"plugin.wasm\"\n\
-             [[provides]]\ninterface = \"test.guest/echo@1.0.0\"\n",
+             [runtime.wasm]\nmax_memory = \"64MiB\"\n\
+             [[provides]]\ninterface = \"test.guest/echo@1.0.0\"\n\
+             [permissions]\nenv = [\"OPENAI_API_KEY\"]\n",
         );
-        app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\" }",
+            "[grants.\"test.guest\"]\nenv = [\"OPENAI_API_KEY\"]\n",
+        );
         let loader = NativeLoaderFactory::recording();
         let kernel = app
             .boot()
@@ -846,10 +892,8 @@ mod tests {
             .unwrap();
         kernel.start().await.unwrap();
 
-        let path = loader
-            .ctrl
-            .as_ref()
-            .unwrap()
+        let ctrl = loader.ctrl.as_ref().unwrap();
+        let path = ctrl
             .path
             .lock()
             .unwrap()
@@ -858,6 +902,32 @@ mod tests {
         assert!(
             path.ends_with("plugin.wasm"),
             "load 收到的路径应以 plugin.wasm 结尾: {path}"
+        );
+        let permissions = ctrl
+            .permissions
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("load 应当收到生效权限");
+        assert!(
+            permissions.contains("OPENAI_API_KEY"),
+            "permissions = {permissions}"
+        );
+        let plugin_data = app
+            .dir
+            .path()
+            .join(".zpf")
+            .join("plugins")
+            .join("test.guest");
+        assert!(
+            permissions.contains(plugin_data.to_str().expect("路径应为 UTF-8")),
+            "permissions = {permissions}, plugin_data = {}",
+            plugin_data.display()
+        );
+        let options = ctrl.options.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            options.is_empty(),
+            "options 应为空，不应放入 [runtime.wasm]: {options}"
         );
 
         let host = loader.host();
@@ -1042,6 +1112,27 @@ mod tests {
         assert!(!reason.contains("不是 native"), "{reason}");
     }
 
+    #[test]
+    fn native_overridden_to_wasm_rejects_process_spawn() {
+        let app = App::new();
+        app.write_native(
+            "guest",
+            "test.guest",
+            "1.0.0",
+            "[permissions]\n\"process.spawn\" = []\n",
+            FAKE_TARGET,
+        );
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"wasm\" }",
+            "",
+        );
+        let kernel = app.boot().build().unwrap();
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Failed);
+        let reason = reason_of(&kernel, "test.guest");
+        assert!(reason.contains("process.spawn"), "{reason}");
+        assert!(reason.contains("启动进程"), "{reason}");
+    }
+
     struct EchoInst {
         api: *const ZHostApi,
     }
@@ -1084,13 +1175,21 @@ mod tests {
         out: *mut ZInstance,
     ) -> u32 {
         // SAFETY: `this` 是 `LoaderCtrl` 的 `Arc` 指针，工厂持有另一份引用；
-        // `req` 由内核填写，拥有的缓冲在返回前释放。
+        // `req` 由内核填写，拥有的缓冲在复制之后、返回之前释放。
         let req = unsafe { &*req };
         let path = std::str::from_utf8(unsafe { req.path.as_slice() })
             .unwrap_or("")
             .to_string();
+        let permissions = std::str::from_utf8(unsafe { req.permissions.as_slice() })
+            .unwrap_or("")
+            .to_string();
+        let options = std::str::from_utf8(unsafe { req.options.as_slice() })
+            .unwrap_or("")
+            .to_string();
         let ctrl = unsafe { &*this.cast::<LoaderCtrl>() };
         *ctrl.path.lock().unwrap() = Some(path);
+        *ctrl.permissions.lock().unwrap() = Some(permissions);
+        *ctrl.options.lock().unwrap() = Some(options);
         let vtable = if ctrl.idle {
             &IDLE_VTABLE
         } else {
