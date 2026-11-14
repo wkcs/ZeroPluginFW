@@ -1,17 +1,16 @@
-//! 登记 `kind = wasm` 的加载器，并按 `ZLoadRequest` 装入组件。
+//! 登记 `kind = wasm` 的加载器，并按 `ZLoadRequest` 装入组件实例池。
 
 use std::ffi::c_void;
 use std::future::Future;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::OnceLock;
-
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zpf_abi::{status, ZBytes, ZHostApi, ZInstance, ZLoadRequest, ZLoaderVTable};
 
-use crate::adapter::{Adapter, GuestOutcome, OpenError, INSTANCE_VTABLE};
+use crate::adapter::{Adapter, GuestOutcome, INSTANCE_VTABLE};
+use crate::pool::LifecyclePolicy;
 use crate::state::HostSlot;
 
 /// 集成测试用的装入入口。不是内核 API。
@@ -47,7 +46,7 @@ impl LoadedComponent {
         self.adapter.call_method(method, payload, codec).await
     }
 
-    /// 测试辅助：返回当前 `Store` 资源表中残留的 `wasi:http/types.request-options` 条目数。
+    /// 测试辅助：返回池内全部 `Store` 资源表中残留的 `wasi:http/types.request-options` 条目总数。
     pub async fn http_request_options_count(&self) -> usize {
         self.adapter.http_request_options_count().await
     }
@@ -128,6 +127,11 @@ unsafe extern "C" fn load_entry(
     let config_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).config) });
     let permission_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).permissions) });
     let option_bytes = OwnedZBytes(unsafe { std::ptr::read(&(*req).options) });
+    let lifecycle = LifecyclePolicy {
+        upgrade: unsafe { (*req).upgrade },
+        restart: unsafe { (*req).restart },
+        max_restarts: unsafe { (*req).max_restarts },
+    };
     if out.is_null() {
         return status::INVALID_ARGUMENT;
     }
@@ -136,12 +140,22 @@ unsafe extern "C" fn load_entry(
         _ => return status::INVALID_ARGUMENT,
     };
     let permissions = permission_bytes.copy();
+    let options = option_bytes.copy();
     drop(config_bytes);
     drop(option_bytes);
 
     let opened = catch_unwind(AssertUnwindSafe(move || {
         block_off_runtime(async move {
-            Adapter::open(engine(), Path::new(&path), &permissions, host).await
+            Adapter::open_request(
+                engine(),
+                Path::new(&path),
+                &permissions,
+                &options,
+                lifecycle,
+                None,
+                host,
+            )
+            .await
         })
     }));
     // 所有权缓冲在函数返回前由 Drop 释放，包括失败路径。
@@ -172,10 +186,10 @@ struct OwnedZBytes(ZBytes);
 
 impl OwnedZBytes {
     fn copy(&self) -> Vec<u8> {
-        if self.0.len == 0 {
+        if self.0.len == 0 || self.0.ptr.is_null() {
             Vec::new()
         } else {
-            // SAFETY: len > 0 时 ptr 在 release 之前指向 len 字节。
+            // SAFETY: len > 0 且 ptr 非空时，在 release 之前指向 len 字节有效内存。
             unsafe { std::slice::from_raw_parts(self.0.ptr, self.0.len).to_vec() }
         }
     }
@@ -184,11 +198,5 @@ impl OwnedZBytes {
 impl Drop for OwnedZBytes {
     fn drop(&mut self) {
         unsafe { self.0.release() };
-    }
-}
-
-impl std::fmt::Debug for OpenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
     }
 }

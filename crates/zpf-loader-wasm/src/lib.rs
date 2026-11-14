@@ -1,16 +1,19 @@
 //! Wasm 组件加载器。
 //!
-//! `init` 登记 `kind = wasm`。`load` 实例化实现 `zpf:guest@1` 的组件，
-//! 把适配对象填成 `ZInstance`。池大小固定为 1：外部并发调用排队等待 `Store` 锁，
-//! 而宿主函数自调用重入本实例且没有空闲实例时，立即返回可重试的 `Unavailable`。
+//! `init` 登记 `kind = wasm`。`load` 按 `[runtime.wasm]` 配置编译并实例化实现 `zpf:guest@1`
+//! 的组件池（`serial` 池大小固定为 1，`pooled` 缺省池大小为 4），把适配对象填成 `ZInstance`：
+//! 空闲时选编号最小的槽位执行；满池时外部调用排队等待，自调用重入立即返回可重试的 `Unavailable`。
 
 mod adapter;
 mod bindings;
 mod host_impl;
 mod load;
+mod pool;
 mod state;
 mod streams;
+mod test_support;
 mod wasi_policy;
+mod wire;
 
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU8;
@@ -41,5 +44,5 @@ fn loader_this() -> *mut c_void {
 }
 
 pub use crate::state::HoldGate;
-pub use adapter::{CallCanceller, GuestOutcome, RawInbound, TestInstance};
+pub use adapter::{CallCanceller, GuestOutcome, OpenError, RawInbound, TestInstance};
 pub use load::{load_for_test, LoadedComponent};

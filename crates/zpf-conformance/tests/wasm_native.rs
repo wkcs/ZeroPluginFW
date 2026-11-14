@@ -542,3 +542,250 @@ async fn wasm_plugin_explicit_plugin_data_before_extra_write_dir_honors_invarian
         kernel.shutdown().await;
     }
 }
+
+/// spec 4.1、7 & 9.1：`concurrency = "pooled"` 且 `pool_size = 2` 的 wasm 插件经真实 `Boot` 启动，
+/// 两个调用同时进入不同 guest 实例挂起在宿主函数上，测试观察到两段执行真实重叠（不互等返回以免死锁），
+/// 且两个调用都成功完成；同时验证池内多实例在内核注册表中只发布单条能力记录。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasm_pooled_plugin_executes_concurrent_calls_with_overlapping_intervals() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use common::dynamic::{wasi_probe_wasm_path, App};
+    use tokio::sync::Notify;
+    use zpf_conformance::manifests::{driver_manifest, PUBLISHER};
+    use zpf_kernel::error::{ErrorCode, Result, ZpfError};
+    use zpf_kernel::host::{HostCtx, PluginFactory};
+    use zpf_kernel::instance::{Call, Codec, Instance, Reply};
+    use zpf_kernel::kernel::PluginSpec;
+    use zpf_kernel::manifest::Manifest;
+    use zpf_kernel::router::{BindMode, InvokeOpts};
+    use zpf_kernel::state::PluginState;
+    use zpf_kernel::stream::StreamEnd;
+
+    #[derive(Default)]
+    struct OverlapProbe {
+        host: Mutex<Option<HostCtx>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        entered_payloads: Mutex<Vec<String>>,
+        entered_notify: Notify,
+        release_notify: Notify,
+    }
+
+    struct OverlapProbeInstance {
+        probe: Arc<OverlapProbe>,
+        host: HostCtx,
+    }
+
+    struct OverlapProbeFactory(Arc<OverlapProbe>);
+
+    #[async_trait]
+    impl PluginFactory for OverlapProbeFactory {
+        async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+            *self.0.host.lock().unwrap() = Some(host.clone());
+            Ok(Arc::new(OverlapProbeInstance {
+                probe: Arc::clone(&self.0),
+                host,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl Instance for OverlapProbeInstance {
+        async fn init(&self, _config: Bytes) -> Result<()> {
+            self.host.register("test.driver/probe@1.0.0", &[])?;
+            Ok(())
+        }
+
+        async fn start(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn invoke(&self, call: Call) -> Result<Reply> {
+            if call.object_id == 0 && call.method == "park" {
+                let text = String::from_utf8_lossy(&call.payload).into_owned();
+                let released = self.probe.release_notify.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+
+                let cur = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.probe.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                self.probe.entered_payloads.lock().unwrap().push(text);
+                self.probe.entered_notify.notify_waiters();
+
+                // 带上限等待：即使退化为 serial 也不会把测试写成死锁
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut released).await;
+                self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return Ok(Reply {
+                    payload: Bytes::from_static(b"released"),
+                    codec: Codec::Raw,
+                    handles: Vec::new(),
+                });
+            }
+            Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("未知方法 `{}`", call.method),
+            ))
+        }
+
+        async fn open_stream(&self, _call: Call, _end: StreamEnd) -> Result<()> {
+            Err(ZpfError::new(ErrorCode::InvalidArgument, "不支持流"))
+        }
+    }
+
+    let app = App::new();
+    let manifest = format!(
+        "schema = 1\n\n[plugin]\nname = \"test.pooled-probe\"\nversion = \"1.0.0\"\n\
+         publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+         entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n\
+         [runtime.wasm]\nconcurrency = \"pooled\"\npool_size = 2\n\n\
+         [contracts]\n\"test.echo\" = \"^1\"\n\"test.driver\" = \"^1\"\n\n\
+         [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n\n\
+         [[requires]]\ninterface = \"test.driver/probe@^1\"\nwhen = \"lazy\"\n"
+    );
+    app.install_wasm("pooled-probe", &manifest, wasi_probe_wasm_path());
+    app.write_profile(&["zpf.loader.wasm", "test.pooled-probe"], None);
+
+    let probe = Arc::new(OverlapProbe::default());
+    let driver_spec = PluginSpec::new(
+        Manifest::parse(&driver_manifest(), "<overlap-driver>").unwrap(),
+        Arc::new(OverlapProbeFactory(Arc::clone(&probe))),
+    );
+
+    let kernel = app
+        .boot()
+        .static_plugin(&zpf_loader_wasm::PLUGIN)
+        .into_builder()
+        .expect("Boot 成功")
+        .plugin(driver_spec)
+        .build()
+        .expect("构建内核");
+    kernel.start().await.expect("启动内核");
+
+    for st in kernel.status() {
+        assert_eq!(st.state, PluginState::Active, "{st:?}");
+    }
+
+    let host = probe.host.lock().unwrap().clone().expect("驱动已创建");
+    // 池内 2 个实例在 init 中注册同一接口时，内核注册表中只应发布 1 条提供者记录
+    let all = host
+        .lookup_all("test.echo/echo@^1", None)
+        .expect("lookup_all");
+    assert_eq!(all.members().len(), 1, "pooled 插件只应发布单条注册表记录");
+
+    let target = host
+        .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+        .expect("lookup_one");
+
+    let h1 = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            host.invoke(
+                target,
+                "park-invoke",
+                Bytes::from_static(b"e2e-1"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+        })
+    };
+    let h2 = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            host.invoke(
+                target,
+                "park-invoke",
+                Bytes::from_static(b"e2e-2"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+        })
+    };
+
+    // 等待两笔调用同时挂在宿主回调里（超时 600ms，不自旋、不死锁）
+    let wait_both = tokio::time::timeout(Duration::from_millis(600), async {
+        loop {
+            let waiter = probe.entered_notify.notified();
+            tokio::pin!(waiter);
+            waiter.as_mut().enable();
+            if probe.in_flight.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            waiter.await;
+        }
+    })
+    .await;
+
+    let observed_max = probe.max_in_flight.load(Ordering::SeqCst);
+    probe.release_notify.notify_waiters();
+
+    let r1 = h1.await.expect("任务 1 完成").expect("调用 1 成功");
+    let r2 = h2.await.expect("任务 2 完成").expect("调用 2 成功");
+
+    assert!(
+        wait_both.is_ok(),
+        "pooled(pool_size=2) 两笔调用应在超时前同时进入宿主回调，max_in_flight={observed_max}, entered={:?}",
+        probe.entered_payloads.lock().unwrap()
+    );
+    assert_eq!(observed_max, 2);
+    assert_eq!(&r1.payload[..], b"e2e-1:seq=1:released");
+    assert_eq!(&r2.payload[..], b"e2e-2:seq=1:released");
+
+    let _ = host.release(target);
+    kernel.shutdown().await;
+}
+
+/// spec 7 & 9.1：清单同时配置 `upgrade = "stateful"` 与 `[runtime.wasm] concurrency = "pooled"` 时，
+/// 经真实 `Boot` 启动后装入失败，插件进入 `Failed` 状态。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_stateful_upgrade_with_pooled_concurrency_fails_during_boot() {
+    use common::dynamic::{wasi_probe_wasm_path, App};
+    use zpf_conformance::manifests::PUBLISHER;
+    use zpf_kernel::state::PluginState;
+
+    let app = App::new();
+    let manifest = format!(
+        "schema = 1\n\n[plugin]\nname = \"test.stateful-pooled\"\nversion = \"1.0.0\"\n\
+         publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+         entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n\
+         [runtime.lifecycle]\nupgrade = \"stateful\"\n\n\
+         [runtime.wasm]\nconcurrency = \"pooled\"\npool_size = 2\n\n\
+         [contracts]\n\"test.echo\" = \"^1\"\n\n\
+         [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n"
+    );
+    app.install_wasm("stateful-pooled", &manifest, wasi_probe_wasm_path());
+    app.write_profile(&["zpf.loader.wasm", "test.stateful-pooled"], None);
+
+    let kernel = app
+        .boot()
+        .static_plugin(&zpf_loader_wasm::PLUGIN)
+        .into_builder()
+        .expect("Boot 解析清单成功")
+        .build()
+        .expect("构建内核成功");
+    kernel.start().await.expect("启动内核完成");
+
+    let status = kernel
+        .status()
+        .into_iter()
+        .find(|s| s.name == "test.stateful-pooled")
+        .expect("应能查到 test.stateful-pooled 的状态");
+    assert_eq!(status.state, PluginState::Failed, "{status:?}");
+    let reason = status.reason.unwrap_or_default();
+    assert!(
+        reason.contains("InvalidArgument") || reason.contains("load 失败"),
+        "失败原因应指明装入参数非法: {reason}"
+    );
+
+    kernel.shutdown().await;
+}

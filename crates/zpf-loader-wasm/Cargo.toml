@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 zpf_export = []
 
 [dependencies]
+humantime-serde.workspace = true
+serde.workspace = true
 zpf-sdk.workspace = true
 zpf-abi.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }

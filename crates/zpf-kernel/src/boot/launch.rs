@@ -312,11 +312,13 @@ fn plugin_spec(
             let lifecycle = manifest.runtime.lifecycle.clone();
             let permissions =
                 deferred_permissions(&manifest, profile, config_dir).map_err(context)?;
+            let options = loader_option_bytes(&manifest, loader).map_err(context)?;
             let factory = Arc::new(DeferredLoaderFactory::new(
                 loader.as_str(),
                 absolute,
                 config.clone(),
                 permissions,
+                options,
                 lifecycle,
             ));
             PluginSpec::new(manifest, factory)
@@ -397,6 +399,19 @@ fn config_bytes(plugin: &ResolvedPlugin) -> Result<Bytes, String> {
         Some(table) => toml::to_string(table)
             .map(Bytes::from)
             .map_err(|e| format!("应用配置里的 config 无法序列化为 TOML: {e}")),
+    }
+}
+
+/// 清单里 `[runtime.<kind>]` 透传段，序列化成 TOML 文本；没有该段时为空。
+fn loader_option_bytes(manifest: &Manifest, loader: LoaderKind) -> Result<Bytes, String> {
+    match manifest.runtime.loader_options.get(loader.as_str()) {
+        None => Ok(Bytes::new()),
+        Some(value) => toml::to_string(value).map(Bytes::from).map_err(|e| {
+            format!(
+                "清单里的 [runtime.{}] 无法序列化为 TOML: {e}",
+                loader.as_str()
+            )
+        }),
     }
 }
 
@@ -925,9 +940,11 @@ mod tests {
             plugin_data.display()
         );
         let options = ctrl.options.lock().unwrap().clone().unwrap_or_default();
-        assert!(
-            options.is_empty(),
-            "options 应为空，不应放入 [runtime.wasm]: {options}"
+        let parsed: toml::Table = toml::from_str(&options).expect("options 应是合法 TOML");
+        assert_eq!(
+            parsed.get("max_memory").and_then(toml::Value::as_str),
+            Some("64MiB"),
+            "options 应包含 [runtime.wasm] 的键值: {options}"
         );
 
         let host = loader.host();
@@ -946,6 +963,98 @@ mod tests {
             .unwrap();
         assert_eq!(&reply.payload[..], b"hi");
         kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wasm_runtime_options_are_forwarded_and_empty_when_absent() {
+        // 1. 清单含 [runtime.wasm]：load 收到非空 TOML 片段，解析出 concurrency 与 pool_size
+        {
+            let app = App::new();
+            app.write_wasm_guest(
+                "guest",
+                "test.guest",
+                "entry = \"plugin.wasm\"\n\
+                 [runtime.wasm]\nconcurrency = \"pooled\"\npool_size = 2\n",
+            );
+            app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+            let loader = NativeLoaderFactory::recording_idle();
+            let kernel = app
+                .boot()
+                .into_builder()
+                .unwrap()
+                .plugin(PluginSpec::new(
+                    loader_manifest("test.loader", ""),
+                    loader.clone(),
+                ))
+                .build()
+                .unwrap();
+            kernel.start().await.unwrap();
+            assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Active);
+
+            let options = loader
+                .ctrl
+                .as_ref()
+                .unwrap()
+                .options
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("load 应当记录 options");
+            assert!(!options.is_empty(), "有 [runtime.wasm] 时 options 不应为空");
+            assert!(
+                !options.contains("[runtime.wasm]"),
+                "options 应是透传表内部键值片段，而不是整份清单: {options}"
+            );
+            let parsed: toml::Table = toml::from_str(&options).expect("options 应是合法 TOML");
+            assert_eq!(
+                parsed.get("concurrency").and_then(toml::Value::as_str),
+                Some("pooled")
+            );
+            assert_eq!(
+                parsed.get("pool_size").and_then(toml::Value::as_integer),
+                Some(2)
+            );
+            kernel.shutdown().await;
+        }
+
+        // 2. 清单不含 [runtime.wasm]（即使有 [runtime.js] 也不混入）：options 为空字节
+        {
+            let app = App::new();
+            app.write_wasm_guest(
+                "guest",
+                "test.guest",
+                "entry = \"plugin.wasm\"\n[runtime.js]\nengines = [\"deno>=2\"]\n",
+            );
+            app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+            let loader = NativeLoaderFactory::recording_idle();
+            let kernel = app
+                .boot()
+                .into_builder()
+                .unwrap()
+                .plugin(PluginSpec::new(
+                    loader_manifest("test.loader", ""),
+                    loader.clone(),
+                ))
+                .build()
+                .unwrap();
+            kernel.start().await.unwrap();
+            assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Active);
+
+            let options = loader
+                .ctrl
+                .as_ref()
+                .unwrap()
+                .options
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("load 应当记录 options");
+            assert!(
+                options.is_empty(),
+                "没有 [runtime.wasm] 段时 options 应为空字节，实际: {options}"
+            );
+            kernel.shutdown().await;
+        }
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ use zpf_abi::{
 
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Codec, Error, Frame, Metadata, Reply};
-use crate::state::{HostSlot, InboundScope, State};
+use crate::state::{HostSlot, InboundScope, OutboundCallIdGuard, PoolRegistrations, State};
 use crate::streams::{InFrame, StreamSlot};
 
 fn host_error(code: u32, message: impl Into<String>, retryable: bool) -> Error {
@@ -300,11 +300,12 @@ fn take_value_or_cancel(
 }
 
 /// 出站 `invoke` 的应答。完成回调把结果放进 `value`，唤醒等待方。
-/// 等待方不要时（取消，或 future 被丢），最后一份 `Arc` 释放应答里的句柄。
+/// 等待方不要时（取消，或 future 被丢），最后一份 `Arc` 释放应答里的句柄并归还内核侧 `call_id` 占位。
 struct InvokeTicket {
     inner: Mutex<TicketInner>,
     host: HostCtx,
     release_handle: ReleaseFn,
+    _call_id_guard: Option<OutboundCallIdGuard>,
 }
 
 struct TicketInner {
@@ -398,6 +399,10 @@ impl Host for State {
         interface: String,
         attributes: Vec<(String, String)>,
     ) -> Result<u64, Error> {
+        let key = PoolRegistrations::canonical_key(&interface, &attributes);
+        if let Some(existing) = self.registrations().lookup(&key) {
+            return Ok(existing);
+        }
         let attrs = encode_list(
             attributes
                 .iter()
@@ -414,7 +419,9 @@ impl Host for State {
                 )
             },
         )?;
-        expect_u64(value)
+        let id = expect_u64(value)?;
+        self.registrations().record(key, id);
+        Ok(id)
     }
 
     async fn register_anonymous(&mut self, token: u64) -> Result<u64, Error> {
@@ -437,6 +444,7 @@ impl Host for State {
             },
         )?;
         if value.code == status::OK {
+            self.registrations().remove_by_id(h);
             Ok(())
         } else {
             Err(into_error(value))
@@ -527,8 +535,10 @@ impl Host for State {
         let call_stop = self.call_stop_flag();
         let out_meta = build_outbound_meta(self.inbound_scope(), meta.as_ref())?;
         let handle_bytes = encode_handles(&handles);
+        let call_id_guard = self.alloc_outbound_call_id(id);
+        let host_call_id = call_id_guard.host_id();
         let call = ZCall {
-            call_id: id,
+            call_id: host_call_id,
             method: ZBytes::borrowed(method.as_bytes()),
             payload: ZBytes::borrowed(&payload),
             codec: codec_byte(codec),
@@ -550,6 +560,7 @@ impl Host for State {
             }),
             host,
             release_handle,
+            _call_id_guard: Some(call_id_guard),
         });
         let done = ZCompletion {
             ctx: Arc::into_raw(Arc::clone(&ticket)).cast_mut().cast(),
@@ -562,7 +573,7 @@ impl Host for State {
         let replied = tokio::select! {
             biased;
             () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
-                unsafe { cancel_fn(host.0, id) };
+                unsafe { cancel_fn(host.0, host_call_id) };
                 Err(host_error(status::CANCELLED, "调用被取消", false))
             }
             outcome = rx => match outcome {
@@ -589,7 +600,8 @@ impl Host for State {
         else {
             return;
         };
-        unsafe { cancel(table.host.0, id) };
+        let host_call_id = self.resolve_outbound_call_id(id);
+        unsafe { cancel(table.host.0, host_call_id) };
     }
 
     async fn stream_open(
@@ -632,8 +644,10 @@ impl Host for State {
                 return Err(err);
             }
         };
+        let call_id_guard = self.alloc_outbound_call_id(id);
+        let host_call_id = call_id_guard.host_id();
         let call = ZCall {
-            call_id: id,
+            call_id: host_call_id,
             method: ZBytes::borrowed(method.as_bytes()),
             payload: ZBytes::borrowed(&payload),
             codec: codec_byte(codec),
@@ -654,6 +668,7 @@ impl Host for State {
             }),
             host,
             release_handle,
+            _call_id_guard: Some(call_id_guard),
         });
         let done = ZCompletion {
             ctx: Arc::into_raw(Arc::clone(&ticket)).cast_mut().cast(),
@@ -670,7 +685,7 @@ impl Host for State {
         };
         let replied = match decision {
             None => {
-                unsafe { cancel_fn(host.0, id) };
+                unsafe { cancel_fn(host.0, host_call_id) };
                 match rx.await {
                     Ok(()) => Err(cancelled()),
                     Err(_) => Err(host_error(
@@ -964,6 +979,7 @@ mod tests {
             }),
             host: HostCtx(host),
             release_handle: record,
+            _call_id_guard: None,
         });
         deliver(
             &ticket,

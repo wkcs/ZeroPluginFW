@@ -34,8 +34,16 @@ mod socket_imports {
 }
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use zpf::guest::types::{Call, Codec, Error, Reply};
+
+/// 每个组件实例拥有独立的线性内存，用于观测池内不同槽位与生命周期回调。
+static INSTANCE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static STARTED_FLAG: AtomicBool = AtomicBool::new(false);
+static INIT_CONFIG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static NEXT_OUTBOUND_ID: AtomicUsize = AtomicUsize::new(1_000);
 
 struct WasiProbe;
 
@@ -274,8 +282,66 @@ fn handle_http_get(payload: &[u8]) -> Result<Reply, Error> {
     }
 }
 
+fn handle_slot_ping(payload: &[u8]) -> Result<Reply, Error> {
+    let tag = parse_utf8(payload, "标签")?;
+    let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    let started = STARTED_FLAG.load(Ordering::SeqCst);
+    let cfg = {
+        let guard = INIT_CONFIG.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&guard).into_owned()
+    };
+    Ok(ok_reply(
+        format!("seq={seq};started={started};config={cfg};tag={tag}").into_bytes(),
+    ))
+}
+
+fn handle_park_invoke(payload: &[u8]) -> Result<Reply, Error> {
+    let tag = parse_utf8(payload, "标签")?;
+    let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    let target = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+    let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let out_payload = format!("{tag}:seq={seq}");
+    let outcome = zpf::guest::host::invoke(
+        target,
+        call_id,
+        "park",
+        out_payload.as_bytes(),
+        Codec::Raw,
+        &[],
+        None,
+    );
+    zpf::guest::host::release(target);
+    let reply = outcome?;
+    let host_msg = String::from_utf8_lossy(&reply.payload);
+    Ok(ok_reply(format!("{tag}:seq={seq}:{host_msg}").into_bytes()))
+}
+
+fn handle_alloc_bytes(payload: &[u8], unchecked: bool) -> Result<Reply, Error> {
+    let text = parse_utf8(payload, "分配字节数")?;
+    let n: usize = text
+        .trim()
+        .parse()
+        .map_err(|err| guest_error(4, format!("无效的分配字节数 `{text}`: {err}")))?;
+    if unchecked {
+        let mut buf = Vec::<u8>::with_capacity(n);
+        buf.resize(n, 0xA5);
+        let tail = std::hint::black_box(buf.last().copied().unwrap_or(0));
+        return Ok(ok_reply(format!("allocated={n};tail={tail}").into_bytes()));
+    }
+    let mut buf = Vec::<u8>::new();
+    buf.try_reserve_exact(n)
+        .map_err(|err| guest_error(8, format!("memory.grow 被拒绝，无法分配 {n} 字节: {err}")))?;
+    buf.resize(n, 0xA5);
+    let tail = std::hint::black_box(buf.last().copied().unwrap_or(0));
+    Ok(ok_reply(format!("allocated={n};tail={tail}").into_bytes()))
+}
+
 impl exports::zpf::guest::plugin::Guest for WasiProbe {
-    fn init(_config: Vec<u8>) -> Result<(), Error> {
+    fn init(config: Vec<u8>) -> Result<(), Error> {
+        if config == b"fail-init" {
+            return Err(guest_error(4, "探针按配置拒绝 init"));
+        }
+        *INIT_CONFIG.lock().unwrap_or_else(PoisonError::into_inner) = config;
         match zpf::guest::host::register("test.echo/echo@1.0.0", &[]) {
             Ok(_) => Ok(()),
             // 无宿主单测场景允许忽略 register 错误
@@ -285,10 +351,21 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
     }
 
     fn start() -> Result<(), Error> {
+        if INIT_CONFIG
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_slice()
+            == b"fail-start"
+        {
+            return Err(guest_error(4, "探针按配置拒绝 start"));
+        }
+        STARTED_FLAG.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn stop() -> Result<(), Error> {
+        STARTED_FLAG.store(false, Ordering::SeqCst);
+        zpf::guest::host::log(1, "probe-slot-stop");
         Ok(())
     }
 
@@ -300,6 +377,10 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             "connect" => handle_connect(&call.payload),
             "http-get" => handle_http_get(&call.payload),
             "bind" => handle_bind(),
+            "slot-ping" => handle_slot_ping(&call.payload),
+            "park-invoke" => handle_park_invoke(&call.payload),
+            "alloc-bytes" => handle_alloc_bytes(&call.payload, false),
+            "alloc-unchecked" => handle_alloc_bytes(&call.payload, true),
             other => Err(guest_error(4, format!("未知探针方法: {other}"))),
         }
     }

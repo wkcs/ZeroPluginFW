@@ -18,13 +18,15 @@ use crate::instance::Instance;
 use crate::manifest::LifecycleOptions;
 use crate::native::{adopt_instance, owned_bytes, prepare_guest, reclaim_guest, NativeInstance};
 
-/// 把清单里的 `[runtime.lifecycle]` 交给加载器 `load`。
+/// 把清单里的 `[runtime.lifecycle]` 与 `[runtime.<kind>]` 交给加载器 `load`。
 pub(crate) struct DeferredLoaderFactory {
     kind: &'static str,
     path: PathBuf,
     config: Bytes,
     /// 引导时算好的生效权限 TOML。
     permissions: Bytes,
+    /// 清单里的 `[runtime.<kind>]` 透传段 TOML；没有该段时为空。
+    options: Bytes,
     lifecycle: LifecycleOptions,
 }
 
@@ -34,6 +36,7 @@ impl DeferredLoaderFactory {
         path: PathBuf,
         config: Bytes,
         permissions: Bytes,
+        options: Bytes,
         lifecycle: LifecycleOptions,
     ) -> Self {
         Self {
@@ -41,6 +44,7 @@ impl DeferredLoaderFactory {
             path,
             config,
             permissions,
+            options,
             lifecycle,
         }
     }
@@ -61,14 +65,14 @@ impl DeferredLoaderFactory {
         let restart = restart_flag(self.lifecycle.restart.as_deref())?;
         let slot = prepare_guest(host)?;
         // `path`、`config`、`permissions`、`options` 的所有权交给 `load`，由它在返回前 `release`。
-        // `permissions` 是引导时算好的生效权限 TOML。`options` 仍为空，不携带 `[runtime.wasm]`。
+        // `permissions` 是引导时算好的生效权限 TOML；`options` 是清单 `[runtime.<kind>]` 透传段 TOML（无则为空）。
         let request = ZLoadRequest {
             size: size_of::<ZLoadRequest>(),
             host: slot.api(),
             path: owned_bytes(Bytes::from(path.to_string())),
             config: owned_bytes(self.config.clone()),
             permissions: owned_bytes(self.permissions.clone()),
-            options: owned_bytes(Bytes::new()),
+            options: owned_bytes(self.options.clone()),
             upgrade: upgrade_flag(self.lifecycle.upgrade.as_deref()),
             restart,
             _pad: [0; 2],

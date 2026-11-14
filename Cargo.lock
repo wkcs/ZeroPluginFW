@@ -3812,6 +3812,8 @@ dependencies = [
 name = "zpf-loader-wasm"
 version = "0.1.0"
 dependencies = [
+ "humantime-serde",
+ "serde",
  "tempfile",
  "tokio",
  "toml 0.8.23",

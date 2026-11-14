@@ -1,11 +1,12 @@
-//! 每个组件实例的 Store 数据：WASI、HTTP，以及池大小为 1 的忙闲标记。
+//! 每个组件实例槽位的 Store 数据：WASI、HTTP、线性内存上限限制器，以及池级共享上下文。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use wasmtime::component::ResourceTable;
+use wasmtime::ResourceLimiter;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_http::WasiHttpCtx;
@@ -100,11 +101,188 @@ impl Drop for OutboundInflightGuard {
     }
 }
 
-/// 实例的宿主状态：WASI、HTTP，以及这次调用的取消标记与传播上下文。
+type RegKey = (String, BTreeMap<String, String>);
+
+/// 池内多实例共享的能力注册记录。
+///
+/// 内核看到的始终是同一个插件实例。池内多个槽位在 `init`（及后续单槽位重建的 `init`）中
+/// 对同一 `(interface, canonical_attrs)` 调用 `host.register` 时，只有首个槽位真正调用宿主登记，
+/// 其余槽位直接复用已登记的注册号，避免在内核注册表产生重复提供者条目或在发布后触发重复注册错误。
+#[derive(Default)]
+pub(crate) struct PoolRegistrations {
+    entries: StdMutex<HashMap<RegKey, u64>>,
+}
+
+impl PoolRegistrations {
+    pub(crate) fn canonical_key(interface: &str, attributes: &[(String, String)]) -> RegKey {
+        let mut merged = BTreeMap::new();
+        for (k, v) in attributes {
+            merged.insert(k.clone(), v.clone());
+        }
+        (interface.to_string(), merged)
+    }
+
+    pub(crate) fn lookup(&self, key: &RegKey) -> Option<u64> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    pub(crate) fn record(&self, key: RegKey, id: u64) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key, id);
+    }
+
+    pub(crate) fn remove_by_id(&self, id: u64) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|_, existing| *existing != id);
+    }
+}
+
+/// 单个 wasm `Store` 的线性内存上限限制器（默认 `256MiB`）。
+pub struct MemoryLimiter {
+    max_memory: usize,
+}
+
+impl MemoryLimiter {
+    pub fn new(max_memory: usize) -> Self {
+        Self { max_memory }
+    }
+}
+
+impl ResourceLimiter for MemoryLimiter {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(desired <= self.max_memory)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(maximum.is_none_or(|max| desired <= max))
+    }
+}
+
+/// 池内各槽位共享的出站 `ZCall.call_id` 命名空间隔离表。
+///
+/// 池内多个独立 wasm 实例拥有各自的线性内存，它们内部的静态调用号计数器往往从同一个初值递增，
+/// 但它们共用同一个内核插件实例（同一张 `ZHostApi`）。若直接透传原始 `id`，两个槽位并发发起出站
+/// `invoke` / `stream-open` 时会在内核完成表上发生 `call_id` 冲突。
+#[derive(Default)]
+pub(crate) struct OutboundCallIds {
+    inner: StdMutex<OutboundCallIdsInner>,
+}
+
+#[derive(Default)]
+struct OutboundCallIdsInner {
+    in_use: HashSet<u64>,
+    by_slot_guest: HashMap<(usize, u64), u64>,
+    next_fallback: u64,
+}
+
+pub(crate) struct OutboundCallIdGuard {
+    table: Arc<OutboundCallIds>,
+    slot_index: usize,
+    guest_id: u64,
+    host_id: u64,
+}
+
+impl OutboundCallIdGuard {
+    pub(crate) fn host_id(&self) -> u64 {
+        self.host_id
+    }
+}
+
+impl Drop for OutboundCallIdGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .table
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        inner.in_use.remove(&self.host_id);
+        if inner.by_slot_guest.get(&(self.slot_index, self.guest_id)) == Some(&self.host_id) {
+            inner
+                .by_slot_guest
+                .remove(&(self.slot_index, self.guest_id));
+        }
+    }
+}
+
+impl OutboundCallIds {
+    pub(crate) fn allocate(
+        self: &Arc<Self>,
+        slot_index: usize,
+        guest_id: u64,
+    ) -> OutboundCallIdGuard {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let preferred = ((slot_index as u64) << 48) ^ guest_id;
+        let host_id = if !inner.in_use.contains(&preferred) {
+            preferred
+        } else {
+            loop {
+                inner.next_fallback = inner.next_fallback.wrapping_add(1).max(1);
+                let candidate = (1u64 << 62) ^ inner.next_fallback;
+                if !inner.in_use.contains(&candidate) {
+                    break candidate;
+                }
+            }
+        };
+        inner.in_use.insert(host_id);
+        inner.by_slot_guest.insert((slot_index, guest_id), host_id);
+        OutboundCallIdGuard {
+            table: Arc::clone(self),
+            slot_index,
+            guest_id,
+            host_id,
+        }
+    }
+
+    pub(crate) fn resolve_for_cancel(&self, slot_index: usize, guest_id: u64) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .by_slot_guest
+            .get(&(slot_index, guest_id))
+            .copied()
+            .unwrap_or(((slot_index as u64) << 48) ^ guest_id)
+    }
+}
+
+/// 构造单个实例槽位所需的池级共享依赖。
+#[derive(Clone)]
+pub(crate) struct SharedSlotDeps {
+    pub(crate) allowed_net: Arc<BTreeSet<String>>,
+    pub(crate) max_memory: usize,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) outbound_inflight: Arc<AtomicUsize>,
+    pub(crate) outbound_ids: Arc<OutboundCallIds>,
+    pub(crate) registrations: Arc<PoolRegistrations>,
+    pub(crate) block: Option<Arc<HoldGate>>,
+    pub(crate) host: HostSlot,
+    pub(crate) streams: Arc<StreamHub>,
+}
+
+/// 实例的宿主状态：WASI、HTTP、内存限制器，以及这次调用的取消标记与传播上下文。
 pub struct State {
+    slot_index: usize,
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    limiter: MemoryLimiter,
     allowed_net: Arc<BTreeSet<String>>,
     /// `destroy` 置位后，阻塞中的宿主导入应当返回。
     shutdown: Arc<AtomicBool>,
@@ -112,38 +290,42 @@ pub struct State {
     call_stop: Arc<AtomicBool>,
     /// 当前入站调用的传播作用域。非调用入口（init/start/stop）或离开入口后为空。
     inbound_scope: InboundScope,
-    /// 当前正在等待内核完成的出站调用数（`invoke` / `stream_open`）。
+    /// 整个池当前正在等待内核完成的出站调用数（`invoke` / `stream_open`）。
     outbound_inflight: Arc<AtomicUsize>,
+    /// 池级出站 `call_id` 映射表。
+    outbound_ids: Arc<OutboundCallIds>,
+    /// 池级去重注册表。
+    registrations: Arc<PoolRegistrations>,
     /// 测试专用。有它时，`log("hold")` 会停到这次调用被取消。
     block: Option<Arc<HoldGate>>,
     host: HostSlot,
-    /// 与 `Adapter` 共享。帧和额度不经过 `Store` 锁，避免读流时把自己卡住。
+    /// 与 `Pool` 共享。帧和额度不经过 `Store` 锁，避免读流时把自己卡住。
     streams: Arc<StreamHub>,
 }
 
 impl State {
-    pub fn new(
-        wasi: WasiCtx,
-        allowed_net: Arc<BTreeSet<String>>,
-        shutdown: Arc<AtomicBool>,
-        outbound_inflight: Arc<AtomicUsize>,
-        block: Option<Arc<HoldGate>>,
-        host: HostSlot,
-        streams: Arc<StreamHub>,
-    ) -> Self {
+    pub(crate) fn new(slot_index: usize, wasi: WasiCtx, deps: SharedSlotDeps) -> Self {
         Self {
+            slot_index,
             table: ResourceTable::new(),
             wasi,
             http: WasiHttpCtx::new(),
-            allowed_net,
-            shutdown,
+            limiter: MemoryLimiter::new(deps.max_memory),
+            allowed_net: deps.allowed_net,
+            shutdown: deps.shutdown,
             call_stop: Arc::new(AtomicBool::new(false)),
             inbound_scope: InboundScope::default(),
-            outbound_inflight,
-            block,
-            host,
-            streams,
+            outbound_inflight: deps.outbound_inflight,
+            outbound_ids: deps.outbound_ids,
+            registrations: deps.registrations,
+            block: deps.block,
+            host: deps.host,
+            streams: deps.streams,
         }
+    }
+
+    pub(crate) fn limiter_mut(&mut self) -> &mut MemoryLimiter {
+        &mut self.limiter
     }
 
     pub(crate) fn denied_http(&mut self) -> PolicyHttpView<'_> {
@@ -180,6 +362,10 @@ impl State {
         Arc::clone(&self.streams)
     }
 
+    pub(crate) fn registrations(&self) -> &PoolRegistrations {
+        &self.registrations
+    }
+
     /// 装上这次入口的取消标记与入站传播上下文。
     pub(crate) fn bind_entry(&mut self, stop: Arc<AtomicBool>, scope: InboundScope) {
         self.call_stop = stop;
@@ -199,6 +385,15 @@ impl State {
     pub(crate) fn enter_outbound(&self) -> OutboundInflightGuard {
         self.outbound_inflight.fetch_add(1, Ordering::SeqCst);
         OutboundInflightGuard(Arc::clone(&self.outbound_inflight))
+    }
+
+    pub(crate) fn alloc_outbound_call_id(&self, guest_id: u64) -> OutboundCallIdGuard {
+        self.outbound_ids.allocate(self.slot_index, guest_id)
+    }
+
+    pub(crate) fn resolve_outbound_call_id(&self, guest_id: u64) -> u64 {
+        self.outbound_ids
+            .resolve_for_cancel(self.slot_index, guest_id)
     }
 
     pub(crate) fn call_stopped(&self) -> bool {
