@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use zpf_abi::{
     codec, frame_kind, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZLoaderVTable, ZResult,
 };
-use zpf_loader_wasm::{GuestOutcome, RawInbound, TestInstance};
+use zpf_loader_wasm::{CallCanceller, GuestOutcome, RawInbound, TestInstance};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -144,11 +144,26 @@ struct OutFrame {
     data: Vec<u8>,
 }
 
+struct HeldInvoke {
+    call_id: u64,
+    done: ZCompletion,
+}
+
+// SAFETY: `ZCompletion` 可跨线程完成一次。
+unsafe impl Send for HeldInvoke {}
+
 #[derive(Default)]
 struct StreamRecorder {
     frames: Mutex<Vec<OutFrame>>,
     cv: Condvar,
     register_seq: AtomicUsize,
+    start_logs: AtomicUsize,
+    outbound_deadlines: Mutex<Vec<u64>>,
+    cancelled_outbound: Mutex<Vec<u64>>,
+    released_handles: Mutex<Vec<u64>>,
+    held_invokes: Mutex<Vec<HeldInvoke>>,
+    slow_wait_delay_ms: AtomicUsize,
+    late_cancel_on_rebuild: Mutex<Option<(CallCanceller, u64)>>,
 }
 
 impl StreamRecorder {
@@ -169,6 +184,19 @@ impl StreamRecorder {
                 .wait_timeout(guard, deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next;
+        }
+    }
+
+    fn drain_held_invokes(&self) {
+        let items: Vec<_> = self
+            .held_invokes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for item in items {
+            let res = ZResult::err(status::CANCELLED, false, ZBytes::EMPTY);
+            unsafe { (item.done.complete)(item.done.ctx, res) };
         }
     }
 }
@@ -229,6 +257,17 @@ unsafe extern "C" fn rec_u64_ok(_host: *mut c_void, _v: u64) -> ZResult {
     ZResult::ok(ZBytes::EMPTY, codec::RAW)
 }
 
+unsafe extern "C" fn rec_release_handle(host: *mut c_void, h: u64) -> ZResult {
+    if !host.is_null() && h != 42 {
+        let rec = unsafe { &*host.cast::<StreamRecorder>() };
+        rec.released_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(h);
+    }
+    ZResult::ok(ZBytes::EMPTY, codec::RAW)
+}
+
 unsafe extern "C" fn rec_lookup_one(
     _host: *mut c_void,
     mut req: ZBytes,
@@ -239,7 +278,7 @@ unsafe extern "C" fn rec_lookup_one(
         req.release();
         sel.release();
     }
-    ZResult::err(status::NOT_FOUND, false, ZBytes::EMPTY)
+    ZResult::ok(owned_zbytes(&42u64.to_le_bytes()), codec::RAW)
 }
 
 unsafe extern "C" fn rec_lookup_all(
@@ -255,17 +294,85 @@ unsafe extern "C" fn rec_lookup_all(
 }
 
 unsafe extern "C" fn rec_invoke(
-    _host: *mut c_void,
+    host: *mut c_void,
     _target: u64,
     mut call: ZCall,
     done: ZCompletion,
 ) {
+    let rec = unsafe { &*host.cast::<StreamRecorder>() };
+    let method = String::from_utf8_lossy(unsafe { slice_of(&call.method) }).into_owned();
+    let call_id = call.call_id;
+    let deadline_ms = call.deadline_ms;
     unsafe { release_call(&mut call) };
-    let res = ZResult::err(status::UNAVAILABLE, true, ZBytes::EMPTY);
-    unsafe { (done.complete)(done.ctx, res) };
+
+    rec.outbound_deadlines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(deadline_ms);
+
+    match method.as_str() {
+        "short-probe" => {
+            let res = ZResult::err(
+                status::DEADLINE_EXCEEDED,
+                false,
+                ZBytes::borrowed(b"downstream short timeout"),
+            );
+            unsafe { (done.complete)(done.ctx, res) };
+        }
+        "cancelled-probe" => {
+            let res = ZResult::err(
+                status::CANCELLED,
+                false,
+                ZBytes::borrowed(b"downstream cancelled"),
+            );
+            unsafe { (done.complete)(done.ctx, res) };
+        }
+        "slow-wait" => {
+            let delay_ms = rec.slow_wait_delay_ms.load(Ordering::SeqCst);
+            if delay_ms == 0 {
+                rec.held_invokes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(HeldInvoke { call_id, done });
+            } else {
+                let held = HeldInvoke { call_id, done };
+                std::thread::spawn(move || {
+                    let held = held;
+                    std::thread::sleep(Duration::from_millis(delay_ms as u64));
+                    let res = ZResult::err(
+                        status::DEADLINE_EXCEEDED,
+                        false,
+                        ZBytes::borrowed(b"slow downstream timeout"),
+                    );
+                    unsafe { (held.done.complete)(held.done.ctx, res) };
+                });
+            }
+        }
+        _ => {
+            let res = ZResult::err(status::UNAVAILABLE, true, ZBytes::EMPTY);
+            unsafe { (done.complete)(done.ctx, res) };
+        }
+    }
 }
 
-unsafe extern "C" fn rec_cancel(_host: *mut c_void, _call_id: u64) {}
+unsafe extern "C" fn rec_cancel(host: *mut c_void, call_id: u64) {
+    if host.is_null() {
+        return;
+    }
+    let rec = unsafe { &*host.cast::<StreamRecorder>() };
+    rec.cancelled_outbound
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(call_id);
+    rec.cv.notify_all();
+    let mut held = rec.held_invokes.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = held.iter().position(|h| h.call_id == call_id) {
+        let item = held.remove(pos);
+        drop(held);
+        let res = ZResult::err(status::CANCELLED, false, ZBytes::EMPTY);
+        unsafe { (item.done.complete)(item.done.ctx, res) };
+    }
+}
 
 unsafe extern "C" fn rec_open_stream(
     _host: *mut c_void,
@@ -299,8 +406,26 @@ unsafe extern "C" fn rec_stream_frame(host: *mut c_void, sid: u64, mut frame: ZF
 
 unsafe extern "C" fn rec_stream_grant(_host: *mut c_void, _sid: u64, _credit: u32) {}
 
-unsafe extern "C" fn rec_log(_host: *mut c_void, _level: u32, mut msg: ZBytes) {
+unsafe extern "C" fn rec_log(host: *mut c_void, _level: u32, mut msg: ZBytes) {
+    let text = String::from_utf8_lossy(unsafe { slice_of(&msg) }).into_owned();
     unsafe { msg.release() };
+    if host.is_null() {
+        return;
+    }
+    let rec = unsafe { &*host.cast::<StreamRecorder>() };
+    if text == "probe-slot-start" {
+        let count = rec.start_logs.fetch_add(1, Ordering::SeqCst) + 1;
+        if count >= 2 {
+            if let Some((canceller, call_id)) = rec
+                .late_cancel_on_rebuild
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                canceller.cancel(call_id);
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn rec_loader(
@@ -329,7 +454,7 @@ fn recorder_host_api(rec: &StreamRecorder) -> ZHostApi {
         open_stream: rec_open_stream,
         stream_frame: rec_stream_frame,
         stream_grant: rec_stream_grant,
-        release_handle: rec_u64_ok,
+        release_handle: rec_release_handle,
         log: rec_log,
         register_loader: rec_loader,
         unregister: rec_u64_ok,
@@ -1085,5 +1210,344 @@ async fn inbound_stream_enforces_epoch_and_fuel_and_rebuilds_slot() {
         assert_eq!(echo_frames.len(), 2, "{echo_frames:?}");
         assert_eq!(echo_frames[0].data, b"seq=1;started=true:world");
         assert_eq!(echo_frames[1].kind, frame_kind::END);
+    }
+}
+
+/// 回归测试 1（Issue 1 漏洞 A + Issue 2）：仅配置 `epoch_deadline = "40ms"`（无调用级 deadline）时：
+/// - 挂起在宿主导入（`host.invoke` 与入站流 `stream-read`）上的调用必须在 ~40ms 被入站生效期限唤醒，
+///   出站调用自动携带剩余 `deadline_ms` 并收到取消通知；
+/// - 即使 guest 捕获宿主返回的错误后不经过任何循环头直接 `return Ok("bypassed")`（并携带应答句柄），
+///   出口也必须强制返回 `DEADLINE_EXCEEDED` 并安全释放应答句柄，绝不能绕过超时返回 `OK`！
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_epoch_deadline_wakes_async_host_and_blocks_swallowed_ok_bypass() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().unwrap();
+
+    // 子场景 A：下游永不主动完成（slow_wait_delay_ms = 0），靠入站 epoch_deadline = 40ms 主动唤醒并取消下游
+    {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "bypass-hang");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"40ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入组件"),
+        );
+        init_and_start(&mut inst, b"b1");
+
+        let started = Instant::now();
+        let rx = inst
+            .as_ref()
+            .unwrap()
+            .invoke_raw(inbound(1, "swallow-host-wait", b"", 0));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "swallow-hang");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            out.code,
+            status::DEADLINE_EXCEEDED,
+            "吞掉超时直返 Ok 绝不能绕过 epoch_deadline: {}",
+            text(&out)
+        );
+        assert!(!out.retryable);
+        assert!(out.handles.is_empty(), "超时失败不应向内核交付应答句柄");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "异步宿主等待应在 ~40ms 被唤醒，实际耗时 {elapsed:?}"
+        );
+        let dls = rec
+            .outbound_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(dls.len(), 1);
+        assert!(
+            (1..=40).contains(&dls[0]),
+            "仅配置 epoch_deadline 时出站 invoke 也应携带剩余 deadline_ms，实际 {:?}",
+            dls
+        );
+        assert_eq!(
+            rec.cancelled_outbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "入站 epoch_deadline 到期唤醒时必须取消在途出站调用"
+        );
+        assert_eq!(
+            rec.released_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            &[77],
+            "被出口拦截丢弃的 Ok(reply) 携带的 own 句柄必须被释放"
+        );
+        if let Some(inst) = inst.take() {
+            inst.destroy();
+        }
+        rec.drain_held_invokes();
+    }
+
+    // 子场景 B：下游在 90ms 返回 DEADLINE_EXCEEDED，guest 捕获并直返 Ok("bypassed")；以及流上 stream-swallow-wait
+    {
+        let rec = StreamRecorder::default();
+        rec.slow_wait_delay_ms.store(90, Ordering::SeqCst);
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "bypass-90ms");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"40ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入组件"),
+        );
+        init_and_start(&mut inst, b"b2");
+
+        let rx = inst
+            .as_ref()
+            .unwrap()
+            .invoke_raw(inbound(1, "swallow-host-wait", b"", 0));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "swallow-90ms");
+        assert_eq!(
+            out.code,
+            status::DEADLINE_EXCEEDED,
+            "慢速下游返回 DEADLINE_EXCEEDED 后 guest 直返 Ok 仍必须被判为 DEADLINE_EXCEEDED: {}",
+            text(&out)
+        );
+
+        // 入站流在未传调用级 deadline、仅设 epoch_deadline = 40ms 时挂在 stream_read 并吞错返回 Ok(())
+        let stream_rx =
+            inst.as_ref()
+                .unwrap()
+                .begin_stream(2, 2, "stream-swallow-wait", b"", 8, 4096);
+        let stream_out = recv_or_leak_panic(
+            &mut inst,
+            stream_rx,
+            Duration::from_secs(2),
+            "stream-swallow",
+        );
+        assert_eq!(stream_out.code, status::OK);
+        let frames = rec.wait_frames(2, 1, Duration::from_secs(2));
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0].kind, frame_kind::ERROR, "{frames:?}");
+        assert_eq!(frames[0].code, status::DEADLINE_EXCEEDED, "{frames:?}");
+    }
+}
+
+/// 回归测试 2（Issue 1 漏洞 B）：配置长预算 `epoch_deadline = "2s"`，
+/// guest 发起 `meta.deadline_ms = Some(15)` 的短超时出站调用（或收到下游 `CANCELLED`）后，
+/// 继续做 60ms（>25ms 收尾宽限、远小于 2s）纯计算并返回 `Ok("recovered")`，绝不能被误杀。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_short_outbound_timeout_or_cancel_does_not_truncate_long_epoch_budget() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().unwrap();
+    let rec = StreamRecorder::default();
+    let api = recorder_host_api(&rec);
+    let perms = permissions_for(&temp, "long-budget");
+
+    let mut inst = Some(
+        TestInstance::open_with_options(
+            &wasm,
+            perms.as_bytes(),
+            b"epoch_deadline = \"2s\"\n",
+            0,
+            None,
+            Some(&api),
+        )
+        .await
+        .expect("装入长预算组件"),
+    );
+    init_and_start(&mut inst, b"lb");
+
+    for (call_id, downstream_method) in [(1, &b"short-probe"[..]), (2, &b"cancelled-probe"[..])] {
+        let rx = inst.as_ref().unwrap().invoke_raw(inbound(
+            call_id,
+            "short-probe-then-burn",
+            downstream_method,
+            0,
+        ));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(3), "short-probe-burn");
+        assert_eq!(
+            out.code,
+            status::OK,
+            "下游短超时/取消（{}）绝不能把 2s 入站预算缩短成 25ms 误杀后续计算: {}",
+            String::from_utf8_lossy(downstream_method),
+            text(&out)
+        );
+        assert_eq!(out.payload, b"recovered");
+    }
+}
+
+/// 回归测试 3（Issue 3）：`vt_cancel` 与换实例失败、重建期间迟到取消、纯计算 epoch 打断的对称优先级。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_cancel_priority_with_epoch_fuel_and_rebuild_failure() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().unwrap();
+
+    // 3a: 换实例 init/start 失败时，即使调用同时收到 cancel，仍必须返回致命 PLUGIN_FAULT（一元与流对称）
+    for is_stream in [false, true] {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let name = if is_stream {
+            "cancel-rebuild-fail-stream"
+        } else {
+            "cancel-rebuild-fail-unary"
+        };
+        let perms = permissions_for(&temp, name);
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"50ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入组件"),
+        );
+        init_and_start(&mut inst, b"prio-1");
+
+        let arm_rx =
+            inst.as_ref()
+                .unwrap()
+                .invoke_raw(inbound(1, "arm-rebuild-fault", b"fail-start", 0));
+        assert_eq!(
+            recv_or_leak_panic(&mut inst, arm_rx, Duration::from_secs(2), "arm").code,
+            status::OK
+        );
+
+        let rx = if is_stream {
+            inst.as_ref()
+                .unwrap()
+                .begin_stream(2, 2, "stream-spin-open", b"", 8, 4096)
+        } else {
+            inst.as_ref()
+                .unwrap()
+                .invoke_raw(inbound(2, "spin", b"", 0))
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        inst.as_ref().unwrap().cancel(2);
+
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "cancel+rebuild-fail");
+        assert_eq!(
+            out.code,
+            status::PLUGIN_FAULT,
+            "is_stream={is_stream}: 换实例失败必须优先返回 PLUGIN_FAULT 而不能被 cancel 吞成 CANCELLED: {}",
+            text(&out)
+        );
+    }
+
+    // 3b: 执行期未取消，已经因 fuel 耗尽退出字节码，直到重建新实例跑 start() 时才收到迟到的 vt_cancel：
+    //     必须保留原错误码 RESOURCE_EXHAUSTED 而不能误改成 CANCELLED
+    {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "late-cancel-during-rebuild");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"fuel = 200000\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入组件"),
+        );
+        init_and_start(&mut inst, b"prio-late");
+
+        *rec.late_cancel_on_rebuild
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((inst.as_ref().unwrap().canceller(), 5));
+        let rx = inst
+            .as_ref()
+            .unwrap()
+            .invoke_raw(inbound(5, "spin", b"", 0));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "late-cancel-fuel");
+        assert_eq!(
+            out.code,
+            status::RESOURCE_EXHAUSTED,
+            "重建期间才迟到的 cancel 不应把已发生的 RESOURCE_EXHAUSTED 篡改成 CANCELLED: {}",
+            text(&out)
+        );
+    }
+
+    // 3c: 配置 epoch_deadline = "60ms"，对纯计算 spin（含一元调用与 vt_stream_open）在 10ms 发起 cancel，
+    //     60ms 被 epoch 打断后均返回 CANCELLED（符合 Spec 5），且新实例重建完成后续调用正常
+    {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "cancel-spin-epoch");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"60ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入组件"),
+        );
+        init_and_start(&mut inst, b"prio-cancel");
+
+        let unary_rx = inst
+            .as_ref()
+            .unwrap()
+            .invoke_raw(inbound(1, "spin", b"", 0));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        inst.as_ref().unwrap().cancel(1);
+        let unary_out = recv_or_leak_panic(
+            &mut inst,
+            unary_rx,
+            Duration::from_secs(2),
+            "unary-cancel-spin",
+        );
+        assert_eq!(unary_out.code, status::CANCELLED, "{}", text(&unary_out));
+
+        let stream_rx = inst
+            .as_ref()
+            .unwrap()
+            .begin_stream(2, 2, "stream-spin-open", b"", 8, 4096);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        inst.as_ref().unwrap().cancel(2);
+        let stream_out = recv_or_leak_panic(
+            &mut inst,
+            stream_rx,
+            Duration::from_secs(2),
+            "stream-cancel-spin",
+        );
+        assert_eq!(
+            stream_out.code,
+            status::CANCELLED,
+            "纯计算入站流在收到 cancel 后被 epoch 打断必须返回 CANCELLED: {}",
+            text(&stream_out)
+        );
+
+        let ok_rx = inst
+            .as_ref()
+            .unwrap()
+            .invoke_raw(inbound(3, "slot-ping", b"after-cancel", 0));
+        let ok_out = recv_or_leak_panic(&mut inst, ok_rx, Duration::from_secs(2), "after-cancel");
+        assert_eq!(ok_out.code, status::OK);
+        assert_eq!(
+            text(&ok_out),
+            "seq=1;started=true;config=prio-cancel;tag=after-cancel"
+        );
     }
 }

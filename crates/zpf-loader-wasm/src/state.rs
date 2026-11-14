@@ -373,13 +373,17 @@ pub(crate) struct SharedSlotDeps {
 /// 单次 guest 入口的独立 epoch 期限跟踪器。
 ///
 /// - 每个 `Store` 每次调用拥有独立的 `EpochTracker`，隔离其它 `Store` 的全局 `Engine::increment_epoch()`；
-/// - 当挂起在宿主导入（`invoke`、`stream-open`、`stream-read`、`stream-write`）上的合作型 guest
-///   因取消或流级 `DeadlineExceeded` 被唤醒返回时，至多给予一次短暂收尾窗口完成句柄释放与优雅退出，
-///   避免在返回瞬间误杀健康实例；若收尾窗口耗尽仍不退出则照常触发 `Trap::Interrupt` 并重建实例。
+/// - `deadline_expired` 为**单向不可逆**事实标记：一旦入站自身的生效期限到达（无论来自后台定时器还是宿主等待），
+///   整次调用生命周期内绝不清除，供出口兜底拒绝 guest 吞掉超时返回 `Ok` 的绕过行为；
+/// - `trap_armed_now` 控制字节码检查点是否立即触发 `Trap::Interrupt`：仅当**入站调用自身**已取消或已临近/超过期限
+///   且刚从异步宿主导入返回时，至多给予一次短暂栈展开窗口完成析构，避免误杀健康实例，也绝不缩短未到期的长预算。
 pub(crate) struct EpochTracker {
     engine: Option<wasmtime::Engine>,
     armed: AtomicBool,
-    expired: AtomicBool,
+    /// 单向不可逆：入站生效期限已到期。
+    deadline_expired: AtomicBool,
+    /// 字节码检查点当前是否应立即触发 `Trap::Interrupt`。
+    trap_armed_now: AtomicBool,
     grace_granted: AtomicBool,
     generation: AtomicUsize,
     timers: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -390,7 +394,8 @@ impl EpochTracker {
         Arc::new(Self {
             engine: None,
             armed: AtomicBool::new(false),
-            expired: AtomicBool::new(false),
+            deadline_expired: AtomicBool::new(false),
+            trap_armed_now: AtomicBool::new(false),
             grace_granted: AtomicBool::new(false),
             generation: AtomicUsize::new(0),
             timers: StdMutex::new(Vec::new()),
@@ -401,7 +406,8 @@ impl EpochTracker {
         Arc::new(Self {
             engine: Some(engine),
             armed: AtomicBool::new(true),
-            expired: AtomicBool::new(false),
+            deadline_expired: AtomicBool::new(false),
+            trap_armed_now: AtomicBool::new(false),
             grace_granted: AtomicBool::new(false),
             generation: AtomicUsize::new(0),
             timers: StdMutex::new(Vec::new()),
@@ -414,7 +420,8 @@ impl EpochTracker {
         };
         let gen_id = self.generation.load(Ordering::SeqCst);
         if dur.is_zero() {
-            self.expired.store(true, Ordering::SeqCst);
+            self.deadline_expired.store(true, Ordering::SeqCst);
+            self.trap_armed_now.store(true, Ordering::SeqCst);
             engine.increment_epoch();
         }
         let me = Arc::clone(self);
@@ -425,9 +432,10 @@ impl EpochTracker {
             if !me.armed.load(Ordering::SeqCst) || me.generation.load(Ordering::SeqCst) != gen_id {
                 return;
             }
-            me.expired.store(true, Ordering::SeqCst);
+            me.deadline_expired.store(true, Ordering::SeqCst);
+            me.trap_armed_now.store(true, Ordering::SeqCst);
             engine.increment_epoch();
-            // 消除 `epoch_deadline_callback` 刚读完 `expired == false` 准备返回 `Continue(1)` 时
+            // 消除 `epoch_deadline_callback` 刚读完 `trap_armed_now == false` 准备返回 `Continue(1)` 时
             // 恰好遇上本次 `increment_epoch()` 的纳秒级 TOCTOU 窗口：只要调用尚未退出销毁守卫，
             // 每 2ms 补发一次推进，确保必能跨过 `Continue(1)` 设定的目标步长。
             let mut retry = tokio::time::interval(Duration::from_millis(2));
@@ -447,8 +455,17 @@ impl EpochTracker {
             .push(handle);
     }
 
-    /// 挂起中的宿主导入向 guest 返回取消或超时错误前，至多刷新一次短暂收尾宽限。
-    pub(crate) fn grant_cleanup_grace(self: &Arc<Self>, grace: Duration) {
+    pub(crate) fn mark_deadline_expired(&self) {
+        self.deadline_expired.store(true, Ordering::SeqCst);
+    }
+
+    /// 仅在入站调用自身已终止（取消，或入站自身期限已到期/剩余不足 `grace`）时由宿主导入出口调用：
+    /// 推迟字节码 `trap_armed_now` 至多一次 `grace` 窗口以允许栈展开析构，**绝不清除** `deadline_expired`。
+    pub(crate) fn grant_unwind_grace(
+        self: &Arc<Self>,
+        grace: Duration,
+        mark_deadline_on_fire: bool,
+    ) {
         if !self.armed.load(Ordering::SeqCst) {
             return;
         }
@@ -463,7 +480,7 @@ impl EpochTracker {
             return;
         };
         let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.expired.store(false, Ordering::SeqCst);
+        self.trap_armed_now.store(false, Ordering::SeqCst);
         let mut timers = self.timers.lock().unwrap_or_else(|err| err.into_inner());
         for handle in timers.drain(..) {
             handle.abort();
@@ -475,7 +492,10 @@ impl EpochTracker {
             {
                 return;
             }
-            me.expired.store(true, Ordering::SeqCst);
+            if mark_deadline_on_fire {
+                me.deadline_expired.store(true, Ordering::SeqCst);
+            }
+            me.trap_armed_now.store(true, Ordering::SeqCst);
             engine.increment_epoch();
             let mut retry = tokio::time::interval(Duration::from_millis(2));
             retry.tick().await;
@@ -505,8 +525,12 @@ impl EpochTracker {
         self.armed.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn is_expired(&self) -> bool {
-        self.expired.load(Ordering::SeqCst)
+    pub(crate) fn is_deadline_expired(&self) -> bool {
+        self.deadline_expired.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn should_trap_now(&self) -> bool {
+        self.trap_armed_now.load(Ordering::SeqCst)
     }
 }
 
@@ -629,17 +653,37 @@ impl State {
         self.epoch_tracker = EpochTracker::unarmed();
     }
 
-    pub(crate) fn grant_cleanup_grace(&self) {
-        self.epoch_tracker
-            .grant_cleanup_grace(Duration::from_millis(25));
+    pub(crate) fn mark_inbound_deadline_expired(&self) {
+        self.epoch_tracker.mark_deadline_expired();
+    }
+
+    /// 仅当入站调用自身已终止（已取消、入站生效期限已到、或对端在入站期限紧邻 5ms 内发来取消/超时）时，
+    /// 给予一次 `UNWIND_GRACE` 栈展开析构窗口（正常返回立即结束，仅兜底拦截收到错误后死循环的组件）。
+    pub(crate) fn maybe_grant_unwind_grace(&self, peer_terminated: bool) {
+        const CLOCK_SKEW_WINDOW: Duration = Duration::from_millis(5);
+        const UNWIND_GRACE: Duration = Duration::from_millis(250);
+        let stopped = self.call_stopped();
+        let expired = self.is_deadline_expired();
+        let peer_at_inbound_deadline = peer_terminated
+            && self.inbound_scope.deadline.is_some_and(|dl| {
+                dl.saturating_duration_since(tokio::time::Instant::now()) <= CLOCK_SKEW_WINDOW
+            });
+        if stopped || expired || peer_at_inbound_deadline {
+            self.epoch_tracker
+                .grant_unwind_grace(UNWIND_GRACE, !stopped);
+        }
     }
 
     pub(crate) fn is_epoch_armed(&self) -> bool {
         self.epoch_tracker.is_armed()
     }
 
-    pub(crate) fn is_epoch_expired(&self) -> bool {
-        self.epoch_tracker.is_expired()
+    pub(crate) fn is_deadline_expired(&self) -> bool {
+        self.epoch_tracker.is_deadline_expired()
+    }
+
+    pub(crate) fn should_trap_epoch(&self) -> bool {
+        self.epoch_tracker.should_trap_now()
     }
 
     pub(crate) fn inbound_scope(&self) -> &InboundScope {
@@ -685,8 +729,16 @@ impl State {
             return;
         }
         gate.mark_entered();
+        let inbound_dl = self.inbound_scope.deadline;
         loop {
             if self.call_stopped() || gate.released.load(Ordering::SeqCst) {
+                gate.mark_exited();
+                return;
+            }
+            if self.is_deadline_expired()
+                || inbound_dl.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+            {
+                self.mark_inbound_deadline_expired();
                 gate.mark_exited();
                 return;
             }

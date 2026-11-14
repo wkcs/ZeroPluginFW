@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use zpf::guest::types::{Call, Codec, Error, Frame, Reply};
+use zpf::guest::types::{Call, Codec, Error, Frame, Metadata, Reply};
 
 /// 每个组件实例拥有独立的线性内存，用于观测池内不同槽位与生命周期回调。
 static INSTANCE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -321,6 +321,48 @@ fn handle_park_invoke(payload: &[u8]) -> Result<Reply, Error> {
     Ok(ok_reply(format!("{tag}:seq={seq}:{host_msg}").into_bytes()))
 }
 
+/// 发起慢速出站调用后故意吞掉所有错误、不经循环头直返 `Ok("bypassed")`（并附带应答句柄 `77`），
+/// 用于验证 `epoch_deadline` 既能唤醒异步宿主导入，又会在出口兜底拒绝超时绕过并回收应答句柄。
+fn handle_swallow_host_wait() -> Result<Reply, Error> {
+    let target = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+    let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let _ = zpf::guest::host::invoke(target, call_id, "slow-wait", b"", Codec::Raw, &[], None);
+    zpf::guest::host::release(target);
+    Ok(Reply {
+        payload: b"bypassed".to_vec(),
+        codec: Codec::Raw,
+        handles: vec![77],
+    })
+}
+
+/// 发起带 `deadline_ms = Some(15)` 的短超时出站调用，捕获下游错误后继续执行 60ms 纯计算并返回 `Ok("recovered")`，
+/// 用于验证下游自身的短超时/取消绝不会把长预算入站调用误缩短成 20~25ms 宽限。
+fn handle_short_probe_then_burn(payload: &[u8]) -> Result<Reply, Error> {
+    let method = parse_utf8(payload, "下游方法名")?.trim();
+    let target = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+    let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let meta = Metadata {
+        caller: String::new(),
+        origin: Vec::new(),
+        traceparent: None,
+        deadline_ms: Some(15),
+        headers: Vec::new(),
+    };
+    let outcome = zpf::guest::host::invoke(
+        target,
+        call_id,
+        method,
+        b"probe",
+        Codec::Raw,
+        &[],
+        Some(&meta),
+    );
+    zpf::guest::host::release(target);
+    assert!(outcome.is_err(), "探针期望下游调用返回超时或取消错误");
+    let _ = handle_burn_ms(b"60")?;
+    Ok(ok_reply(b"recovered".to_vec()))
+}
+
 fn handle_alloc_bytes(payload: &[u8], unchecked: bool) -> Result<Reply, Error> {
     let text = parse_utf8(payload, "分配字节数")?;
     let n: usize = text
@@ -533,6 +575,7 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             trap_now();
         }
         STARTED_FLAG.store(true, Ordering::SeqCst);
+        zpf::guest::host::log(1, "probe-slot-start");
         Ok(())
     }
 
@@ -576,6 +619,8 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             "burn-steps" => handle_burn_steps(&call.payload),
             "burn-ms" => handle_burn_ms(&call.payload),
             "arm-rebuild-fault" => handle_arm_rebuild_fault(&call.payload),
+            "swallow-host-wait" => handle_swallow_host_wait(),
+            "short-probe-then-burn" => handle_short_probe_then_burn(&call.payload),
             other => Err(guest_error(4, format!("未知探针方法: {other}"))),
         }
     }
@@ -586,6 +631,10 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             "stream-spin-after-accept" => {
                 zpf::guest::host::stream_write(sid, &Frame::Data(b"ready".to_vec()))?;
                 spin_forever()
+            }
+            "stream-swallow-wait" => {
+                let _ = zpf::guest::host::stream_read(sid);
+                Ok(())
             }
             "stream-echo" => {
                 let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;

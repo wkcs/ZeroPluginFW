@@ -447,15 +447,6 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
             .run_invoke_on_lease(lease, inbound, Arc::clone(&stop), scope)
             .await;
         unregister_call(&task, call_id);
-        if stop.load(Ordering::SeqCst) || task.pool.shutdown_flag().load(Ordering::SeqCst) {
-            // 出站调用已经成功，guest 把句柄放进了应答，这时才看到取消。
-            // 直接经无锁 `release_handles_via_slot` 释放应答句柄，无需重新锁 `Store`。
-            if let Ok(reply) = &outcome {
-                crate::host_impl::release_handles_via_slot(host, &reply.handles);
-            }
-            guard.finish(guest_zresult(status::CANCELLED, false, "调用被取消"));
-            return;
-        }
         match &outcome {
             Ok(reply) => {
                 let encoded = encode_handles(&reply.handles);
@@ -596,18 +587,6 @@ unsafe extern "C" fn vt_stream_open(
             .run_stream_on_lease(lease, inbound, sid, Arc::clone(&stop), scope)
             .await;
         unregister_call(&task, call_id);
-        let outcome = if (stop.load(Ordering::SeqCst)
-            || task.pool.shutdown_flag().load(Ordering::SeqCst))
-            && outcome.is_ok()
-        {
-            Err(GuestFail {
-                code: status::CANCELLED,
-                retryable: false,
-                message: "调用被取消".into(),
-            })
-        } else {
-            outcome
-        };
         finish_stream(task.streams(), sid, outcome);
     });
 }

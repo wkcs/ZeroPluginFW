@@ -839,13 +839,23 @@ impl Pool {
             drop(lease);
             return Err(broken_slot_fault());
         };
-        let timer_guard = prepare_call_entry(&self.engine, &self.options, store, stop, scope);
+        let timer_guard =
+            prepare_call_entry(&self.engine, &self.options, store, Arc::clone(&stop), scope);
         let raw = guest
             .zpf_guest_plugin()
             .call_handle_invoke(&mut *store, &call)
             .await;
-        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, raw, classify_reply)
-            .await
+        let host = self.host;
+        self.finish_call_and_maybe_rebuild(
+            lease,
+            inner,
+            timer_guard,
+            &stop,
+            raw,
+            |reply| crate::host_impl::release_handles_via_slot(host, &reply.handles),
+            classify_reply,
+        )
+        .await
     }
 
     pub(crate) async fn run_stream_on_lease(
@@ -863,65 +873,100 @@ impl Pool {
             drop(lease);
             return Err(broken_slot_fault());
         };
-        let timer_guard = prepare_call_entry(&self.engine, &self.options, store, stop, scope);
+        let timer_guard =
+            prepare_call_entry(&self.engine, &self.options, store, Arc::clone(&stop), scope);
         let raw = guest
             .zpf_guest_plugin()
             .call_handle_stream(&mut *store, &call, sid)
             .await;
-        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, raw, Ok)
+        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, &stop, raw, |()| {}, Ok)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_call_and_maybe_rebuild<T, Out>(
         &self,
         mut lease: SlotLease<'_>,
         mut inner: tokio::sync::MutexGuard<'_, Option<SlotInner>>,
         timer_guard: EpochTimerGuard,
+        stop: &AtomicBool,
         raw: wasmtime::Result<Result<T, crate::bindings::zpf::guest::types::Error>>,
+        release_abandoned_ok: impl FnOnce(&T),
         map_ok: impl FnOnce(T) -> Result<Out, GuestFail>,
     ) -> Result<Out, GuestFail> {
-        let epoch_expired = timer_guard.is_expired();
+        // 在任何异步重建之前快照执行期状态，杜绝重建期间才迟到的 `vt_cancel` 篡改真实错误码。
+        let cancelled_during_exec =
+            stop.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst);
+        let deadline_expired = timer_guard.is_deadline_expired();
+        let epoch_trap_armed = timer_guard.should_trap_now() || deadline_expired;
         drop(timer_guard);
         if let Some(slot_inner) = inner.as_mut() {
             reset_after_entry(&mut slot_inner.store);
         }
 
         match raw {
-            Ok(Ok(val)) => {
-                // 先放下槽位 `Store` 锁，再释放 `lease` 把槽位编号归还进 `idle`。
+            Ok(guest_res) => {
+                // 先放下槽位 `Store` 锁，再释放 `lease` 把健康槽位编号归还进 `idle`。
                 drop(inner);
                 drop(lease);
-                map_ok(val)
+                if cancelled_during_exec {
+                    if let Ok(val) = &guest_res {
+                        release_abandoned_ok(val);
+                    }
+                    return Err(GuestFail {
+                        code: status::CANCELLED,
+                        retryable: false,
+                        message: "调用被取消".into(),
+                    });
+                }
+                if deadline_expired {
+                    if let Ok(val) = &guest_res {
+                        release_abandoned_ok(val);
+                    }
+                    return Err(GuestFail {
+                        code: status::DEADLINE_EXCEEDED,
+                        retryable: false,
+                        message: "调用超过 epoch 期限".into(),
+                    });
+                }
+                match guest_res {
+                    Ok(val) => map_ok(val),
+                    Err(err) => Err(GuestFail {
+                        code: err.code,
+                        retryable: err.retryable,
+                        message: err.message,
+                    }),
+                }
             }
-            Ok(Err(err)) => {
-                drop(inner);
-                drop(lease);
-                Err(GuestFail {
-                    code: err.code,
-                    retryable: err.retryable,
-                    message: err.message,
-                })
-            }
-            Err(wasm_err) => match classify_limit_trap(&wasm_err, epoch_expired) {
+            Err(wasm_err) => match classify_limit_trap(&wasm_err, epoch_trap_armed) {
                 Some(limit_break) => {
                     match self.rebuild_slot_in_place(lease.index(), &mut inner).await {
                         Ok(()) => {
                             drop(inner);
                             drop(lease);
-                            Err(match limit_break {
-                                LimitBreak::EpochDeadline => GuestFail {
-                                    code: status::DEADLINE_EXCEEDED,
+                            if cancelled_during_exec {
+                                Err(GuestFail {
+                                    code: status::CANCELLED,
                                     retryable: false,
-                                    message: "调用超过 epoch 期限".into(),
-                                },
-                                LimitBreak::OutOfFuel => GuestFail {
-                                    code: status::RESOURCE_EXHAUSTED,
-                                    retryable: false,
-                                    message: "调用耗尽 fuel 指令配额".into(),
-                                },
-                            })
+                                    message: "调用被取消".into(),
+                                })
+                            } else {
+                                Err(match limit_break {
+                                    LimitBreak::EpochDeadline => GuestFail {
+                                        code: status::DEADLINE_EXCEEDED,
+                                        retryable: false,
+                                        message: "调用超过 epoch 期限".into(),
+                                    },
+                                    LimitBreak::OutOfFuel => GuestFail {
+                                        code: status::RESOURCE_EXHAUSTED,
+                                        retryable: false,
+                                        message: "调用耗尽 fuel 指令配额".into(),
+                                    },
+                                })
+                            }
                         }
                         Err(rebuild_fault) => {
+                            // 优先级 1：换实例生命周期失败属于致命插件故障，绝不被取消吞掉。
                             lease.retire_and_fail_pool();
                             drop(inner);
                             drop(lease);
@@ -1069,8 +1114,12 @@ struct EpochTimerGuard {
 }
 
 impl EpochTimerGuard {
-    fn is_expired(&self) -> bool {
-        self.tracker.is_expired()
+    fn is_deadline_expired(&self) -> bool {
+        self.tracker.is_deadline_expired()
+    }
+
+    fn should_trap_now(&self) -> bool {
+        self.tracker.should_trap_now()
     }
 }
 
@@ -1087,7 +1136,7 @@ fn configure_new_store(store: &mut Store<State>) {
         .expect("全局 Engine 已开启 consume_fuel");
     store.set_epoch_deadline(UNARMED_EPOCH_STEP);
     store.epoch_deadline_callback(|ctx| {
-        if ctx.data().is_epoch_expired() {
+        if ctx.data().should_trap_epoch() {
             Err(wasmtime::Trap::Interrupt.into())
         } else if ctx.data().is_epoch_armed() {
             Ok(wasmtime::UpdateDeadline::Continue(1))
@@ -1111,12 +1160,19 @@ fn prepare_call_entry(
     options: &WasmOptions,
     store: &mut Store<State>,
     stop: Arc<AtomicBool>,
-    scope: InboundScope,
+    mut scope: InboundScope,
 ) -> EpochTimerGuard {
-    let call_deadline = scope
-        .deadline
-        .map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
-    let effective_deadline = options.effective_epoch_deadline(call_deadline);
+    let now = tokio::time::Instant::now();
+    let effective_deadline_instant =
+        match (scope.deadline, options.epoch_deadline.map(|dur| now + dur)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    // 将统一生效截止时刻写回 `InboundScope`，使出站传播与异步宿主等待共用同一期限。
+    scope.deadline = effective_deadline_instant;
+    let effective_deadline = effective_deadline_instant.map(|dl| dl.saturating_duration_since(now));
 
     let call_fuel = options.fuel.unwrap_or(u64::MAX);
     store

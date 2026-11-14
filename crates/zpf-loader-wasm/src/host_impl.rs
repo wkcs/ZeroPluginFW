@@ -247,6 +247,27 @@ fn cancelled() -> Error {
     host_error(status::CANCELLED, "调用被取消", false)
 }
 
+fn deadline_exceeded() -> Error {
+    host_error(status::DEADLINE_EXCEEDED, "调用超过 deadline", false)
+}
+
+fn inbound_deadline_reached(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl)
+}
+
+async fn wait_opt_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending().await,
+    }
+}
+
+enum OpenWait {
+    Stopped,
+    DeadlineExpired,
+    Done(Result<(), oneshot::error::RecvError>),
+}
+
 /// 只查看完成码，不把应答从票里拿走。取消时句柄必须留到 `Drop`。
 fn ticket_has_ok(ticket: &InvokeTicket) -> bool {
     lock_ticket(&ticket.inner)
@@ -533,6 +554,16 @@ impl Host for State {
         };
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
+        let inbound_deadline = self.inbound_scope().deadline;
+        if call_is_stopped(&shutdown, &call_stop) {
+            self.maybe_grant_unwind_grace(false);
+            return Err(cancelled());
+        }
+        if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+            self.mark_inbound_deadline_expired();
+            self.maybe_grant_unwind_grace(false);
+            return Err(deadline_exceeded());
+        }
         let out_meta = build_outbound_meta(self.inbound_scope(), meta.as_ref())?;
         let handle_bytes = encode_handles(&handles);
         let call_id_guard = self.alloc_outbound_call_id(id);
@@ -574,10 +605,25 @@ impl Host for State {
             biased;
             () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
                 unsafe { cancel_fn(host.0, host_call_id) };
-                Err(host_error(status::CANCELLED, "调用被取消", false))
+                Err(cancelled())
+            }
+            () = wait_opt_deadline(inbound_deadline) => {
+                self.mark_inbound_deadline_expired();
+                unsafe { cancel_fn(host.0, host_call_id) };
+                Err(deadline_exceeded())
             }
             outcome = rx => match outcome {
-                Ok(()) => take_or_cancel(&ticket, &shutdown, &call_stop),
+                Ok(()) => {
+                    if call_is_stopped(&shutdown, &call_stop) {
+                        Err(cancelled())
+                    } else if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+                        // 超时时同样把应答留在票里，交给 `Drop` 释放句柄。
+                        self.mark_inbound_deadline_expired();
+                        Err(deadline_exceeded())
+                    } else {
+                        take_or_cancel(&ticket, &shutdown, &call_stop)
+                    }
+                }
                 Err(_) => Err(host_error(
                     status::INTERNAL,
                     "完成回调在交出结果之前被丢弃",
@@ -585,13 +631,14 @@ impl Host for State {
                 )),
             },
         };
-        // 取消时不取走应答。这份 `Arc` 若是最后一份，`Drop` 会释放还在票里的句柄。
+        // 取消或入站超时时不取走应答。这份 `Arc` 若是最后一份，`Drop` 会释放还在票里的句柄。
         // 完成回调若还没到，等它结束丢掉最后一份时再释放，句柄不交给 guest。
         drop(ticket);
         if let Err(err) = &replied {
-            if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
-                self.grant_cleanup_grace();
-            }
+            self.maybe_grant_unwind_grace(matches!(
+                err.code,
+                status::CANCELLED | status::DEADLINE_EXCEEDED
+            ));
         }
         replied
     }
@@ -645,6 +692,18 @@ impl Host for State {
         }
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
+        let inbound_deadline = self.inbound_scope().deadline;
+        if call_is_stopped(&shutdown, &call_stop) {
+            hub.remove(sid);
+            self.maybe_grant_unwind_grace(false);
+            return Err(cancelled());
+        }
+        if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+            hub.remove(sid);
+            self.mark_inbound_deadline_expired();
+            self.maybe_grant_unwind_grace(false);
+            return Err(deadline_exceeded());
+        }
         let out_meta = match build_outbound_meta(self.inbound_scope(), meta.as_ref()) {
             Ok(meta) => meta,
             Err(err) => {
@@ -684,15 +743,16 @@ impl Host for State {
         };
         let _outbound = self.enter_outbound();
         unsafe { open_fn(host.0, target, call, sid, done) };
-        // 内核的打开在另一个运行时上。取消标记先到时，它的 `select` 可能已经选中成功，
+        // 内核的打开在另一个运行时上。取消或超时标记先到时，它的 `select` 可能已经选中成功，
         // 但 `finish` 还没把结果写进票。这时不能摘 sid，要等这次完成回调落地。
         let decision = tokio::select! {
             biased;
-            () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => None,
-            outcome = &mut rx => Some(outcome),
+            () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => OpenWait::Stopped,
+            () = wait_opt_deadline(inbound_deadline) => OpenWait::DeadlineExpired,
+            outcome = &mut rx => OpenWait::Done(outcome),
         };
         let replied = match decision {
-            None => {
+            OpenWait::Stopped => {
                 unsafe { cancel_fn(host.0, host_call_id) };
                 match rx.await {
                     Ok(()) => Err(cancelled()),
@@ -703,36 +763,59 @@ impl Host for State {
                     )),
                 }
             }
-            Some(Ok(())) => take_value_or_cancel(&ticket, &shutdown, &call_stop),
-            Some(Err(_)) => Err(host_error(
+            OpenWait::DeadlineExpired => {
+                self.mark_inbound_deadline_expired();
+                unsafe { cancel_fn(host.0, host_call_id) };
+                match rx.await {
+                    Ok(()) => Err(deadline_exceeded()),
+                    Err(_) => Err(host_error(
+                        status::INTERNAL,
+                        "完成回调在交出结果之前被丢弃",
+                        false,
+                    )),
+                }
+            }
+            OpenWait::Done(Ok(())) => {
+                if call_is_stopped(&shutdown, &call_stop) {
+                    Err(cancelled())
+                } else if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+                    self.mark_inbound_deadline_expired();
+                    Err(deadline_exceeded())
+                } else {
+                    take_value_or_cancel(&ticket, &shutdown, &call_stop)
+                }
+            }
+            OpenWait::Done(Err(_)) => Err(host_error(
                 status::INTERNAL,
                 "完成回调在交出结果之前被丢弃",
                 false,
             )),
         };
-        // 先看内核有没有已经以成功完成，再丢掉票。取消时句柄留在票里，由 Drop 释放。
+        // 先看内核有没有已经以成功完成，再丢掉票。取消或超时时句柄留在票里，由 Drop 释放。
         let kernel_accepted = replied.is_err() && ticket_has_ok(&ticket);
         drop(ticket);
         let value = match replied {
             Ok(value) => value,
             Err(err) => {
                 if kernel_accepted {
-                    hub.abandon_after_accept(sid, status::CANCELLED, "流打开被取消");
+                    hub.abandon_after_accept(sid, err.code, &err.message);
                 } else {
                     hub.remove(sid);
                 }
-                if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
-                    self.grant_cleanup_grace();
-                }
+                self.maybe_grant_unwind_grace(matches!(
+                    err.code,
+                    status::CANCELLED | status::DEADLINE_EXCEEDED
+                ));
                 return Err(err);
             }
         };
         release_reply_handles(host, release_handle, &value.handles);
         if value.code != status::OK {
             hub.remove(sid);
-            if matches!(value.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
-                self.grant_cleanup_grace();
-            }
+            self.maybe_grant_unwind_grace(matches!(
+                value.code,
+                status::CANCELLED | status::DEADLINE_EXCEEDED
+            ));
             return Err(into_error(HostValue {
                 handles: Vec::new(),
                 ..value
@@ -755,9 +838,14 @@ impl Host for State {
         slot.accept_ok();
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
+        let inbound_deadline = self.inbound_scope().deadline;
         let res = loop {
             if call_is_stopped(&shutdown, &call_stop) {
                 break Err(cancelled());
+            }
+            if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+                self.mark_inbound_deadline_expired();
+                break Err(deadline_exceeded());
             }
             if let Some(frame) = slot.pop() {
                 if call_is_stopped(&shutdown, &call_stop) {
@@ -766,6 +854,13 @@ impl Host for State {
                     }
                     break Err(cancelled());
                 }
+                if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+                    self.mark_inbound_deadline_expired();
+                    if slot.unpop(frame) {
+                        self.stream_hub().grant_peer(sid, 1);
+                    }
+                    break Err(deadline_exceeded());
+                }
                 break deliver_frame(self, sid, frame);
             }
             tokio::select! {
@@ -773,14 +868,19 @@ impl Host for State {
                 () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
                     break Err(cancelled());
                 }
+                () = wait_opt_deadline(inbound_deadline) => {
+                    self.mark_inbound_deadline_expired();
+                    break Err(deadline_exceeded());
+                }
                 () = slot.wait_readable() => {}
             }
         };
         match &res {
-            Ok(Frame::Failed(err)) | Err(err)
-                if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) =>
-            {
-                self.grant_cleanup_grace();
+            Ok(Frame::Failed(err)) | Err(err) => {
+                self.maybe_grant_unwind_grace(matches!(
+                    err.code,
+                    status::CANCELLED | status::DEADLINE_EXCEEDED
+                ));
             }
             _ => {}
         }
@@ -792,19 +892,37 @@ impl Host for State {
         slot.accept_ok();
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
+        let inbound_deadline = self.inbound_scope().deadline;
         if call_is_stopped(&shutdown, &call_stop) {
-            self.grant_cleanup_grace();
+            self.maybe_grant_unwind_grace(false);
             return Err(cancelled());
         }
+        if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+            self.mark_inbound_deadline_expired();
+            self.maybe_grant_unwind_grace(false);
+            return Err(deadline_exceeded());
+        }
         let res = match frame {
-            Frame::Data(data) => write_data(self, &slot, sid, &data, &shutdown, &call_stop).await,
+            Frame::Data(data) => {
+                write_data(
+                    self,
+                    &slot,
+                    sid,
+                    &data,
+                    &shutdown,
+                    &call_stop,
+                    inbound_deadline,
+                )
+                .await
+            }
             Frame::End => write_end(self, &slot, sid, &shutdown, &call_stop),
             Frame::Failed(err) => write_failed(self, &slot, sid, &err, &shutdown, &call_stop),
         };
         if let Err(err) = &res {
-            if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
-                self.grant_cleanup_grace();
-            }
+            self.maybe_grant_unwind_grace(matches!(
+                err.code,
+                status::CANCELLED | status::DEADLINE_EXCEEDED
+            ));
         }
         res
     }
@@ -875,6 +993,7 @@ async fn write_data(
     data: &[u8],
     shutdown: &Arc<AtomicBool>,
     call_stop: &Arc<AtomicBool>,
+    inbound_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), Error> {
     let max = slot.max_frame();
     if data.len() > max {
@@ -888,6 +1007,10 @@ async fn write_data(
         if call_is_stopped(shutdown, call_stop) {
             return Err(cancelled());
         }
+        if state.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+            state.mark_inbound_deadline_expired();
+            return Err(deadline_exceeded());
+        }
         if let Some(fault) = slot.writer_fault() {
             return Err(fault_error(fault));
         }
@@ -895,6 +1018,10 @@ async fn write_data(
             biased;
             () = until_stopped(Arc::clone(shutdown), Arc::clone(call_stop)) => {
                 return Err(cancelled());
+            }
+            () = wait_opt_deadline(inbound_deadline) => {
+                state.mark_inbound_deadline_expired();
+                return Err(deadline_exceeded());
             }
             () = slot.wait_failed() => {
                 if let Some(fault) = slot.writer_fault() {
@@ -907,6 +1034,11 @@ async fn write_data(
                     drop(permit);
                     return Err(cancelled());
                 }
+                if state.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+                    drop(permit);
+                    state.mark_inbound_deadline_expired();
+                    return Err(deadline_exceeded());
+                }
                 if let Some(fault) = slot.writer_fault() {
                     drop(permit);
                     return Err(fault_error(fault));
@@ -915,6 +1047,11 @@ async fn write_data(
                 if call_is_stopped(shutdown, call_stop) {
                     slot.add_credit(1);
                     return Err(cancelled());
+                }
+                if state.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
+                    slot.add_credit(1);
+                    state.mark_inbound_deadline_expired();
+                    return Err(deadline_exceeded());
                 }
                 // 内核没收到这帧，窗口不能少 1。
                 return match state.stream_hub().send_data(sid, data) {
