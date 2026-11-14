@@ -369,12 +369,15 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
         if config == b"fail-init" {
             return Err(guest_error(4, "探针按配置拒绝 init"));
         }
+        let unregister_in_init = config == b"register-and-unregister-in-init";
         let unregister_on_stop = config == b"unregister-on-stop";
         *INIT_CONFIG.lock().unwrap_or_else(PoisonError::into_inner) = config;
         match zpf::guest::host::register("test.echo/echo@1.0.0", &[]) {
             Ok(reg_id) => {
                 *LAST_INIT_REG.lock().unwrap_or_else(PoisonError::into_inner) = Some(reg_id);
-                if unregister_on_stop {
+                if unregister_in_init {
+                    zpf::guest::host::unregister(reg_id)?;
+                } else if unregister_on_stop {
                     *UNREGISTER_ON_STOP
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = Some(reg_id);

@@ -1481,6 +1481,28 @@ async fn issue1_registration_ordinals_and_pooled_unregister_ownership() {
         inst.destroy();
     }
 
+    // 2b. pooled(pool_size = 2)：init 内部先 register 再立即 unregister，槽位 0 与槽位 1 的 init 均应成功
+    {
+        let hub = ParkHub::default();
+        let api = make_host_api(&hub, b"test.probe@1.0.0#7q3kx2ab");
+        let opts = b"concurrency = \"pooled\"\npool_size = 2\n";
+        let inst =
+            TestInstance::open_with_options(&wasm, perms.as_bytes(), opts, 0, None, Some(&api))
+                .await
+                .expect("装入 pooled(2) 实例");
+
+        assert_eq!(
+            inst.begin_init_with(b"register-and-unregister-in-init")
+                .recv_timeout(Duration::from_secs(5))
+                .expect("init 完成"),
+            status::OK,
+            "init 内执行 register + unregister 时槽位 1 复用注册号后也应拥有本地持有权使 unregister 成功"
+        );
+        assert_eq!(hub.register_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.unregister_calls.load(Ordering::SeqCst), 1);
+        inst.destroy();
+    }
+
     // 3. pooled(pool_size = 2)：同一槽位重复 unregister(h) 必须返回 NotFound，另一槽位首次 unregister(h) 仍成功
     {
         let hub = ParkHub::default();

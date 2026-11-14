@@ -124,23 +124,12 @@ struct PoolRegInner {
     slots: HashMap<usize, SlotRegState>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnregisterAction {
-    /// 池内尚未通过 `register` 登记过任何条目（纯假宿主桩兼容）：直接透传 `ZHostApi.unregister`。
-    PassthroughUntracked,
-    /// 当前槽位未持有该注册号（从未获得、本槽位已撤回或未知编号）：直接返回 `NOT_FOUND`。
-    NotOwned,
-    /// 当前槽位持有该注册号，且此前已被其它槽位向内核撤回：已移出本槽位持有集，直接返回 `Ok(())`。
-    WithdrawnLocally,
-    /// 当前槽位持有该注册号，且尚未在内核撤回：调用一次 `ZHostApi.unregister`，成功后提交撤回。
-    CallKernel,
-}
-
 /// 池内多实例按槽位序号与归属集合精确跟踪的能力注册表。
 ///
 /// - 同一槽位对相同 `(interface, canonical_attrs)` 第 `k` 次注册会创建第 `k` 条独立记录并拿到不同 `reg_id`；
-/// - 池内其它槽位（或后续重建槽位重跑 `init`）执行到相同第 `k` 次时直接复用 `entries_by_key[key][k].reg_id`；
-/// - `unregister(h)` 按槽位持有集判定归属，全池至多向内核撤回一次 `h`，多槽位各自首次撤回均返回成功。
+/// - 池内其它槽位（或后续重建槽位重跑 `init`）执行到相同第 `k` 次时直接复用 `entries_by_key[key][k].reg_id`，
+///   并授予该槽位一次本地撤回权；
+/// - `unregister_with` 在同一把锁下原子完成归属检查与单次内核撤回，避免多槽位并发 `unregister` 的 TOCTOU 竞态。
 #[derive(Default)]
 pub(crate) struct PoolRegistrations {
     inner: StdMutex<PoolRegInner>,
@@ -164,7 +153,7 @@ impl PoolRegistrations {
             .remove(&slot_index);
     }
 
-    /// 若池级已存在当前槽位接下来要取的第 `k` 条同键记录，则推进本槽位序号并复用该 `reg_id`。
+    /// 若池级已存在当前槽位接下来要取的第 `k` 条同键记录，则推进本槽位序号、记入本槽位持有集并复用该 `reg_id`。
     pub(crate) fn try_reuse_for_slot(&self, slot_index: usize, key: &RegKey) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let k = inner
@@ -173,16 +162,14 @@ impl PoolRegistrations {
             .and_then(|s| s.ordinals.get(key))
             .copied()
             .unwrap_or(0);
-        let (reg_id, withdrawn) = inner
+        let reg_id = inner
             .entries_by_key
             .get(key)
             .and_then(|list| list.get(k))
-            .map(|entry| (entry.reg_id, entry.withdrawn_in_kernel))?;
+            .map(|entry| entry.reg_id)?;
         let slot_state = inner.slots.entry(slot_index).or_default();
         slot_state.ordinals.insert(key.clone(), k + 1);
-        if !withdrawn {
-            slot_state.owned.insert(reg_id);
-        }
+        slot_state.owned.insert(reg_id);
         Some(reg_id)
     }
 
@@ -204,20 +191,28 @@ impl PoolRegistrations {
         slot_state.owned.insert(reg_id);
     }
 
-    pub(crate) fn plan_unregister(&self, slot_index: usize, reg_id: u64) -> UnregisterAction {
+    /// 在互斥锁保护下原子完成归属检查、至多一次内核撤回调用及本槽位持有集移除。
+    pub(crate) fn unregister_with<E>(
+        &self,
+        slot_index: usize,
+        reg_id: u64,
+        not_owned_err: impl FnOnce() -> E,
+        call_kernel: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         if inner.by_id.is_empty() {
-            return UnregisterAction::PassthroughUntracked;
+            drop(inner);
+            return call_kernel(reg_id);
         }
         let Some((key, idx)) = inner.by_id.get(&reg_id).cloned() else {
-            return UnregisterAction::NotOwned;
+            return Err(not_owned_err());
         };
         let owns = inner
             .slots
             .get(&slot_index)
             .is_some_and(|s| s.owned.contains(&reg_id));
         if !owns {
-            return UnregisterAction::NotOwned;
+            return Err(not_owned_err());
         }
         let already_withdrawn = inner
             .entries_by_key
@@ -228,26 +223,20 @@ impl PoolRegistrations {
             if let Some(slot_state) = inner.slots.get_mut(&slot_index) {
                 slot_state.owned.remove(&reg_id);
             }
-            UnregisterAction::WithdrawnLocally
-        } else {
-            UnregisterAction::CallKernel
+            return Ok(());
         }
-    }
-
-    pub(crate) fn commit_kernel_unregister(&self, slot_index: usize, reg_id: u64) {
-        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        call_kernel(reg_id)?;
+        if let Some(entry) = inner
+            .entries_by_key
+            .get_mut(&key)
+            .and_then(|list| list.get_mut(idx))
+        {
+            entry.withdrawn_in_kernel = true;
+        }
         if let Some(slot_state) = inner.slots.get_mut(&slot_index) {
             slot_state.owned.remove(&reg_id);
         }
-        if let Some((key, idx)) = inner.by_id.get(&reg_id).cloned() {
-            if let Some(entry) = inner
-                .entries_by_key
-                .get_mut(&key)
-                .and_then(|list| list.get_mut(idx))
-            {
-                entry.withdrawn_in_kernel = true;
-            }
-        }
+        Ok(())
     }
 }
 
@@ -561,23 +550,110 @@ impl WasiHttpView for State {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
     use super::*;
 
     #[test]
-    fn rebuilt_slot_reuses_withdrawn_reg_id_without_regranting_ownership() {
+    fn rebuilt_slot_and_multi_slot_init_unregister_keep_first_local_withdrawal_ok() {
         let regs = PoolRegistrations::default();
         let key = PoolRegistrations::canonical_key("test.echo/echo@1.0.0", &[]);
+        let kernel_calls = AtomicUsize::new(0);
+        let call_unreg = |slot: usize, id: u64| {
+            regs.unregister_with(
+                slot,
+                id,
+                || "NOT_FOUND",
+                |_| {
+                    kernel_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        };
 
-        // 槽位 0 首次注册拿到 42，并随后撤回
+        // 1. 模拟 init 内 register + unregister：槽位 0 注册并撤回后，槽位 1 跑 init 复用 42 再撤回也应首次成功、二次 NOT_FOUND
         assert_eq!(regs.try_reuse_for_slot(0, &key), None);
         regs.record_new_for_slot(0, key.clone(), 42);
-        assert_eq!(regs.plan_unregister(0, 42), UnregisterAction::CallKernel);
-        regs.commit_kernel_unregister(0, 42);
-        assert_eq!(regs.plan_unregister(0, 42), UnregisterAction::NotOwned);
+        assert_eq!(call_unreg(0, 42), Ok(()));
+        assert_eq!(call_unreg(0, 42), Err("NOT_FOUND"));
 
-        // 重建槽位 0 后重跑 init：仍复用记录号 42 而不触发二次内核 register，但因已全局撤回不再加入持有集
+        assert_eq!(regs.try_reuse_for_slot(1, &key), Some(42));
+        assert_eq!(
+            call_unreg(1, 42),
+            Ok(()),
+            "槽位 1 在 init 中复用已被槽位 0 撤回的注册号后，首次 unregister 必须成功"
+        );
+        assert_eq!(call_unreg(1, 42), Err("NOT_FOUND"));
+
+        // 2. 重建槽位 0 后重跑 init 拿到 42：stop 时首次 unregister 成功（不二次调内核），二次返回 NOT_FOUND
         regs.reset_slot(0);
         assert_eq!(regs.try_reuse_for_slot(0, &key), Some(42));
-        assert_eq!(regs.plan_unregister(0, 42), UnregisterAction::NotOwned);
+        assert_eq!(
+            call_unreg(0, 42),
+            Ok(()),
+            "重建槽位首次 unregister 应本地成功"
+        );
+        assert_eq!(call_unreg(0, 42), Err("NOT_FOUND"));
+        assert_eq!(kernel_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_two_slot_unregister_calls_kernel_only_once_and_rolls_back_on_error() {
+        let regs = PoolRegistrations::default();
+        let key = PoolRegistrations::canonical_key("test.echo/echo@1.0.0", &[]);
+        regs.record_new_for_slot(0, key.clone(), 77);
+        assert_eq!(regs.try_reuse_for_slot(1, &key), Some(77));
+
+        // 内核报错时回滚，不消耗本槽位持有权也不误置 withdrawn_in_kernel
+        assert_eq!(
+            regs.unregister_with(0, 77, || "NOT_FOUND", |_| Err("TRANSIENT_ERR")),
+            Err("TRANSIENT_ERR")
+        );
+
+        let barrier = Barrier::new(2);
+        let kernel_calls = AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let run = |slot: usize| {
+                let regs = &regs;
+                let barrier = &barrier;
+                let kernel_calls = &kernel_calls;
+                scope.spawn(move || {
+                    barrier.wait();
+                    regs.unregister_with(
+                        slot,
+                        77,
+                        || "NOT_FOUND",
+                        |_| {
+                            std::thread::sleep(Duration::from_millis(20));
+                            let prev = kernel_calls.fetch_add(1, Ordering::SeqCst);
+                            if prev == 0 {
+                                Ok(())
+                            } else {
+                                Err("NOT_FOUND")
+                            }
+                        },
+                    )
+                })
+            };
+            let t0 = run(0);
+            let t1 = run(1);
+            assert_eq!(t0.join().unwrap(), Ok(()));
+            assert_eq!(t1.join().unwrap(), Ok(()));
+        });
+
+        assert_eq!(
+            kernel_calls.load(Ordering::SeqCst),
+            1,
+            "并发撤回同一注册号时底层内核 unregister 必须只被调用 1 次"
+        );
+        assert_eq!(
+            regs.unregister_with(0, 77, || "NOT_FOUND", |_| unreachable!()),
+            Err("NOT_FOUND")
+        );
+        assert_eq!(
+            regs.unregister_with(1, 77, || "NOT_FOUND", |_| unreachable!()),
+            Err("NOT_FOUND")
+        );
     }
 }

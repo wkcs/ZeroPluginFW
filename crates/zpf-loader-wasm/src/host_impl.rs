@@ -17,9 +17,7 @@ use zpf_abi::{
 
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Codec, Error, Frame, Metadata, Reply};
-use crate::state::{
-    HostSlot, InboundScope, OutboundCallIdGuard, PoolRegistrations, State, UnregisterAction,
-};
+use crate::state::{HostSlot, InboundScope, OutboundCallIdGuard, PoolRegistrations, State};
 use crate::streams::{InFrame, StreamSlot};
 
 fn host_error(code: u32, message: impl Into<String>, retryable: bool) -> Error {
@@ -450,31 +448,25 @@ impl Host for State {
             (table.host.0, func)
         };
         let slot_index = self.slot_index();
-        match self.registrations().plan_unregister(slot_index, h) {
-            UnregisterAction::NotOwned => Err(host_error(
-                status::NOT_FOUND,
-                format!("注册号 {h} 不存在或已撤回"),
-                false,
-            )),
-            UnregisterAction::WithdrawnLocally => Ok(()),
-            UnregisterAction::PassthroughUntracked => {
-                let value = take_result(unsafe { unregister_fn(host, h) });
+        self.registrations().unregister_with(
+            slot_index,
+            h,
+            || {
+                host_error(
+                    status::NOT_FOUND,
+                    format!("注册号 {h} 不存在或已撤回"),
+                    false,
+                )
+            },
+            |reg_id| {
+                let value = take_result(unsafe { unregister_fn(host, reg_id) });
                 if value.code == status::OK {
                     Ok(())
                 } else {
                     Err(into_error(value))
                 }
-            }
-            UnregisterAction::CallKernel => {
-                let value = take_result(unsafe { unregister_fn(host, h) });
-                if value.code == status::OK {
-                    self.registrations().commit_kernel_unregister(slot_index, h);
-                    Ok(())
-                } else {
-                    Err(into_error(value))
-                }
-            }
-        }
+            },
+        )
     }
 
     async fn lookup_one(
