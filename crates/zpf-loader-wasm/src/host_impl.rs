@@ -17,7 +17,9 @@ use zpf_abi::{
 
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Codec, Error, Frame, Metadata, Reply};
-use crate::state::{HostSlot, InboundScope, OutboundCallIdGuard, PoolRegistrations, State};
+use crate::state::{
+    HostSlot, InboundScope, OutboundCallIdGuard, PoolRegistrations, State, UnregisterAction,
+};
 use crate::streams::{InFrame, StreamSlot};
 
 fn host_error(code: u32, message: impl Into<String>, retryable: bool) -> Error {
@@ -399,8 +401,9 @@ impl Host for State {
         interface: String,
         attributes: Vec<(String, String)>,
     ) -> Result<u64, Error> {
+        let slot_index = self.slot_index();
         let key = PoolRegistrations::canonical_key(&interface, &attributes);
-        if let Some(existing) = self.registrations().lookup(&key) {
+        if let Some(existing) = self.registrations().try_reuse_for_slot(slot_index, &key) {
             return Ok(existing);
         }
         let attrs = encode_list(
@@ -420,7 +423,8 @@ impl Host for State {
             },
         )?;
         let id = expect_u64(value)?;
-        self.registrations().record(key, id);
+        self.registrations()
+            .record_new_for_slot(slot_index, key, id);
         Ok(id)
     }
 
@@ -436,18 +440,40 @@ impl Host for State {
     }
 
     async fn unregister(&mut self, h: u64) -> Result<(), Error> {
-        let value = call_host(
-            self,
-            offset_of!(ZHostApi, unregister),
-            |host, unregister: unsafe extern "C" fn(*mut c_void, u64) -> ZResult| unsafe {
-                unregister(host, h)
-            },
-        )?;
-        if value.code == status::OK {
-            self.registrations().remove_by_id(h);
-            Ok(())
-        } else {
-            Err(into_error(value))
+        let (host, unregister_fn) = {
+            let table = open_table(self)?;
+            let func = read_field::<unsafe extern "C" fn(*mut c_void, u64) -> ZResult>(
+                table.ptr,
+                table.size,
+                offset_of!(ZHostApi, unregister),
+            )?;
+            (table.host.0, func)
+        };
+        let slot_index = self.slot_index();
+        match self.registrations().plan_unregister(slot_index, h) {
+            UnregisterAction::NotOwned => Err(host_error(
+                status::NOT_FOUND,
+                format!("注册号 {h} 不存在或已撤回"),
+                false,
+            )),
+            UnregisterAction::WithdrawnLocally => Ok(()),
+            UnregisterAction::PassthroughUntracked => {
+                let value = take_result(unsafe { unregister_fn(host, h) });
+                if value.code == status::OK {
+                    Ok(())
+                } else {
+                    Err(into_error(value))
+                }
+            }
+            UnregisterAction::CallKernel => {
+                let value = take_result(unsafe { unregister_fn(host, h) });
+                if value.code == status::OK {
+                    self.registrations().commit_kernel_unregister(slot_index, h);
+                    Ok(())
+                } else {
+                    Err(into_error(value))
+                }
+            }
         }
     }
 
@@ -592,6 +618,9 @@ impl Host for State {
     }
 
     async fn cancel(&mut self, id: u64) {
+        let Some(host_call_id) = self.resolve_outbound_call_id(id) else {
+            return;
+        };
         let Ok(table) = open_table(self) else {
             return;
         };
@@ -600,7 +629,6 @@ impl Host for State {
         else {
             return;
         };
-        let host_call_id = self.resolve_outbound_call_id(id);
         unsafe { cancel(table.host.0, host_call_id) };
     }
 

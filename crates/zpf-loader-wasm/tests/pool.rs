@@ -188,6 +188,9 @@ struct ParkHub {
     logs: Mutex<Vec<(u32, String)>>,
     released_handles: Mutex<Vec<u64>>,
     register_calls: AtomicUsize,
+    unregister_calls: AtomicUsize,
+    live_registrations: Mutex<HashSet<u64>>,
+    cancelled_call_ids: Mutex<Vec<u64>>,
 }
 
 impl Default for ParkHub {
@@ -204,6 +207,9 @@ impl Default for ParkHub {
             logs: Mutex::new(Vec::new()),
             released_handles: Mutex::new(Vec::new()),
             register_calls: AtomicUsize::new(0),
+            unregister_calls: AtomicUsize::new(0),
+            live_registrations: Mutex::new(HashSet::new()),
+            cancelled_call_ids: Mutex::new(Vec::new()),
         }
     }
 }
@@ -299,6 +305,22 @@ impl ParkHub {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn active_call_id_of(&self, tag: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .get(tag)
+            .map(|item| item.call_id)
+    }
+
+    fn cancelled_call_ids(&self) -> Vec<u64> {
+        self.cancelled_call_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 unsafe extern "C" fn fake_register(
@@ -312,6 +334,10 @@ unsafe extern "C" fn fake_register(
     }
     let hub = unsafe { &*host.cast::<ParkHub>() };
     let id = (hub.register_calls.fetch_add(1, Ordering::SeqCst) + 1) as u64;
+    hub.live_registrations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id);
     ZResult::ok(owned_zbytes(&id.to_le_bytes()), codec::RAW)
 }
 
@@ -410,7 +436,41 @@ unsafe extern "C" fn fake_invoke(
     hub.cv.notify_all();
 }
 
-unsafe extern "C" fn noop_cancel(_host: *mut c_void, _call_id: u64) {}
+unsafe extern "C" fn fake_cancel(host: *mut c_void, call_id: u64) {
+    if host.is_null() {
+        return;
+    }
+    let hub = unsafe { &*host.cast::<ParkHub>() };
+    hub.cancelled_call_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(call_id);
+    let victim = {
+        let mut guard = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        let found_tag = guard
+            .pending
+            .iter()
+            .find_map(|(tag, item)| (item.call_id == call_id).then(|| tag.clone()));
+        if let Some(tag) = found_tag {
+            let item = guard.pending.remove(&tag).unwrap();
+            guard.active_call_ids.remove(&call_id);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            guard.events.push(ParkEvent::Exit { tag });
+            Some(item)
+        } else {
+            None
+        }
+    };
+    if let Some(item) = victim {
+        hub.cv.notify_all();
+        let res = ZResult::err(
+            status::CANCELLED,
+            false,
+            ZBytes::borrowed(b"host cancelled"),
+        );
+        unsafe { (item.done.complete)(item.done.ctx, res) };
+    }
+}
 
 unsafe extern "C" fn noop_open_stream(
     _host: *mut c_void,
@@ -452,8 +512,26 @@ unsafe extern "C" fn noop_register_loader(
     ZResult::err(status::INTERNAL, false, ZBytes::EMPTY)
 }
 
-unsafe extern "C" fn noop_unregister(_host: *mut c_void, _reg: u64) -> ZResult {
-    ZResult::ok(ZBytes::EMPTY, codec::RAW)
+unsafe extern "C" fn fake_unregister(host: *mut c_void, reg: u64) -> ZResult {
+    if host.is_null() {
+        return ZResult::err(status::INTERNAL, false, ZBytes::EMPTY);
+    }
+    let hub = unsafe { &*host.cast::<ParkHub>() };
+    hub.unregister_calls.fetch_add(1, Ordering::SeqCst);
+    let existed = hub
+        .live_registrations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&reg);
+    if existed {
+        ZResult::ok(ZBytes::EMPTY, codec::RAW)
+    } else {
+        ZResult::err(
+            status::NOT_FOUND,
+            false,
+            ZBytes::borrowed(b"registration not found"),
+        )
+    }
 }
 
 fn make_host_api<'a>(hub: &'a ParkHub, plugin_id: &'a [u8]) -> ZHostApi {
@@ -472,14 +550,14 @@ fn make_host_api<'a>(hub: &'a ParkHub, plugin_id: &'a [u8]) -> ZHostApi {
         lookup_one: fake_lookup_one,
         lookup_all: fake_lookup_all,
         invoke: fake_invoke,
-        cancel: noop_cancel,
+        cancel: fake_cancel,
         open_stream: noop_open_stream,
         stream_frame: noop_stream_frame,
         stream_grant: noop_stream_grant,
         release_handle: fake_release,
         log: fake_log,
         register_loader: noop_register_loader,
-        unregister: noop_unregister,
+        unregister: fake_unregister,
     }
 }
 
@@ -596,14 +674,14 @@ fn load_via_vtable(
         lookup_one: fake_lookup_one,
         lookup_all: fake_lookup_all,
         invoke: fake_invoke,
-        cancel: noop_cancel,
+        cancel: fake_cancel,
         open_stream: noop_open_stream,
         stream_frame: noop_stream_frame,
         stream_grant: noop_stream_grant,
         release_handle: fake_release,
         log: fake_log,
         register_loader: capture_register_loader,
-        unregister: noop_unregister,
+        unregister: fake_unregister,
     };
 
     let entry = &zpf_loader_wasm::PLUGIN.entry;
@@ -1295,4 +1373,320 @@ async fn pooled_reentry_uses_idle_slot_and_returns_unavailable_when_all_slots_bu
         status::INVALID_ARGUMENT
     );
     fail_start_inst.destroy();
+}
+
+/// 回归测试（Issue 1）：
+/// 1. 单槽位对同一 `(interface, attrs)` 注册两次必须得到两个不同注册号 `h1 != h2`，
+///    `unregister(h1)` 成功且保留 `h2`，重复 `unregister(h1)` 返回 `NotFound`，`unregister(h2)` 成功；
+/// 2. `pooled(pool_size = 2)` 下两槽位在 `init` 中注册同一能力（内核只收到 1 次 `register`），
+///    随后两槽位在 `stop` 中各自调用 `unregister(h)` 均成功（内核只收到 1 次 `unregister`），
+///    且同一槽位对同一 `h` 重复 `unregister` 返回 `NotFound`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue1_registration_ordinals_and_pooled_unregister_ownership() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().expect("创建临时目录");
+    let perms = permissions_for(&temp);
+
+    // 1. 单槽位同键连续注册两次
+    {
+        let hub = ParkHub::default();
+        let api = make_host_api(&hub, b"test.probe@1.0.0#7q3kx2ab");
+        let inst =
+            TestInstance::open_with_options(&wasm, perms.as_bytes(), b"", 0, None, Some(&api))
+                .await
+                .expect("装入 serial 实例");
+
+        let r1 = inst
+            .invoke_raw(plain_inbound(1, "register-iface", b"test.echo/echo@1.0.0"))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let r2 = inst
+            .invoke_raw(plain_inbound(2, "register-iface", b"test.echo/echo@1.0.0"))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(r1.code, status::OK, "{}", text(&r1));
+        assert_eq!(r2.code, status::OK, "{}", text(&r2));
+        let h1: u64 = text(&r1).parse().unwrap();
+        let h2: u64 = text(&r2).parse().unwrap();
+        assert_ne!(
+            h1, h2,
+            "同一槽位对相同 (interface, attrs) 连续注册两次必须向内核登记两次并返回不同注册号"
+        );
+        assert_eq!(hub.register_calls.load(Ordering::SeqCst), 2);
+
+        let u1 = inst
+            .invoke_raw(plain_inbound(3, "unregister-id", h1.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(u1.code, status::OK, "{}", text(&u1));
+        assert!(
+            hub.live_registrations.lock().unwrap().contains(&h2),
+            "撤回 h1 后 h2 仍应保留在内核注册表中"
+        );
+
+        let u1_dup = inst
+            .invoke_raw(plain_inbound(4, "unregister-id", h1.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            u1_dup.code,
+            status::NOT_FOUND,
+            "重复撤回同一注册号应返回 NOT_FOUND: {}",
+            text(&u1_dup)
+        );
+
+        let u2 = inst
+            .invoke_raw(plain_inbound(5, "unregister-id", h2.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(u2.code, status::OK, "{}", text(&u2));
+        assert!(hub.live_registrations.lock().unwrap().is_empty());
+        inst.destroy();
+    }
+
+    // 2. pooled(pool_size = 2)：init 注册去重，stop 多槽位各自 unregister(h) 全部成功且内核只收到 1 次 unregister
+    {
+        let hub = ParkHub::default();
+        let api = make_host_api(&hub, b"test.probe@1.0.0#7q3kx2ab");
+        let opts = b"concurrency = \"pooled\"\npool_size = 2\n";
+        let inst =
+            TestInstance::open_with_options(&wasm, perms.as_bytes(), opts, 0, None, Some(&api))
+                .await
+                .expect("装入 pooled(2) 实例");
+
+        assert_eq!(
+            inst.begin_init_with(b"unregister-on-stop")
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            status::OK
+        );
+        assert_eq!(
+            hub.register_calls.load(Ordering::SeqCst),
+            1,
+            "池内 2 个槽位 init 注册同一能力只应向内核调用 1 次 register"
+        );
+
+        assert_eq!(
+            inst.begin_stop()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("stop 完成"),
+            status::OK,
+            "池内两个槽位在 stop 中各自 unregister 自己的注册号应当全部成功"
+        );
+        assert_eq!(
+            hub.unregister_calls.load(Ordering::SeqCst),
+            1,
+            "池内两个槽位撤回同一共享注册号时只应向内核调用 1 次 unregister"
+        );
+        inst.destroy();
+    }
+
+    // 3. pooled(pool_size = 2)：同一槽位重复 unregister(h) 必须返回 NotFound，另一槽位首次 unregister(h) 仍成功
+    {
+        let hub = ParkHub::default();
+        let api = make_host_api(&hub, b"test.probe@1.0.0#7q3kx2ab");
+        let opts = b"concurrency = \"pooled\"\npool_size = 2\n";
+        let inst =
+            TestInstance::open_with_options(&wasm, perms.as_bytes(), opts, 0, None, Some(&api))
+                .await
+                .unwrap();
+        assert_eq!(
+            inst.begin_init()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            status::OK
+        );
+        let id_out = inst
+            .invoke_raw(plain_inbound(10, "init-reg-id", b""))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let h: u64 = text(&id_out).parse().unwrap();
+        assert!(h > 0);
+
+        // 槽位 0（最小空闲编号）首次 unregister(h) 成功，槽位 0 再次 unregister(h) 返回 NotFound
+        let first_u = inst
+            .invoke_raw(plain_inbound(11, "unregister-id", h.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(first_u.code, status::OK, "{}", text(&first_u));
+
+        let dup_u_slot0 = inst
+            .invoke_raw(plain_inbound(12, "unregister-id", h.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            dup_u_slot0.code,
+            status::NOT_FOUND,
+            "槽位 0 重复 unregister(h) 必须返回 NOT_FOUND"
+        );
+
+        // 占住槽位 0，让槽位 1 执行首次 unregister(h)：应当成功，再次在槽位 1 执行则返回 NotFound
+        let hold0 = inst.invoke_raw(plain_inbound(13, "park-invoke", b"hold-s0"));
+        assert!(hub.wait_until_entered("hold-s0", Duration::from_secs(5)));
+
+        let first_u_slot1 = inst
+            .invoke_raw(plain_inbound(14, "unregister-id", h.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(first_u_slot1.code, status::OK, "{}", text(&first_u_slot1));
+
+        let dup_u_slot1 = inst
+            .invoke_raw(plain_inbound(15, "unregister-id", h.to_string().as_bytes()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(dup_u_slot1.code, status::NOT_FOUND);
+        assert_eq!(hub.unregister_calls.load(Ordering::SeqCst), 1);
+
+        assert!(hub.release_one("hold-s0", b"ok"));
+        assert_eq!(
+            hold0.recv_timeout(Duration::from_secs(5)).unwrap().code,
+            status::OK
+        );
+        inst.destroy();
+    }
+}
+
+/// 回归测试（Issue 2）：
+/// `serial`（`pool_size = 1`）下调用 1 占住槽位，调用 2 与调用 3 依次入队等待；
+/// 当调用 2 被取消（或 deadline 超时）且恰好消费了调用 1 归还槽位发出的 `notify_one()` 时，
+/// 调用 2 退出前必须接力 `notify_one()` 唤醒调用 3，调用 3 绝不能挂死！
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue2_acquire_slot_relays_wakeup_when_queued_waiter_cancels_or_expires() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().expect("创建临时目录");
+    let perms = permissions_for(&temp);
+    let hub = ParkHub::default();
+    let api = make_host_api(&hub, b"test.probe@1.0.0#7q3kx2ab");
+    let inst = TestInstance::open_with_options(&wasm, perms.as_bytes(), b"", 0, None, Some(&api))
+        .await
+        .expect("装入 serial 实例");
+
+    // 1. 排队者取消接力：连续多轮触发“cancel(c2) 后立即释放 c1”（命中 until_stopped 5ms 轮询窗）
+    for round in 0..8u64 {
+        let base = round * 10 + 1;
+        let tag = format!("hold-r{round}");
+        let c1 = inst.invoke_raw(plain_inbound(base, "park-invoke", tag.as_bytes()));
+        assert!(hub.wait_until_entered(&tag, Duration::from_secs(5)));
+
+        let c2 = inst.invoke_raw(plain_inbound(base + 1, "slot-ping", b"queued-cancel"));
+        std::thread::sleep(Duration::from_millis(15));
+        let c3 = inst.invoke_raw(plain_inbound(base + 2, "slot-ping", b"queued-survivor"));
+        std::thread::sleep(Duration::from_millis(15));
+
+        // 先置位 c2 的取消原子位，紧接着立刻释放 c1 触发 SlotLease::drop -> notify_one()
+        inst.cancel(base + 1);
+        assert!(hub.release_one(&tag, b"released"));
+
+        assert_eq!(
+            c1.recv_timeout(Duration::from_secs(2))
+                .expect("c1 完成")
+                .code,
+            status::OK
+        );
+        assert_eq!(
+            c2.recv_timeout(Duration::from_secs(2))
+                .expect("c2 取消返回")
+                .code,
+            status::CANCELLED
+        );
+        let out3 = c3
+            .recv_timeout(Duration::from_millis(800))
+            .unwrap_or_else(|_| panic!("第 {round} 轮：排在后面的 c3 未收到接力唤醒而挂死！"));
+        assert_eq!(out3.code, status::OK, "{}", text(&out3));
+    }
+
+    // 2. 排队者短 deadline 到期接力：c2 因 deadline 超时退出后，c3 同样在 c1 释放后正常完成
+    {
+        let c1 = inst.invoke_raw(plain_inbound(200, "park-invoke", b"hold-dl"));
+        assert!(hub.wait_until_entered("hold-dl", Duration::from_secs(5)));
+
+        let mut c2_req = plain_inbound(201, "slot-ping", b"queued-dl");
+        c2_req.deadline_ms = 25;
+        let c2 = inst.invoke_raw(c2_req);
+        std::thread::sleep(Duration::from_millis(10));
+        let c3 = inst.invoke_raw(plain_inbound(202, "slot-ping", b"after-dl"));
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(hub.release_one("hold-dl", b"ok"));
+
+        assert_eq!(
+            c1.recv_timeout(Duration::from_secs(2)).unwrap().code,
+            status::OK
+        );
+        assert_eq!(
+            c2.recv_timeout(Duration::from_secs(2)).unwrap().code,
+            status::DEADLINE_EXCEEDED
+        );
+        let out3 = c3
+            .recv_timeout(Duration::from_millis(800))
+            .expect("deadline 超时的排队者退出后 c3 必须正常唤醒完成");
+        assert_eq!(out3.code, status::OK, "{}", text(&out3));
+    }
+
+    inst.destroy();
+}
+
+/// 回归测试（Issue 3）：
+/// `pool_size = 2` 下槽位 1 有一笔在途出站 `host.invoke`，槽位 0 调用 `host.cancel(...)`
+/// 传入槽位 1 的真实宿主 `host_id` 或原始 `guest_id` 时，绝不能跨槽位误取消槽位 1 的在途调用！
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue3_outbound_cancel_does_not_hit_other_slots_inflight_calls() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().expect("创建临时目录");
+    let perms = permissions_for(&temp);
+    let opts = b"concurrency = \"pooled\"\npool_size = 2\n";
+    let hub = ParkHub::default();
+    let api = make_host_api(&hub, b"test.probe@1.0.0#7q3kx2ab");
+    let inst = TestInstance::open_with_options(&wasm, perms.as_bytes(), opts, 0, None, Some(&api))
+        .await
+        .expect("装入 pooled(2) 实例");
+
+    // 先占住槽位 0，使 victim 调用落到槽位 1 并挂起在出站 host.invoke
+    let hold_s0 = inst.invoke_raw(plain_inbound(1, "park-invoke", b"occupy-s0"));
+    assert!(hub.wait_until_entered("occupy-s0", Duration::from_secs(5)));
+
+    let victim_s1 = inst.invoke_raw(plain_inbound(2, "park-invoke", b"victim-s1"));
+    assert!(hub.wait_until_entered("victim-s1", Duration::from_secs(5)));
+    let slot1_host_id = hub
+        .active_call_id_of("victim-s1")
+        .expect("应能拿到槽位 1 在途调用的宿主 call_id");
+
+    // 释放槽位 0，使后续调用落到空闲的槽位 0，而槽位 1 的 victim-s1 仍在途
+    assert!(hub.release_one("occupy-s0", b"freed"));
+    assert_eq!(
+        hold_s0.recv_timeout(Duration::from_secs(5)).unwrap().code,
+        status::OK
+    );
+
+    // 槽位 0 尝试用槽位 1 的宿主 host_id 以及原始 guest_id(1000) 调用 host.cancel
+    for forged_id in [slot1_host_id, 1_000u64] {
+        let cancel_out = inst
+            .invoke_raw(plain_inbound(
+                30 + forged_id % 7,
+                "cancel-outbound",
+                forged_id.to_string().as_bytes(),
+            ))
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancel-outbound 返回");
+        assert_eq!(cancel_out.code, status::OK, "{}", text(&cancel_out));
+    }
+
+    assert!(
+        hub.cancelled_call_ids().is_empty(),
+        "槽位 0 未在途的 guest_id 不得触发宿主 ZHostApi.cancel，实际收到: {:?}",
+        hub.cancelled_call_ids()
+    );
+
+    // 槽位 1 的在途调用未受影响，正常放行成功返回
+    assert!(
+        hub.release_one("victim-s1", b"still-alive"),
+        "槽位 1 的在途调用不应被跨槽位误取消"
+    );
+    let victim_out = victim_s1
+        .recv_timeout(Duration::from_secs(5))
+        .expect("victim-s1 完成");
+    assert_eq!(victim_out.code, status::OK, "{}", text(&victim_out));
+    assert_eq!(text(&victim_out), "victim-s1:seq=1:still-alive");
+
+    inst.destroy();
 }

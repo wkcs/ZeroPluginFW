@@ -43,6 +43,8 @@ use zpf::guest::types::{Call, Codec, Error, Reply};
 static INSTANCE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static STARTED_FLAG: AtomicBool = AtomicBool::new(false);
 static INIT_CONFIG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static LAST_INIT_REG: Mutex<Option<u64>> = Mutex::new(None);
+static UNREGISTER_ON_STOP: Mutex<Option<u64>> = Mutex::new(None);
 static NEXT_OUTBOUND_ID: AtomicUsize = AtomicUsize::new(1_000);
 
 struct WasiProbe;
@@ -336,14 +338,49 @@ fn handle_alloc_bytes(payload: &[u8], unchecked: bool) -> Result<Reply, Error> {
     Ok(ok_reply(format!("allocated={n};tail={tail}").into_bytes()))
 }
 
+fn handle_register_iface(payload: &[u8]) -> Result<Reply, Error> {
+    let iface = parse_utf8(payload, "接口标识")?;
+    let id = zpf::guest::host::register(iface.trim(), &[])?;
+    Ok(ok_reply(id.to_string().into_bytes()))
+}
+
+fn handle_unregister_id(payload: &[u8]) -> Result<Reply, Error> {
+    let text = parse_utf8(payload, "注册号")?;
+    let id: u64 = text
+        .trim()
+        .parse()
+        .map_err(|err| guest_error(4, format!("无效的注册号 `{text}`: {err}")))?;
+    zpf::guest::host::unregister(id)?;
+    Ok(ok_reply(b"ok".to_vec()))
+}
+
+fn handle_cancel_outbound(payload: &[u8]) -> Result<Reply, Error> {
+    let text = parse_utf8(payload, "出站调用号")?;
+    let id: u64 = text
+        .trim()
+        .parse()
+        .map_err(|err| guest_error(4, format!("无效的出站调用号 `{text}`: {err}")))?;
+    zpf::guest::host::cancel(id);
+    Ok(ok_reply(b"ok".to_vec()))
+}
+
 impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn init(config: Vec<u8>) -> Result<(), Error> {
         if config == b"fail-init" {
             return Err(guest_error(4, "探针按配置拒绝 init"));
         }
+        let unregister_on_stop = config == b"unregister-on-stop";
         *INIT_CONFIG.lock().unwrap_or_else(PoisonError::into_inner) = config;
         match zpf::guest::host::register("test.echo/echo@1.0.0", &[]) {
-            Ok(_) => Ok(()),
+            Ok(reg_id) => {
+                *LAST_INIT_REG.lock().unwrap_or_else(PoisonError::into_inner) = Some(reg_id);
+                if unregister_on_stop {
+                    *UNREGISTER_ON_STOP
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(reg_id);
+                }
+                Ok(())
+            }
             // 无宿主单测场景允许忽略 register 错误
             Err(err) if err.code == 10 || err.message == "register 桩" => Ok(()),
             Err(err) => Err(err),
@@ -365,6 +402,13 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
 
     fn stop() -> Result<(), Error> {
         STARTED_FLAG.store(false, Ordering::SeqCst);
+        if let Some(reg_id) = UNREGISTER_ON_STOP
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            zpf::guest::host::unregister(reg_id)?;
+        }
         zpf::guest::host::log(1, "probe-slot-stop");
         Ok(())
     }
@@ -381,6 +425,16 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             "park-invoke" => handle_park_invoke(&call.payload),
             "alloc-bytes" => handle_alloc_bytes(&call.payload, false),
             "alloc-unchecked" => handle_alloc_bytes(&call.payload, true),
+            "register-iface" => handle_register_iface(&call.payload),
+            "unregister-id" => handle_unregister_id(&call.payload),
+            "init-reg-id" => {
+                let id = LAST_INIT_REG
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap_or(0);
+                Ok(ok_reply(id.to_string().into_bytes()))
+            }
+            "cancel-outbound" => handle_cancel_outbound(&call.payload),
             other => Err(guest_error(4, format!("未知探针方法: {other}"))),
         }
     }

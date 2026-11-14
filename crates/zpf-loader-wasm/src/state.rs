@@ -103,14 +103,47 @@ impl Drop for OutboundInflightGuard {
 
 type RegKey = (String, BTreeMap<String, String>);
 
-/// 池内多实例共享的能力注册记录。
+struct RegEntry {
+    reg_id: u64,
+    /// 是否已经向内核成功调用过 `ZHostApi.unregister(reg_id)`。
+    withdrawn_in_kernel: bool,
+}
+
+#[derive(Default)]
+struct SlotRegState {
+    /// 该槽位在每个 `(interface, canonical_attrs)` 下已获取的序号计数（下次请求的 0-based 序号 `k`）。
+    ordinals: HashMap<RegKey, usize>,
+    /// 该槽位当前有效持有（尚未由本槽位 `unregister`）的注册号集合。
+    owned: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct PoolRegInner {
+    entries_by_key: HashMap<RegKey, Vec<RegEntry>>,
+    by_id: HashMap<u64, (RegKey, usize)>,
+    slots: HashMap<usize, SlotRegState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnregisterAction {
+    /// 池内尚未通过 `register` 登记过任何条目（纯假宿主桩兼容）：直接透传 `ZHostApi.unregister`。
+    PassthroughUntracked,
+    /// 当前槽位未持有该注册号（从未获得、本槽位已撤回或未知编号）：直接返回 `NOT_FOUND`。
+    NotOwned,
+    /// 当前槽位持有该注册号，且此前已被其它槽位向内核撤回：已移出本槽位持有集，直接返回 `Ok(())`。
+    WithdrawnLocally,
+    /// 当前槽位持有该注册号，且尚未在内核撤回：调用一次 `ZHostApi.unregister`，成功后提交撤回。
+    CallKernel,
+}
+
+/// 池内多实例按槽位序号与归属集合精确跟踪的能力注册表。
 ///
-/// 内核看到的始终是同一个插件实例。池内多个槽位在 `init`（及后续单槽位重建的 `init`）中
-/// 对同一 `(interface, canonical_attrs)` 调用 `host.register` 时，只有首个槽位真正调用宿主登记，
-/// 其余槽位直接复用已登记的注册号，避免在内核注册表产生重复提供者条目或在发布后触发重复注册错误。
+/// - 同一槽位对相同 `(interface, canonical_attrs)` 第 `k` 次注册会创建第 `k` 条独立记录并拿到不同 `reg_id`；
+/// - 池内其它槽位（或后续重建槽位重跑 `init`）执行到相同第 `k` 次时直接复用 `entries_by_key[key][k].reg_id`；
+/// - `unregister(h)` 按槽位持有集判定归属，全池至多向内核撤回一次 `h`，多槽位各自首次撤回均返回成功。
 #[derive(Default)]
 pub(crate) struct PoolRegistrations {
-    entries: StdMutex<HashMap<RegKey, u64>>,
+    inner: StdMutex<PoolRegInner>,
 }
 
 impl PoolRegistrations {
@@ -122,26 +155,99 @@ impl PoolRegistrations {
         (interface.to_string(), merged)
     }
 
-    pub(crate) fn lookup(&self, key: &RegKey) -> Option<u64> {
-        self.entries
+    /// 新建或重建某个槽位时清空该槽位原有的序号计数与持有集合，保留池级记录表供重放 `init` 复用。
+    pub(crate) fn reset_slot(&self, slot_index: usize) {
+        self.inner
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .get(key)
+            .slots
+            .remove(&slot_index);
+    }
+
+    /// 若池级已存在当前槽位接下来要取的第 `k` 条同键记录，则推进本槽位序号并复用该 `reg_id`。
+    pub(crate) fn try_reuse_for_slot(&self, slot_index: usize, key: &RegKey) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let k = inner
+            .slots
+            .get(&slot_index)
+            .and_then(|s| s.ordinals.get(key))
             .copied()
+            .unwrap_or(0);
+        let (reg_id, withdrawn) = inner
+            .entries_by_key
+            .get(key)
+            .and_then(|list| list.get(k))
+            .map(|entry| (entry.reg_id, entry.withdrawn_in_kernel))?;
+        let slot_state = inner.slots.entry(slot_index).or_default();
+        slot_state.ordinals.insert(key.clone(), k + 1);
+        if !withdrawn {
+            slot_state.owned.insert(reg_id);
+        }
+        Some(reg_id)
     }
 
-    pub(crate) fn record(&self, key: RegKey, id: u64) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(key, id);
+    /// 记录首个执行到第 `k` 次同键注册的槽位从宿主拿到的新 `reg_id`。
+    pub(crate) fn record_new_for_slot(&self, slot_index: usize, key: RegKey, reg_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let idx = {
+            let list = inner.entries_by_key.entry(key.clone()).or_default();
+            let idx = list.len();
+            list.push(RegEntry {
+                reg_id,
+                withdrawn_in_kernel: false,
+            });
+            idx
+        };
+        inner.by_id.insert(reg_id, (key.clone(), idx));
+        let slot_state = inner.slots.entry(slot_index).or_default();
+        *slot_state.ordinals.entry(key).or_insert(0) += 1;
+        slot_state.owned.insert(reg_id);
     }
 
-    pub(crate) fn remove_by_id(&self, id: u64) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .retain(|_, existing| *existing != id);
+    pub(crate) fn plan_unregister(&self, slot_index: usize, reg_id: u64) -> UnregisterAction {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if inner.by_id.is_empty() {
+            return UnregisterAction::PassthroughUntracked;
+        }
+        let Some((key, idx)) = inner.by_id.get(&reg_id).cloned() else {
+            return UnregisterAction::NotOwned;
+        };
+        let owns = inner
+            .slots
+            .get(&slot_index)
+            .is_some_and(|s| s.owned.contains(&reg_id));
+        if !owns {
+            return UnregisterAction::NotOwned;
+        }
+        let already_withdrawn = inner
+            .entries_by_key
+            .get(&key)
+            .and_then(|list| list.get(idx))
+            .is_some_and(|entry| entry.withdrawn_in_kernel);
+        if already_withdrawn {
+            if let Some(slot_state) = inner.slots.get_mut(&slot_index) {
+                slot_state.owned.remove(&reg_id);
+            }
+            UnregisterAction::WithdrawnLocally
+        } else {
+            UnregisterAction::CallKernel
+        }
+    }
+
+    pub(crate) fn commit_kernel_unregister(&self, slot_index: usize, reg_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(slot_state) = inner.slots.get_mut(&slot_index) {
+            slot_state.owned.remove(&reg_id);
+        }
+        if let Some((key, idx)) = inner.by_id.get(&reg_id).cloned() {
+            if let Some(entry) = inner
+                .entries_by_key
+                .get_mut(&key)
+                .and_then(|list| list.get_mut(idx))
+            {
+                entry.withdrawn_in_kernel = true;
+            }
+        }
     }
 }
 
@@ -251,14 +357,13 @@ impl OutboundCallIds {
         }
     }
 
-    pub(crate) fn resolve_for_cancel(&self, slot_index: usize, guest_id: u64) -> u64 {
+    pub(crate) fn resolve_for_cancel(&self, slot_index: usize, guest_id: u64) -> Option<u64> {
         self.inner
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .by_slot_guest
             .get(&(slot_index, guest_id))
             .copied()
-            .unwrap_or(((slot_index as u64) << 48) ^ guest_id)
     }
 }
 
@@ -362,6 +467,10 @@ impl State {
         Arc::clone(&self.streams)
     }
 
+    pub(crate) fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
     pub(crate) fn registrations(&self) -> &PoolRegistrations {
         &self.registrations
     }
@@ -391,7 +500,7 @@ impl State {
         self.outbound_ids.allocate(self.slot_index, guest_id)
     }
 
-    pub(crate) fn resolve_outbound_call_id(&self, guest_id: u64) -> u64 {
+    pub(crate) fn resolve_outbound_call_id(&self, guest_id: u64) -> Option<u64> {
         self.outbound_ids
             .resolve_for_cancel(self.slot_index, guest_id)
     }
@@ -447,5 +556,28 @@ impl WasiHttpView for State {
             table: &mut self.table,
             hooks: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuilt_slot_reuses_withdrawn_reg_id_without_regranting_ownership() {
+        let regs = PoolRegistrations::default();
+        let key = PoolRegistrations::canonical_key("test.echo/echo@1.0.0", &[]);
+
+        // 槽位 0 首次注册拿到 42，并随后撤回
+        assert_eq!(regs.try_reuse_for_slot(0, &key), None);
+        regs.record_new_for_slot(0, key.clone(), 42);
+        assert_eq!(regs.plan_unregister(0, 42), UnregisterAction::CallKernel);
+        regs.commit_kernel_unregister(0, 42);
+        assert_eq!(regs.plan_unregister(0, 42), UnregisterAction::NotOwned);
+
+        // 重建槽位 0 后重跑 init：仍复用记录号 42 而不触发二次内核 register，但因已全局撤回不再加入持有集
+        regs.reset_slot(0);
+        assert_eq!(regs.try_reuse_for_slot(0, &key), Some(42));
+        assert_eq!(regs.plan_unregister(0, 42), UnregisterAction::NotOwned);
     }
 }

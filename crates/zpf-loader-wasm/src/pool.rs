@@ -299,6 +299,37 @@ impl Drop for SlotLease<'_> {
     }
 }
 
+/// 排队等待者的唤醒接力守卫：一旦进入过等待监听但最终未拿走槽位租约（因取消、`deadline` 到期或 future 被丢弃而提前退出），
+/// 若此时池中存在空闲槽位，则接力调用 `notify_one()` 唤醒后面的排队者，防止单次通知被吞导致后续请求永久挂死。
+struct AcquireRelay<'a> {
+    pool: &'a Pool,
+    armed: bool,
+}
+
+impl AcquireRelay<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AcquireRelay<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let has_idle = !self
+            .pool
+            .sched
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .idle
+            .is_empty();
+        if has_idle {
+            self.pool.idle_notify.notify_one();
+        }
+    }
+}
+
 pub(crate) enum SlotAcquire<'a> {
     Ready { lease: SlotLease<'a>, waited: bool },
     SelfReentry,
@@ -499,6 +530,10 @@ impl Pool {
         deadline: Option<tokio::time::Instant>,
     ) -> SlotAcquire<'_> {
         let mut waited = false;
+        let mut relay = AcquireRelay {
+            pool: self,
+            armed: false,
+        };
         loop {
             if stop.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
                 return SlotAcquire::Cancelled;
@@ -507,6 +542,7 @@ impl Pool {
             tokio::pin!(notified);
             // 先登记唤醒监听，再进调度锁检查 `idle`，消除解锁到 `.await` 之间的丢唤醒窗口。
             notified.as_mut().enable();
+            relay.armed = true;
 
             {
                 let mut sched = self.sched.lock().unwrap_or_else(|err| err.into_inner());
@@ -521,6 +557,7 @@ impl Pool {
                     }
                 }
                 if let Some(index) = sched.idle.pop_first() {
+                    relay.disarm();
                     return SlotAcquire::Ready {
                         lease: SlotLease { pool: self, index },
                         waited,
@@ -643,6 +680,7 @@ async fn instantiate_slot_inner(
     policy: &WasiPolicy,
     shared_deps: &SharedSlotDeps,
 ) -> Result<SlotInner, OpenError> {
+    shared_deps.registrations.reset_slot(slot_index);
     let wasi = policy.build_wasi_ctx()?;
     let state = State::new(slot_index, wasi, shared_deps.clone());
     let mut store = Store::new(engine, state);
