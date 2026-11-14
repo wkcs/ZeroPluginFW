@@ -1,11 +1,12 @@
 //! 每个组件实例的 Store 数据：WASI、HTTP，以及池大小为 1 的忙闲标记。
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use wasmtime::component::ResourceTable;
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_http::WasiHttpCtx;
 
@@ -103,6 +104,7 @@ pub struct State {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    allowed_net: Arc<BTreeSet<String>>,
     /// `destroy` 置位后，阻塞中的宿主导入应当返回。
     shutdown: Arc<AtomicBool>,
     /// 当前 guest 入口的取消标记。入口结束就换掉，不能留到下一次。
@@ -120,22 +122,19 @@ pub struct State {
 
 impl State {
     pub fn new(
-        preopen: &std::path::Path,
+        wasi: WasiCtx,
+        allowed_net: Arc<BTreeSet<String>>,
         shutdown: Arc<AtomicBool>,
         outbound_inflight: Arc<AtomicUsize>,
         block: Option<Arc<HoldGate>>,
         host: HostSlot,
         streams: Arc<StreamHub>,
-    ) -> wasmtime::Result<Self> {
-        let guest_path = preopen.to_str().ok_or_else(|| {
-            wasmtime::Error::msg(format!("插件数据目录 {} 不是 UTF-8", preopen.display()))
-        })?;
-        let mut builder = WasiCtx::builder();
-        builder.preopened_dir(preopen, guest_path, DirPerms::all(), FilePerms::all())?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             table: ResourceTable::new(),
-            wasi: builder.build(),
+            wasi,
             http: WasiHttpCtx::new(),
+            allowed_net,
             shutdown,
             call_stop: Arc::new(AtomicBool::new(false)),
             inbound_scope: InboundScope::default(),
@@ -143,7 +142,11 @@ impl State {
             block,
             host,
             streams,
-        })
+        }
+    }
+
+    pub(crate) fn allowed_net(&self) -> &BTreeSet<String> {
+        &self.allowed_net
     }
 
     pub(crate) fn stream_hub(&self) -> Arc<StreamHub> {

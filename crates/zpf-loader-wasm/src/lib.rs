@@ -10,6 +10,7 @@ mod host_impl;
 mod load;
 mod state;
 mod streams;
+mod wasi_policy;
 
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU8;

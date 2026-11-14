@@ -1,0 +1,15 @@
+# 独立于上层工作区：宿主目标不能编译这个 wasm guest。
+[workspace]
+
+[package]
+name = "wasi-probe-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "zpf:guest@1 的 WASI 权限探针组件，供加载器与一致性测试核对沙箱策略"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.58"

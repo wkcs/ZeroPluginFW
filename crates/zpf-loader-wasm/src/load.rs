@@ -77,7 +77,7 @@ pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
-                    .enable_time()
+                    .enable_all()
                     .thread_name("zpf-loader-wasm")
                     .build()
                     .expect("创建加载器运行时失败");
@@ -95,7 +95,7 @@ fn block_off_runtime<T: Send + 'static>(fut: impl Future<Output = T> + Send + 's
         .name("zpf-loader-wasm-load".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
+                .enable_all()
                 .build()
                 .expect("创建装入运行时失败");
             let _ = tx.send(runtime.block_on(fut));

@@ -1,0 +1,19 @@
+schema = 1
+
+[plugin]
+name = "test.wasi-probe"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "wasm"
+entry = "artifacts/wasi_probe_wasm.wasm"
+
+[runtime.lifecycle]
+restart = "never"
+
+[contracts]
+"test.echo" = "^1"
+
+[[provides]]
+interface = "test.echo/echo@1.0.0"

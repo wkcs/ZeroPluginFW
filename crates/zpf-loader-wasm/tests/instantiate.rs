@@ -85,8 +85,12 @@ fn wasm_path() -> PathBuf {
     WASM.get_or_init(|| build_guest(&workspace_root())).clone()
 }
 
-/// `"fs.write"` 是带点的键，最后一项才是要创建的数据根目录。
-fn permissions(decoy: &Path, data: &Path) -> String {
+/// `"fs.write"` 是带点的键，最后一项才是要自动创建的数据根目录。
+fn permissions(data: &Path) -> String {
+    format!("\"fs.write\" = [{:?}]\n", data.display().to_string())
+}
+
+fn permissions_with_decoy(decoy: &Path, data: &Path) -> String {
     format!(
         "\"fs.write\" = [{:?}, {:?}]\n",
         decoy.display().to_string(),
@@ -113,15 +117,22 @@ fn temp_pair(name: &str) -> (PathBuf, PathBuf) {
 async fn 回显载荷带有_guest_标记() {
     let wasm = wasm_path();
     let (decoy, data) = temp_pair("echo");
-    let perms = permissions(&decoy, &data);
-    let loaded = zpf_loader_wasm::load_for_test(&wasm, perms.as_bytes(), None)
+    let bad_perms = permissions_with_decoy(&decoy, &data);
+    let err = zpf_loader_wasm::load_for_test(&wasm, bad_perms.as_bytes(), None)
         .await
-        .expect("装入组件");
-    assert!(data.is_dir(), "fs.write 的最后一项应被创建");
+        .err()
+        .expect("非最后一项的缺失路径必须拒绝装入");
+    assert!(err.contains(&decoy.display().to_string()), "{err}");
     assert!(
         !decoy.exists(),
         "含 /plugins/ 但不是最后一项的路径不应被创建"
     );
+
+    let perms = permissions(&data);
+    let loaded = zpf_loader_wasm::load_for_test(&wasm, perms.as_bytes(), None)
+        .await
+        .expect("装入组件");
+    assert!(data.is_dir(), "fs.write 的最后一项应被创建");
     let got = loaded.invoke(b"hi").await.expect("一元调用");
     assert_eq!(got, b"hi|zpf-guest");
 }
@@ -129,8 +140,8 @@ async fn 回显载荷带有_guest_标记() {
 #[tokio::test]
 async fn 销毁前等待阻塞的宿主导入() {
     let wasm = wasm_path();
-    let (decoy, data) = temp_pair("destroy");
-    let perms = permissions(&decoy, &data);
+    let (_decoy, data) = temp_pair("destroy");
+    let perms = permissions(&data);
     let gate = HoldGate::new();
     let inst = TestInstance::open(&wasm, perms.as_bytes(), Some(gate.clone()), None)
         .await
@@ -161,8 +172,8 @@ async fn 销毁前等待阻塞的宿主导入() {
 #[tokio::test]
 async fn cancel_让阻塞调用以_cancelled_结束() {
     let wasm = wasm_path();
-    let (decoy, data) = temp_pair("cancel");
-    let perms = permissions(&decoy, &data);
+    let (_decoy, data) = temp_pair("cancel");
+    let perms = permissions(&data);
     let gate = HoldGate::new();
     let inst = TestInstance::open(&wasm, perms.as_bytes(), Some(gate.clone()), None)
         .await

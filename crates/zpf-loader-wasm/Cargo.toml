@@ -15,12 +15,13 @@ zpf_export = []
 [dependencies]
 zpf-sdk.workspace = true
 zpf-abi.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 toml.workspace = true
 wasmtime = { version = "46", features = ["async", "component-model"] }
 wasmtime-wasi = "46"
 wasmtime-wasi-http = "46"
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio.workspace = true
 zpf-abi.workspace = true

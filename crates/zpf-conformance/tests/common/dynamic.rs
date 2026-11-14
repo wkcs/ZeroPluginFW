@@ -176,6 +176,12 @@ pub fn consumer_wasm_path() -> &'static Path {
     BUILT.get_or_init(|| build_wasm_guest("echo-consumer-wasm"))
 }
 
+/// `wasi-probe-wasm` 组件产物路径（整个进程只构建一次）。
+pub fn wasi_probe_wasm_path() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| build_wasm_guest("wasi-probe-wasm"))
+}
+
 /// 一个临时的应用目录：`zpf.app.toml` 加 `plugins/` 目录来源，随值一起删除。
 pub struct App {
     dir: TempDir,

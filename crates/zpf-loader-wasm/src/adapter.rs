@@ -20,6 +20,7 @@ use crate::bindings::zpf::guest::types::{self, Call, Codec, Metadata};
 use crate::bindings::ZpfPlugin;
 use crate::state::{HoldGate, HostSlot, InboundScope, State};
 use crate::streams::{decode_in_frame, StreamHub, StreamSlot};
+use crate::wasi_policy::WasiPolicy;
 
 /// 已经实例化的组件。测试和 `ZInstance` 虚表都通过它调用 guest。
 ///
@@ -86,28 +87,25 @@ impl Adapter {
                 format!("读取组件 {} 失败: {err}", path.display()),
             )
         })?;
-        let data_dir = prepare_plugin_data(permissions, path)?;
+        let policy = WasiPolicy::from_permissions(permissions, path)?;
+        let wasi = policy.build_wasi_ctx()?;
         let busy = Arc::new(AtomicBool::new(false));
         let outbound_inflight = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(StreamHub::new(host.get()));
         let state = State::new(
-            &data_dir,
+            wasi,
+            policy.allowed_net(),
             Arc::clone(&shutdown),
             Arc::clone(&outbound_inflight),
             hold,
             host,
             Arc::clone(&streams),
-        )
-        .map_err(|err| {
-            OpenError::new(status::INVALID_ARGUMENT, format!("准备 WASI 失败: {err}"))
-        })?;
+        );
         let mut linker = Linker::new(engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+        policy
+            .add_to_linker(&mut linker)
             .map_err(|err| OpenError::new(status::INTERNAL, format!("链接 WASI 失败: {err}")))?;
-        // 完整的 `add_to_linker_async` 会再挂一轮代理世界里的 WASI，和上面重复。
-        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
-            .map_err(|err| OpenError::new(status::INTERNAL, format!("链接 HTTP 失败: {err}")))?;
         crate::bindings::zpf::guest::host::add_to_linker::<_, HasSelf<State>>(
             &mut linker,
             |state| state,
@@ -449,7 +447,7 @@ pub struct OpenError {
 }
 
 impl OpenError {
-    fn new(status: u32, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: u32, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -1141,54 +1139,6 @@ fn copy_bytes(bytes: &ZBytes) -> Vec<u8> {
         // SAFETY: len > 0 时 ptr 在 release 之前指向 len 字节。
         unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len).to_vec() }
     }
-}
-
-fn prepare_plugin_data(
-    permissions: &[u8],
-    component: &Path,
-) -> Result<std::path::PathBuf, OpenError> {
-    let dir = plugin_data_dir(permissions, component);
-    std::fs::create_dir_all(&dir).map_err(|err| {
-        OpenError::new(
-            status::INVALID_ARGUMENT,
-            format!("创建插件数据目录 {} 失败: {err}", dir.display()),
-        )
-    })?;
-    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-    Ok(dir)
-}
-
-/// `fs.write` 的最后一项是要创建并预打开的插件数据根目录。
-/// 计划 A 把 `$PLUGIN_DATA` 追加在最后。前面的预打开路径这里不创建。
-/// 解析失败时用当前目录下的 `.zpf/plugins/<组件名>`。
-fn plugin_data_dir(permissions: &[u8], component: &Path) -> std::path::PathBuf {
-    if let Some(dir) = last_fs_write(permissions) {
-        return dir;
-    }
-    let name = component
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or("wasm-guest");
-    std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join(".zpf")
-        .join("plugins")
-        .join(name)
-}
-
-fn last_fs_write(permissions: &[u8]) -> Option<std::path::PathBuf> {
-    if permissions.is_empty() {
-        return None;
-    }
-    let text = std::str::from_utf8(permissions).ok()?;
-    let table: toml::Table = toml::from_str(text).ok()?;
-    let writes = table.get("fs.write")?.as_array()?;
-    let path = writes.last()?.as_str()?;
-    if path.is_empty() {
-        return None;
-    }
-    Some(std::path::PathBuf::from(path))
 }
 
 /// 虚表上的实例，给装入测试调用 `invoke` / `cancel` / `destroy`。
