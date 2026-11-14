@@ -20,3 +20,4 @@ echo-provider = { path = "plugins/echo-provider" }
 futures-util.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+zpf-loader-wasm = { path = "../zpf-loader-wasm" }

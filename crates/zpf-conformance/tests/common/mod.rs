@@ -43,13 +43,27 @@ pub enum Mode {
     Dynamic,
 }
 
+/// 被测插件使用的运行时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Runtime {
+    /// 原生插件（静态链接或动态加载 cdylib）
+    #[default]
+    Native,
+    /// Wasm 组件插件（`loader = "wasm"`，由 `zpf.loader.wasm` 装入）
+    Wasm,
+}
+
 /// 构造环境时的可选项。
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// 再装一份 `test.echo2`（同一份代码、另一份清单），用来测 rebindable 重新绑定
+    /// 再装一份 `test.echo2`（同一份代码、另一份清单），用来测 rebindable 重新绑定与跨实例对象传递
     pub second_provider: bool,
     /// 覆盖内核的流初始额度（`KernelConfig.limits.initial_credit`）
     pub initial_credit: Option<u32>,
+    /// 提供者（`test.echo` 及可选的 `test.echo2`）的运行时
+    pub provider: Runtime,
+    /// 消费者（`test.consumer`）的运行时
+    pub consumer: Runtime,
 }
 
 impl Options {
@@ -62,11 +76,22 @@ impl Options {
         self.initial_credit = Some(credit);
         self
     }
+
+    pub fn with_provider(mut self, provider: Runtime) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    pub fn with_consumer(mut self, consumer: Runtime) -> Self {
+        self.consumer = consumer;
+        self
+    }
 }
 
 /// 一个运行中的内核加上与它交互所需的东西。
 pub struct Env {
     pub mode: Mode,
+    pub options: Options,
     pub kernel: Kernel,
     pub driver: Arc<DriverFactory>,
     /// 驱动插件指向 echo 提供者（`test.echo/echo@^1`）的 rebindable 句柄
@@ -75,8 +100,8 @@ pub struct Env {
     pub relay: ServiceRef,
     /// 启动之前订阅的生命周期事件，从内核启动的第一个事件开始记录
     events: Mutex<broadcast::Receiver<LifecycleEvent>>,
-    /// 动态模式的临时应用目录，随 `Env` 一起删除（动态库永不卸载，删除文件不影响已装入的库）
-    _app: Option<dynamic::App>,
+    /// 动态模式（及 wasm 模式）的临时应用目录，随 `Env` 一起删除
+    app: Option<dynamic::App>,
 }
 
 /// 静态模式：返回装进内核的各个提供者与消费者的 `PluginSpec`，**顺序决定“先激活者优先”**：
@@ -104,6 +129,10 @@ fn static_specs(options: &Options) -> Vec<PluginSpec> {
 fn plugin_builder(mode: Mode, options: &Options) -> (KernelBuilder, Option<dynamic::App>) {
     match mode {
         Mode::Static => {
+            assert!(
+                options.provider == Runtime::Native && options.consumer == Runtime::Native,
+                "Mode::Static 只支持 Native 运行时，wasm 测试请使用 Mode::Dynamic"
+            );
             let mut config = KernelConfig::default();
             if let Some(credit) = options.initial_credit {
                 config.limits = StreamLimits {
@@ -127,7 +156,9 @@ fn plugin_builder(mode: Mode, options: &Options) -> (KernelBuilder, Option<dynam
 /// 构造并启动内核，确认全部插件都进入 `Active`。
 pub async fn build_env(mode: Mode, options: Options) -> Env {
     let (builder, app) = plugin_builder(mode, &options);
-    start_env(mode, builder, DriverFactory::new(), app).await
+    let mut env = start_env(mode, builder, DriverFactory::new(), app).await;
+    env.options = options;
+    env
 }
 
 /// 在 `builder`（已装好被测插件）上加驱动插件，构建并启动内核，确认全部插件都进入 `Active`。
@@ -167,12 +198,13 @@ pub async fn start_env(
         .unwrap_or_else(|e| panic!("驱动查找 relay 失败: {e}"));
     Env {
         mode,
+        options: Options::default(),
         kernel,
         driver,
         echo,
         relay,
         events: Mutex::new(events),
-        _app: app,
+        app,
     }
 }
 
@@ -259,7 +291,28 @@ impl Env {
     }
 
     /// 读取 echo 提供者的某个计数器（方法名见 echo-provider 的文档）。
+    ///
+    /// 当提供者为单 `Store` 的 wasm 组件且存在 `$PLUGIN_DATA/<method>` 计数文件时，
+    /// 直接读取落盘计数，避免在流或 `sleep` 挂起持锁期间发起 RPC 造成死锁。
     pub async fn counter(&self, target: ServiceRef, method: &str) -> usize {
+        if self.options.provider == Runtime::Wasm {
+            if let Some(app) = &self.app {
+                let path = app
+                    .path()
+                    .join(".zpf")
+                    .join("plugins")
+                    .join("test.echo")
+                    .join(method);
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.parse().unwrap_or_else(|e| {
+                            panic!("计数文件 {} 内容不是数字 ({raw:?}): {e}", path.display())
+                        });
+                    }
+                }
+            }
+        }
         self.call_text(target, method, b"")
             .await
             .parse()
@@ -304,11 +357,50 @@ impl Env {
     }
 
     /// 等待所有提供者上的在途调用都结束。
+    ///
+    /// 当 wasm 提供者仍处于 `Active` 时，排空后通过 RPC 校验落盘计数与组件内存计数一致。
     pub async fn wait_idle(&self) {
         eventually("所有提供者上的在途调用都结束", || async {
             self.inflight_total() == 0
         })
         .await;
+        if self.options.provider == Runtime::Wasm
+            && self.kernel.state("test.echo") == Some(PluginState::Active)
+        {
+            if let Some(app) = &self.app {
+                let echo = self.bind(
+                    "test.echo/echo@^1",
+                    Some("zpf.provider=test.echo"),
+                    BindMode::Sticky,
+                );
+                let dir = app.path().join(".zpf").join("plugins").join("test.echo");
+                for method in [
+                    "started_count",
+                    "cancelled_count",
+                    "stream_started_count",
+                    "stream_sent_count",
+                    "stream_stopped_count",
+                ] {
+                    // 先走 RPC（等待单 Store 排空并解锁），再读落盘文件比对，避免转换瞬间的观测竞争
+                    let from_rpc: usize = self
+                        .call_text(echo, method, b"")
+                        .await
+                        .parse()
+                        .unwrap_or_else(|e| panic!("RPC 计数器 {method} 不是数字: {e}"));
+                    let path = dir.join(method);
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let from_file: usize = raw.trim().parse().unwrap_or_else(|e| {
+                            panic!("计数文件 {} 不是数字: {e}", path.display())
+                        });
+                        assert_eq!(
+                            from_file, from_rpc,
+                            "排空后 {method} 落盘计数与 RPC 计数不一致"
+                        );
+                    }
+                }
+                let _ = self.host().release(echo);
+            }
+        }
     }
 
     /// 用例结束时的收尾：停止内核，确认每个插件都被卸载。

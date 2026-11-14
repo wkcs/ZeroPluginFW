@@ -1,0 +1,24 @@
+schema = 1
+
+[plugin]
+name = "test.echo"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "wasm"
+entry = "artifacts/echo_provider_wasm.wasm"
+
+[runtime.lifecycle]
+restart = "never"
+
+[contracts]
+"test.driver" = "^1"
+
+[[requires]]
+interface = "test.driver/probe@^1"
+when = "lazy"
+optional = true
+
+[[provides]]
+interface = "test.echo/echo@1.0.0"

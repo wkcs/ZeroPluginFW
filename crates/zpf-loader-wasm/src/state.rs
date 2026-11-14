@@ -1,6 +1,6 @@
 //! 每个组件实例的 Store 数据：WASI、HTTP，以及池大小为 1 的忙闲标记。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,7 +80,25 @@ impl HostSlot {
     }
 }
 
-/// 实例的宿主状态：WASI、HTTP，以及这次调用的取消标记。
+/// 当前入站调用向出站调用传播的上下文（对齐 `zpf-sdk` 的 `CallScope`）。
+#[derive(Clone, Default)]
+pub(crate) struct InboundScope {
+    /// 入站 `ZCall.origin` 的原始字节，出站时原样回传给内核追加本跳
+    pub(crate) origin_raw: Vec<u8>,
+    pub(crate) traceparent: Option<String>,
+    pub(crate) deadline: Option<tokio::time::Instant>,
+}
+
+/// 出站宿主调用在途计数守卫，供无 `plugin_id` 的假内核单测判定自调用重入。
+pub(crate) struct OutboundInflightGuard(Arc<AtomicUsize>);
+
+impl Drop for OutboundInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 实例的宿主状态：WASI、HTTP，以及这次调用的取消标记与传播上下文。
 pub struct State {
     table: ResourceTable,
     wasi: WasiCtx,
@@ -89,6 +107,10 @@ pub struct State {
     shutdown: Arc<AtomicBool>,
     /// 当前 guest 入口的取消标记。入口结束就换掉，不能留到下一次。
     call_stop: Arc<AtomicBool>,
+    /// 当前入站调用的传播作用域。非调用入口（init/start/stop）或离开入口后为空。
+    inbound_scope: InboundScope,
+    /// 当前正在等待内核完成的出站调用数（`invoke` / `stream_open`）。
+    outbound_inflight: Arc<AtomicUsize>,
     /// 测试专用。有它时，`log("hold")` 会停到这次调用被取消。
     block: Option<Arc<HoldGate>>,
     host: HostSlot,
@@ -100,6 +122,7 @@ impl State {
     pub fn new(
         preopen: &std::path::Path,
         shutdown: Arc<AtomicBool>,
+        outbound_inflight: Arc<AtomicUsize>,
         block: Option<Arc<HoldGate>>,
         host: HostSlot,
         streams: Arc<StreamHub>,
@@ -115,6 +138,8 @@ impl State {
             http: WasiHttpCtx::new(),
             shutdown,
             call_stop: Arc::new(AtomicBool::new(false)),
+            inbound_scope: InboundScope::default(),
+            outbound_inflight,
             block,
             host,
             streams,
@@ -125,14 +150,25 @@ impl State {
         Arc::clone(&self.streams)
     }
 
-    /// 装上这次入口的取消标记。`invoke` 用这次调用的标记，其它入口用一份新的。
-    pub(crate) fn bind_call_stop(&mut self, stop: Arc<AtomicBool>) {
+    /// 装上这次入口的取消标记与入站传播上下文。
+    pub(crate) fn bind_entry(&mut self, stop: Arc<AtomicBool>, scope: InboundScope) {
         self.call_stop = stop;
+        self.inbound_scope = scope;
     }
 
-    /// 入口结束。丢掉这次的标记，换一份未置位的，避免取消串到下一次入口。
-    pub(crate) fn unbind_call_stop(&mut self) {
+    /// 入口结束。丢掉这次的标记与入站上下文，避免串到下一次入口。
+    pub(crate) fn unbind_entry(&mut self) {
         self.call_stop = Arc::new(AtomicBool::new(false));
+        self.inbound_scope = InboundScope::default();
+    }
+
+    pub(crate) fn inbound_scope(&self) -> &InboundScope {
+        &self.inbound_scope
+    }
+
+    pub(crate) fn enter_outbound(&self) -> OutboundInflightGuard {
+        self.outbound_inflight.fetch_add(1, Ordering::SeqCst);
+        OutboundInflightGuard(Arc::clone(&self.outbound_inflight))
     }
 
     pub(crate) fn call_stopped(&self) -> bool {

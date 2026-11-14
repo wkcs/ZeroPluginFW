@@ -1,11 +1,11 @@
-//! 最小的 `zpf:guest@1` 回显组件。
+//! 一致性测试与加载器单测共用的 `zpf:guest@1` 提供者组件。
 //!
 //! 本 crate 不是工作区成员。绑定指向 `zpf-loader-wasm/wit` 目录：`guest.wit`
 //! 导入了 WASI 0.2，这些包在同目录的 `deps/` 里，单文件路径解析不到它们。
 //!
-//! 测试只调用一次 `cargo build --target wasm32-wasip2`。该目标直接产出组件。
-//! 若某次工具链改成只产出 core module，再在构建脚本里接 `wasm-tools component new`，
-//! 不要让测试多跑一条命令。
+//! - 未调用 `init` 时（`zpf-loader-wasm` 单测），`echo` 原样返回载荷，不带插件名前缀；
+//! - 调用 `init` 后（经真实内核启动），登记 `test.echo/echo@1.0.0`，从 WASI 预打开目录提取
+//!   插件名作为回显前缀（`<插件名>:`），并把在途观测计数同步落盘到 `$PLUGIN_DATA`。
 
 wit_bindgen::generate!({
     path: "../../../zpf-loader-wasm/wit",
@@ -13,21 +13,65 @@ wit_bindgen::generate!({
     generate_all,
 });
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use zpf::guest::types::{Call, Codec, Error, Frame, Reply};
 
-/// 与 native echo 相同的流计数。每个组件实例一份线性内存，静态量不会串到别的实例。
+const BORROW_FLAG: u64 = 1 << 63;
+
+const COUNTER_FILES: [&str; 5] = [
+    "started_count",
+    "cancelled_count",
+    "stream_started_count",
+    "stream_sent_count",
+    "stream_stopped_count",
+];
+
+/// 每个组件实例一份线性内存，静态量不会串到别的实例。
+static STARTED: AtomicUsize = AtomicUsize::new(0);
+static CANCELLED: AtomicUsize = AtomicUsize::new(0);
 static STREAM_STARTED: AtomicUsize = AtomicUsize::new(0);
 static STREAM_SENT: AtomicUsize = AtomicUsize::new(0);
 static STREAM_STOPPED: AtomicUsize = AtomicUsize::new(0);
 
+static ECHO_PREFIX: Mutex<String> = Mutex::new(String::new());
+static DATA_DIR: Mutex<Option<String>> = Mutex::new(None);
+static RELEASES: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+static KEPT: Mutex<Option<u64>> = Mutex::new(None);
+static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(100);
+
 struct Echo;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn next_call_id() -> u64 {
+    NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 与内核 `ErrorCode::default_retryable` 相同：
 /// 只有 2（Unavailable）和 9（PluginFault）默认可重试。
 fn default_retryable(code: u32) -> bool {
     matches!(code, 2 | 9)
+}
+
+fn error_code_name(code: u32) -> &'static str {
+    match code {
+        1 => "NotFound",
+        2 => "Unavailable",
+        3 => "PermissionDenied",
+        4 => "InvalidArgument",
+        5 => "Incompatible",
+        6 => "DeadlineExceeded",
+        7 => "Cancelled",
+        8 => "ResourceExhausted",
+        9 => "PluginFault",
+        10 => "Internal",
+        _ => "Unknown",
+    }
 }
 
 fn guest_error(code: u32, message: impl Into<String>) -> Error {
@@ -39,15 +83,68 @@ fn guest_error(code: u32, message: impl Into<String>) -> Error {
     }
 }
 
+fn raw_handle_id(handle: u64) -> u64 {
+    handle & !BORROW_FLAG
+}
+
+fn preopen_dir() -> Option<String> {
+    static PREOPEN: OnceLock<Option<(wasi::filesystem0_2_0::types::Descriptor, String)>> =
+        OnceLock::new();
+    PREOPEN
+        .get_or_init(|| {
+            wasi::filesystem0_2_0::preopens::get_directories()
+                .into_iter()
+                .last()
+        })
+        .as_ref()
+        .map(|(_, path)| path.clone())
+}
+
+fn plugin_name_from_path(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    for window in segments.windows(2).rev() {
+        if window[0] == "plugins" && !window[1].is_empty() {
+            return window[1].to_string();
+        }
+    }
+    "test.echo".to_string()
+}
+
+fn write_counter_file(dir: &str, name: &str, value: usize) {
+    let final_path = format!("{dir}/{name}");
+    let tmp_path = format!("{dir}/.{name}.tmp");
+    let text = value.to_string();
+    if std::fs::write(&tmp_path, text.as_bytes()).is_ok()
+        && std::fs::rename(&tmp_path, &final_path).is_ok()
+    {
+        return;
+    }
+    let _ = std::fs::write(&final_path, text.as_bytes());
+}
+
+fn inc_counter(counter: &AtomicUsize, name: &str) {
+    let value = counter.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(dir) = lock(&DATA_DIR).as_deref() {
+        write_counter_file(dir, name, value);
+    }
+}
+
 fn plain(call: Call) -> Reply {
+    let prefix = lock(&ECHO_PREFIX).clone();
+    let mut payload = Vec::with_capacity(prefix.len() + call.payload.len());
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.extend_from_slice(&call.payload);
     Reply {
-        payload: call.payload,
+        payload,
         codec: call.codec,
         handles: Vec::new(),
     }
 }
 
-/// 载荷是十进制错误码（1..=10）。`retryable` 按上面的默认表硬编码。
+/// 载荷是十进制错误码（1..=10）。`retryable` 按默认表编码。
 fn fail(payload: &[u8]) -> Result<Reply, Error> {
     let text = std::str::from_utf8(payload).unwrap_or("");
     let code = text.trim().parse::<u32>().unwrap_or(0);
@@ -59,6 +156,120 @@ fn fail(payload: &[u8]) -> Result<Reply, Error> {
         message: "fail 方法按请求失败".into(),
         details: None,
         retryable: default_retryable(code),
+    })
+}
+
+fn whoami_reply(call: &Call) -> Reply {
+    let origin = call
+        .meta
+        .origin
+        .chunks_exact(3)
+        .map(|o| format!("{}@{}#{}", o[0], o[1], o[2]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let text = format!(
+        "caller={};origin={origin};traceparent={}",
+        call.meta.caller,
+        call.meta.traceparent.as_deref().unwrap_or("")
+    );
+    Reply {
+        payload: text.into_bytes(),
+        codec: Codec::Raw,
+        handles: Vec::new(),
+    }
+}
+
+fn sleep_via_driver(payload: &[u8]) -> Result<Reply, Error> {
+    let millis = parse_number(payload, "sleep")?;
+    inc_counter(&STARTED, "started_count");
+    let probe = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+    let outcome = zpf::guest::host::invoke(
+        probe,
+        next_call_id(),
+        "sleep",
+        millis.to_string().as_bytes(),
+        Codec::Raw,
+        &[],
+        None,
+    );
+    zpf::guest::host::release(probe);
+    match outcome {
+        Ok(reply) => {
+            for h in reply.handles {
+                zpf::guest::host::release(raw_handle_id(h));
+            }
+            Ok(Reply {
+                payload: b"slept".to_vec(),
+                codec: Codec::Raw,
+                handles: Vec::new(),
+            })
+        }
+        Err(err) => {
+            inc_counter(&CANCELLED, "cancelled_count");
+            Err(err)
+        }
+    }
+}
+
+fn single_handle(call: &Call) -> Result<u64, Error> {
+    if call.handles.len() != 1 {
+        for h in &call.handles {
+            zpf::guest::host::release(raw_handle_id(*h));
+        }
+        return Err(guest_error(
+            4,
+            format!("{} 需要恰好一个句柄参数", call.method),
+        ));
+    }
+    Ok(raw_handle_id(call.handles[0]))
+}
+
+fn borrow_probe(call: &Call) -> Result<Reply, Error> {
+    let target = single_handle(call)?;
+    let whoami = match zpf::guest::host::invoke(
+        target,
+        next_call_id(),
+        "obj-whoami",
+        &[],
+        Codec::Raw,
+        &[],
+        None,
+    ) {
+        Ok(reply) => reply,
+        Err(err) => {
+            zpf::guest::host::release(target);
+            return Err(err);
+        }
+    };
+    for h in whoami.handles {
+        zpf::guest::host::release(raw_handle_id(h));
+    }
+    let used = String::from_utf8_lossy(&whoami.payload).into_owned();
+    // 试图将借来的句柄作为 own（不置位借用位）转移给下游，内核必须拒绝。
+    let transfer = match zpf::guest::host::invoke(
+        target,
+        next_call_id(),
+        "obj-whoami",
+        &[],
+        Codec::Raw,
+        &[target],
+        None,
+    ) {
+        Ok(reply) => {
+            for h in reply.handles {
+                zpf::guest::host::release(raw_handle_id(h));
+            }
+            "ok".to_string()
+        }
+        Err(err) => {
+            zpf::guest::host::release(target);
+            error_code_name(err.code).to_string()
+        }
+    };
+    Ok(Reply {
+        payload: format!("used={used};transfer={transfer}").into_bytes(),
+        codec: Codec::Raw,
+        handles: Vec::new(),
     })
 }
 
@@ -93,6 +304,26 @@ fn meta_line(call: &Call) -> String {
 
 impl exports::zpf::guest::plugin::Guest for Echo {
     fn init(_config: Vec<u8>) -> Result<(), Error> {
+        match zpf::guest::host::register("test.echo/echo@1.0.0", &[]) {
+            Ok(_) => {}
+            Err(err) if err.message == "register 桩" => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        STARTED.store(0, Ordering::SeqCst);
+        CANCELLED.store(0, Ordering::SeqCst);
+        STREAM_STARTED.store(0, Ordering::SeqCst);
+        STREAM_SENT.store(0, Ordering::SeqCst);
+        STREAM_STOPPED.store(0, Ordering::SeqCst);
+        if let Some(dir) = preopen_dir() {
+            let plugin_name = plugin_name_from_path(&dir);
+            *lock(&ECHO_PREFIX) = format!("{plugin_name}:");
+            for file in COUNTER_FILES {
+                write_counter_file(&dir, file, 0);
+            }
+            *lock(&DATA_DIR) = Some(dir);
+        } else {
+            *lock(&ECHO_PREFIX) = "test.echo:".to_string();
+        }
         Ok(())
     }
 
@@ -101,6 +332,9 @@ impl exports::zpf::guest::plugin::Guest for Echo {
     }
 
     fn stop() -> Result<(), Error> {
+        if let Some(id) = lock(&KEPT).take() {
+            zpf::guest::host::release(id);
+        }
         Ok(())
     }
 
@@ -110,17 +344,38 @@ impl exports::zpf::guest::plugin::Guest for Echo {
             zpf::guest::host::log(1, "hold");
             return Ok(plain(call));
         }
-        // 加载器探针（`meta` 等）也会带上非 0 的 object-id，不能在这里全部截走。
-        if call.object_id != 0 && call.method == "obj-whoami" {
+        // 加载器探针 `meta` 会带上非 0 的 object-id，保留在对象路由之前。
+        if call.method == "meta" {
             return Ok(Reply {
-                payload: format!("object={}", call.object_id).into_bytes(),
+                payload: meta_line(&call).into_bytes(),
                 codec: Codec::Raw,
                 handles: Vec::new(),
             });
         }
+        if call.object_id != 0 {
+            return match call.method.as_str() {
+                "obj-whoami" => Ok(Reply {
+                    payload: format!("object={}", call.object_id).into_bytes(),
+                    codec: Codec::Raw,
+                    handles: Vec::new(),
+                }),
+                "$release" => {
+                    *lock(&RELEASES).entry(call.object_id).or_default() += 1;
+                    Ok(Reply {
+                        payload: Vec::new(),
+                        codec: Codec::Raw,
+                        handles: Vec::new(),
+                    })
+                }
+                other => Err(guest_error(4, format!("对象方法不存在: {other}"))),
+            };
+        }
         match call.method.as_str() {
-            // 载荷与编码原样返回。不能附加标记，否则和“没进 guest”分不清。
             "echo" => Ok(plain(call)),
+            "sleep" => sleep_via_driver(&call.payload),
+            "panic" => unreachable!(),
+            "fail" => fail(&call.payload),
+            "whoami" => Ok(whoami_reply(&call)),
             // 只有这条会附加标记。实例化测试靠它确认调用进了 guest。
             "probe" => {
                 let mut payload = call.payload;
@@ -131,12 +386,6 @@ impl exports::zpf::guest::plugin::Guest for Echo {
                     handles: Vec::new(),
                 })
             }
-            "fail" => fail(&call.payload),
-            "meta" => Ok(Reply {
-                payload: meta_line(&call).into_bytes(),
-                codec: zpf::guest::types::Codec::Raw,
-                handles: Vec::new(),
-            }),
             // 应答里带一个普通句柄，加载器应原样写进 ZResult。
             "give-handle" => Ok(Reply {
                 payload: Vec::new(),
@@ -165,6 +414,52 @@ impl exports::zpf::guest::plugin::Guest for Echo {
                     handles: vec![handle],
                 })
             }
+            "obj-release-count" => {
+                let token = parse_number(&call.payload, "obj-release-count")?;
+                let count = lock(&RELEASES).get(&token).copied().unwrap_or(0);
+                Ok(Reply {
+                    payload: count.to_string().into_bytes(),
+                    codec: Codec::Raw,
+                    handles: Vec::new(),
+                })
+            }
+            "obj-borrow-probe" => borrow_probe(&call),
+            "obj-keep" => {
+                let id = single_handle(&call)?;
+                let old = lock(&KEPT).replace(id);
+                if let Some(old_id) = old {
+                    zpf::guest::host::release(old_id);
+                }
+                Ok(Reply {
+                    payload: id.to_string().into_bytes(),
+                    codec: Codec::Raw,
+                    handles: Vec::new(),
+                })
+            }
+            "obj-kept-call" => {
+                let target = (*lock(&KEPT)).ok_or_else(|| guest_error(4, "没有留下的句柄"))?;
+                zpf::guest::host::invoke(
+                    target,
+                    next_call_id(),
+                    "obj-whoami",
+                    &[],
+                    Codec::Raw,
+                    &[],
+                    None,
+                )
+            }
+            "obj-kept-drop" => {
+                if let Some(id) = lock(&KEPT).take() {
+                    zpf::guest::host::release(id);
+                }
+                Ok(Reply {
+                    payload: b"dropped".to_vec(),
+                    codec: Codec::Raw,
+                    handles: Vec::new(),
+                })
+            }
+            "cancelled_count" => Ok(count_reply(&CANCELLED)),
+            "started_count" => Ok(count_reply(&STARTED)),
             "stream_started_count" => Ok(count_reply(&STREAM_STARTED)),
             "stream_sent_count" => Ok(count_reply(&STREAM_SENT)),
             "stream_stopped_count" => Ok(count_reply(&STREAM_STOPPED)),
@@ -176,7 +471,7 @@ impl exports::zpf::guest::plugin::Guest for Echo {
         if call.object_id != 0 {
             return match call.method.as_str() {
                 "obj-stream" => {
-                    STREAM_STARTED.fetch_add(1, Ordering::SeqCst);
+                    inc_counter(&STREAM_STARTED, "stream_started_count");
                     let text = format!("object={}", call.object_id);
                     write_data(sid, text.as_bytes())?;
                     Ok(())
@@ -223,15 +518,15 @@ fn write_data(sid: u64, data: &[u8]) -> Result<(), Error> {
 /// 依次发送 `0..n`。额度不足时 `stream-write` 挂起，不在这里返回错误。
 fn count_stream(sid: u64, payload: &[u8]) -> Result<(), Error> {
     let n = parse_number(payload, "count")?;
-    STREAM_STARTED.fetch_add(1, Ordering::SeqCst);
+    inc_counter(&STREAM_STARTED, "stream_started_count");
     // 测试靠这条日志确认已经进入发送，并且还没有从 `stream-write` 返回。
     zpf::guest::host::log(1, "before-write");
     for i in 0..n {
         if let Err(err) = write_data(sid, i.to_string().as_bytes()) {
-            STREAM_STOPPED.fetch_add(1, Ordering::SeqCst);
+            inc_counter(&STREAM_STOPPED, "stream_stopped_count");
             return Err(err);
         }
-        STREAM_SENT.fetch_add(1, Ordering::SeqCst);
+        inc_counter(&STREAM_SENT, "stream_sent_count");
         zpf::guest::host::log(1, "wrote");
     }
     Ok(())
@@ -263,7 +558,7 @@ fn cancel_queued(sid: u64) -> Result<(), Error> {
 
 /// 回显数据帧，直到对端结束。没有帧时停在 `stream-read`。
 fn echo_stream(sid: u64) -> Result<(), Error> {
-    STREAM_STARTED.fetch_add(1, Ordering::SeqCst);
+    inc_counter(&STREAM_STARTED, "stream_started_count");
     zpf::guest::host::log(1, "before-read");
     loop {
         match zpf::guest::host::stream_read(sid) {
@@ -271,13 +566,13 @@ fn echo_stream(sid: u64) -> Result<(), Error> {
                 let text = String::from_utf8_lossy(&data);
                 zpf::guest::host::log(1, &format!("data:{text}"));
                 if let Err(err) = write_data(sid, &data) {
-                    STREAM_STOPPED.fetch_add(1, Ordering::SeqCst);
+                    inc_counter(&STREAM_STOPPED, "stream_stopped_count");
                     return Err(err);
                 }
             }
             Ok(Frame::End) => return Ok(()),
             Ok(Frame::Failed(_)) => {
-                STREAM_STOPPED.fetch_add(1, Ordering::SeqCst);
+                inc_counter(&STREAM_STOPPED, "stream_stopped_count");
                 return Ok(());
             }
             Err(err) => {

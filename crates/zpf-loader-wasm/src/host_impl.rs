@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use zpf_abi::{codec, status, ZBytes, ZCall, ZCompletion, ZHostApi, ZResult, ZStreamParams};
+use zpf_abi::{
+    codec, handle, status, ZBytes, ZCall, ZCompletion, ZHostApi, ZResult, ZStreamParams,
+};
 
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Codec, Error, Frame, Metadata, Reply};
-use crate::state::State;
+use crate::state::{HostSlot, InboundScope, State};
 use crate::streams::{InFrame, StreamSlot};
 
 fn host_error(code: u32, message: impl Into<String>, retryable: bool) -> Error {
@@ -57,8 +59,7 @@ struct HostView {
 }
 
 /// 非空表的第一个字段是 `size: usize`。先只读这一个字，再按它复制后面的字段。
-fn open_table(state: &State) -> Result<HostView, Error> {
-    let ptr = state.host_api();
+fn open_table_ptr(ptr: *const ZHostApi) -> Result<HostView, Error> {
     if ptr.is_null() {
         return Err(not_wired());
     }
@@ -71,6 +72,10 @@ fn open_table(state: &State) -> Result<HostView, Error> {
         size,
         host: HostCtx(host),
     })
+}
+
+fn open_table(state: &State) -> Result<HostView, Error> {
+    open_table_ptr(state.host_api())
 }
 
 /// `size` 盖住 `offset` 处的 `T` 时，只复制这一段。
@@ -204,13 +209,59 @@ fn call_is_stopped(shutdown: &AtomicBool, call_stop: &AtomicBool) -> bool {
 ///
 /// 睡眠期间标记可能已经置位，但这次 `sleep` 结束前 future 仍是 `Pending`。
 /// 完成回调会先唤醒 `rx`。取应答的一边必须再看一次标记，不能靠缩短睡眠。
-async fn until_stopped(shutdown: Arc<AtomicBool>, call_stop: Arc<AtomicBool>) {
+pub(crate) async fn until_stopped(shutdown: Arc<AtomicBool>, call_stop: Arc<AtomicBool>) {
     loop {
         if call_is_stopped(&shutdown, &call_stop) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// 剩余 deadline 换算成毫秒；已到期或不足 1ms 时向上取 1，不能变成 0（无期限）。
+pub(crate) fn remaining_deadline_ms(deadline: tokio::time::Instant) -> u64 {
+    let remaining = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_millis();
+    u64::try_from(remaining).unwrap_or(u64::MAX).max(1)
+}
+
+struct OutboundMeta {
+    origin: Vec<u8>,
+    traceparent: String,
+    headers: Vec<u8>,
+    deadline_ms: u64,
+}
+
+/// 合并当前入站调用上下文与 guest 显式传入的 `Metadata`（对齐 `zpf-sdk` 的 `OutMeta`）。
+fn build_outbound_meta(
+    scope: &InboundScope,
+    meta: Option<&Metadata>,
+) -> Result<OutboundMeta, Error> {
+    let origin = scope.origin_raw.clone();
+    let traceparent = meta
+        .and_then(|item| item.traceparent.clone())
+        .or_else(|| scope.traceparent.clone())
+        .unwrap_or_default();
+    let scope_ms = scope.deadline.map(remaining_deadline_ms);
+    let guest_ms = meta.and_then(|item| item.deadline_ms).filter(|&ms| ms != 0);
+    let deadline_ms = match (scope_ms, guest_ms) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 0,
+    };
+    let headers = encode_list(meta.iter().flat_map(|item| {
+        item.headers
+            .iter()
+            .flat_map(|(key, value)| [key.as_bytes(), value.as_bytes()])
+    }))?;
+    Ok(OutboundMeta {
+        origin,
+        traceparent,
+        headers,
+        deadline_ms,
+    })
 }
 
 fn cancelled() -> Error {
@@ -286,12 +337,12 @@ fn deliver(ticket: &InvokeTicket, value: HostValue) {
     }
 }
 
-/// 这些句柄已经在本实例名下。不交给 guest 或内核时，逐个 `release_handle`。
-pub(crate) fn release_owned_ids(state: &State, ids: &[u64]) {
+/// 不经过 `Store` 锁，直接通过 `HostSlot` 释放本实例名下未置位借用位的句柄。
+pub(crate) fn release_handles_via_slot(slot: HostSlot, ids: &[u64]) {
     if ids.is_empty() {
         return;
     }
-    let Ok(table) = open_table(state) else {
+    let Ok(table) = open_table_ptr(slot.get()) else {
         return;
     };
     let Ok(release) =
@@ -300,8 +351,10 @@ pub(crate) fn release_owned_ids(state: &State, ids: &[u64]) {
         return;
     };
     for id in ids {
-        let result = unsafe { release(table.host.0, *id) };
-        let _ = take_result(result);
+        if *id & handle::BORROW_FLAG == 0 {
+            let result = unsafe { release(table.host.0, *id) };
+            let _ = take_result(result);
+        }
     }
 }
 
@@ -456,16 +509,7 @@ impl Host for State {
         };
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
-        let trace = meta
-            .as_ref()
-            .and_then(|item| item.traceparent.clone())
-            .unwrap_or_default();
-        let deadline_ms = meta.as_ref().and_then(|item| item.deadline_ms).unwrap_or(0);
-        let header_bytes = encode_list(meta.iter().flat_map(|item| {
-            item.headers
-                .iter()
-                .flat_map(|(key, value)| [key.as_bytes(), value.as_bytes()])
-        }))?;
+        let out_meta = build_outbound_meta(self.inbound_scope(), meta.as_ref())?;
         let handle_bytes = encode_handles(&handles);
         let call = ZCall {
             call_id: id,
@@ -473,13 +517,13 @@ impl Host for State {
             payload: ZBytes::borrowed(&payload),
             codec: codec_byte(codec),
             _pad: [0; 7],
-            // caller 与 origin 留空，由内核填写。
+            // caller 留空由内核填写；origin 传播当前入站调用链的原始字节。
             caller: ZBytes::EMPTY,
-            origin: ZBytes::EMPTY,
-            traceparent: ZBytes::borrowed(trace.as_bytes()),
-            headers: ZBytes::borrowed(&header_bytes),
+            origin: ZBytes::borrowed(&out_meta.origin),
+            traceparent: ZBytes::borrowed(out_meta.traceparent.as_bytes()),
+            headers: ZBytes::borrowed(&out_meta.headers),
             handles: ZBytes::borrowed(&handle_bytes),
-            deadline_ms,
+            deadline_ms: out_meta.deadline_ms,
             object_id: 0,
         };
         let (tx, rx) = oneshot::channel();
@@ -495,6 +539,7 @@ impl Host for State {
             ctx: Arc::into_raw(Arc::clone(&ticket)).cast_mut().cast(),
             complete: complete_invoke,
         };
+        let _outbound = self.enter_outbound();
         // 内核在这次调用返回前复制借用的缓冲。完成发生在之后，用 oneshot 等。
         unsafe { invoke_fn(host.0, target, call, done) };
 
@@ -564,16 +609,13 @@ impl Host for State {
         }
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
-        let trace = meta
-            .as_ref()
-            .and_then(|item| item.traceparent.clone())
-            .unwrap_or_default();
-        let deadline_ms = meta.as_ref().and_then(|item| item.deadline_ms).unwrap_or(0);
-        let header_bytes = encode_list(meta.iter().flat_map(|item| {
-            item.headers
-                .iter()
-                .flat_map(|(key, value)| [key.as_bytes(), value.as_bytes()])
-        }))?;
+        let out_meta = match build_outbound_meta(self.inbound_scope(), meta.as_ref()) {
+            Ok(meta) => meta,
+            Err(err) => {
+                hub.remove(sid);
+                return Err(err);
+            }
+        };
         let call = ZCall {
             call_id: id,
             method: ZBytes::borrowed(method.as_bytes()),
@@ -581,11 +623,11 @@ impl Host for State {
             codec: codec_byte(codec),
             _pad: [0; 7],
             caller: ZBytes::EMPTY,
-            origin: ZBytes::EMPTY,
-            traceparent: ZBytes::borrowed(trace.as_bytes()),
-            headers: ZBytes::borrowed(&header_bytes),
+            origin: ZBytes::borrowed(&out_meta.origin),
+            traceparent: ZBytes::borrowed(out_meta.traceparent.as_bytes()),
+            headers: ZBytes::borrowed(&out_meta.headers),
             handles: ZBytes::EMPTY,
-            deadline_ms,
+            deadline_ms: out_meta.deadline_ms,
             object_id: 0,
         };
         let (tx, mut rx) = oneshot::channel();
@@ -601,6 +643,7 @@ impl Host for State {
             ctx: Arc::into_raw(Arc::clone(&ticket)).cast_mut().cast(),
             complete: complete_invoke,
         };
+        let _outbound = self.enter_outbound();
         unsafe { open_fn(host.0, target, call, sid, done) };
         // 内核的打开在另一个运行时上。取消标记先到时，它的 `select` 可能已经选中成功，
         // 但 `finish` 还没把结果写进票。这时不能摘 sid，要等这次完成回调落地。

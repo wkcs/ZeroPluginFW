@@ -3760,6 +3760,7 @@ dependencies = [
  "tokio",
  "zpf-abi",
  "zpf-kernel",
+ "zpf-loader-wasm",
 ]
 
 [[package]]

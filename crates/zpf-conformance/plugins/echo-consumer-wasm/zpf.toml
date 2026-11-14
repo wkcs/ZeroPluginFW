@@ -1,0 +1,24 @@
+schema = 1
+
+[plugin]
+name = "test.consumer"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "wasm"
+entry = "artifacts/echo_consumer_wasm.wasm"
+
+[runtime.lifecycle]
+restart = "never"
+
+[contracts]
+"test.echo" = "^1"
+
+# 启动期依赖：echo 必须先于本插件进入 Active，本插件的 init 里就会调用它
+[[requires]]
+interface = "test.echo/echo@^1"
+when = "start"
+
+[[provides]]
+interface = "test.consumer/relay@1.0.0"

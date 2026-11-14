@@ -84,18 +84,33 @@ impl EchoConsumer {
         Arc::try_unwrap(object).map_err(|_| Error::internal(format!("对象 {name} 仍在使用中")))
     }
 
-    /// 调用 echo 接口上的 `method`，带上句柄参数。
+    /// 调用第二个提供者 `test.echo2`（不存在时回退到 `self.echo`）上的 `method`，带上句柄参数。
+    /// 优先打向独立的第二个实例，避免借入方或接收方在回调对象方法时形成对提供者自身的自调用。
     async fn call_echo(&self, method: &str, handles: Vec<Arg<'_>>) -> Result<Reply> {
-        self.ctx
+        let peer = self
+            .ctx
+            .lookup_one(
+                "test.echo/echo@^1",
+                "zpf.provider=test.echo2",
+                BindMode::Sticky,
+            )
+            .ok();
+        let target = peer.unwrap_or(self.echo);
+        let result = self
+            .ctx
             .invoke_with_handles(
-                self.echo,
+                target,
                 method,
                 Default::default(),
                 Codec::Raw,
                 InvokeOpts::default(),
                 handles,
             )
-            .await
+            .await;
+        if let Some(echo2) = peer {
+            let _ = self.ctx.release(echo2);
+        }
+        result
     }
 
     async fn on_object(&self, target: ServiceRef, method: &str) -> Result<Reply> {

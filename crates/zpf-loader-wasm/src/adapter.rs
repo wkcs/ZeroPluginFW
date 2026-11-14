@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
+use std::mem::offset_of;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Engine, Store};
 use zpf_abi::{
@@ -17,7 +18,7 @@ use zpf_abi::{
 
 use crate::bindings::zpf::guest::types::{self, Call, Codec, Metadata};
 use crate::bindings::ZpfPlugin;
-use crate::state::{HoldGate, HostSlot, State};
+use crate::state::{HoldGate, HostSlot, InboundScope, State};
 use crate::streams::{decode_in_frame, StreamHub, StreamSlot};
 
 /// 已经实例化的组件。测试和 `ZInstance` 虚表都通过它调用 guest。
@@ -28,6 +29,8 @@ pub struct Adapter {
     store: Mutex<Store<State>>,
     guest: ZpfPlugin,
     busy: Arc<AtomicBool>,
+    outbound_inflight: Arc<AtomicUsize>,
+    host: HostSlot,
     shutdown: Arc<AtomicBool>,
     flights: Arc<Flights>,
     calls: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -85,11 +88,13 @@ impl Adapter {
         })?;
         let data_dir = prepare_plugin_data(permissions, path)?;
         let busy = Arc::new(AtomicBool::new(false));
+        let outbound_inflight = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(StreamHub::new(host.get()));
         let state = State::new(
             &data_dir,
             Arc::clone(&shutdown),
+            Arc::clone(&outbound_inflight),
             hold,
             host,
             Arc::clone(&streams),
@@ -116,6 +121,8 @@ impl Adapter {
             store: Mutex::new(store),
             guest,
             busy,
+            outbound_inflight,
+            host,
             shutdown,
             flights: Arc::new(Flights {
                 count: StdMutex::new(0),
@@ -159,44 +166,61 @@ impl Adapter {
     }
 
     pub async fn call_init(&self, config: Vec<u8>) -> Result<(), GuestFail> {
-        let _entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
-        bind_entry(&mut store, fresh_stop());
+        let entered = Busy::enter(&self.busy);
+        bind_entry(&mut store, fresh_stop(), InboundScope::default());
         let guest = self.guest.zpf_guest_plugin();
         let result = map_empty(guest.call_init(&mut *store, &config).await);
         unbind_entry(&mut store);
+        drop(entered);
+        drop(store);
         result
     }
 
     pub async fn call_start(&self) -> Result<(), GuestFail> {
-        let _entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
-        bind_entry(&mut store, fresh_stop());
+        let entered = Busy::enter(&self.busy);
+        bind_entry(&mut store, fresh_stop(), InboundScope::default());
         let guest = self.guest.zpf_guest_plugin();
         let result = map_empty(guest.call_start(&mut *store).await);
         unbind_entry(&mut store);
+        drop(entered);
+        drop(store);
         result
     }
 
     pub async fn call_stop(&self) -> Result<(), GuestFail> {
-        let _entered = Busy::enter(&self.busy);
         let mut store = self.store.lock().await;
-        bind_entry(&mut store, fresh_stop());
+        let entered = Busy::enter(&self.busy);
+        bind_entry(&mut store, fresh_stop(), InboundScope::default());
         let guest = self.guest.zpf_guest_plugin();
         let result = map_empty(guest.call_stop(&mut *store).await);
         unbind_entry(&mut store);
+        drop(entered);
+        drop(store);
         result
     }
 
     async fn call_invoke(&self, call: Call, stop: Arc<AtomicBool>) -> Result<GuestOk, GuestFail> {
+        let store = self.store.lock().await;
+        self.run_invoke_locked(store, call, stop, InboundScope::default())
+            .await
+    }
+
+    async fn run_invoke_locked(
+        &self,
+        mut store: MutexGuard<'_, Store<State>>,
+        call: Call,
+        stop: Arc<AtomicBool>,
+        scope: InboundScope,
+    ) -> Result<GuestOk, GuestFail> {
         let entered = Busy::enter(&self.busy);
-        let mut store = self.store.lock().await;
-        bind_entry(&mut store, stop);
+        bind_entry(&mut store, stop, scope);
         let guest = self.guest.zpf_guest_plugin();
         let result = guest.call_handle_invoke(&mut *store, &call).await;
         unbind_entry(&mut store);
-        drop(store);
         drop(entered);
+        drop(store);
         match result {
             Ok(Ok(reply)) => classify_reply(reply),
             Ok(Err(err)) => Err(GuestFail {
@@ -212,22 +236,133 @@ impl Adapter {
         }
     }
 
-    async fn call_handle_stream(
+    async fn run_stream_locked(
         &self,
+        mut store: MutexGuard<'_, Store<State>>,
         call: Call,
         sid: u64,
         stop: Arc<AtomicBool>,
+        scope: InboundScope,
     ) -> Result<(), GuestFail> {
         let entered = Busy::enter(&self.busy);
-        let mut store = self.store.lock().await;
-        bind_entry(&mut store, stop);
+        bind_entry(&mut store, stop, scope);
         let guest = self.guest.zpf_guest_plugin();
         let result = guest.call_handle_stream(&mut *store, &call, sid).await;
         unbind_entry(&mut store);
-        drop(store);
         drop(entered);
+        drop(store);
         map_empty(result)
     }
+
+    /// 判定入站调用是否属于本实例的自调用重入（含 `A -> B -> A` 间接环）。
+    ///
+    /// - 真实内核路径（`ZHostApi.plugin_id` 非空）：当本实例正忙且入站 `origin` 含有本实例身份时为重入；
+    ///   不在 `origin` 中则属于外部并发调用，应当排队等待 `Store` 锁。
+    /// - 假内核单测路径（`ZHostApi` 为空或 `plugin_id` 为空）：当本实例正忙且有在途出站调用时视为重入。
+    fn is_self_reentry(&self, origin: &[String]) -> bool {
+        if !self.busy.load(Ordering::SeqCst) {
+            return false;
+        }
+        match read_plugin_ident(self.host) {
+            Some((self_name, self_version, self_short_fp)) => {
+                origin.chunks_exact(3).any(|triple| {
+                    triple[0] == self_name
+                        && triple[1] == self_version
+                        && short_fingerprint(&triple[2]) == self_short_fp
+                })
+            }
+            None => self.outbound_inflight.load(Ordering::SeqCst) > 0,
+        }
+    }
+
+    async fn acquire_store(
+        &self,
+        stop: &Arc<AtomicBool>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> StoreAcquire<'_> {
+        if stop.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+            return StoreAcquire::Cancelled;
+        }
+        if let Ok(store) = self.store.try_lock() {
+            if stop.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                return StoreAcquire::Cancelled;
+            }
+            return StoreAcquire::Ready {
+                store,
+                waited: false,
+            };
+        }
+        let store = tokio::select! {
+            biased;
+            () = crate::host_impl::until_stopped(Arc::clone(&self.shutdown), Arc::clone(stop)) => {
+                return StoreAcquire::Cancelled;
+            }
+            () = wait_deadline(deadline) => {
+                return StoreAcquire::DeadlineExceeded;
+            }
+            store = self.store.lock() => store,
+        };
+        if stop.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+            return StoreAcquire::Cancelled;
+        }
+        if let Some(dl) = deadline {
+            if tokio::time::Instant::now() >= dl {
+                return StoreAcquire::DeadlineExceeded;
+            }
+        }
+        StoreAcquire::Ready {
+            store,
+            waited: true,
+        }
+    }
+}
+
+enum StoreAcquire<'a> {
+    Ready {
+        store: MutexGuard<'a, Store<State>>,
+        waited: bool,
+    },
+    Cancelled,
+    DeadlineExceeded,
+}
+
+async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn short_fingerprint(fingerprint: &str) -> &str {
+    let key = fingerprint.strip_prefix("ed25519:").unwrap_or(fingerprint);
+    key.get(..8).unwrap_or(key)
+}
+
+/// 从 `ZHostApi.plugin_id`（格式 `名称@版本#短指纹`）读取本实例三元组。
+fn read_plugin_ident(slot: HostSlot) -> Option<(String, String, String)> {
+    let ptr = slot.get();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: 非空表开头至少有 `size: usize`。
+    let size = unsafe { ptr.cast::<usize>().read() };
+    let offset = offset_of!(ZHostApi, plugin_id);
+    if size < offset + std::mem::size_of::<ZBytes>() {
+        return None;
+    }
+    // SAFETY: `plugin_id` 由宿主借用并在实例存活期间有效，不能调用 `release`。
+    let raw = unsafe { ptr.byte_add(offset).cast::<ZBytes>().read() };
+    if raw.len == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+    let text = std::str::from_utf8(slice).ok()?;
+    let (head, short_fp) = text.rsplit_once('#')?;
+    let (name, version) = head.split_once('@')?;
+    if name.is_empty() || version.is_empty() || short_fp.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), version.to_string(), short_fp.to_string()))
 }
 
 struct GuestOk {
@@ -486,12 +621,12 @@ fn fresh_stop() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
-fn bind_entry(store: &mut Store<State>, stop: Arc<AtomicBool>) {
-    store.data_mut().bind_call_stop(stop);
+fn bind_entry(store: &mut Store<State>, stop: Arc<AtomicBool>, scope: InboundScope) {
+    store.data_mut().bind_entry(stop, scope);
 }
 
 fn unbind_entry(store: &mut Store<State>) {
-    store.data_mut().unbind_call_stop();
+    store.data_mut().unbind_entry();
 }
 
 fn register_call(adapter: &Adapter, call_id: u64) -> Arc<AtomicBool> {
@@ -616,33 +751,59 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
     // SAFETY: 同 `vt_init`。克隆在 `spawn` 之前完成，任务持有的 `Arc` 保证
     // 后续解引用时对象还活着；`destroy` 会等这个任务结束才释放 `Store`。
     let adapter = unsafe { clone_adapter(this) };
-    // 池大小为 1。正在执行 guest 时再进来会把自己堵住，直接拒绝，不排队。
-    if adapter.busy.load(Ordering::SeqCst) {
-        release_zcall(&mut call);
-        DoneGuard::new(done).finish(guest_zresult(status::UNAVAILABLE, true, "没有空闲实例"));
-        return;
-    }
-    let owned = match take_inbound(&mut call) {
+    let mut owned = match take_inbound(&mut call, adapter.host) {
         Ok(owned) => owned,
         Err(message) => {
             DoneGuard::new(done).finish(guest_zresult(status::INVALID_ARGUMENT, false, &message));
             return;
         }
     };
+    if adapter.is_self_reentry(&owned.origin) {
+        crate::host_impl::release_handles_via_slot(adapter.host, &owned.handles);
+        DoneGuard::new(done).finish(guest_zresult(status::UNAVAILABLE, true, "没有空闲实例"));
+        return;
+    }
     let call_id = owned.id;
     let stop = register_call(&adapter, call_id);
     let task = Arc::clone(&adapter);
     spawn_tracked(&adapter, async move {
         let guard = DoneGuard::new(done);
-        let inbound = guest_call(owned);
-        let outcome = task.call_invoke(inbound, Arc::clone(&stop)).await;
+        let store = match task.acquire_store(&stop, owned.deadline).await {
+            StoreAcquire::Ready { store, waited } => {
+                if waited {
+                    if let Some(dl) = owned.deadline {
+                        owned.deadline_ms = crate::host_impl::remaining_deadline_ms(dl);
+                    }
+                }
+                store
+            }
+            StoreAcquire::Cancelled => {
+                unregister_call(&task, call_id);
+                crate::host_impl::release_handles_via_slot(task.host, &owned.handles);
+                guard.finish(guest_zresult(status::CANCELLED, false, "调用被取消"));
+                return;
+            }
+            StoreAcquire::DeadlineExceeded => {
+                unregister_call(&task, call_id);
+                crate::host_impl::release_handles_via_slot(task.host, &owned.handles);
+                guard.finish(guest_zresult(
+                    status::DEADLINE_EXCEEDED,
+                    false,
+                    "调用排队等待超过 deadline",
+                ));
+                return;
+            }
+        };
+        let (inbound, scope) = guest_call_and_scope(owned);
+        let outcome = task
+            .run_invoke_locked(store, inbound, Arc::clone(&stop), scope)
+            .await;
         unregister_call(&task, call_id);
         if stop.load(Ordering::SeqCst) || task.shutdown.load(Ordering::SeqCst) {
             // 出站调用已经成功，guest 把句柄放进了应答，这时才看到取消。
             // 整份换成 `Cancelled` 之前要把这些句柄还回去，不能直接丢掉。
             if let Ok(reply) = &outcome {
-                let store = task.store.lock().await;
-                crate::host_impl::release_owned_ids(store.data(), &reply.handles);
+                crate::host_impl::release_handles_via_slot(task.host, &reply.handles);
             }
             guard.finish(guest_zresult(status::CANCELLED, false, "调用被取消"));
             return;
@@ -691,31 +852,70 @@ unsafe extern "C" fn vt_stream_open(
     }
     // SAFETY: 同 `vt_init`。
     let adapter = unsafe { clone_adapter(this) };
-    if adapter.busy.load(Ordering::SeqCst) {
-        release_zcall(&mut call);
-        DoneGuard::new(done).finish(guest_zresult(status::UNAVAILABLE, true, "没有空闲实例"));
-        return;
-    }
-    let owned = match take_inbound(&mut call) {
+    let mut owned = match take_inbound(&mut call, adapter.host) {
         Ok(owned) => owned,
         Err(message) => {
             DoneGuard::new(done).finish(guest_zresult(status::INVALID_ARGUMENT, false, &message));
             return;
         }
     };
+    if adapter.is_self_reentry(&owned.origin) {
+        crate::host_impl::release_handles_via_slot(adapter.host, &owned.handles);
+        DoneGuard::new(done).finish(guest_zresult(status::UNAVAILABLE, true, "没有空闲实例"));
+        return;
+    }
     let call_id = owned.id;
     let stop = register_call(&adapter, call_id);
     let slot = StreamSlot::from_kernel(params.initial_credit, params.max_frame_size as usize, done);
     if !adapter.streams.try_insert(sid, Arc::clone(&slot)) {
+        crate::host_impl::release_handles_via_slot(adapter.host, &owned.handles);
         slot.reject(status::INVALID_ARGUMENT, false, "流编号已经存在");
         unregister_call(&adapter, call_id);
         return;
     }
     let task = Arc::clone(&adapter);
     spawn_tracked(&adapter, async move {
-        let inbound = guest_call(owned);
+        let store = match task.acquire_store(&stop, owned.deadline).await {
+            StoreAcquire::Ready { store, waited } => {
+                if waited {
+                    if let Some(dl) = owned.deadline {
+                        owned.deadline_ms = crate::host_impl::remaining_deadline_ms(dl);
+                    }
+                }
+                store
+            }
+            StoreAcquire::Cancelled => {
+                unregister_call(&task, call_id);
+                crate::host_impl::release_handles_via_slot(task.host, &owned.handles);
+                finish_stream(
+                    &task.streams,
+                    sid,
+                    Err(GuestFail {
+                        code: status::CANCELLED,
+                        retryable: false,
+                        message: "调用被取消".into(),
+                    }),
+                );
+                return;
+            }
+            StoreAcquire::DeadlineExceeded => {
+                unregister_call(&task, call_id);
+                crate::host_impl::release_handles_via_slot(task.host, &owned.handles);
+                finish_stream(
+                    &task.streams,
+                    sid,
+                    Err(GuestFail {
+                        code: status::DEADLINE_EXCEEDED,
+                        retryable: false,
+                        message: "流打开排队等待超过 deadline".into(),
+                    }),
+                );
+                return;
+            }
+        };
+        let (inbound, scope) = guest_call_and_scope(owned);
         let outcome = task
-            .call_handle_stream(inbound, sid, Arc::clone(&stop))
+            .run_stream_locked(store, inbound, sid, Arc::clone(&stop), scope)
             .await;
         unregister_call(&task, call_id);
         let outcome = if (stop.load(Ordering::SeqCst) || task.shutdown.load(Ordering::SeqCst))
@@ -777,14 +977,16 @@ struct OwnedCall {
     payload: Vec<u8>,
     codec: u8,
     caller: String,
+    origin_raw: Vec<u8>,
     origin: Vec<String>,
     traceparent: Option<String>,
     headers: Vec<(String, String)>,
     handles: Vec<u64>,
     deadline_ms: u64,
+    deadline: Option<tokio::time::Instant>,
 }
 
-fn take_inbound(call: &mut ZCall) -> Result<OwnedCall, String> {
+fn take_inbound(call: &mut ZCall, host: HostSlot) -> Result<OwnedCall, String> {
     let method_bytes = copy_bytes(&call.method);
     let payload = copy_bytes(&call.payload);
     let caller_bytes = copy_bytes(&call.caller);
@@ -798,40 +1000,74 @@ fn take_inbound(call: &mut ZCall) -> Result<OwnedCall, String> {
     let deadline_ms = call.deadline_ms;
     release_zcall(call);
 
-    let method = utf8(&method_bytes, "方法名")?;
-    let caller = utf8(&caller_bytes, "caller")?;
-    let origin = decode_strings(&origin_bytes, "origin")?;
-    let traceparent = if trace_bytes.is_empty() {
-        None
-    } else {
-        Some(utf8(&trace_bytes, "traceparent")?)
+    let parse_inner = || -> Result<OwnedCall, String> {
+        let handles = decode_raw_handles(&handle_bytes)?;
+        let method = utf8(&method_bytes, "方法名")?;
+        let caller = utf8(&caller_bytes, "caller")?;
+        let origin = decode_strings(&origin_bytes, "origin")?;
+        let traceparent = if trace_bytes.is_empty() {
+            None
+        } else {
+            Some(utf8(&trace_bytes, "traceparent")?)
+        };
+        let header_items = decode_strings(&header_bytes, "headers")?;
+        if !header_items.len().is_multiple_of(2) {
+            return Err("headers 的项数必须是偶数".into());
+        }
+        let headers = header_items
+            .chunks(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect();
+        let deadline = match deadline_ms {
+            0 => None,
+            ms => Some(
+                std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_millis(ms))
+                    .map(tokio::time::Instant::from_std)
+                    .ok_or_else(|| "deadline_ms 过大".to_string())?,
+            ),
+        };
+        Ok(OwnedCall {
+            id,
+            object_id,
+            method,
+            payload,
+            codec: codec_byte,
+            caller,
+            origin_raw: origin_bytes,
+            origin,
+            traceparent,
+            headers,
+            handles,
+            deadline_ms,
+            deadline,
+        })
     };
-    let header_items = decode_strings(&header_bytes, "headers")?;
-    if header_items.len() % 2 != 0 {
-        return Err("headers 的项数必须是偶数".into());
+    match parse_inner() {
+        Ok(owned) => Ok(owned),
+        Err(err) => {
+            crate::host_impl::release_handles_via_slot(host, &lenient_own_handles(&handle_bytes));
+            Err(err)
+        }
     }
-    let headers = header_items
-        .chunks(2)
-        .map(|pair| (pair[0].clone(), pair[1].clone()))
-        .collect();
-    let handles = decode_raw_handles(&handle_bytes)?;
-    Ok(OwnedCall {
-        id,
-        object_id,
-        method,
-        payload,
-        codec: codec_byte,
-        caller,
-        origin,
-        traceparent,
-        headers,
-        handles,
-        deadline_ms,
-    })
 }
 
-fn guest_call(owned: OwnedCall) -> Call {
-    Call {
+fn lenient_own_handles(bytes: &[u8]) -> Vec<u64> {
+    HandleList::new(bytes)
+        .filter_map(|item| match item {
+            Ok((id, false)) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn guest_call_and_scope(owned: OwnedCall) -> (Call, InboundScope) {
+    let scope = InboundScope {
+        origin_raw: owned.origin_raw,
+        traceparent: owned.traceparent.clone(),
+        deadline: owned.deadline,
+    };
+    let call = Call {
         id: owned.id,
         object_id: owned.object_id,
         method: owned.method,
@@ -845,7 +1081,8 @@ fn guest_call(owned: OwnedCall) -> Call {
             deadline_ms: (owned.deadline_ms != 0).then_some(owned.deadline_ms),
             headers: owned.headers,
         },
-    }
+    };
+    (call, scope)
 }
 
 fn utf8(bytes: &[u8], what: &str) -> Result<String, String> {

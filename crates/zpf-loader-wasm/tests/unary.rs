@@ -134,6 +134,8 @@ struct Seen {
     payload: Mutex<Vec<u8>>,
     caller_len: AtomicUsize,
     origin_len: AtomicUsize,
+    origin_bytes: Mutex<Vec<u8>>,
+    traceparent_bytes: Mutex<Vec<u8>>,
     deadline_ms: AtomicU64,
     call_id: AtomicU64,
     target: AtomicU64,
@@ -166,6 +168,8 @@ impl Default for Seen {
             payload: Mutex::new(Vec::new()),
             caller_len: AtomicUsize::new(usize::MAX),
             origin_len: AtomicUsize::new(usize::MAX),
+            origin_bytes: Mutex::new(Vec::new()),
+            traceparent_bytes: Mutex::new(Vec::new()),
             deadline_ms: AtomicU64::new(u64::MAX),
             call_id: AtomicU64::new(u64::MAX),
             target: AtomicU64::new(0),
@@ -301,6 +305,8 @@ unsafe extern "C" fn fake_invoke(
     *lock(&seen.payload) = payload;
     seen.caller_len.store(call.caller.len, Ordering::SeqCst);
     seen.origin_len.store(call.origin.len, Ordering::SeqCst);
+    *lock(&seen.origin_bytes) = unsafe { slice_of(&call.origin) }.to_vec();
+    *lock(&seen.traceparent_bytes) = unsafe { slice_of(&call.traceparent) }.to_vec();
     seen.deadline_ms.store(call.deadline_ms, Ordering::SeqCst);
     seen.call_id.store(call.call_id, Ordering::SeqCst);
     seen.target.store(handle, Ordering::SeqCst);
@@ -853,4 +859,381 @@ async fn 出站_invoke_原样传递含借用位的句柄() {
         out.handles.is_empty(),
         "guest 只在载荷里报告内核句柄，不应把借用位写回 ZResult"
     );
+}
+
+#[tokio::test]
+async fn 外部并发调用排队依次完成而非拒绝() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let gate = zpf_loader_wasm::HoldGate::new();
+    let data = temp_data("queue-external");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(
+        &provider_wasm(),
+        perms.as_bytes(),
+        Some(std::sync::Arc::clone(&gate)),
+        Some(&api),
+    )
+    .await
+    .expect("装入提供者");
+
+    let first = inst.begin_hold(1, b"first");
+    gate.wait_entered();
+
+    let second = inst.invoke_raw(plain_inbound(2, 0, "echo", b"second"));
+    let third = inst.invoke_raw(plain_inbound(3, 0, "echo", b"third"));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        matches!(second.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "外部并发调用应当排队等待，而不是立即返回 Unavailable"
+    );
+
+    gate.release();
+    assert_eq!(
+        first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("第一笔调用没有完成"),
+        status::OK
+    );
+    let out2 = wait_outcome(second);
+    let out3 = wait_outcome(third);
+    assert_eq!(out2.code, status::OK, "{}", text(&out2));
+    assert_eq!(out2.payload, b"second");
+    assert_eq!(out3.code, status::OK, "{}", text(&out3));
+    assert_eq!(out3.payload, b"third");
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 真实内核路径自调用重入立即返回_unavailable_且释放_own_句柄() {
+    let seen = Seen::default();
+    seen.hold.store(true, Ordering::SeqCst);
+    let mut api = fake_host(&seen);
+    let publisher = b"ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k";
+    api.plugin_id = ZBytes::borrowed(b"test.consumer@1.0.0#7q3kx2ab");
+    let data = temp_data("self-reentry-real");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+
+    let first = inst.begin_call(1, "ping", b"wait");
+    wait_entered(&seen);
+
+    // origin 链包含 A -> B -> A（本实例 test.consumer@1.0.0#7q3kx2ab 在链中）：属于重入
+    let mut reentry = plain_inbound(2, 0, "ping", b"loop");
+    reentry.origin = encode_list(&[
+        b"test.driver",
+        b"1.0.0",
+        publisher,
+        b"test.consumer",
+        b"1.0.0",
+        publisher,
+        b"test.mid",
+        b"1.0.0",
+        publisher,
+    ]);
+    reentry.handles = encode_handles(&[55, 66 | handle::BORROW_FLAG]);
+    let out = inst
+        .invoke_raw(reentry)
+        .recv_timeout(Duration::from_secs(2))
+        .expect("自调用重入应当立即完成而非死锁");
+    assert_eq!(out.code, status::UNAVAILABLE, "{}", text(&out));
+    assert!(out.retryable, "自调用重入返回的 Unavailable 必须可重试");
+    assert_eq!(
+        lock(&seen.released).as_slice(),
+        &[55],
+        "被拒绝的重入调用必须释放入站 own 句柄"
+    );
+
+    // 不含本实例的外部调用仍应排队等待，并在第一笔完成后执行
+    let mut external = plain_inbound(3, 0, "open-sid", b"");
+    external.origin = encode_list(&[b"test.driver", b"1.0.0", publisher]);
+    let ext_done = inst.invoke_raw(external);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        matches!(
+            ext_done.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "origin 不含本实例的外部调用应当排队"
+    );
+
+    seen.hold.store(false, Ordering::SeqCst);
+    finish_pending(&seen, ZResult::ok(ZBytes::borrowed(b"pong"), codec::RAW));
+    assert_eq!(
+        first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("第一笔调用没有完成"),
+        status::OK
+    );
+    let ext_out = wait_outcome(ext_done);
+    // stub_open_stream 返回 Unavailable("open_stream 桩")，证明外部调用排到了执行机会
+    assert_eq!(ext_out.code, status::UNAVAILABLE);
+    assert!(
+        text(&ext_out).contains("open_stream 桩"),
+        "{}",
+        text(&ext_out)
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 假内核无_plugin_id_时出站在途期间重入立即返回_unavailable() {
+    let seen = Seen::default();
+    seen.hold.store(true, Ordering::SeqCst);
+    let mut api = fake_host(&seen);
+    api.plugin_id = ZBytes::EMPTY;
+    let data = temp_data("self-reentry-fake");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+
+    let first = inst.begin_call(1, "ping", b"wait");
+    wait_entered(&seen);
+
+    let reentry = wait_outcome(inst.invoke_raw(plain_inbound(2, 0, "ping", b"loop")));
+    assert_eq!(reentry.code, status::UNAVAILABLE, "{}", text(&reentry));
+    assert!(reentry.retryable);
+
+    finish_pending(&seen, ZResult::ok(ZBytes::borrowed(b"pong"), codec::RAW));
+    assert_eq!(
+        first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("第一笔调用没有完成"),
+        status::OK
+    );
+    inst.destroy();
+
+    // 对照：plugin_id 为空但无出站在途（停在 log("hold")）时，外部调用应排队而非拒绝
+    let gate = zpf_loader_wasm::HoldGate::new();
+    let data2 = temp_data("no-plugin-id-queue");
+    let perms2 = permissions(&data2);
+    let inst2 = TestInstance::open(
+        &provider_wasm(),
+        perms2.as_bytes(),
+        Some(std::sync::Arc::clone(&gate)),
+        Some(&api),
+    )
+    .await
+    .expect("装入提供者");
+    let hold_done = inst2.begin_hold(10, b"hold");
+    gate.wait_entered();
+    let queued_done = inst2.invoke_raw(plain_inbound(11, 0, "echo", b"queued-ok"));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        matches!(
+            queued_done.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "无出站在途时应当排队"
+    );
+    gate.release();
+    assert_eq!(
+        hold_done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("hold 未完成"),
+        status::OK
+    );
+    let queued_out = wait_outcome(queued_done);
+    assert_eq!(queued_out.code, status::OK, "{}", text(&queued_out));
+    assert_eq!(queued_out.payload, b"queued-ok");
+    inst2.destroy();
+}
+
+#[tokio::test]
+async fn 排队期间被取消时释放入站句柄并以_cancelled_结束() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let gate = zpf_loader_wasm::HoldGate::new();
+    let data = temp_data("queue-cancel");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(
+        &provider_wasm(),
+        perms.as_bytes(),
+        Some(std::sync::Arc::clone(&gate)),
+        Some(&api),
+    )
+    .await
+    .expect("装入提供者");
+
+    let first = inst.begin_hold(1, b"hold");
+    gate.wait_entered();
+
+    let mut queued = plain_inbound(2, 0, "echo", b"never");
+    queued.handles = encode_handles(&[88, 99 | handle::BORROW_FLAG]);
+    let queued_done = inst.invoke_raw(queued);
+    std::thread::sleep(Duration::from_millis(20));
+    inst.cancel(2);
+
+    let out = queued_done
+        .recv_timeout(Duration::from_secs(2))
+        .expect("排队取消应当在前序调用仍阻塞时立即完成");
+    assert_eq!(out.code, status::CANCELLED, "{}", text(&out));
+    assert_eq!(lock(&seen.released).as_slice(), &[88]);
+
+    gate.release();
+    assert_eq!(
+        first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("第一笔调用没有完成"),
+        status::OK
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 排队期间_deadline_到期返回_deadline_exceeded_未到期则扣减剩余时间() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let gate = zpf_loader_wasm::HoldGate::new();
+    let data = temp_data("queue-deadline");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(
+        &provider_wasm(),
+        perms.as_bytes(),
+        Some(std::sync::Arc::clone(&gate)),
+        Some(&api),
+    )
+    .await
+    .expect("装入提供者");
+
+    let first = inst.begin_hold(1, b"hold");
+    gate.wait_entered();
+
+    let mut expiring = plain_inbound(2, 0, "echo", b"too-late");
+    expiring.deadline_ms = 40;
+    expiring.handles = encode_handles(&[89]);
+    let expiring_done = inst.invoke_raw(expiring);
+
+    let mut surviving = plain_inbound(3, 0, "meta", b"");
+    surviving.deadline_ms = 2_000;
+    let surviving_done = inst.invoke_raw(surviving);
+
+    let exp_out = expiring_done
+        .recv_timeout(Duration::from_secs(2))
+        .expect("排队期间 deadline 到期应当立即完成");
+    assert_eq!(
+        exp_out.code,
+        status::DEADLINE_EXCEEDED,
+        "{}",
+        text(&exp_out)
+    );
+    assert_eq!(lock(&seen.released).as_slice(), &[89]);
+
+    std::thread::sleep(Duration::from_millis(60));
+    gate.release();
+    assert_eq!(
+        first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("第一笔调用没有完成"),
+        status::OK
+    );
+    let surv_out = wait_outcome(surviving_done);
+    assert_eq!(surv_out.code, status::OK, "{}", text(&surv_out));
+    let meta = text(&surv_out);
+    let dl: u64 = meta
+        .split(';')
+        .find_map(|part| part.strip_prefix("deadline="))
+        .expect("meta 含有 deadline")
+        .parse()
+        .expect("deadline 是数字");
+    assert!(
+        (1..2_000).contains(&dl),
+        "排队后传给 guest 的 deadline_ms 应已扣减且至少为 1，实际 {dl}"
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 入站上下文向出站_invoke_传播_origin_traceparent_与_deadline() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let data = temp_data("propagate-scope");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&consumer_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入消费者");
+    let init = inst.begin_init();
+    assert_eq!(
+        init.recv_timeout(Duration::from_secs(10))
+            .expect("init 没有完成"),
+        status::OK
+    );
+
+    let origin = encode_list(&[
+        b"test.driver",
+        b"1.0.0",
+        b"ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k",
+    ]);
+    let mut inbound = plain_inbound(10, 0, "relay-handles", b"x");
+    inbound.origin = origin.clone();
+    inbound.traceparent = b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_vec();
+    inbound.deadline_ms = 500;
+    let out = wait_outcome(inst.invoke_raw(inbound));
+    assert_eq!(out.code, status::OK, "{}", text(&out));
+    assert_eq!(seen.caller_len.load(Ordering::SeqCst), 0);
+    assert_eq!(lock(&seen.origin_bytes).as_slice(), origin.as_slice());
+    assert_eq!(
+        lock(&seen.traceparent_bytes).as_slice(),
+        b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    );
+    let propagated_dl = seen.deadline_ms.load(Ordering::SeqCst);
+    assert!(
+        (1..=500).contains(&propagated_dl),
+        "出站 deadline_ms 应传播入站剩余毫秒数，实际 {propagated_dl}"
+    );
+
+    // guest 显式传入 deadline_ms=42，入站 deadline_ms=15 时取较小值
+    let mut tighter = plain_inbound(11, 0, "ping", b"x");
+    tighter.deadline_ms = 15;
+    let out2 = wait_outcome(inst.invoke_raw(tighter));
+    assert_eq!(out2.code, status::OK, "{}", text(&out2));
+    let merged = seen.deadline_ms.load(Ordering::SeqCst);
+    assert!(
+        (1..=15).contains(&merged),
+        "合并 deadline_ms 应取较小值且至少为 1，实际 {merged}"
+    );
+    inst.destroy();
+}
+
+#[tokio::test]
+async fn 借用位入站句柄用于出站_target_与_release_时剥离借用位() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let data = temp_data("strip-borrow-bit");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&provider_wasm(), perms.as_bytes(), None, Some(&api))
+        .await
+        .expect("装入提供者");
+
+    // 入站句柄置位位 63，guest 调用 obj-keep 再 obj-kept-call + obj-kept-drop：
+    // 传给内核 invoke 的 target 与 release_handle 的编号必须是去掉位 63 的纯编号 7。
+    let mut keep = plain_inbound(20, 0, "obj-keep", b"");
+    keep.handles = encode_handles(&[7 | handle::BORROW_FLAG]);
+    let keep_out = wait_outcome(inst.invoke_raw(keep));
+    assert_eq!(keep_out.code, status::OK, "{}", text(&keep_out));
+    assert_eq!(text(&keep_out), "7");
+
+    let call_out = wait_outcome(inst.invoke_raw(plain_inbound(21, 0, "obj-kept-call", b"")));
+    assert_eq!(call_out.code, status::OK, "{}", text(&call_out));
+    assert_eq!(seen.target.load(Ordering::SeqCst), 7);
+
+    let drop_out = wait_outcome(inst.invoke_raw(plain_inbound(22, 0, "obj-kept-drop", b"")));
+    assert_eq!(drop_out.code, status::OK, "{}", text(&drop_out));
+    assert_eq!(lock(&seen.released).as_slice(), &[7]);
+    inst.destroy();
 }

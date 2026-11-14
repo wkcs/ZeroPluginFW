@@ -801,3 +801,50 @@ fn finish_pending(seen: &Seen) {
         .expect("open_stream 的完成回调还在");
     finish_open(pending);
 }
+
+#[tokio::test]
+async fn 前序调用占用实例时_stream_open_排队等待释放后打开() {
+    let seen = Seen::default();
+    let api = fake_host(&seen);
+    let gate = zpf_loader_wasm::HoldGate::new();
+    let data = temp_data("stream-queue");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(
+        &provider_wasm(),
+        perms.as_bytes(),
+        Some(std::sync::Arc::clone(&gate)),
+        Some(&api),
+    )
+    .await
+    .expect("装入提供者");
+
+    let first = inst.begin_hold(1, b"hold");
+    gate.wait_entered();
+
+    let stream_done = inst.begin_stream(2, 12, "count", b"1", 1, 1024);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        matches!(
+            stream_done.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "外部 stream_open 应当排队等待，而不是立即返回 Unavailable"
+    );
+
+    gate.release();
+    assert_eq!(
+        first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("前序调用未完成"),
+        status::OK
+    );
+    let out = stream_done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("排队后的流打开没有完成");
+    assert_eq!(out.code, status::OK, "{}", text(&out));
+    wait_until(
+        || data_frames(&seen).iter().any(|frame| frame == b"0"),
+        "排队后的 count 流发出首帧",
+    );
+    inst.destroy();
+}

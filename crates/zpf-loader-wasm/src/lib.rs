@@ -1,8 +1,8 @@
 //! Wasm 组件加载器。
 //!
 //! `init` 登记 `kind = wasm`。`load` 实例化实现 `zpf:guest@1` 的组件，
-//! 把适配对象填成 `ZInstance`。池大小固定为 1：guest 重入而没有空闲实例时，
-//! 宿主函数返回可重试的 `Unavailable`，不排队。
+//! 把适配对象填成 `ZInstance`。池大小固定为 1：外部并发调用排队等待 `Store` 锁，
+//! 而宿主函数自调用重入本实例且没有空闲实例时，立即返回可重试的 `Unavailable`。
 
 mod adapter;
 mod bindings;

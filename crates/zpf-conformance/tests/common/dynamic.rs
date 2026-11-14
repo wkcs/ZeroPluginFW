@@ -16,7 +16,10 @@ use zpf_conformance::manifests::{
 use zpf_kernel::boot::{Boot, HOST_TARGET};
 use zpf_kernel::kernel::KernelBuilder;
 
-use super::Options;
+use super::{Options, Runtime};
+
+const ECHO_PROVIDER_WASM_MANIFEST: &str = include_str!("../../plugins/echo-provider-wasm/zpf.toml");
+const ECHO_CONSUMER_WASM_MANIFEST: &str = include_str!("../../plugins/echo-consumer-wasm/zpf.toml");
 
 /// 需要构建成动态库的测试插件（包名）。
 const PLUGIN_CRATES: [&str; 4] = ["echo-provider", "echo-consumer", "bad-abi", "no-entry"];
@@ -95,6 +98,84 @@ pub fn library_path(crate_name: &str) -> PathBuf {
     path
 }
 
+fn wasm_target_installed() -> bool {
+    let output = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("无法运行 rustc 检查目标");
+    if !output.status.success() {
+        return false;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    sysroot.join("lib/rustlib/wasm32-wasip2").is_dir()
+}
+
+/// 构建 wasm 组件用的独立目标目录。
+pub fn wasm_target_dir() -> PathBuf {
+    workspace_root().join("target").join("zpf-conformance-wasm")
+}
+
+fn build_wasm_guest(crate_name: &str) -> PathBuf {
+    if !wasm_target_installed() {
+        panic!("缺少 wasm32-wasip2 目标，请先执行 rustup target add wasm32-wasip2");
+    }
+    let root = workspace_root();
+    let target_dir = wasm_target_dir();
+    let manifest = root
+        .join("crates/zpf-conformance/plugins")
+        .join(crate_name)
+        .join("Cargo.toml");
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target")
+        .arg("wasm32-wasip2")
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .arg("--offline")
+        .output()
+        .unwrap_or_else(|e| panic!("无法运行 cargo build 构建 {crate_name}: {e}"));
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        if combined.contains("can't find crate")
+            || combined.contains("target may not be installed")
+            || combined.contains("is not installed")
+        {
+            panic!(
+                "构建 wasm 组件 {crate_name} 失败，请先执行 rustup target add wasm32-wasip2\n{combined}"
+            );
+        }
+        panic!("构建 wasm 组件 {crate_name} 失败:\n{combined}");
+    }
+    let artifact = target_dir
+        .join("wasm32-wasip2/debug")
+        .join(format!("{}.wasm", crate_name.replace('-', "_")));
+    assert!(
+        artifact.is_file(),
+        "构建之后找不到 wasm 产物 {}: {combined}",
+        artifact.display()
+    );
+    artifact
+}
+
+/// `echo-provider-wasm` 组件产物路径（整个进程只构建一次）。
+pub fn provider_wasm_path() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| build_wasm_guest("echo-provider-wasm"))
+}
+
+/// `echo-consumer-wasm` 组件产物路径（整个进程只构建一次）。
+pub fn consumer_wasm_path() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| build_wasm_guest("echo-consumer-wasm"))
+}
+
 /// 一个临时的应用目录：`zpf.app.toml` 加 `plugins/` 目录来源，随值一起删除。
 pub struct App {
     dir: TempDir,
@@ -107,12 +188,27 @@ impl App {
         Self { dir }
     }
 
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
     pub fn profile_path(&self) -> PathBuf {
         self.dir.path().join("zpf.app.toml")
     }
 
     pub fn plugins_dir(&self) -> PathBuf {
         self.dir.path().join("plugins")
+    }
+
+    /// 把 `wasm` 组件复制到 `plugins/<folder>/artifacts/`，并写入 `manifest` 作为 `zpf.toml`。
+    pub fn install_wasm(&self, folder: &str, manifest: &str, wasm: &Path) -> PathBuf {
+        let root = self.plugins_dir().join(folder);
+        let artifacts = root.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let file_name = wasm.file_name().expect("wasm 产物应当有文件名");
+        fs::copy(wasm, artifacts.join(file_name)).unwrap();
+        fs::write(root.join("zpf.toml"), manifest).unwrap();
+        root
     }
 
     /// 把 `library` 复制到 `plugins/<folder>/artifacts/`，并把 `manifest`（其中的占位目标）改写成
@@ -182,26 +278,61 @@ impl App {
 /// 第二份 provider 与第一份是同一个动态库产物的另一份拷贝，清单由 `echo2_manifest` 派生，
 /// 两个实例的计数器各自独立。
 pub fn builder(options: &Options) -> (KernelBuilder, App) {
-    let provider_lib = library_path("echo-provider");
-    let consumer_lib = library_path("echo-consumer");
     let app = App::new();
+    let needs_wasm_loader = options.provider == Runtime::Wasm || options.consumer == Runtime::Wasm;
 
-    let mut names = vec!["test.echo"];
-    app.install("echo", echo_provider::PLUGIN.manifest, &provider_lib);
-    if options.second_provider {
-        app.install(
-            "echo2",
-            &echo2_manifest(echo_provider::PLUGIN.manifest),
-            &provider_lib,
-        );
-        names.push("test.echo2");
+    let mut names = Vec::new();
+    if needs_wasm_loader {
+        names.push("zpf.loader.wasm");
     }
-    app.install("consumer", echo_consumer::PLUGIN.manifest, &consumer_lib);
+
+    match options.provider {
+        Runtime::Native => {
+            let provider_lib = library_path("echo-provider");
+            app.install("echo", echo_provider::PLUGIN.manifest, &provider_lib);
+            names.push("test.echo");
+            if options.second_provider {
+                app.install(
+                    "echo2",
+                    &echo2_manifest(echo_provider::PLUGIN.manifest),
+                    &provider_lib,
+                );
+                names.push("test.echo2");
+            }
+        }
+        Runtime::Wasm => {
+            let provider_wasm = provider_wasm_path();
+            app.install_wasm("echo", ECHO_PROVIDER_WASM_MANIFEST, provider_wasm);
+            names.push("test.echo");
+            if options.second_provider {
+                app.install_wasm(
+                    "echo2",
+                    &echo2_manifest(ECHO_PROVIDER_WASM_MANIFEST),
+                    provider_wasm,
+                );
+                names.push("test.echo2");
+            }
+        }
+    }
+
+    match options.consumer {
+        Runtime::Native => {
+            let consumer_lib = library_path("echo-consumer");
+            app.install("consumer", echo_consumer::PLUGIN.manifest, &consumer_lib);
+        }
+        Runtime::Wasm => {
+            let consumer_wasm = consumer_wasm_path();
+            app.install_wasm("consumer", ECHO_CONSUMER_WASM_MANIFEST, consumer_wasm);
+        }
+    }
     names.push("test.consumer");
 
     app.write_profile(&names, options.initial_credit);
-    let builder = app
-        .boot()
+    let mut boot = app.boot();
+    if needs_wasm_loader {
+        boot = boot.static_plugin(&zpf_loader_wasm::PLUGIN);
+    }
+    let builder = boot
         .into_builder()
         .unwrap_or_else(|e| panic!("Boot 失败: {e}"));
     (builder, app)

@@ -37,6 +37,9 @@ when = "lazy"
 [[requires]]
 interface = "test.consumer/relay@^1"
 when = "lazy"
+
+[[provides]]
+interface = "test.driver/probe@1.0.0"
 "#
     )
 }
@@ -45,14 +48,22 @@ when = "lazy"
 /// 并通过 `[contracts] "test.echo"` 声明实现同一个接口 `test.echo/echo@1.0.0`。
 ///
 /// 两份清单、同一份代码：两个实例各自独立，回显前缀不同（取自各自的插件名）。
-/// 动态加载测试（C6）用同一个函数得到第二份清单，再把 `[runtime.native.targets]` 改成真实产物路径。
+/// 动态加载测试（C6）与 wasm 测试都用同一个函数得到第二份清单。
 pub fn echo2_manifest(base: &str) -> String {
     let renamed = base.replace("name = \"test.echo\"", "name = \"test.echo2\"");
     assert_ne!(
         renamed, base,
         "echo-provider 的清单里没有找到 name = \"test.echo\""
     );
-    format!("{renamed}\n[contracts]\n\"test.echo\" = \"^1\"\n")
+    if renamed.contains("\n[contracts]\n") {
+        renamed.replacen(
+            "\n[contracts]\n",
+            "\n[contracts]\n\"test.echo\" = \"^1\"\n",
+            1,
+        )
+    } else {
+        format!("{renamed}\n[contracts]\n\"test.echo\" = \"^1\"\n")
+    }
 }
 
 /// 测试插件清单里占位目标三元组的名字（见各插件 `zpf.toml` 里 `[runtime.native.targets]` 的注释）。
@@ -199,5 +210,13 @@ mod tests {
         assert_eq!(second.plugin.name, "test.echo2");
         assert_eq!(second.provides[0].interface, "test.echo/echo@1.0.0");
         assert!(second.contracts.contains_key("test.echo"));
+
+        let wasm_base = include_str!("../plugins/echo-provider-wasm/zpf.toml");
+        let wasm_second = parse(&echo2_manifest(wasm_base));
+        assert_eq!(wasm_second.plugin.name, "test.echo2");
+        assert_eq!(wasm_second.plugin.publisher, PUBLISHER);
+        assert_eq!(wasm_second.provides[0].interface, "test.echo/echo@1.0.0");
+        assert!(wasm_second.contracts.contains_key("test.echo"));
+        assert!(wasm_second.contracts.contains_key("test.driver"));
     }
 }
