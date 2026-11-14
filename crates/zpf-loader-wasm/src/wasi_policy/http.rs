@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use wasmtime::component::{HasData, Resource};
+use wasmtime::component::{HasData, Resource, ResourceTable};
 use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, DynPollable};
 use wasmtime_wasi_http::p2::bindings::http::{
     self,
@@ -55,14 +55,20 @@ impl http::outgoing_handler::Host for PolicyHttpView<'_> {
         }
 
         // 上游 wasmtime-wasi-http 46.0.3 只对 options 调用 table.get 而未 delete，
-        // 这里记下 rep 并在底层 handle 返回后兜底删除，防止长生命周期 Store 泄漏槽位。
-        let opts_rep = options.as_ref().map(Resource::rep);
+        // 这里记下 owned rep 并在底层 handle 返回后按类型检查兜底删除，防止长生命周期 Store 泄漏槽位。
+        let opts_rep = options.as_ref().filter(|o| o.owned()).map(Resource::rep);
         let result = http::outgoing_handler::Host::handle(&mut self.inner, request_id, options);
         if let Some(rep) = opts_rep {
-            let leftover = Resource::<HostRequestOptions>::new_own(rep);
-            let _ = self.inner.table.delete(leftover);
+            reclaim_leftover_options(self.inner.table, rep);
         }
         result
+    }
+}
+
+fn reclaim_leftover_options(table: &mut ResourceTable, rep: u32) {
+    let leftover = Resource::<HostRequestOptions>::new_own(rep);
+    if table.get(&leftover).is_ok() {
+        let _ = table.delete(leftover);
     }
 }
 
@@ -272,5 +278,40 @@ mod tests {
         assert!(http_request_target(Some(&Scheme::Http), Some("user@127.0.0.1:9")).is_none());
         assert!(http_request_target(Some(&Scheme::Http), Some("")).is_none());
         assert!(http_request_target(Some(&Scheme::Other("ftp".into())), Some("a:21")).is_none());
+    }
+
+    #[test]
+    fn 兜底回收_request_options_时仅删除原类型而不误删复用槽位的新资源() {
+        let mut table = ResourceTable::new();
+
+        // 1. 槽位仍为未消费的 HostRequestOptions 时，应被干净删除
+        let opts = table.push(HostRequestOptions::default()).unwrap();
+        let rep = opts.rep();
+        reclaim_leftover_options(&mut table, rep);
+        assert!(table.is_empty(), "残留的 HostRequestOptions 应被兜底回收");
+
+        // 2. 若底层已删除 HostRequestOptions 并将同一 rep 复用给返回值 HostFutureIncomingResponse，
+        //    不得因盲目 table.delete 而把新资源误删成悬空句柄
+        let opts2 = table.push(HostRequestOptions::default()).unwrap();
+        let rep2 = opts2.rep();
+        let _ = table.delete(opts2).unwrap();
+        let reused_resp = table
+            .push(HostFutureIncomingResponse::ready(Ok(Err(
+                HttpErrorCode::ConnectionRefused,
+            ))))
+            .unwrap();
+        assert_eq!(
+            reused_resp.rep(),
+            rep2,
+            "ResourceTable 空闲链表应复用刚释放的槽位"
+        );
+
+        reclaim_leftover_options(&mut table, rep2);
+        assert!(
+            table.get(&reused_resp).is_ok(),
+            "复用同一 rep 的 HostFutureIncomingResponse 绝不能被误删"
+        );
+        let _ = table.delete(reused_resp).unwrap();
+        assert!(table.is_empty());
     }
 }
