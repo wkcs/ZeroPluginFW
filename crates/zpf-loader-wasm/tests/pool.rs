@@ -1081,6 +1081,11 @@ async fn invalid_options_and_conflicts_fail_load_with_invalid_argument() {
             0,
         ),
         (
+            "pooled-oversized",
+            b"concurrency = \"pooled\"\npool_size = 1025\n",
+            0,
+        ),
+        (
             "pooled-negative-size",
             b"concurrency = \"pooled\"\npool_size = -1\n",
             0,
@@ -1583,7 +1588,7 @@ async fn issue2_acquire_slot_relays_wakeup_when_queued_waiter_cancels_or_expires
         .await
         .expect("装入 serial 实例");
 
-    // 1. 排队者取消接力：连续多轮触发“cancel(c2) 后立即释放 c1”（命中 until_stopped 5ms 轮询窗）
+    // 1. 排队者取消接力：通过 wait_queued_waiters 精确等待 c2、c3 依序入队，再触发取消与释放
     for round in 0..8u64 {
         let base = round * 10 + 1;
         let tag = format!("hold-r{round}");
@@ -1591,56 +1596,65 @@ async fn issue2_acquire_slot_relays_wakeup_when_queued_waiter_cancels_or_expires
         assert!(hub.wait_until_entered(&tag, Duration::from_secs(5)));
 
         let c2 = inst.invoke_raw(plain_inbound(base + 1, "slot-ping", b"queued-cancel"));
-        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            inst.wait_queued_waiters(1, Duration::from_secs(5)),
+            "c2 应进入排队队列队头"
+        );
         let c3 = inst.invoke_raw(plain_inbound(base + 2, "slot-ping", b"queued-survivor"));
-        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            inst.wait_queued_waiters(2, Duration::from_secs(5)),
+            "c3 应排在 c2 之后进入排队队列"
+        );
 
         // 先置位 c2 的取消原子位，紧接着立刻释放 c1 触发 SlotLease::drop -> notify_one()
         inst.cancel(base + 1);
         assert!(hub.release_one(&tag, b"released"));
 
         assert_eq!(
-            c1.recv_timeout(Duration::from_secs(2))
+            c1.recv_timeout(Duration::from_secs(5))
                 .expect("c1 完成")
                 .code,
             status::OK
         );
         assert_eq!(
-            c2.recv_timeout(Duration::from_secs(2))
+            c2.recv_timeout(Duration::from_secs(5))
                 .expect("c2 取消返回")
                 .code,
             status::CANCELLED
         );
         let out3 = c3
-            .recv_timeout(Duration::from_millis(800))
+            .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| panic!("第 {round} 轮：排在后面的 c3 未收到接力唤醒而挂死！"));
         assert_eq!(out3.code, status::OK, "{}", text(&out3));
     }
 
-    // 2. 排队者短 deadline 到期接力：c2 因 deadline 超时退出后，c3 同样在 c1 释放后正常完成
+    // 2. 排队者 deadline 到期退出：精确确认 c2、c3 已入队，等 c2 因 deadline 退出后释放 c1，c3 正常完成
+    //    （单步精确命中“先吃 notify_one 再因 deadline 退出接力”的时钟边界已由 pool::tests 暂停时钟单测覆盖）
     {
         let c1 = inst.invoke_raw(plain_inbound(200, "park-invoke", b"hold-dl"));
         assert!(hub.wait_until_entered("hold-dl", Duration::from_secs(5)));
 
         let mut c2_req = plain_inbound(201, "slot-ping", b"queued-dl");
-        c2_req.deadline_ms = 25;
+        c2_req.deadline_ms = 120;
         let c2 = inst.invoke_raw(c2_req);
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(inst.wait_queued_waiters(1, Duration::from_secs(5)));
         let c3 = inst.invoke_raw(plain_inbound(202, "slot-ping", b"after-dl"));
+        assert!(inst.wait_queued_waiters(2, Duration::from_secs(5)));
 
-        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            c2.recv_timeout(Duration::from_secs(5))
+                .expect("c2 排队超时返回")
+                .code,
+            status::DEADLINE_EXCEEDED
+        );
         assert!(hub.release_one("hold-dl", b"ok"));
 
         assert_eq!(
-            c1.recv_timeout(Duration::from_secs(2)).unwrap().code,
+            c1.recv_timeout(Duration::from_secs(5)).unwrap().code,
             status::OK
         );
-        assert_eq!(
-            c2.recv_timeout(Duration::from_secs(2)).unwrap().code,
-            status::DEADLINE_EXCEEDED
-        );
         let out3 = c3
-            .recv_timeout(Duration::from_millis(800))
+            .recv_timeout(Duration::from_secs(5))
             .expect("deadline 超时的排队者退出后 c3 必须正常唤醒完成");
         assert_eq!(out3.code, status::OK, "{}", text(&out3));
     }

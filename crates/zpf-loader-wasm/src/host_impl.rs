@@ -11,14 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use zpf_abi::{
-    codec, handle, status, ZBytes, ZCall, ZCompletion, ZHostApi, ZResult, ZStreamParams,
-};
+use zpf_abi::{handle, status, ZBytes, ZCall, ZCompletion, ZHostApi, ZResult, ZStreamParams};
 
 use crate::bindings::zpf::guest::host::Host;
 use crate::bindings::zpf::guest::types::{Codec, Error, Frame, Metadata, Reply};
 use crate::state::{HostSlot, InboundScope, OutboundCallIdGuard, PoolRegistrations, State};
 use crate::streams::{InFrame, StreamSlot};
+use crate::wire::{codec_from_u8, codec_to_u8, encode_handles};
 
 fn host_error(code: u32, message: impl Into<String>, retryable: bool) -> Error {
     Error {
@@ -181,26 +180,6 @@ fn encode_list<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<u8>,
     Ok(out)
 }
 
-fn encode_handles(ids: &[u64]) -> Vec<u8> {
-    ids.iter().copied().flat_map(u64::to_le_bytes).collect()
-}
-
-fn codec_byte(value: Codec) -> u8 {
-    match value {
-        Codec::Cbor => codec::CBOR,
-        Codec::Json => codec::JSON,
-        Codec::Raw => codec::RAW,
-    }
-}
-
-fn codec_from_byte(value: u8) -> Codec {
-    match value {
-        codec::CBOR => Codec::Cbor,
-        codec::JSON => Codec::Json,
-        _ => Codec::Raw,
-    }
-}
-
 fn call_is_stopped(shutdown: &AtomicBool, call_stop: &AtomicBool) -> bool {
     shutdown.load(Ordering::SeqCst) || call_stop.load(Ordering::SeqCst)
 }
@@ -351,6 +330,7 @@ pub(crate) fn log_via_slot(slot: HostSlot, level: u32, message: &str) {
         return;
     };
     let bytes = ZBytes::borrowed(message.as_bytes());
+    // SAFETY: `table` 已校验非空且 `size` 覆盖 `log` 字段；`bytes` 借用的 `message` 在本次同步调用期间有效。
     unsafe { log_fn(table.host.0, level, bytes) };
 }
 
@@ -369,6 +349,7 @@ pub(crate) fn release_handles_via_slot(slot: HostSlot, ids: &[u64]) {
     };
     for id in ids {
         if *id & handle::BORROW_FLAG == 0 {
+            // SAFETY: `table` 已校验覆盖 `release_handle`，`table.host.0` 在实例存活期间有效且支持并发调用。
             let result = unsafe { release(table.host.0, *id) };
             let _ = take_result(result);
         }
@@ -459,6 +440,7 @@ impl Host for State {
                 )
             },
             |reg_id| {
+                // SAFETY: `open_table` 与 `read_field` 已验证 `unregister_fn` 与 `host` 有效；宿主 `unregister` 为同步无重入调用。
                 let value = take_result(unsafe { unregister_fn(host, reg_id) });
                 if value.code == status::OK {
                     Ok(())
@@ -559,7 +541,7 @@ impl Host for State {
             call_id: host_call_id,
             method: ZBytes::borrowed(method.as_bytes()),
             payload: ZBytes::borrowed(&payload),
-            codec: codec_byte(codec),
+            codec: codec_to_u8(codec),
             _pad: [0; 7],
             // caller 留空由内核填写；origin 传播当前入站调用链的原始字节。
             caller: ZBytes::EMPTY,
@@ -621,6 +603,7 @@ impl Host for State {
         else {
             return;
         };
+        // SAFETY: `table` 已校验覆盖 `cancel` 字段；`host_call_id` 为本槽位已登记的在途出站调用编号。
         unsafe { cancel(table.host.0, host_call_id) };
     }
 
@@ -670,7 +653,7 @@ impl Host for State {
             call_id: host_call_id,
             method: ZBytes::borrowed(method.as_bytes()),
             payload: ZBytes::borrowed(&payload),
-            codec: codec_byte(codec),
+            codec: codec_to_u8(codec),
             _pad: [0; 7],
             caller: ZBytes::EMPTY,
             origin: ZBytes::borrowed(&out_meta.origin),
@@ -972,13 +955,15 @@ fn invoke_reply(value: HostValue) -> Result<Reply, Error> {
     let handles = decode_u64s(&value.handles)?;
     Ok(Reply {
         payload: value.payload,
-        codec: codec_from_byte(value.codec),
+        codec: codec_from_u8(value.codec),
         handles,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use zpf_abi::codec;
+
     use super::*;
 
     struct Rec(Mutex<Vec<u64>>);

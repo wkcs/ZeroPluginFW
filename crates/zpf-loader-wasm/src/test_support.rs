@@ -270,6 +270,16 @@ impl TestInstance {
         adapter.streams().contains(sid)
     }
 
+    /// 等待当前在池调度器上排队的调用数至少达到 `target`（不自旋、不靠固定 `sleep` 猜先后）。
+    pub fn wait_queued_waiters(&self, target: usize, timeout: std::time::Duration) -> bool {
+        if self.this.is_null() {
+            return false;
+        }
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        let adapter = unsafe { clone_adapter(self.this) };
+        adapter.wait_queued_waiters(target, timeout)
+    }
+
     pub fn canceller(&self) -> CallCanceller {
         CallCanceller { this: self.this }
     }

@@ -102,6 +102,10 @@ impl Adapter {
         self.pool.streams()
     }
 
+    pub(crate) fn wait_queued_waiters(&self, target: usize, timeout: std::time::Duration) -> bool {
+        self.pool.wait_queued_waiters(target, timeout)
+    }
+
     /// 走 `probe`。该方法会在载荷后附加 `|zpf-guest`，用来确认调用进了 guest。
     /// `echo` 原样返回，不能用来做这个判断。
     pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {

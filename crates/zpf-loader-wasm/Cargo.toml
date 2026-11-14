@@ -25,5 +25,5 @@ wasmtime-wasi-http = "46"
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 zpf-abi.workspace = true
