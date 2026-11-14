@@ -191,6 +191,29 @@ impl TestInstance {
         initial_credit: u32,
         max_frame_size: u32,
     ) -> std::sync::mpsc::Receiver<GuestOutcome> {
+        self.begin_stream_with_deadline(
+            call_id,
+            sid,
+            method,
+            payload,
+            initial_credit,
+            max_frame_size,
+            0,
+        )
+    }
+
+    /// 内核打开一条带 `deadline_ms`（0 表示无调用级期限）的入站流。
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_stream_with_deadline(
+        &self,
+        call_id: u64,
+        sid: u64,
+        method: &str,
+        payload: &[u8],
+        initial_credit: u32,
+        max_frame_size: u32,
+        deadline_ms: u64,
+    ) -> std::sync::mpsc::Receiver<GuestOutcome> {
         let (tx, rx) = std::sync::mpsc::channel();
         let done = ZCompletion {
             ctx: Box::into_raw(Box::new(tx)).cast(),
@@ -207,7 +230,7 @@ impl TestInstance {
             traceparent: ZBytes::EMPTY,
             headers: ZBytes::EMPTY,
             handles: ZBytes::EMPTY,
-            deadline_ms: 0,
+            deadline_ms,
             object_id: 0,
         };
         let params = ZStreamParams {
@@ -278,6 +301,16 @@ impl TestInstance {
         // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
         let adapter = unsafe { clone_adapter(self.this) };
         adapter.wait_queued_waiters(target, timeout)
+    }
+
+    /// 判断在该实例的 `[runtime.wasm]` 配置下，给定调用级 deadline 是否会武装 epoch。
+    pub fn epoch_armed(&self, call_deadline: Option<std::time::Duration>) -> bool {
+        if self.this.is_null() {
+            return false;
+        }
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        let adapter = unsafe { clone_adapter(self.this) };
+        adapter.epoch_armed(call_deadline)
     }
 
     pub fn canceller(&self) -> CallCanceller {

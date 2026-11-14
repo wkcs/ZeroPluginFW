@@ -370,6 +370,146 @@ pub(crate) struct SharedSlotDeps {
     pub(crate) streams: Arc<StreamHub>,
 }
 
+/// 单次 guest 入口的独立 epoch 期限跟踪器。
+///
+/// - 每个 `Store` 每次调用拥有独立的 `EpochTracker`，隔离其它 `Store` 的全局 `Engine::increment_epoch()`；
+/// - 当挂起在宿主导入（`invoke`、`stream-open`、`stream-read`、`stream-write`）上的合作型 guest
+///   因取消或流级 `DeadlineExceeded` 被唤醒返回时，至多给予一次短暂收尾窗口完成句柄释放与优雅退出，
+///   避免在返回瞬间误杀健康实例；若收尾窗口耗尽仍不退出则照常触发 `Trap::Interrupt` 并重建实例。
+pub(crate) struct EpochTracker {
+    engine: Option<wasmtime::Engine>,
+    armed: AtomicBool,
+    expired: AtomicBool,
+    grace_granted: AtomicBool,
+    generation: AtomicUsize,
+    timers: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl EpochTracker {
+    pub(crate) fn unarmed() -> Arc<Self> {
+        Arc::new(Self {
+            engine: None,
+            armed: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
+            grace_granted: AtomicBool::new(false),
+            generation: AtomicUsize::new(0),
+            timers: StdMutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn armed(engine: wasmtime::Engine) -> Arc<Self> {
+        Arc::new(Self {
+            engine: Some(engine),
+            armed: AtomicBool::new(true),
+            expired: AtomicBool::new(false),
+            grace_granted: AtomicBool::new(false),
+            generation: AtomicUsize::new(0),
+            timers: StdMutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn schedule(self: &Arc<Self>, dur: Duration) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let gen_id = self.generation.load(Ordering::SeqCst);
+        if dur.is_zero() {
+            self.expired.store(true, Ordering::SeqCst);
+            engine.increment_epoch();
+        }
+        let me = Arc::clone(self);
+        let handle = crate::load::epoch_timer_runtime().spawn(async move {
+            if !dur.is_zero() {
+                tokio::time::sleep(dur).await;
+            }
+            if !me.armed.load(Ordering::SeqCst) || me.generation.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            me.expired.store(true, Ordering::SeqCst);
+            engine.increment_epoch();
+            // 消除 `epoch_deadline_callback` 刚读完 `expired == false` 准备返回 `Continue(1)` 时
+            // 恰好遇上本次 `increment_epoch()` 的纳秒级 TOCTOU 窗口：只要调用尚未退出销毁守卫，
+            // 每 2ms 补发一次推进，确保必能跨过 `Continue(1)` 设定的目标步长。
+            let mut retry = tokio::time::interval(Duration::from_millis(2));
+            retry.tick().await;
+            while me.armed.load(Ordering::SeqCst) && me.generation.load(Ordering::SeqCst) == gen_id
+            {
+                retry.tick().await;
+                if me.armed.load(Ordering::SeqCst) && me.generation.load(Ordering::SeqCst) == gen_id
+                {
+                    engine.increment_epoch();
+                }
+            }
+        });
+        self.timers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(handle);
+    }
+
+    /// 挂起中的宿主导入向 guest 返回取消或超时错误前，至多刷新一次短暂收尾宽限。
+    pub(crate) fn grant_cleanup_grace(self: &Arc<Self>, grace: Duration) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        if self
+            .grace_granted
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.expired.store(false, Ordering::SeqCst);
+        let mut timers = self.timers.lock().unwrap_or_else(|err| err.into_inner());
+        for handle in timers.drain(..) {
+            handle.abort();
+        }
+        let me = Arc::clone(self);
+        timers.push(crate::load::epoch_timer_runtime().spawn(async move {
+            tokio::time::sleep(grace).await;
+            if !me.armed.load(Ordering::SeqCst) || me.generation.load(Ordering::SeqCst) != next_gen
+            {
+                return;
+            }
+            me.expired.store(true, Ordering::SeqCst);
+            engine.increment_epoch();
+            let mut retry = tokio::time::interval(Duration::from_millis(2));
+            retry.tick().await;
+            while me.armed.load(Ordering::SeqCst)
+                && me.generation.load(Ordering::SeqCst) == next_gen
+            {
+                retry.tick().await;
+                if me.armed.load(Ordering::SeqCst)
+                    && me.generation.load(Ordering::SeqCst) == next_gen
+                {
+                    engine.increment_epoch();
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let mut timers = self.timers.lock().unwrap_or_else(|err| err.into_inner());
+        for handle in timers.drain(..) {
+            handle.abort();
+        }
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
+    }
+}
+
 /// 实例的宿主状态：WASI、HTTP、内存限制器，以及这次调用的取消标记与传播上下文。
 pub struct State {
     slot_index: usize,
@@ -382,6 +522,8 @@ pub struct State {
     shutdown: Arc<AtomicBool>,
     /// 当前 guest 入口的取消标记。入口结束就换掉，不能留到下一次。
     call_stop: Arc<AtomicBool>,
+    /// 当前入口独立的 epoch 期限跟踪器。
+    epoch_tracker: Arc<EpochTracker>,
     /// 当前入站调用的传播作用域。非调用入口（init/start/stop）或离开入口后为空。
     inbound_scope: InboundScope,
     /// 整个池当前正在等待内核完成的出站调用数（`invoke` / `stream_open`）。
@@ -408,6 +550,7 @@ impl State {
             allowed_net: deps.allowed_net,
             shutdown: deps.shutdown,
             call_stop: Arc::new(AtomicBool::new(false)),
+            epoch_tracker: EpochTracker::unarmed(),
             inbound_scope: InboundScope::default(),
             outbound_inflight: deps.outbound_inflight,
             outbound_ids: deps.outbound_ids,
@@ -473,7 +616,30 @@ impl State {
     /// 入口结束。丢掉这次的标记与入站上下文，避免串到下一次入口。
     pub(crate) fn unbind_entry(&mut self) {
         self.call_stop = Arc::new(AtomicBool::new(false));
+        self.disarm_epoch();
         self.inbound_scope = InboundScope::default();
+    }
+
+    pub(crate) fn set_epoch_tracker(&mut self, tracker: Arc<EpochTracker>) {
+        self.epoch_tracker = tracker;
+    }
+
+    pub(crate) fn disarm_epoch(&mut self) {
+        self.epoch_tracker.cancel_all();
+        self.epoch_tracker = EpochTracker::unarmed();
+    }
+
+    pub(crate) fn grant_cleanup_grace(&self) {
+        self.epoch_tracker
+            .grant_cleanup_grace(Duration::from_millis(25));
+    }
+
+    pub(crate) fn is_epoch_armed(&self) -> bool {
+        self.epoch_tracker.is_armed()
+    }
+
+    pub(crate) fn is_epoch_expired(&self) -> bool {
+        self.epoch_tracker.is_expired()
     }
 
     pub(crate) fn inbound_scope(&self) -> &InboundScope {

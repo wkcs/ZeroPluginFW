@@ -789,3 +789,357 @@ async fn wasm_stateful_upgrade_with_pooled_concurrency_fails_during_boot() {
 
     kernel.shutdown().await;
 }
+
+/// spec 7、8 & 9.1：经真实内核 `Boot` 验证 `epoch_deadline`、调用级 `deadline`、`fuel` 打断死循环后
+/// 分别返回 `DeadlineExceeded` / `ResourceExhausted`（不计入连续 trap，即使 `restart = "never"` 插件仍保持 `Active`），
+/// 新实例重放 `init` / `start` 后后续普通调用成功；而当换实例时 `init` 或 `start` 失败则返回 fatal `PluginFault`，
+/// 内核将插件置为 `Failed`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasm_epoch_and_fuel_interrupt_spin_keep_plugin_active_and_fail_on_bad_rebuild() {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use common::dynamic::{wasi_probe_wasm_path, App};
+    use tokio::time::Instant;
+    use zpf_conformance::manifests::PUBLISHER;
+    use zpf_conformance::DriverFactory;
+    use zpf_kernel::error::ErrorCode;
+    use zpf_kernel::instance::Codec;
+    use zpf_kernel::router::{BindMode, InvokeOpts};
+    use zpf_kernel::state::PluginState;
+    use zpf_kernel::stream::Frame;
+
+    // 1. epoch_deadline = "50ms"（restart = "never" 证明 epoch 替换不消耗连续 trap 配额）
+    {
+        let app = App::new();
+        let manifest = format!(
+            "schema = 1\n\n[plugin]\nname = \"test.epoch-probe\"\nversion = \"1.0.0\"\n\
+             publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+             entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n\
+             [runtime.lifecycle]\nrestart = \"never\"\n\n\
+             [runtime.wasm]\nepoch_deadline = \"50ms\"\n\n\
+             [contracts]\n\"test.echo\" = \"^1\"\n\n\
+             [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n"
+        );
+        app.install_wasm("epoch-probe", &manifest, wasi_probe_wasm_path());
+        app.write_profile(&["zpf.loader.wasm", "test.epoch-probe"], None);
+
+        let driver = DriverFactory::new();
+        let kernel = app
+            .boot()
+            .static_plugin(&zpf_loader_wasm::PLUGIN)
+            .into_builder()
+            .unwrap()
+            .plugin(driver.spec())
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let host = driver.host();
+        let svc = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.invoke(svc, "spin", Bytes::new(), Codec::Raw, InvokeOpts::default()),
+        )
+        .await
+        .expect("epoch_deadline 应在 2s 内打断 spin")
+        .expect_err("spin 应返回错误");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{err}");
+        assert!(!err.retryable, "{err}");
+
+        let ok = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.invoke(
+                svc,
+                "slot-ping",
+                Bytes::from_static(b"after-epoch"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            ),
+        )
+        .await
+        .expect("普通调用不应卡住")
+        .expect("重建后普通调用应成功");
+        assert_eq!(
+            String::from_utf8_lossy(&ok.payload),
+            "seq=1;started=true;config=;tag=after-epoch"
+        );
+        let st = kernel
+            .status()
+            .into_iter()
+            .find(|s| s.name == "test.epoch-probe")
+            .unwrap();
+        assert_eq!(st.state, PluginState::Active, "{st:?}");
+
+        let _ = host.release(svc);
+        kernel.shutdown().await;
+    }
+
+    // 2. 未配置 epoch_deadline，仅靠调用级 deadline（40ms）打断 spin（及入站流）并恢复
+    {
+        let app = App::new();
+        let manifest = format!(
+            "schema = 1\n\n[plugin]\nname = \"test.call-dl-probe\"\nversion = \"1.0.0\"\n\
+             publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+             entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n\
+             [runtime.lifecycle]\nrestart = \"never\"\n\n\
+             [contracts]\n\"test.echo\" = \"^1\"\n\n\
+             [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n"
+        );
+        app.install_wasm("call-dl-probe", &manifest, wasi_probe_wasm_path());
+        app.write_profile(&["zpf.loader.wasm", "test.call-dl-probe"], None);
+
+        let driver = DriverFactory::new();
+        let kernel = app
+            .boot()
+            .static_plugin(&zpf_loader_wasm::PLUGIN)
+            .into_builder()
+            .unwrap()
+            .plugin(driver.spec())
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let host = driver.host();
+        let svc = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+
+        let opts = InvokeOpts {
+            deadline: Some(Instant::now() + Duration::from_millis(40)),
+            ..InvokeOpts::default()
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.invoke(svc, "spin", Bytes::new(), Codec::Raw, opts),
+        )
+        .await
+        .expect("调用级 deadline 应在 2s 内打断 spin")
+        .expect_err("spin 应超时");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{err}");
+        assert!(!err.retryable);
+
+        let ok = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.invoke(
+                svc,
+                "slot-ping",
+                Bytes::from_static(b"after-call-dl"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            ),
+        )
+        .await
+        .expect("重建后调用不应卡住")
+        .expect("重建后普通调用应成功");
+        assert_eq!(
+            String::from_utf8_lossy(&ok.payload),
+            "seq=1;started=true;config=;tag=after-call-dl"
+        );
+        let st = kernel
+            .status()
+            .into_iter()
+            .find(|s| s.name == "test.call-dl-probe")
+            .unwrap();
+        assert_eq!(st.state, PluginState::Active, "{st:?}");
+
+        let _ = host.release(svc);
+        kernel.shutdown().await;
+    }
+
+    // 3. fuel = 1000 打断 spin 返回 ResourceExhausted；以及 fuel = 200_000 下打断一元与流后普通调用恢复，
+    //    随后武装重建 start 失败使换实例返回 fatal PluginFault 并将插件置为 Failed
+    {
+        let app = App::new();
+        let manifest_1000 = format!(
+            "schema = 1\n\n[plugin]\nname = \"test.fuel-small\"\nversion = \"1.0.0\"\n\
+             publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+             entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n\
+             [runtime.lifecycle]\nrestart = \"never\"\n\n\
+             [runtime.wasm]\nfuel = 1000\n\n\
+             [contracts]\n\"test.echo\" = \"^1\"\n\n\
+             [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n"
+        );
+        let manifest_200k = format!(
+            "schema = 1\n\n[plugin]\nname = \"test.fuel-probe\"\nversion = \"1.0.0\"\n\
+             publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+             entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n\
+             [runtime.lifecycle]\nrestart = \"never\"\n\n\
+             [runtime.wasm]\nfuel = 200000\n\n\
+             [contracts]\n\"test.echo\" = \"^1\"\n\n\
+             [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n"
+        );
+        app.install_wasm("fuel-small", &manifest_1000, wasi_probe_wasm_path());
+        app.install_wasm("fuel-probe", &manifest_200k, wasi_probe_wasm_path());
+        app.write_profile(
+            &["zpf.loader.wasm", "test.fuel-small", "test.fuel-probe"],
+            None,
+        );
+
+        let driver = DriverFactory::new();
+        let kernel = app
+            .boot()
+            .static_plugin(&zpf_loader_wasm::PLUGIN)
+            .into_builder()
+            .unwrap()
+            .plugin(driver.spec())
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let host = driver.host();
+        let small = host
+            .lookup_one(
+                "test.echo/echo@^1",
+                Some("zpf.provider=test.fuel-small"),
+                BindMode::Rebindable,
+            )
+            .unwrap();
+        let err_1000 = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.invoke(
+                small,
+                "spin",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            ),
+        )
+        .await
+        .expect("fuel = 1000 应打断 spin")
+        .expect_err("spin 应耗尽 fuel");
+        assert_eq!(err_1000.code, ErrorCode::ResourceExhausted, "{err_1000}");
+        assert!(!err_1000.retryable);
+        assert_eq!(
+            kernel
+                .status()
+                .into_iter()
+                .find(|s| s.name == "test.fuel-small")
+                .unwrap()
+                .state,
+            PluginState::Active
+        );
+
+        let svc = host
+            .lookup_one(
+                "test.echo/echo@^1",
+                Some("zpf.provider=test.fuel-probe"),
+                BindMode::Rebindable,
+            )
+            .unwrap();
+        let fuel_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.invoke(svc, "spin", Bytes::new(), Codec::Raw, InvokeOpts::default()),
+        )
+        .await
+        .expect("fuel 应打断 spin")
+        .expect_err("spin 应耗尽 fuel");
+        assert_eq!(fuel_err.code, ErrorCode::ResourceExhausted);
+        assert!(!fuel_err.retryable);
+
+        // 重建后普通调用与流调用均恢复正常，插件保持 Active
+        let ping_ok = host
+            .invoke(
+                svc,
+                "slot-ping",
+                Bytes::from_static(b"after-fuel"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect("fuel 重建后普通调用应成功");
+        assert_eq!(
+            String::from_utf8_lossy(&ping_ok.payload),
+            "seq=1;started=true;config=;tag=after-fuel"
+        );
+
+        let stream_err = match host
+            .open_stream(
+                svc,
+                "stream-spin-open",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("stream-spin-open 必须在打开时耗尽 fuel 失败"),
+        };
+        assert_eq!(stream_err.code, ErrorCode::ResourceExhausted);
+
+        let mut end = host
+            .open_stream(
+                svc,
+                "stream-echo",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect("流耗尽重建后 stream-echo 应打开成功");
+        end.tx
+            .send(Frame::Data(Bytes::from_static(b"stream-ok")))
+            .await
+            .unwrap();
+        end.tx.send(Frame::End).await.unwrap();
+        match end.rx.recv().await {
+            Some(Frame::Data(d)) => assert_eq!(&d[..], b"seq=1;started=true:stream-ok"),
+            other => panic!("期望流回显数据帧，实际 {other:?}"),
+        }
+        assert!(matches!(end.rx.recv().await, Some(Frame::End)));
+        assert_eq!(
+            kernel
+                .status()
+                .into_iter()
+                .find(|s| s.name == "test.fuel-probe")
+                .unwrap()
+                .state,
+            PluginState::Active
+        );
+
+        // 武装重建时 start 失败，再触发一次 fuel 打断 -> 返回 fatal PluginFault，插件进入 Failed
+        host.invoke(
+            svc,
+            "arm-rebuild-fault",
+            Bytes::from_static(b"fail-start"),
+            Codec::Raw,
+            InvokeOpts::default(),
+        )
+        .await
+        .expect("武装重建故障");
+        let fault = host
+            .invoke(svc, "spin", Bytes::new(), Codec::Raw, InvokeOpts::default())
+            .await
+            .expect_err("换实例 start 失败必须返回 PluginFault");
+        assert_eq!(fault.code, ErrorCode::PluginFault, "{fault}");
+        assert!(fault.fatal, "换实例生命周期失败必须是 fatal PluginFault");
+
+        // 等待异步故障上报把插件状态推进到 Failed
+        let wait_failed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let st = kernel
+                    .status()
+                    .into_iter()
+                    .find(|s| s.name == "test.fuel-probe")
+                    .unwrap();
+                if st.state == PluginState::Failed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            wait_failed.is_ok(),
+            "插件应在 fatal PluginFault 后进入 Failed"
+        );
+
+        let _ = host.release(small);
+        let _ = host.release(svc);
+        kernel.shutdown().await;
+    }
+}

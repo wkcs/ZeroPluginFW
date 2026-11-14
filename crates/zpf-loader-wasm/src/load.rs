@@ -62,7 +62,9 @@ pub(crate) fn engine() -> &'static wasmtime::Engine {
     ENGINE.get_or_init(|| {
         // wasmtime 46 里 `async_support` 已无效果。异步由 bindgen 的
         // `imports` / `exports` async 和 `async` feature 决定。
-        let config = wasmtime::Config::new();
+        let mut config = wasmtime::Config::new();
+        config.epoch_interruption(true);
+        config.consume_fuel(true);
         wasmtime::Engine::new(&config).expect("创建 wasm 引擎失败")
     })
 }
@@ -80,7 +82,7 @@ pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
             .name("zpf-loader-wasm-rt".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(4)
                     .enable_all()
                     .thread_name("zpf-loader-wasm")
                     .build()
@@ -89,6 +91,31 @@ pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
             })
             .expect("启动加载器运行时线程失败");
         rx.recv().expect("加载器运行时线程在返回前退出")
+    })
+}
+
+/// 独立驱动 epoch 到期定时器的单工作线程运行时。
+///
+/// 必须与执行 wasm 字节码的 [`loader_runtime`] 物理隔离：若多个并发纯计算死循环占满
+/// `loader_runtime` 的全部工作线程，挂在同一运行时上的定时器将无法被轮询，导致无法调用
+/// `Engine::increment_epoch()` 打断它们。
+pub(crate) fn epoch_timer_runtime() -> &'static tokio::runtime::Runtime {
+    static TIMER_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    TIMER_RUNTIME.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("zpf-wasm-epoch-init".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_time()
+                    .thread_name("zpf-wasm-epoch")
+                    .build()
+                    .expect("创建 epoch 定时器运行时失败");
+                let _ = tx.send(runtime);
+            })
+            .expect("启动 epoch 定时器线程失败");
+        rx.recv().expect("epoch 定时器线程在返回前退出")
     })
 }
 

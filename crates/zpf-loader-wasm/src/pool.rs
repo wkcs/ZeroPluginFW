@@ -18,7 +18,8 @@ use zpf_abi::status;
 use crate::bindings::zpf::guest::types::Call;
 use crate::bindings::ZpfPlugin;
 use crate::state::{
-    HoldGate, HostSlot, InboundScope, OutboundCallIds, PoolRegistrations, SharedSlotDeps, State,
+    EpochTracker, HoldGate, HostSlot, InboundScope, OutboundCallIds, PoolRegistrations,
+    SharedSlotDeps, State,
 };
 use crate::streams::StreamHub;
 use crate::wasi_policy::WasiPolicy;
@@ -41,6 +42,9 @@ pub(crate) enum Concurrency {
     Pooled,
 }
 
+/// 未武装调用级或插件级 epoch 期限时，给 `Store` 设置的宽裕步长。
+const UNARMED_EPOCH_STEP: u64 = u64::MAX / 4;
+
 /// 解析并校验通过后的 `[runtime.wasm]` 选项。
 #[derive(Debug, Clone)]
 pub(crate) struct WasmOptions {
@@ -49,11 +53,9 @@ pub(crate) struct WasmOptions {
     pub(crate) concurrency: Concurrency,
     /// 生效的池大小：`serial` 固定为 1，`pooled` 缺省为 4 且 `>= 1`。
     pub(crate) pool_size: usize,
-    /// 预留给 Task C3：单次调用的 epoch 超时上限。
-    #[allow(dead_code)]
+    /// 单次调用的 epoch 超时上限。
     pub(crate) epoch_deadline: Option<Duration>,
-    /// 预留给 Task C3：单次调用的指令上限（`0` 已归一为 `None`）。
-    #[allow(dead_code)]
+    /// 单次调用的指令上限（`0` 已归一为 `None`）。
     pub(crate) fuel: Option<u64>,
 }
 
@@ -174,6 +176,25 @@ impl WasmOptions {
             fuel: raw.fuel.filter(|&f| f > 0),
         })
     }
+
+    /// 计算单次调用生效的 epoch 期限：同时存在调用级 deadline 与 `epoch_deadline` 时取较早者；
+    /// 两者都为 `None` 时返回 `None`（不武装 epoch）。
+    pub(crate) fn effective_epoch_deadline(
+        &self,
+        call_deadline: Option<Duration>,
+    ) -> Option<Duration> {
+        match (call_deadline, self.epoch_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// 判断给定调用级 deadline 下本次调用是否会武装 epoch。
+    pub(crate) fn epoch_armed(&self, call_deadline: Option<Duration>) -> bool {
+        self.effective_epoch_deadline(call_deadline).is_some()
+    }
 }
 
 /// 解析正整数或带单位（`B`、`KB`/`KiB`、`MB`/`MiB`、`GB`/`GiB`）的内存体积，0 或非法输入报错。
@@ -270,12 +291,16 @@ pub(crate) struct SlotInner {
 
 pub(crate) struct PoolSlot {
     pub(crate) index: usize,
-    pub(crate) inner: Mutex<SlotInner>,
+    pub(crate) inner: Mutex<Option<SlotInner>>,
 }
 
 struct SchedulerState {
     /// 当前空闲实例槽位编号集合。`pop_first()` 天然选出编号最小的空闲实例。
     idle: BTreeSet<usize>,
+    /// 已因重建生命周期失败而永久退役的损坏槽位集合，绝不再放回 `idle`。
+    retired: BTreeSet<usize>,
+    /// 池是否已因换实例 `init` / `start` 失败进入不可恢复故障。
+    failed: bool,
     /// 当前正在排队等待空闲槽位的调用数。
     waiting: usize,
 }
@@ -297,11 +322,17 @@ pub(crate) struct PoolScheduler {
 pub(crate) struct SlotLease<'a> {
     scheduler: &'a PoolScheduler,
     index: usize,
+    retire_and_fail: bool,
 }
 
 impl SlotLease<'_> {
     pub(crate) fn index(&self) -> usize {
         self.index
+    }
+
+    /// 标记本槽位重建失败：析构时不归还 `idle`，将其记入 `retired` 并使池进入失败态唤醒等待者。
+    pub(crate) fn retire_and_fail_pool(&mut self) {
+        self.retire_and_fail = true;
     }
 }
 
@@ -312,6 +343,14 @@ impl Drop for SlotLease<'_> {
             .sched
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        if self.retire_and_fail {
+            sched.retired.insert(self.index);
+            sched.failed = true;
+            drop(sched);
+            self.scheduler.specific_notify.notify_waiters();
+            self.scheduler.idle_notify.notify_waiters();
+            return;
+        }
         sched.idle.insert(self.index);
         drop(sched);
         self.scheduler.specific_notify.notify_waiters();
@@ -364,6 +403,7 @@ pub(crate) enum SlotAcquire<'a> {
     SelfReentry,
     Cancelled,
     DeadlineExceeded,
+    PoolFailed,
 }
 
 impl PoolScheduler {
@@ -371,6 +411,8 @@ impl PoolScheduler {
         Self {
             sched: StdMutex::new(SchedulerState {
                 idle: (0..pool_size).collect(),
+                retired: BTreeSet::new(),
+                failed: false,
                 waiting: 0,
             }),
             waiter_cv: Condvar::new(),
@@ -443,6 +485,11 @@ impl PoolScheduler {
                     drop(sched);
                     return SlotAcquire::Cancelled;
                 }
+                if sched.failed {
+                    drop(sched);
+                    relay.disarm();
+                    return SlotAcquire::PoolFailed;
+                }
                 if waited {
                     if let Some(dl) = deadline {
                         if tokio::time::Instant::now() >= dl {
@@ -458,6 +505,7 @@ impl PoolScheduler {
                         lease: SlotLease {
                             scheduler: self,
                             index,
+                            retire_and_fail: false,
                         },
                         waited,
                     };
@@ -494,11 +542,12 @@ impl PoolScheduler {
         }
     }
 
-    /// 异步等待并获取指定编号槽位的唯一租约，确保锁 `Store` 前该槽位必已从 `idle` 摘除。
+    /// 异步等待并获取指定编号槽位的唯一租约，确保锁 `Store` 前该槽位必已从 `idle` 摘除；
+    /// 若该槽位已因重建失败永久退役则返回 `Ok(None)`。
     pub(crate) async fn acquire_specific_slot(
         &self,
         index: usize,
-    ) -> Result<SlotLease<'_>, GuestFail> {
+    ) -> Result<Option<SlotLease<'_>>, GuestFail> {
         let never_stop = Arc::new(AtomicBool::new(false));
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
@@ -522,12 +571,17 @@ impl PoolScheduler {
                         message: "实例已关闭".into(),
                     });
                 }
+                if sched.retired.contains(&index) {
+                    drop(sched);
+                    return Ok(None);
+                }
                 if sched.idle.remove(&index) {
                     drop(sched);
-                    return Ok(SlotLease {
+                    return Ok(Some(SlotLease {
                         scheduler: self,
                         index,
-                    });
+                        retire_and_fail: false,
+                    }));
                 }
             }
 
@@ -549,24 +603,20 @@ impl PoolScheduler {
 /// Wasm 组件实例池（`serial` 为大小 1 的特例）。
 ///
 /// 编译好的 `Component`、`Linker`、`WasiPolicy`、`WasmOptions`、`LifecyclePolicy` 与 `init_config`
-/// 一并保存在池上，供后续单槽位重建（Task C3/C4）直接复用。
+/// 一并保存在池上，供单槽位重建直接复用。
 pub(crate) struct Pool {
-    #[allow(dead_code)]
     engine: Engine,
-    #[allow(dead_code)]
     component: Component,
-    #[allow(dead_code)]
     linker: Arc<Linker<State>>,
-    #[allow(dead_code)]
     policy: WasiPolicy,
-    #[allow(dead_code)]
     options: WasmOptions,
     #[allow(dead_code)]
     lifecycle: LifecyclePolicy,
-    #[allow(dead_code)]
     shared_deps: SharedSlotDeps,
     /// 保存 `vt_init` 传入的 `config` 字节副本，供池成员重建时重放 `init(&config)`。
     init_config: StdMutex<Option<Vec<u8>>>,
+    /// 标记本池是否已完成 `call_start`，供池成员重建时决定是否重放 `start()`。
+    started: AtomicBool,
     slots: Vec<Arc<PoolSlot>>,
     scheduler: PoolScheduler,
     outbound_inflight: Arc<AtomicUsize>,
@@ -628,7 +678,7 @@ impl Pool {
                     .await?;
             slots.push(Arc::new(PoolSlot {
                 index,
-                inner: Mutex::new(inner),
+                inner: Mutex::new(Some(inner)),
             }));
         }
 
@@ -642,6 +692,7 @@ impl Pool {
             lifecycle,
             shared_deps,
             init_config: StdMutex::new(None),
+            started: AtomicBool::new(false),
             slots,
             scheduler,
             outbound_inflight,
@@ -667,14 +718,22 @@ impl Pool {
         self.scheduler.wait_queued_waiters(target, timeout)
     }
 
+    pub(crate) fn epoch_armed(&self, call_deadline: Option<Duration>) -> bool {
+        self.options.epoch_armed(call_deadline)
+    }
+
     pub(crate) async fn http_request_options_count(&self) -> usize {
         let mut total = 0;
         for slot in &self.slots {
-            let Ok(lease) = self.scheduler.acquire_specific_slot(slot.index).await else {
-                break;
+            let lease = match self.scheduler.acquire_specific_slot(slot.index).await {
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
+                Err(_) => break,
             };
             let mut inner = slot.inner.lock().await;
-            total += inner.store.data_mut().http_request_options_count();
+            if let Some(slot_inner) = inner.as_mut() {
+                total += slot_inner.store.data_mut().http_request_options_count();
+            }
             drop(inner);
             drop(lease);
         }
@@ -688,17 +747,21 @@ impl Pool {
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = Some(config.clone());
         for slot in &self.slots {
-            let lease = self.scheduler.acquire_specific_slot(slot.index).await?;
+            let Some(lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
+                continue;
+            };
             let mut inner = slot.inner.lock().await;
-            let SlotInner { store, guest } = &mut *inner;
-            bind_entry(store, fresh_stop(), InboundScope::default());
+            let Some(SlotInner { store, guest }) = inner.as_mut() else {
+                continue;
+            };
+            prepare_lifecycle_entry(store);
             let result = map_empty(
                 guest
                     .zpf_guest_plugin()
                     .call_init(&mut *store, &config)
                     .await,
             );
-            unbind_entry(store);
+            reset_after_entry(store);
             drop(inner);
             drop(lease);
             result?;
@@ -709,28 +772,38 @@ impl Pool {
     /// 按槽位顺序依次获取唯一槽位租约后执行每个成员的 guest `start()`。
     pub(crate) async fn call_start(&self) -> Result<(), GuestFail> {
         for slot in &self.slots {
-            let lease = self.scheduler.acquire_specific_slot(slot.index).await?;
+            let Some(lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
+                continue;
+            };
             let mut inner = slot.inner.lock().await;
-            let SlotInner { store, guest } = &mut *inner;
-            bind_entry(store, fresh_stop(), InboundScope::default());
+            let Some(SlotInner { store, guest }) = inner.as_mut() else {
+                continue;
+            };
+            prepare_lifecycle_entry(store);
             let result = map_empty(guest.zpf_guest_plugin().call_start(&mut *store).await);
-            unbind_entry(store);
+            reset_after_entry(store);
             drop(inner);
             drop(lease);
             result?;
         }
+        self.started.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     /// 按槽位顺序依次获取唯一槽位租约后执行每个成员的 guest `stop()`。
     pub(crate) async fn call_stop(&self) -> Result<(), GuestFail> {
+        self.started.store(false, Ordering::SeqCst);
         for slot in &self.slots {
-            let lease = self.scheduler.acquire_specific_slot(slot.index).await?;
+            let Some(lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
+                continue;
+            };
             let mut inner = slot.inner.lock().await;
-            let SlotInner { store, guest } = &mut *inner;
-            bind_entry(store, fresh_stop(), InboundScope::default());
+            let Some(SlotInner { store, guest }) = inner.as_mut() else {
+                continue;
+            };
+            prepare_lifecycle_entry(store);
             let result = map_empty(guest.zpf_guest_plugin().call_stop(&mut *store).await);
-            unbind_entry(store);
+            reset_after_entry(store);
             drop(inner);
             drop(lease);
             result?;
@@ -761,29 +834,18 @@ impl Pool {
     ) -> Result<GuestOk, GuestFail> {
         let slot = &self.slots[lease.index()];
         let mut inner = slot.inner.lock().await;
-        let SlotInner { store, guest } = &mut *inner;
-        bind_entry(store, stop, scope);
-        let result = guest
+        let Some(SlotInner { store, guest }) = inner.as_mut() else {
+            drop(inner);
+            drop(lease);
+            return Err(broken_slot_fault());
+        };
+        let timer_guard = prepare_call_entry(&self.engine, &self.options, store, stop, scope);
+        let raw = guest
             .zpf_guest_plugin()
             .call_handle_invoke(&mut *store, &call)
             .await;
-        unbind_entry(store);
-        // 先放下槽位 `Store` 锁，再释放 `lease` 把槽位编号归还进 `idle`。
-        drop(inner);
-        drop(lease);
-        match result {
-            Ok(Ok(reply)) => classify_reply(reply),
-            Ok(Err(err)) => Err(GuestFail {
-                code: err.code,
-                retryable: err.retryable,
-                message: err.message,
-            }),
-            Err(err) => Err(GuestFail {
-                code: status::PLUGIN_FAULT,
-                retryable: true,
-                message: format!("组件陷阱: {err}"),
-            }),
-        }
+        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, raw, classify_reply)
+            .await
     }
 
     pub(crate) async fn run_stream_on_lease(
@@ -796,16 +858,155 @@ impl Pool {
     ) -> Result<(), GuestFail> {
         let slot = &self.slots[lease.index()];
         let mut inner = slot.inner.lock().await;
-        let SlotInner { store, guest } = &mut *inner;
-        bind_entry(store, stop, scope);
-        let result = guest
+        let Some(SlotInner { store, guest }) = inner.as_mut() else {
+            drop(inner);
+            drop(lease);
+            return Err(broken_slot_fault());
+        };
+        let timer_guard = prepare_call_entry(&self.engine, &self.options, store, stop, scope);
+        let raw = guest
             .zpf_guest_plugin()
             .call_handle_stream(&mut *store, &call, sid)
             .await;
-        unbind_entry(store);
-        drop(inner);
-        drop(lease);
-        map_empty(result)
+        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, raw, Ok)
+            .await
+    }
+
+    async fn finish_call_and_maybe_rebuild<T, Out>(
+        &self,
+        mut lease: SlotLease<'_>,
+        mut inner: tokio::sync::MutexGuard<'_, Option<SlotInner>>,
+        timer_guard: EpochTimerGuard,
+        raw: wasmtime::Result<Result<T, crate::bindings::zpf::guest::types::Error>>,
+        map_ok: impl FnOnce(T) -> Result<Out, GuestFail>,
+    ) -> Result<Out, GuestFail> {
+        let epoch_expired = timer_guard.is_expired();
+        drop(timer_guard);
+        if let Some(slot_inner) = inner.as_mut() {
+            reset_after_entry(&mut slot_inner.store);
+        }
+
+        match raw {
+            Ok(Ok(val)) => {
+                // 先放下槽位 `Store` 锁，再释放 `lease` 把槽位编号归还进 `idle`。
+                drop(inner);
+                drop(lease);
+                map_ok(val)
+            }
+            Ok(Err(err)) => {
+                drop(inner);
+                drop(lease);
+                Err(GuestFail {
+                    code: err.code,
+                    retryable: err.retryable,
+                    message: err.message,
+                })
+            }
+            Err(wasm_err) => match classify_limit_trap(&wasm_err, epoch_expired) {
+                Some(limit_break) => {
+                    match self.rebuild_slot_in_place(lease.index(), &mut inner).await {
+                        Ok(()) => {
+                            drop(inner);
+                            drop(lease);
+                            Err(match limit_break {
+                                LimitBreak::EpochDeadline => GuestFail {
+                                    code: status::DEADLINE_EXCEEDED,
+                                    retryable: false,
+                                    message: "调用超过 epoch 期限".into(),
+                                },
+                                LimitBreak::OutOfFuel => GuestFail {
+                                    code: status::RESOURCE_EXHAUSTED,
+                                    retryable: false,
+                                    message: "调用耗尽 fuel 指令配额".into(),
+                                },
+                            })
+                        }
+                        Err(rebuild_fault) => {
+                            lease.retire_and_fail_pool();
+                            drop(inner);
+                            drop(lease);
+                            Err(rebuild_fault)
+                        }
+                    }
+                }
+                None => {
+                    drop(inner);
+                    drop(lease);
+                    Err(GuestFail {
+                        code: status::PLUGIN_FAULT,
+                        retryable: true,
+                        message: format!("组件陷阱: {wasm_err}"),
+                    })
+                }
+            },
+        }
+    }
+
+    /// 在持有本槽位 `SlotLease` 与 `inner` 锁的前提下原地替换已报废的 `Store`（不阻塞其它槽位）。
+    async fn rebuild_slot_in_place(
+        &self,
+        slot_index: usize,
+        inner: &mut Option<SlotInner>,
+    ) -> Result<(), GuestFail> {
+        // 先丢弃报废的旧 Store，确保后续任何步骤失败时都不会残留损坏实例。
+        let _ = inner.take();
+
+        let mut fresh = instantiate_slot_inner(
+            slot_index,
+            &self.engine,
+            &self.component,
+            &self.linker,
+            &self.policy,
+            &self.shared_deps,
+        )
+        .await
+        .map_err(|err| GuestFail {
+            code: status::PLUGIN_FAULT,
+            retryable: true,
+            message: format!("重建组件实例失败: {}", err.message),
+        })?;
+
+        let saved_config = self
+            .init_config
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(config) = saved_config {
+            prepare_lifecycle_entry(&mut fresh.store);
+            let init_res = fresh
+                .guest
+                .zpf_guest_plugin()
+                .call_init(&mut fresh.store, &config)
+                .await;
+            reset_after_entry(&mut fresh.store);
+            if let Err(reason) = lifecycle_step_failure("init", init_res) {
+                return Err(GuestFail {
+                    code: status::PLUGIN_FAULT,
+                    retryable: true,
+                    message: reason,
+                });
+            }
+        }
+
+        if self.started.load(Ordering::SeqCst) {
+            prepare_lifecycle_entry(&mut fresh.store);
+            let start_res = fresh
+                .guest
+                .zpf_guest_plugin()
+                .call_start(&mut fresh.store)
+                .await;
+            reset_after_entry(&mut fresh.store);
+            if let Err(reason) = lifecycle_step_failure("start", start_res) {
+                return Err(GuestFail {
+                    code: status::PLUGIN_FAULT,
+                    retryable: true,
+                    message: reason,
+                });
+            }
+        }
+
+        *inner = Some(fresh);
+        Ok(())
     }
 
     /// 仅在调度锁内确认 `idle` 为空（全部实例在忙）时调用。
@@ -826,6 +1027,126 @@ impl Pool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitBreak {
+    EpochDeadline,
+    OutOfFuel,
+}
+
+fn classify_limit_trap(err: &wasmtime::Error, epoch_expired: bool) -> Option<LimitBreak> {
+    match err.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) if epoch_expired => Some(LimitBreak::EpochDeadline),
+        Some(wasmtime::Trap::OutOfFuel) => Some(LimitBreak::OutOfFuel),
+        _ => None,
+    }
+}
+
+fn lifecycle_step_failure(
+    step: &str,
+    res: wasmtime::Result<Result<(), crate::bindings::zpf::guest::types::Error>>,
+) -> Result<(), String> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!(
+            "换实例时 {step} 返回错误(code={}): {}",
+            err.code, err.message
+        )),
+        Err(trap) => Err(format!("换实例时 {step} 发生组件陷阱: {trap}")),
+    }
+}
+
+fn broken_slot_fault() -> GuestFail {
+    GuestFail {
+        code: status::PLUGIN_FAULT,
+        retryable: true,
+        message: "组件实例重建失败，槽位已不可用".into(),
+    }
+}
+
+/// 单次 guest 调用的 epoch 定时器守卫。离开作用域时立即取消并清理全部关联定时任务。
+struct EpochTimerGuard {
+    tracker: Arc<EpochTracker>,
+}
+
+impl EpochTimerGuard {
+    fn is_expired(&self) -> bool {
+        self.tracker.is_expired()
+    }
+}
+
+impl Drop for EpochTimerGuard {
+    fn drop(&mut self) {
+        self.tracker.cancel_all();
+    }
+}
+
+fn configure_new_store(store: &mut Store<State>) {
+    store.limiter(|state| state.limiter_mut());
+    store
+        .set_fuel(u64::MAX)
+        .expect("全局 Engine 已开启 consume_fuel");
+    store.set_epoch_deadline(UNARMED_EPOCH_STEP);
+    store.epoch_deadline_callback(|ctx| {
+        if ctx.data().is_epoch_expired() {
+            Err(wasmtime::Trap::Interrupt.into())
+        } else if ctx.data().is_epoch_armed() {
+            Ok(wasmtime::UpdateDeadline::Continue(1))
+        } else {
+            Ok(wasmtime::UpdateDeadline::Continue(UNARMED_EPOCH_STEP))
+        }
+    });
+}
+
+fn prepare_lifecycle_entry(store: &mut Store<State>) {
+    store
+        .set_fuel(u64::MAX)
+        .expect("全局 Engine 已开启 consume_fuel");
+    store.set_epoch_deadline(UNARMED_EPOCH_STEP);
+    store.data_mut().disarm_epoch();
+    bind_entry(store, fresh_stop(), InboundScope::default());
+}
+
+fn prepare_call_entry(
+    engine: &Engine,
+    options: &WasmOptions,
+    store: &mut Store<State>,
+    stop: Arc<AtomicBool>,
+    scope: InboundScope,
+) -> EpochTimerGuard {
+    let call_deadline = scope
+        .deadline
+        .map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
+    let effective_deadline = options.effective_epoch_deadline(call_deadline);
+
+    let call_fuel = options.fuel.unwrap_or(u64::MAX);
+    store
+        .set_fuel(call_fuel)
+        .expect("全局 Engine 已开启 consume_fuel");
+    bind_entry(store, stop, scope);
+
+    let tracker = match effective_deadline {
+        Some(dur) => {
+            let tracker = EpochTracker::armed(engine.clone());
+            store.data_mut().set_epoch_tracker(Arc::clone(&tracker));
+            store.set_epoch_deadline(1);
+            tracker.schedule(dur);
+            tracker
+        }
+        None => {
+            let tracker = EpochTracker::unarmed();
+            store.data_mut().set_epoch_tracker(Arc::clone(&tracker));
+            store.set_epoch_deadline(UNARMED_EPOCH_STEP);
+            tracker
+        }
+    };
+    EpochTimerGuard { tracker }
+}
+
+fn reset_after_entry(store: &mut Store<State>) {
+    store.set_epoch_deadline(UNARMED_EPOCH_STEP);
+    store.data_mut().unbind_entry();
+}
+
 async fn instantiate_slot_inner(
     slot_index: usize,
     engine: &Engine,
@@ -838,7 +1159,7 @@ async fn instantiate_slot_inner(
     let wasi = policy.build_wasi_ctx()?;
     let state = State::new(slot_index, wasi, shared_deps.clone());
     let mut store = Store::new(engine, state);
-    store.limiter(|state| state.limiter_mut());
+    configure_new_store(&mut store);
     let guest = ZpfPlugin::instantiate_async(&mut store, component, linker)
         .await
         .map_err(|err| OpenError::new(status::INTERNAL, format!("实例化组件失败: {err}")))?;
@@ -858,10 +1179,6 @@ fn fresh_stop() -> Arc<AtomicBool> {
 
 fn bind_entry(store: &mut Store<State>, stop: Arc<AtomicBool>, scope: InboundScope) {
     store.data_mut().bind_entry(stop, scope);
-}
-
-fn unbind_entry(store: &mut Store<State>) {
-    store.data_mut().unbind_entry();
 }
 
 #[cfg(test)]
@@ -980,7 +1297,7 @@ mod tests {
         // 归还槽位 0 后，spec_fut 立即就绪拿到槽位 0 租约，且期间槽位 0 始终不在 idle 中
         drop(lease0);
         let spec_lease = match poll_once(&mut spec_fut).await {
-            Poll::Ready(Ok(lease)) => lease,
+            Poll::Ready(Ok(Some(lease))) => lease,
             _ => panic!("槽位 0 归还后 acquire_specific_slot(0) 应立即就绪"),
         };
         assert_eq!(spec_lease.index(), 0);
@@ -990,6 +1307,61 @@ mod tests {
         );
         drop(spec_lease);
         assert!(scheduler.is_idle(0));
+    }
+
+    #[test]
+    fn effective_epoch_deadline_and_fuel_options_follow_spec() {
+        let unarmed = WasmOptions::parse(b"fuel = 0\n", 0).unwrap();
+        assert_eq!(unarmed.fuel, None);
+        assert!(!unarmed.epoch_armed(None));
+        assert_eq!(unarmed.effective_epoch_deadline(None), None);
+        assert!(unarmed.epoch_armed(Some(Duration::from_millis(30))));
+        assert_eq!(
+            unarmed.effective_epoch_deadline(Some(Duration::from_millis(30))),
+            Some(Duration::from_millis(30))
+        );
+
+        let armed = WasmOptions::parse(b"epoch_deadline = \"100ms\"\nfuel = 1000\n", 0).unwrap();
+        assert_eq!(armed.fuel, Some(1000));
+        assert!(armed.epoch_armed(None));
+        assert_eq!(
+            armed.effective_epoch_deadline(None),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            armed.effective_epoch_deadline(Some(Duration::from_millis(25))),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(
+            armed.effective_epoch_deadline(Some(Duration::from_secs(2))),
+            Some(Duration::from_millis(100))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retired_slot_wakes_waiters_with_pool_failed_and_never_reenters_idle() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let scheduler = PoolScheduler::new(1, shutdown);
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::new(AtomicBool::new(false));
+
+        let mut lease = match scheduler.acquire_slot(&stop1, None, || false).await {
+            SlotAcquire::Ready { lease, .. } => lease,
+            _ => panic!("首次获取租约应成功"),
+        };
+
+        let waiter = scheduler.acquire_slot(&stop2, None, || false);
+        tokio::pin!(waiter);
+        assert!(poll_once(&mut waiter).await.is_pending());
+
+        lease.retire_and_fail_pool();
+        drop(lease);
+        assert!(!scheduler.is_idle(0), "损坏退役的槽位绝不能回到 idle");
+        assert!(matches!(
+            poll_once(&mut waiter).await,
+            Poll::Ready(SlotAcquire::PoolFailed)
+        ));
+        assert!(matches!(scheduler.acquire_specific_slot(0).await, Ok(None)));
     }
 
     #[tokio::test(start_paused = true)]

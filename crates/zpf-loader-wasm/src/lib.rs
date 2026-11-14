@@ -2,7 +2,8 @@
 //!
 //! `init` 登记 `kind = wasm`。`load` 按 `[runtime.wasm]` 配置编译并实例化实现 `zpf:guest@1`
 //! 的组件池（`serial` 池大小固定为 1，`pooled` 缺省池大小为 4），把适配对象填成 `ZInstance`：
-//! 空闲时选编号最小的槽位执行；满池时外部调用排队等待，自调用重入立即返回可重试的 `Unavailable`。
+//! 空闲时选编号最小的槽位执行；满池时外部调用排队等待，自调用重入立即返回可重试的 `Unavailable`；
+//! 单次调用按 `epoch_deadline` / 调用级 `deadline` 与 `fuel` 打断失控计算并原地重建实例槽位。
 
 mod adapter;
 mod bindings;

@@ -7,7 +7,10 @@
 //! - `write-file`：按 `路径\n内容` 写入文件，失败返回状态码 3 并附带底层错误；
 //! - `connect`：向 `主机:端口` 发起非外网 TCP 连接尝试，区分 `denied:` 与 `refused:`；
 //! - `http-get`：向指定 URL 发起 HTTP GET，区分 `denied:` 与 `refused:`；
-//! - `bind`：尝试绑定 `127.0.0.1:0` 并调用 `start-listen`，验证监听与绑定均被权限桩拒绝。
+//! - `bind`：尝试绑定 `127.0.0.1:0` 并调用 `start-listen`，验证监听与绑定均被权限桩拒绝；
+//! - `spin`：纯计算无限循环（不调用任何宿主函数），用于验证 epoch 与 fuel 打断；
+//! - `burn-steps` / `burn-ms`：有限步数或有限时长的纯计算循环，用于验证缺省/零值不限制及跨实例零串扰；
+//! - `arm-rebuild-fault`：在预打开数据目录写入重建故障指令，使换实例时的 `init` 或 `start` 返回错误或 trap。
 
 wit_bindgen::generate!({
     path: "../../../zpf-loader-wasm/wit",
@@ -35,9 +38,9 @@ mod socket_imports {
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-use zpf::guest::types::{Call, Codec, Error, Reply};
+use zpf::guest::types::{Call, Codec, Error, Frame, Reply};
 
 /// 每个组件实例拥有独立的线性内存，用于观测池内不同槽位与生命周期回调。
 static INSTANCE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -364,10 +367,129 @@ fn handle_cancel_outbound(payload: &[u8]) -> Result<Reply, Error> {
     Ok(ok_reply(b"ok".to_vec()))
 }
 
+fn preopen_data_dir() -> Option<String> {
+    static PREOPEN: OnceLock<Option<(wasi::filesystem0_2_0::types::Descriptor, String)>> =
+        OnceLock::new();
+    PREOPEN
+        .get_or_init(|| {
+            wasi::filesystem0_2_0::preopens::get_directories()
+                .into_iter()
+                .last()
+        })
+        .as_ref()
+        .map(|(_, path)| path.clone())
+}
+
+fn trap_now() -> ! {
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::unreachable()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        panic!("unreachable trap")
+    }
+}
+
+/// 纯计算无限循环（不调用任何宿主函数），用 `black_box` 阻止优化消除。
+fn spin_forever() -> ! {
+    let mut acc = 0u64;
+    loop {
+        acc = std::hint::black_box(acc.wrapping_add(1));
+    }
+}
+
+fn handle_burn_steps(payload: &[u8]) -> Result<Reply, Error> {
+    let text = parse_utf8(payload, "循环步数")?;
+    let steps: u64 = text
+        .trim()
+        .parse()
+        .map_err(|err| guest_error(4, format!("无效的循环步数 `{text}`: {err}")))?;
+    let mut acc = 0u64;
+    for i in 0..steps {
+        acc = std::hint::black_box(acc.wrapping_add(i ^ 0x9E37_79B9_7F4A_7C15));
+    }
+    let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(ok_reply(format!("seq={seq};acc={acc}").into_bytes()))
+}
+
+fn handle_burn_ms(payload: &[u8]) -> Result<Reply, Error> {
+    let text = parse_utf8(payload, "持续毫秒")?;
+    let ms: u64 = text
+        .trim()
+        .parse()
+        .map_err(|err| guest_error(4, format!("无效的持续毫秒 `{text}`: {err}")))?;
+    let target_ns = ms.saturating_mul(1_000_000);
+    let start = wasi::clocks0_2_0::monotonic_clock::now();
+    let mut acc = 0u64;
+    loop {
+        for _ in 0..4096 {
+            acc = std::hint::black_box(acc.wrapping_add(1));
+        }
+        if wasi::clocks0_2_0::monotonic_clock::now().saturating_sub(start) >= target_ns {
+            break;
+        }
+    }
+    let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(ok_reply(format!("seq={seq};acc={acc}").into_bytes()))
+}
+
+fn handle_arm_rebuild_fault(payload: &[u8]) -> Result<Reply, Error> {
+    let mode = parse_utf8(payload, "故障模式")?.trim();
+    if !matches!(
+        mode,
+        "fail-init" | "trap-init" | "fail-start" | "trap-start" | "clear"
+    ) {
+        return Err(guest_error(4, format!("不支持的重建故障模式 `{mode}`")));
+    }
+    let Some(dir) = preopen_data_dir() else {
+        return Err(guest_error(10, "缺少预打开数据目录"));
+    };
+    let path = format!("{dir}/.rebuild_fault");
+    if mode == "clear" {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        std::fs::write(&path, mode.as_bytes())
+            .map_err(|err| guest_error(3, format!("写入 {path} 失败: {err}")))?;
+    }
+    Ok(ok_reply(b"armed".to_vec()))
+}
+
+fn read_armed_rebuild_fault() -> Option<String> {
+    let dir = preopen_data_dir()?;
+    let bytes = std::fs::read(format!("{dir}/.rebuild_fault")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+fn check_once_marker(marker_name: &str) -> bool {
+    let Some(dir) = preopen_data_dir() else {
+        return false;
+    };
+    let path = format!("{dir}/{marker_name}");
+    if std::fs::metadata(&path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::write(&path, b"1");
+        false
+    }
+}
+
 impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn init(config: Vec<u8>) -> Result<(), Error> {
         if config == b"fail-init" {
             return Err(guest_error(4, "探针按配置拒绝 init"));
+        }
+        match read_armed_rebuild_fault().as_deref() {
+            Some("fail-init") => return Err(guest_error(4, "探针模拟换实例时 init 失败")),
+            Some("trap-init") => trap_now(),
+            _ => {}
+        }
+        let cfg_text = String::from_utf8_lossy(&config);
+        if cfg_text.contains("fail-reinit") && check_once_marker(".reinit_seen") {
+            return Err(guest_error(4, "探针按配置拒绝重建 init"));
+        }
+        if cfg_text.contains("trap-reinit") && check_once_marker(".reinit_seen") {
+            trap_now();
         }
         let unregister_in_init = config == b"register-and-unregister-in-init";
         let unregister_on_stop = config == b"unregister-on-stop";
@@ -391,13 +513,24 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
     }
 
     fn start() -> Result<(), Error> {
-        if INIT_CONFIG
+        let cfg_bytes = INIT_CONFIG
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_slice()
-            == b"fail-start"
-        {
+            .clone();
+        if cfg_bytes.as_slice() == b"fail-start" {
             return Err(guest_error(4, "探针按配置拒绝 start"));
+        }
+        match read_armed_rebuild_fault().as_deref() {
+            Some("fail-start") => return Err(guest_error(4, "探针模拟换实例时 start 失败")),
+            Some("trap-start") => trap_now(),
+            _ => {}
+        }
+        let cfg_text = String::from_utf8_lossy(&cfg_bytes);
+        if cfg_text.contains("fail-restart") && check_once_marker(".restart_seen") {
+            return Err(guest_error(4, "探针按配置拒绝重建 start"));
+        }
+        if cfg_text.contains("trap-restart") && check_once_marker(".restart_seen") {
+            trap_now();
         }
         STARTED_FLAG.store(true, Ordering::SeqCst);
         Ok(())
@@ -418,6 +551,7 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
 
     fn handle_invoke(call: Call) -> Result<Reply, Error> {
         match call.method.as_str() {
+            "noop" => Ok(ok_reply(Vec::new())),
             "read-env" => handle_read_env(&call.payload),
             "read-file" => handle_read_file(&call.payload),
             "write-file" => handle_write_file(&call.payload),
@@ -438,12 +572,39 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
                 Ok(ok_reply(id.to_string().into_bytes()))
             }
             "cancel-outbound" => handle_cancel_outbound(&call.payload),
+            "spin" => spin_forever(),
+            "burn-steps" => handle_burn_steps(&call.payload),
+            "burn-ms" => handle_burn_ms(&call.payload),
+            "arm-rebuild-fault" => handle_arm_rebuild_fault(&call.payload),
             other => Err(guest_error(4, format!("未知探针方法: {other}"))),
         }
     }
 
-    fn handle_stream(_call: Call, _sid: u64) -> Result<(), Error> {
-        Err(guest_error(4, "探针不支持流方法"))
+    fn handle_stream(call: Call, sid: u64) -> Result<(), Error> {
+        match call.method.as_str() {
+            "stream-spin-open" => spin_forever(),
+            "stream-spin-after-accept" => {
+                zpf::guest::host::stream_write(sid, &Frame::Data(b"ready".to_vec()))?;
+                spin_forever()
+            }
+            "stream-echo" => {
+                let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+                let started = STARTED_FLAG.load(Ordering::SeqCst);
+                loop {
+                    match zpf::guest::host::stream_read(sid)? {
+                        Frame::Data(mut data) => {
+                            let prefix = format!("seq={seq};started={started}:");
+                            let mut out = prefix.into_bytes();
+                            out.append(&mut data);
+                            zpf::guest::host::stream_write(sid, &Frame::Data(out))?;
+                        }
+                        Frame::End => return Ok(()),
+                        Frame::Failed(err) => return Err(err),
+                    }
+                }
+            }
+            other => Err(guest_error(4, format!("探针不支持流方法: {other}"))),
+        }
     }
 
     fn export_state() -> Result<Vec<u8>, Error> {

@@ -106,6 +106,10 @@ impl Adapter {
         self.pool.wait_queued_waiters(target, timeout)
     }
 
+    pub(crate) fn epoch_armed(&self, call_deadline: Option<std::time::Duration>) -> bool {
+        self.pool.epoch_armed(call_deadline)
+    }
+
     /// 走 `probe`。该方法会在载荷后附加 `|zpf-guest`，用来确认调用进了 guest。
     /// `echo` 原样返回，不能用来做这个判断。
     pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -153,6 +157,13 @@ impl Adapter {
                     code: status::DEADLINE_EXCEEDED,
                     retryable: false,
                     message: "调用超过 deadline".into(),
+                });
+            }
+            SlotAcquire::PoolFailed => {
+                return GuestOutcome::from_fail(GuestFail {
+                    code: status::PLUGIN_FAULT,
+                    retryable: true,
+                    message: "组件实例重建失败，池已不可用".into(),
                 });
             }
         };
@@ -419,6 +430,16 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
                 ));
                 return;
             }
+            SlotAcquire::PoolFailed => {
+                unregister_call(&task, call_id);
+                crate::host_impl::release_handles_via_slot(host, &owned.handles);
+                guard.finish(guest_zresult(
+                    status::PLUGIN_FAULT,
+                    true,
+                    "组件实例重建失败，池已不可用",
+                ));
+                return;
+            }
         };
         let (inbound, scope) = guest_call_and_scope(owned);
         let outcome = task
@@ -550,6 +571,20 @@ unsafe extern "C" fn vt_stream_open(
                         code: status::DEADLINE_EXCEEDED,
                         retryable: false,
                         message: "流打开排队等待超过 deadline".into(),
+                    }),
+                );
+                return;
+            }
+            SlotAcquire::PoolFailed => {
+                unregister_call(&task, call_id);
+                crate::host_impl::release_handles_via_slot(host, &owned.handles);
+                finish_stream(
+                    task.streams(),
+                    sid,
+                    Err(GuestFail {
+                        code: status::PLUGIN_FAULT,
+                        retryable: true,
+                        message: "组件实例重建失败，池已不可用".into(),
                     }),
                 );
                 return;

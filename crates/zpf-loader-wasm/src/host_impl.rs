@@ -588,6 +588,11 @@ impl Host for State {
         // 取消时不取走应答。这份 `Arc` 若是最后一份，`Drop` 会释放还在票里的句柄。
         // 完成回调若还没到，等它结束丢掉最后一份时再释放，句柄不交给 guest。
         drop(ticket);
+        if let Err(err) = &replied {
+            if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
+                self.grant_cleanup_grace();
+            }
+        }
         replied
     }
 
@@ -716,12 +721,18 @@ impl Host for State {
                 } else {
                     hub.remove(sid);
                 }
+                if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
+                    self.grant_cleanup_grace();
+                }
                 return Err(err);
             }
         };
         release_reply_handles(host, release_handle, &value.handles);
         if value.code != status::OK {
             hub.remove(sid);
+            if matches!(value.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
+                self.grant_cleanup_grace();
+            }
             return Err(into_error(HostValue {
                 handles: Vec::new(),
                 ..value
@@ -744,27 +755,36 @@ impl Host for State {
         slot.accept_ok();
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
-        loop {
+        let res = loop {
             if call_is_stopped(&shutdown, &call_stop) {
-                return Err(cancelled());
+                break Err(cancelled());
             }
             if let Some(frame) = slot.pop() {
                 if call_is_stopped(&shutdown, &call_stop) {
                     if slot.unpop(frame) {
                         self.stream_hub().grant_peer(sid, 1);
                     }
-                    return Err(cancelled());
+                    break Err(cancelled());
                 }
-                return deliver_frame(self, sid, frame);
+                break deliver_frame(self, sid, frame);
             }
             tokio::select! {
                 biased;
                 () = until_stopped(Arc::clone(&shutdown), Arc::clone(&call_stop)) => {
-                    return Err(cancelled());
+                    break Err(cancelled());
                 }
                 () = slot.wait_readable() => {}
             }
+        };
+        match &res {
+            Ok(Frame::Failed(err)) | Err(err)
+                if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) =>
+            {
+                self.grant_cleanup_grace();
+            }
+            _ => {}
         }
+        res
     }
 
     async fn stream_write(&mut self, sid: u64, frame: Frame) -> Result<(), Error> {
@@ -773,13 +793,20 @@ impl Host for State {
         let shutdown = self.shutdown_flag();
         let call_stop = self.call_stop_flag();
         if call_is_stopped(&shutdown, &call_stop) {
+            self.grant_cleanup_grace();
             return Err(cancelled());
         }
-        match frame {
+        let res = match frame {
             Frame::Data(data) => write_data(self, &slot, sid, &data, &shutdown, &call_stop).await,
             Frame::End => write_end(self, &slot, sid, &shutdown, &call_stop),
             Frame::Failed(err) => write_failed(self, &slot, sid, &err, &shutdown, &call_stop),
+        };
+        if let Err(err) = &res {
+            if matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED) {
+                self.grant_cleanup_grace();
+            }
         }
+        res
     }
 
     async fn stream_cancel(&mut self, sid: u64) {
