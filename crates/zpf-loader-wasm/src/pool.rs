@@ -897,7 +897,10 @@ impl Pool {
         // 在任何异步重建之前快照执行期状态，杜绝重建期间才迟到的 `vt_cancel` 篡改真实错误码。
         let cancelled_during_exec =
             stop.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst);
-        let deadline_expired = timer_guard.is_deadline_expired();
+        let deadline_expired = timer_guard.is_deadline_expired()
+            || timer_guard
+                .effective_deadline()
+                .is_some_and(|dl| tokio::time::Instant::now() >= dl);
         let epoch_trap_armed = timer_guard.should_trap_now() || deadline_expired;
         drop(timer_guard);
         if let Some(slot_inner) = inner.as_mut() {
@@ -1111,11 +1114,16 @@ fn broken_slot_fault() -> GuestFail {
 /// 单次 guest 调用的 epoch 定时器守卫。离开作用域时立即取消并清理全部关联定时任务。
 struct EpochTimerGuard {
     tracker: Arc<EpochTracker>,
+    effective_deadline: Option<tokio::time::Instant>,
 }
 
 impl EpochTimerGuard {
     fn is_deadline_expired(&self) -> bool {
         self.tracker.is_deadline_expired()
+    }
+
+    fn effective_deadline(&self) -> Option<tokio::time::Instant> {
+        self.effective_deadline
     }
 
     fn should_trap_now(&self) -> bool {
@@ -1182,7 +1190,7 @@ fn prepare_call_entry(
 
     let tracker = match effective_deadline {
         Some(dur) => {
-            let tracker = EpochTracker::armed(engine.clone());
+            let tracker = EpochTracker::armed(engine.clone(), effective_deadline_instant);
             store.data_mut().set_epoch_tracker(Arc::clone(&tracker));
             store.set_epoch_deadline(1);
             tracker.schedule(dur);
@@ -1195,7 +1203,10 @@ fn prepare_call_entry(
             tracker
         }
     };
-    EpochTimerGuard { tracker }
+    EpochTimerGuard {
+        tracker,
+        effective_deadline: effective_deadline_instant,
+    }
 }
 
 fn reset_after_entry(store: &mut Store<State>) {

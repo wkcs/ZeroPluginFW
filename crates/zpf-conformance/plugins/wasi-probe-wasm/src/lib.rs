@@ -363,6 +363,48 @@ fn handle_short_probe_then_burn(payload: &[u8]) -> Result<Reply, Error> {
     Ok(ok_reply(b"recovered".to_vec()))
 }
 
+/// 先纯计算 `pre_ms` 进入 `[dl - 5ms, dl)` 临界区间，发起 `meta.deadline_ms = Some(1)` 的短超时出站失败，
+/// 随后再计算 `post_ms` 跨过入站 `dl` 并试图返回 `Ok("late")`（携带应答句柄 `88`）。
+fn handle_near_dl_probe_then_late_ok(payload: &[u8]) -> Result<Reply, Error> {
+    let text = parse_utf8(payload, "pre:post 毫秒")?;
+    let Some((pre_str, post_str)) = text.trim().split_once(':') else {
+        return Err(guest_error(4, "期望 pre_ms:post_ms 格式"));
+    };
+    let pre_ms: u64 = pre_str
+        .parse()
+        .map_err(|e| guest_error(4, format!("pre_ms 无效: {e}")))?;
+    if pre_ms > 0 {
+        let _ = handle_burn_ms(pre_str.as_bytes())?;
+    }
+    let target = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+    let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let meta = Metadata {
+        caller: String::new(),
+        origin: Vec::new(),
+        traceparent: None,
+        deadline_ms: Some(1),
+        headers: Vec::new(),
+    };
+    let outcome = zpf::guest::host::invoke(
+        target,
+        call_id,
+        "short-probe",
+        b"near-dl",
+        Codec::Raw,
+        &[],
+        Some(&meta),
+    );
+    zpf::guest::host::release(target);
+    assert!(outcome.is_err());
+    let _ = handle_burn_ms(post_str.as_bytes())?;
+    zpf::guest::host::log(1, "post-burn-completed");
+    Ok(Reply {
+        payload: b"late".to_vec(),
+        codec: Codec::Raw,
+        handles: vec![88],
+    })
+}
+
 fn handle_alloc_bytes(payload: &[u8], unchecked: bool) -> Result<Reply, Error> {
     let text = parse_utf8(payload, "分配字节数")?;
     let n: usize = text
@@ -621,6 +663,7 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             "arm-rebuild-fault" => handle_arm_rebuild_fault(&call.payload),
             "swallow-host-wait" => handle_swallow_host_wait(),
             "short-probe-then-burn" => handle_short_probe_then_burn(&call.payload),
+            "near-dl-probe-then-late-ok" => handle_near_dl_probe_then_late_ok(&call.payload),
             other => Err(guest_error(4, format!("未知探针方法: {other}"))),
         }
     }

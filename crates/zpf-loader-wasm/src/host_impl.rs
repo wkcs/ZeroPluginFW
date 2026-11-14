@@ -556,12 +556,12 @@ impl Host for State {
         let call_stop = self.call_stop_flag();
         let inbound_deadline = self.inbound_scope().deadline;
         if call_is_stopped(&shutdown, &call_stop) {
-            self.maybe_grant_unwind_grace(false);
+            self.maybe_grant_outbound_unwind_grace();
             return Err(cancelled());
         }
         if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
             self.mark_inbound_deadline_expired();
-            self.maybe_grant_unwind_grace(false);
+            self.maybe_grant_outbound_unwind_grace();
             return Err(deadline_exceeded());
         }
         let out_meta = build_outbound_meta(self.inbound_scope(), meta.as_ref())?;
@@ -634,11 +634,8 @@ impl Host for State {
         // 取消或入站超时时不取走应答。这份 `Arc` 若是最后一份，`Drop` 会释放还在票里的句柄。
         // 完成回调若还没到，等它结束丢掉最后一份时再释放，句柄不交给 guest。
         drop(ticket);
-        if let Err(err) = &replied {
-            self.maybe_grant_unwind_grace(matches!(
-                err.code,
-                status::CANCELLED | status::DEADLINE_EXCEEDED
-            ));
+        if replied.is_err() {
+            self.maybe_grant_outbound_unwind_grace();
         }
         replied
     }
@@ -695,13 +692,13 @@ impl Host for State {
         let inbound_deadline = self.inbound_scope().deadline;
         if call_is_stopped(&shutdown, &call_stop) {
             hub.remove(sid);
-            self.maybe_grant_unwind_grace(false);
+            self.maybe_grant_outbound_unwind_grace();
             return Err(cancelled());
         }
         if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
             hub.remove(sid);
             self.mark_inbound_deadline_expired();
-            self.maybe_grant_unwind_grace(false);
+            self.maybe_grant_outbound_unwind_grace();
             return Err(deadline_exceeded());
         }
         let out_meta = match build_outbound_meta(self.inbound_scope(), meta.as_ref()) {
@@ -802,20 +799,14 @@ impl Host for State {
                 } else {
                     hub.remove(sid);
                 }
-                self.maybe_grant_unwind_grace(matches!(
-                    err.code,
-                    status::CANCELLED | status::DEADLINE_EXCEEDED
-                ));
+                self.maybe_grant_outbound_unwind_grace();
                 return Err(err);
             }
         };
         release_reply_handles(host, release_handle, &value.handles);
         if value.code != status::OK {
             hub.remove(sid);
-            self.maybe_grant_unwind_grace(matches!(
-                value.code,
-                status::CANCELLED | status::DEADLINE_EXCEEDED
-            ));
+            self.maybe_grant_outbound_unwind_grace();
             return Err(into_error(HostValue {
                 handles: Vec::new(),
                 ..value
@@ -877,10 +868,10 @@ impl Host for State {
         };
         match &res {
             Ok(Frame::Failed(err)) | Err(err) => {
-                self.maybe_grant_unwind_grace(matches!(
-                    err.code,
-                    status::CANCELLED | status::DEADLINE_EXCEEDED
-                ));
+                self.maybe_grant_stream_unwind_grace(
+                    sid,
+                    matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED),
+                );
             }
             _ => {}
         }
@@ -894,12 +885,12 @@ impl Host for State {
         let call_stop = self.call_stop_flag();
         let inbound_deadline = self.inbound_scope().deadline;
         if call_is_stopped(&shutdown, &call_stop) {
-            self.maybe_grant_unwind_grace(false);
+            self.maybe_grant_stream_unwind_grace(sid, false);
             return Err(cancelled());
         }
         if self.is_deadline_expired() || inbound_deadline_reached(inbound_deadline) {
             self.mark_inbound_deadline_expired();
-            self.maybe_grant_unwind_grace(false);
+            self.maybe_grant_stream_unwind_grace(sid, false);
             return Err(deadline_exceeded());
         }
         let res = match frame {
@@ -919,10 +910,10 @@ impl Host for State {
             Frame::Failed(err) => write_failed(self, &slot, sid, &err, &shutdown, &call_stop),
         };
         if let Err(err) = &res {
-            self.maybe_grant_unwind_grace(matches!(
-                err.code,
-                status::CANCELLED | status::DEADLINE_EXCEEDED
-            ));
+            self.maybe_grant_stream_unwind_grace(
+                sid,
+                matches!(err.code, status::CANCELLED | status::DEADLINE_EXCEEDED),
+            );
         }
         res
     }

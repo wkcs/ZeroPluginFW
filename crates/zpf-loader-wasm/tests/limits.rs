@@ -158,6 +158,7 @@ struct StreamRecorder {
     cv: Condvar,
     register_seq: AtomicUsize,
     start_logs: AtomicUsize,
+    post_burn_logs: AtomicUsize,
     outbound_deadlines: Mutex<Vec<u64>>,
     cancelled_outbound: Mutex<Vec<u64>>,
     released_handles: Mutex<Vec<u64>>,
@@ -413,6 +414,9 @@ unsafe extern "C" fn rec_log(host: *mut c_void, _level: u32, mut msg: ZBytes) {
         return;
     }
     let rec = unsafe { &*host.cast::<StreamRecorder>() };
+    if text == "post-burn-completed" {
+        rec.post_burn_logs.fetch_add(1, Ordering::SeqCst);
+    }
     if text == "probe-slot-start" {
         let count = rec.start_logs.fetch_add(1, Ordering::SeqCst) + 1;
         if count >= 2 {
@@ -1000,7 +1004,7 @@ async fn rebuild_init_or_start_failure_returns_plugin_fault_and_retires_broken_s
         (
             "reinit-err-epoch",
             &b"fail-init"[..],
-            &b"epoch_deadline = \"25ms\"\n"[..],
+            &b"epoch_deadline = \"80ms\"\n"[..],
         ),
         (
             "reinit-trap-fuel",
@@ -1015,7 +1019,7 @@ async fn rebuild_init_or_start_failure_returns_plugin_fault_and_retires_broken_s
         (
             "restart-trap-epoch",
             &b"trap-start"[..],
-            &b"epoch_deadline = \"25ms\"\n"[..],
+            &b"epoch_deadline = \"80ms\"\n"[..],
         ),
     ] {
         let perms = permissions_for(&temp, case_name);
@@ -1410,7 +1414,7 @@ async fn regression_cancel_priority_with_epoch_fuel_and_rebuild_failure() {
             TestInstance::open_with_options(
                 &wasm,
                 perms.as_bytes(),
-                b"epoch_deadline = \"50ms\"\n",
+                b"epoch_deadline = \"80ms\"\n",
                 0,
                 None,
                 Some(&api),
@@ -1549,5 +1553,137 @@ async fn regression_cancel_priority_with_epoch_fuel_and_rebuild_failure() {
             text(&ok_out),
             "seq=1;started=true;config=prio-cancel;tag=after-cancel"
         );
+    }
+}
+
+/// 回归测试 4：在 `now < dl`（如 `epoch_deadline = "5ms"` 或 `15ms` 的 `[dl - 3ms, dl)` 临界区间内）
+/// 触发 `meta.deadline_ms = Some(1)` 的短出站失败后继续计算跨过 `dl` 并试图返回 `Ok("late")`：
+/// - 绝不能把字节码打断延展 250ms；
+/// - 任何跨过墙钟 `dl` 才返回的 `Ok("late")` 出口必定被拦截为 `DEADLINE_EXCEEDED`（并释放应答句柄）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_near_deadline_outbound_failure_never_extends_grace_or_lets_late_ok_pass() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().unwrap();
+
+    // 4a: epoch_deadline = "5ms"，0ms 发起 short-probe 失败后继续跑 40ms 试图返回 Ok("late")
+    {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "near-dl-5ms");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"5ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入 epoch_deadline = 5ms 组件"),
+        );
+        init_and_start(&mut inst, b"nd5");
+
+        let rx =
+            inst.as_ref()
+                .unwrap()
+                .invoke_raw(inbound(1, "near-dl-probe-then-late-ok", b"0:40", 0));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "near-dl-5ms");
+        assert_eq!(
+            out.code,
+            status::DEADLINE_EXCEEDED,
+            "跨过 5ms dl 的调用绝不能放行返回 Ok(\"late\"): {}",
+            text(&out)
+        );
+        assert!(out.handles.is_empty());
+        assert_eq!(
+            rec.post_burn_logs.load(Ordering::SeqCst),
+            0,
+            "5ms epoch_deadline 绝不能被延展宽限让 40ms 计算跑完输出 post-burn-completed"
+        );
+    }
+
+    // 4b: epoch_deadline = "15ms"，先算 12ms（进入 dl - 3ms 窗口）发起 short-probe 失败，再跑 60ms 试图返回 Ok("late")
+    {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "near-dl-15ms");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"15ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入 epoch_deadline = 15ms 组件"),
+        );
+        init_and_start(&mut inst, b"nd15");
+
+        let rx = inst.as_ref().unwrap().invoke_raw(inbound(
+            1,
+            "near-dl-probe-then-late-ok",
+            b"12:60",
+            0,
+        ));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "near-dl-15ms");
+        assert_eq!(
+            out.code,
+            status::DEADLINE_EXCEEDED,
+            "在 [dl-3ms, dl) 出站失败后跨过 dl 返回 Ok(\"late\") 必须被判为 DEADLINE_EXCEEDED: {}",
+            text(&out)
+        );
+        assert!(out.handles.is_empty());
+        assert_eq!(
+            rec.post_burn_logs.load(Ordering::SeqCst),
+            0,
+            "[dl-3ms, dl) 出站失败不应延展宽限让后续 60ms 计算跑完"
+        );
+    }
+
+    // 4c: 边界墙钟兜底：epoch_deadline = "15ms"，先算 12ms 发起 short-probe 失败，再算 5ms 恰好跨过 15ms 墙钟 dl 返回 Ok("late")
+    //     （即使字节码脉冲尚未介入，出口墙钟校验也必定拦截并释放应答句柄 88）
+    {
+        let rec = StreamRecorder::default();
+        let api = recorder_host_api(&rec);
+        let perms = permissions_for(&temp, "near-dl-wallclock");
+        let mut inst = Some(
+            TestInstance::open_with_options(
+                &wasm,
+                perms.as_bytes(),
+                b"epoch_deadline = \"15ms\"\n",
+                0,
+                None,
+                Some(&api),
+            )
+            .await
+            .expect("装入组件"),
+        );
+        init_and_start(&mut inst, b"ndwc");
+
+        let rx =
+            inst.as_ref()
+                .unwrap()
+                .invoke_raw(inbound(1, "near-dl-probe-then-late-ok", b"12:5", 0));
+        let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "near-dl-wallclock");
+        assert_eq!(
+            out.code,
+            status::DEADLINE_EXCEEDED,
+            "跨过 15ms 墙钟 dl 的 Ok(\"late\") 必须被出口墙钟兜底拦截: {}",
+            text(&out)
+        );
+        assert!(out.handles.is_empty());
+        if rec.post_burn_logs.load(Ordering::SeqCst) > 0 {
+            // 若 guest 已构造出 Reply(handles=[88]) 并走到出口被墙钟兜底拦截，应答句柄 88 必须已被释放
+            assert_eq!(
+                rec.released_handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_slice(),
+                &[88]
+            );
+        }
     }
 }
