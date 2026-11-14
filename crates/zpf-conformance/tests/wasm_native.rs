@@ -403,3 +403,168 @@ async fn wasm_plugin_enforces_effective_permissions_end_to_end() {
     let _ = host.release(probe);
     kernel.shutdown().await;
 }
+
+/// 回归测试：当清单与 `[grants]` 显式把 `$PLUGIN_DATA` 写在其他目录之前
+/// （`"fs.write" = ["$PLUGIN_DATA", "$WORKSPACE/extra"]`）时：
+/// 1. 首次启动（`<workspace>/extra` 已存在、`$PLUGIN_DATA` 尚未创建）应成功装入并能读写两者；
+/// 2. 当 `$PLUGIN_DATA` 已存在但 `<workspace>/missing-extra` 不存在时，插件进入 `Failed`，
+///    且绝不会把 `<workspace>/missing-extra` 误当成 `$PLUGIN_DATA` 自动创建出来。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasm_plugin_explicit_plugin_data_before_extra_write_dir_honors_invariant() {
+    use std::fs;
+
+    use bytes::Bytes;
+    use common::dynamic::{wasi_probe_wasm_path, App};
+    use zpf_conformance::manifests::PUBLISHER;
+    use zpf_conformance::DriverFactory;
+    use zpf_kernel::instance::Codec;
+    use zpf_kernel::router::{BindMode, InvokeOpts};
+    use zpf_kernel::state::PluginState;
+
+    // 场景 A：<workspace>/extra 存在，$PLUGIN_DATA 尚未创建 -> 首次启动必须成功且两者均可读写
+    {
+        let app = App::new();
+        let extra_dir = app.path().join("extra");
+        fs::create_dir_all(&extra_dir).unwrap();
+        let plugin_data_dir = app.path().join(".zpf/plugins/test.wasi-probe");
+        assert!(!plugin_data_dir.exists(), "启动前 $PLUGIN_DATA 尚未创建");
+
+        let manifest = format!(
+            "schema = 1\n\n[plugin]\nname = \"test.wasi-probe\"\nversion = \"1.0.0\"\n\
+             publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+             entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n[runtime.lifecycle]\nrestart = \"never\"\n\n\
+             [contracts]\n\"test.echo\" = \"^1\"\n\n\
+             [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n\n\
+             [permissions]\n\
+             \"fs.read\" = [\"$PLUGIN_DATA\", \"$WORKSPACE/extra\"]\n\
+             \"fs.write\" = [\"$PLUGIN_DATA\", \"$WORKSPACE/extra\"]\n"
+        );
+        app.install_wasm("wasi-probe", &manifest, wasi_probe_wasm_path());
+
+        let profile = format!(
+            "schema = 1\n\n[app]\nname = \"conformance-wasi-order\"\n\n\
+             [publishers]\nzero = {{ key = \"{PUBLISHER}\" }}\n\n\
+             [sources]\ncatalogs = [\"dir:./plugins\"]\n\n\
+             [plugins]\n\
+             \"zpf.loader.wasm\" = {{ version = \"^1\" }}\n\
+             \"test.wasi-probe\" = {{ version = \"^1\" }}\n\n\
+             [grants.\"test.wasi-probe\"]\n\
+             \"fs.read\" = [\"$PLUGIN_DATA\", \"$WORKSPACE/extra\"]\n\
+             \"fs.write\" = [\"$PLUGIN_DATA\", \"$WORKSPACE/extra\"]\n"
+        );
+        fs::write(app.profile_path(), profile).unwrap();
+
+        let driver = DriverFactory::new();
+        let kernel = app
+            .boot()
+            .static_plugin(&zpf_loader_wasm::PLUGIN)
+            .into_builder()
+            .expect("Boot 成功")
+            .plugin(driver.spec())
+            .build()
+            .expect("构建内核");
+        kernel.start().await.expect("启动内核");
+
+        for st in kernel.status() {
+            assert_eq!(
+                st.state,
+                PluginState::Active,
+                "显式声明 $PLUGIN_DATA 在前时首次启动不应失败: {st:?}"
+            );
+        }
+        assert!(plugin_data_dir.is_dir(), "$PLUGIN_DATA 应被自动创建");
+
+        let host = driver.host();
+        let probe = host
+            .lookup_one("test.echo/echo@^1", None, BindMode::Rebindable)
+            .expect("查找探针服务");
+
+        for (target_file, content) in [
+            (plugin_data_dir.join("pd.txt"), "in-plugin-data"),
+            (extra_dir.join("ex.txt"), "in-workspace-extra"),
+        ] {
+            let write_arg = format!("{}\n{content}", target_file.display());
+            host.invoke(
+                probe,
+                "write-file",
+                Bytes::from(write_arg),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect("写入已授权目录应成功");
+            let reply = host
+                .invoke(
+                    probe,
+                    "read-file",
+                    Bytes::from(target_file.display().to_string()),
+                    Codec::Raw,
+                    InvokeOpts::default(),
+                )
+                .await
+                .expect("读回已写入文件应成功");
+            assert_eq!(&reply.payload[..], content.as_bytes());
+        }
+
+        let _ = host.release(probe);
+        kernel.shutdown().await;
+    }
+
+    // 场景 B：$PLUGIN_DATA 已存在，但 <workspace>/missing-extra 不存在 -> 插件必须 Failed 且不得创建缺失目录
+    {
+        let app = App::new();
+        let plugin_data_dir = app.path().join(".zpf/plugins/test.wasi-probe");
+        fs::create_dir_all(&plugin_data_dir).unwrap();
+        let missing_extra = app.path().join("missing-extra");
+        assert!(!missing_extra.exists());
+
+        let manifest = format!(
+            "schema = 1\n\n[plugin]\nname = \"test.wasi-probe\"\nversion = \"1.0.0\"\n\
+             publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
+             entry = \"artifacts/wasi_probe_wasm.wasm\"\n\n[runtime.lifecycle]\nrestart = \"never\"\n\n\
+             [contracts]\n\"test.echo\" = \"^1\"\n\n\
+             [[provides]]\ninterface = \"test.echo/echo@1.0.0\"\n\n\
+             [permissions]\n\
+             \"fs.write\" = [\"$PLUGIN_DATA\", \"$WORKSPACE/missing-extra\"]\n"
+        );
+        app.install_wasm("wasi-probe", &manifest, wasi_probe_wasm_path());
+
+        let profile = format!(
+            "schema = 1\n\n[app]\nname = \"conformance-wasi-missing-extra\"\n\n\
+             [publishers]\nzero = {{ key = \"{PUBLISHER}\" }}\n\n\
+             [sources]\ncatalogs = [\"dir:./plugins\"]\n\n\
+             [plugins]\n\
+             \"zpf.loader.wasm\" = {{ version = \"^1\" }}\n\
+             \"test.wasi-probe\" = {{ version = \"^1\" }}\n\n\
+             [grants.\"test.wasi-probe\"]\n\
+             \"fs.write\" = [\"$PLUGIN_DATA\", \"$WORKSPACE/missing-extra\"]\n"
+        );
+        fs::write(app.profile_path(), profile).unwrap();
+
+        let kernel = app
+            .boot()
+            .static_plugin(&zpf_loader_wasm::PLUGIN)
+            .into_builder()
+            .expect("Boot 成功")
+            .build()
+            .expect("构建内核");
+        kernel.start().await.expect("启动内核");
+
+        let status = kernel
+            .status()
+            .into_iter()
+            .find(|s| s.name == "test.wasi-probe")
+            .expect("应能找到 test.wasi-probe");
+        assert_eq!(
+            status.state,
+            PluginState::Failed,
+            "缺失的非 $PLUGIN_DATA 目录必须使插件装入失败: {status:?}"
+        );
+        assert!(
+            !missing_extra.exists(),
+            "加载器绝不能把排在后面的非 $PLUGIN_DATA 缺失目录自动创建出来"
+        );
+
+        kernel.shutdown().await;
+    }
+}

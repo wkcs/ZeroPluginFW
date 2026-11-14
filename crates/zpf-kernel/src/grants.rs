@@ -82,7 +82,8 @@ pub(crate) fn grant_for(
 /// 计算生效权限 TOML，以及授予超出声明的警告。
 ///
 /// 只输出 `net`、`fs.read`、`fs.write`、`env`。列表按展开后的字符串精确求交。
-/// `net` 和 `env` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后追加 `$PLUGIN_DATA`。
+/// `net` 和 `env` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后将 `$PLUGIN_DATA`
+/// 去重并固定放在最后一项，供加载器按该不变式识别并自动创建插件数据目录。
 /// 授予了但没有声明的条目只出现在警告里，不让函数失败。
 pub(crate) fn effective_permissions_toml(
     declared: &toml::Table,
@@ -98,7 +99,7 @@ pub(crate) fn effective_permissions_toml(
         let granted_items = entries(granted, key, expand, &roots)?;
         let (mut kept, extra) = intersect(&declared_items, &granted_items);
         if expand {
-            push_unique(&mut kept, roots.plugin_data.clone());
+            push_last_unique(&mut kept, roots.plugin_data.clone());
         }
         for (original, expanded) in extra {
             warnings.push(extra_warning(key, &original, &expanded));
@@ -215,10 +216,9 @@ fn intersect(declared: &[Entry], granted: &[Entry]) -> (Vec<String>, Vec<(String
     (kept, extra)
 }
 
-fn push_unique(list: &mut Vec<String>, item: String) {
-    if !list.iter().any(|existing| existing == &item) {
-        list.push(item);
-    }
+fn push_last_unique(list: &mut Vec<String>, item: String) {
+    list.retain(|existing| existing != &item);
+    list.push(item);
 }
 
 fn extra_warning(key: &str, original: &str, expanded: &str) -> String {
@@ -463,6 +463,30 @@ mod tests {
         assert_eq!(strings(&value, "net"), vec!["a:1"]);
         assert!(!text.contains("process.spawn"));
         assert!(!text.contains("git"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn explicit_plugin_data_before_extra_dirs_still_places_plugin_data_last() {
+        let declared = toml_table(
+            r#"
+        "fs.read" = ["$PLUGIN_DATA", "$WORKSPACE/ro-extra"]
+        "fs.write" = ["$PLUGIN_DATA", "$WORKSPACE/rw-extra"]
+    "#,
+        );
+        let (text, warnings) =
+            effective_permissions_toml(&declared, &declared, &demo_paths()).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            strings(&value, "fs.read"),
+            vec!["/work/ro-extra", "/var/app/.zpf/plugins/demo"],
+            "显式声明 $PLUGIN_DATA 在前时，产出数组也必须去重并保持 $PLUGIN_DATA 在最后一项"
+        );
+        assert_eq!(
+            strings(&value, "fs.write"),
+            vec!["/work/rw-extra", "/var/app/.zpf/plugins/demo"],
+            "显式声明 $PLUGIN_DATA 在前时，产出数组也必须去重并保持 $PLUGIN_DATA 在最后一项"
+        );
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 

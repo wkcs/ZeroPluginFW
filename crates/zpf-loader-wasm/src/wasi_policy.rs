@@ -929,4 +929,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_rw);
         let _ = std::fs::remove_dir_all(&dir_pd);
     }
+
+    #[test]
+    fn 仅提供_fs_read_未提供_fs_write_时不会把只读目录误当成_plugin_data() {
+        let pid = std::process::id();
+        let existing_ro = std::env::temp_dir().join(format!("zpf-only-ro-{pid}"));
+        let missing_ro = std::env::temp_dir().join(format!("zpf-only-ro-missing-{pid}"));
+        let _ = std::fs::remove_dir_all(&missing_ro);
+        std::fs::create_dir_all(&existing_ro).unwrap();
+
+        let fake_component_stem = format!("fallback_only_ro_probe_{pid}");
+        let fake_component = PathBuf::from(format!("{fake_component_stem}.wasm"));
+        let expected_fallback = std::env::current_dir()
+            .unwrap()
+            .join(".zpf/plugins")
+            .join(&fake_component_stem);
+
+        // 1. 缺失的 fs.read 即使在没有 fs.write 时也必须报错且不创建
+        let bad_toml = format!("\"fs.read\" = [{:?}]\n", missing_ro.display().to_string());
+        let err = WasiPolicy::from_permissions(bad_toml.as_bytes(), &fake_component)
+            .expect_err("缺失的只读目录必须拒绝装入");
+        assert_eq!(err.status, status::INVALID_ARGUMENT);
+        assert!(err.message.contains(&missing_ro.display().to_string()));
+        assert!(!missing_ro.exists());
+
+        // 2. 已存在的 fs.read 保持只读，后备 $PLUGIN_DATA 单独可写且排在最后
+        let ok_toml = format!("\"fs.read\" = [{:?}]\n", existing_ro.display().to_string());
+        let policy = WasiPolicy::from_permissions(ok_toml.as_bytes(), &fake_component)
+            .expect("解析仅含 fs.read 的权限");
+        assert_eq!(policy.preopens.len(), 2);
+        assert_eq!(
+            policy.preopens[0].guest_path,
+            existing_ro.display().to_string()
+        );
+        assert!(
+            !policy.preopens[0].writable,
+            "fs.read 目录不能被误判为可写的 $PLUGIN_DATA"
+        );
+        assert_eq!(
+            policy.preopens[1].guest_path,
+            expected_fallback.display().to_string()
+        );
+        assert!(policy.preopens[1].writable);
+
+        let _ = std::fs::remove_dir_all(&existing_ro);
+        let _ = std::fs::remove_dir_all(&expected_fallback);
+        if let Some(plugins_dir) = expected_fallback.parent() {
+            let _ = std::fs::remove_dir(plugins_dir);
+            if let Some(zpf_dir) = plugins_dir.parent() {
+                let _ = std::fs::remove_dir(zpf_dir);
+            }
+        }
+    }
 }
