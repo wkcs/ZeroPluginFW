@@ -11,6 +11,7 @@ use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_http::WasiHttpCtx;
 
 use crate::streams::StreamHub;
+use crate::wasi_policy::PolicyHttpView;
 
 /// 测试专用的阻塞门。guest 调用 `host.log` 且消息是 `hold` 时停在这里，
 /// 直到这次调用被 `cancel` 或 `destroy` 取消，或测试调用 [`HoldGate::release`]。
@@ -145,8 +146,34 @@ impl State {
         }
     }
 
-    pub(crate) fn allowed_net(&self) -> &BTreeSet<String> {
-        &self.allowed_net
+    pub(crate) fn denied_http(&mut self) -> PolicyHttpView<'_> {
+        PolicyHttpView {
+            inner: WasiHttpCtxView {
+                ctx: &mut self.http,
+                table: &mut self.table,
+                hooks: Default::default(),
+            },
+            allowed_net: None,
+        }
+    }
+
+    pub(crate) fn filtered_http(&mut self) -> PolicyHttpView<'_> {
+        PolicyHttpView {
+            inner: WasiHttpCtxView {
+                ctx: &mut self.http,
+                table: &mut self.table,
+                hooks: Default::default(),
+            },
+            allowed_net: Some(&self.allowed_net),
+        }
+    }
+
+    pub(crate) fn http_request_options_count(&mut self) -> usize {
+        use wasmtime_wasi_http::p2::types::HostRequestOptions;
+        self.table
+            .iter_mut()
+            .filter(|entry| (**entry).is::<HostRequestOptions>())
+            .count()
     }
 
     pub(crate) fn stream_hub(&self) -> Arc<StreamHub> {

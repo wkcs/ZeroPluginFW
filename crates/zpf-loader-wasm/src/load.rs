@@ -46,6 +46,11 @@ impl LoadedComponent {
     pub async fn call(&self, method: &str, payload: &[u8], codec: u8) -> GuestOutcome {
         self.adapter.call_method(method, payload, codec).await
     }
+
+    /// 测试辅助：返回当前 `Store` 资源表中残留的 `wasi:http/types.request-options` 条目数。
+    pub async fn http_request_options_count(&self) -> usize {
+        self.adapter.http_request_options_count().await
+    }
 }
 
 pub(crate) static LOADER_VTABLE: ZLoaderVTable = ZLoaderVTable {
@@ -154,7 +159,10 @@ unsafe extern "C" fn load_entry(
             }
             status::OK
         }
-        Ok(Err(err)) => err.status,
+        Ok(Err(err)) => {
+            crate::host_impl::log_via_slot(host, 3, &err.message);
+            err.status
+        }
         Err(_) => status::PLUGIN_FAULT,
     }
 }

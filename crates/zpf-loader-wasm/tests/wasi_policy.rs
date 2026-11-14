@@ -1,5 +1,5 @@
 //! WASI 0.2 生效权限策略测试：预打开目录（只读/读写去重、缺失报错）、环境变量白名单、
-//! 网络出站白名单（TCP 与 HTTP 桩 vs 精确 `主机:端口` 检查）及 `bind`/`listen` 永久拒绝。
+//! 网络出站白名单（TCP 与 HTTP 桩 vs 精确 `主机:端口` 检查、`RequestOptions` 零泄漏）及 `bind`/`listen` 永久拒绝。
 
 use std::ffi::c_void;
 use std::fs;
@@ -15,37 +15,7 @@ use zpf_abi::{
 };
 use zpf_loader_wasm::{load_for_test, GuestOutcome};
 
-/// 串行化修改宿主进程环境变量的测试，避免多线程并行跑时环境变量互相干扰。
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct EnvGuard {
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn set(vars: &[(&str, Option<&str>)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(key, value) in vars {
-            saved.push((key.to_string(), std::env::var(key).ok()));
-            match value {
-                Some(val) => std::env::set_var(key, val),
-                None => std::env::remove_var(key),
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, old) in self.saved.drain(..).rev() {
-            match old {
-                Some(val) => std::env::set_var(&key, val),
-                None => std::env::remove_var(&key),
-            }
-        }
-    }
-}
+const ABSENT_ENV_KEY: &str = "ZPF_TEST_DEFINITELY_ABSENT_ENV_KEY_8C7D6E";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -74,13 +44,16 @@ fn build_probe_guest(root: &Path) -> PathBuf {
     }
     let crate_rel = "crates/zpf-conformance/plugins/wasi-probe-wasm";
     let manifest = root.join(crate_rel).join("Cargo.toml");
-    let output = Command::new("cargo")
+    let target_dir = root.join("target/zpf-conformance-wasm");
+    let output = Command::new(env!("CARGO"))
         .args([
             "build",
             "--manifest-path",
             manifest.to_str().expect("清单路径是 UTF-8"),
             "--target",
             "wasm32-wasip2",
+            "--target-dir",
+            target_dir.to_str().expect("目标目录是 UTF-8"),
             "--offline",
         ])
         .current_dir(root)
@@ -94,9 +67,7 @@ fn build_probe_guest(root: &Path) -> PathBuf {
     if !output.status.success() {
         panic!("构建 wasi-probe-wasm 失败:\n{combined}");
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| root.join(crate_rel).join("target"), PathBuf::from);
-    let artifact = target.join("wasm32-wasip2/debug/wasi_probe_wasm.wasm");
+    let artifact = target_dir.join("wasm32-wasip2/debug/wasi_probe_wasm.wasm");
     assert!(
         artifact.is_file(),
         "找不到探针组件产物 {}:\n{combined}",
@@ -115,11 +86,11 @@ fn text(outcome: &GuestOutcome) -> String {
     String::from_utf8_lossy(&outcome.payload).into_owned()
 }
 
-/// 经真实 `ZpfPlugin::PLUGIN` 获取加载器登记的 `ZLoaderVTable`，直接验证 `load` 返回码。
-fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
-    struct CapturedLoader {
-        this: *mut c_void,
-        vtable: *const ZLoaderVTable,
+/// 经真实 `ZpfPlugin::PLUGIN` 获取加载器登记的 `ZLoaderVTable`，验证 `load` 返回码与宿主诊断日志。
+fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> (u32, Vec<(u32, String)>) {
+    struct CapturedHost {
+        loader: Option<(usize, *const ZLoaderVTable)>,
+        logs: Vec<(u32, String)>,
     }
 
     unsafe extern "C" fn noop_register(
@@ -196,7 +167,13 @@ fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
         unsafe { frame.data.release() };
     }
     unsafe extern "C" fn noop_stream_grant(_host: *mut c_void, _sid: u64, _credit: u32) {}
-    unsafe extern "C" fn noop_log(_host: *mut c_void, _level: u32, mut msg: ZBytes) {
+    unsafe extern "C" fn capture_log(host: *mut c_void, level: u32, mut msg: ZBytes) {
+        if !host.is_null() {
+            let cap = unsafe { &mut *host.cast::<CapturedHost>() };
+            let slice = unsafe { msg.as_slice() };
+            cap.logs
+                .push((level, String::from_utf8_lossy(slice).into_owned()));
+        }
         unsafe { msg.release() };
     }
     unsafe extern "C" fn capture_register_loader(
@@ -206,8 +183,8 @@ fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
         vtable: *const ZLoaderVTable,
     ) -> ZResult {
         unsafe { kind.release() };
-        let cap = unsafe { &mut *host.cast::<Option<CapturedLoader>>() };
-        *cap = Some(CapturedLoader { this, vtable });
+        let cap = unsafe { &mut *host.cast::<CapturedHost>() };
+        cap.loader = Some((this as usize, vtable));
         ZResult::ok(ZBytes::EMPTY, codec::RAW)
     }
     unsafe extern "C" fn noop_unregister(_host: *mut c_void, _reg: u64) -> ZResult {
@@ -224,7 +201,10 @@ fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
         let _ = tx.send(code);
     }
 
-    let mut captured: Option<CapturedLoader> = None;
+    let mut captured = CapturedHost {
+        loader: None,
+        logs: Vec::new(),
+    };
     let api = ZHostApi {
         size: size_of::<ZHostApi>(),
         host: std::ptr::from_mut(&mut captured).cast(),
@@ -241,7 +221,7 @@ fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
         open_stream: noop_stream_open,
         stream_frame: noop_stream_frame,
         stream_grant: noop_stream_grant,
-        log: noop_log,
+        log: capture_log,
         register_loader: capture_register_loader,
         unregister: noop_unregister,
     };
@@ -262,11 +242,13 @@ fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
     unsafe { ((*loader_inst.vtable).init)(loader_inst.this, ZBytes::EMPTY, done) };
     assert_eq!(rx.recv().expect("加载器 init 完成"), status::OK);
 
-    let cap = captured.expect("加载器应在 init 中调用 register_loader");
+    let (loader_this, loader_vtable) = captured
+        .loader
+        .expect("加载器应在 init 中调用 register_loader");
     let path_str = wasm.to_str().expect("wasm 路径是 UTF-8");
     let req = ZLoadRequest {
         size: size_of::<ZLoadRequest>(),
-        host: std::ptr::null(),
+        host: &api,
         path: ZBytes::borrowed(path_str.as_bytes()),
         config: ZBytes::EMPTY,
         permissions: ZBytes::borrowed(permissions),
@@ -280,17 +262,24 @@ fn call_loader_vtable_load(wasm: &Path, permissions: &[u8]) -> u32 {
         this: std::ptr::null_mut(),
         vtable: std::ptr::null(),
     };
-    let load_code = unsafe { ((*cap.vtable).load)(cap.this, &req, &mut guest_inst) };
+    let load_code =
+        unsafe { ((*loader_vtable).load)(loader_this as *mut c_void, &req, &mut guest_inst) };
     if load_code == status::OK && !guest_inst.vtable.is_null() {
         unsafe { ((*guest_inst.vtable).destroy)(guest_inst.this) };
     }
     unsafe { ((*loader_inst.vtable).destroy)(loader_inst.this) };
-    load_code
+    (load_code, captured.logs)
 }
 
 /// 场景 1：仅拥有默认 `$PLUGIN_DATA` 读写权限（`net` 与 `env` 均为空）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 默认仅拥有_plugin_data_读写且环境变量与网络全部隔离() {
+    // 宿主进程在启动测试前已由 Cargo 设置只读环境变量，无需也不使用 set_var
+    let host_pkg = std::env::var("CARGO_PKG_NAME").expect("宿主应存在 CARGO_PKG_NAME");
+    let host_manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("宿主应存在 CARGO_MANIFEST_DIR");
+    assert!(!host_pkg.is_empty() && !host_manifest_dir.is_empty());
+
     let temp = TempDir::new().expect("创建临时目录");
     let outside_file = temp.path().join("outside.txt");
     fs::write(&outside_file, b"host-secret").expect("写入目录外文件");
@@ -301,16 +290,9 @@ async fn 默认仅拥有_plugin_data_读写且环境变量与网络全部隔离(
         p = plugin_data.display().to_string()
     );
 
-    let loaded = {
-        let _lock = ENV_LOCK.lock().await;
-        let _env = EnvGuard::set(&[
-            ("OPENAI_API_KEY", Some("sk-host-secret")),
-            ("ZPF_UNGRANTED_DEFAULT_VAR", Some("ungranted-val")),
-        ]);
-        load_for_test(&probe_wasm(), perms.as_bytes(), None)
-            .await
-            .expect("装入探针组件")
-    };
+    let loaded = load_for_test(&probe_wasm(), perms.as_bytes(), None)
+        .await
+        .expect("装入探针组件");
 
     assert!(plugin_data.is_dir(), "$PLUGIN_DATA 应当在装入时自动创建");
 
@@ -342,14 +324,16 @@ async fn 默认仅拥有_plugin_data_读写且环境变量与网络全部隔离(
     assert_eq!(read_back.code, status::OK, "{}", text(&read_back));
     assert_eq!(read_back.payload, b"hello-plugin-data");
 
-    // 3. 宿主进程里的 OPENAI_API_KEY 未授权时不可见（返回空字节，code 0）
-    let env_res = loaded.call("read-env", b"OPENAI_API_KEY", codec::RAW).await;
-    assert_eq!(env_res.code, status::OK);
-    assert!(
-        env_res.payload.is_empty(),
-        "未授权环境变量不应泄露: {}",
-        text(&env_res)
-    );
+    // 3. 宿主进程里的只读环境变量在 env 为空时均不可见（不继承宿主环境）
+    for key in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR"] {
+        let env_res = loaded.call("read-env", key.as_bytes(), codec::RAW).await;
+        assert_eq!(env_res.code, status::OK);
+        assert!(
+            env_res.payload.is_empty(),
+            "未授权宿主环境变量 {key} 不应泄露: {}",
+            text(&env_res)
+        );
+    }
 
     // 4. net 为空时 TCP connect 走桩直接返回权限拒绝（denied:）
     let conn = loaded.call("connect", b"127.0.0.1:9", codec::RAW).await;
@@ -369,15 +353,22 @@ async fn 默认仅拥有_plugin_data_读写且环境变量与网络全部隔离(
         text(&dns)
     );
 
-    // 6. net 为空时 HTTP outgoing-handler 走桩直接返回权限拒绝（denied:）
-    let http = loaded
-        .call("http-get", b"http://127.0.0.1:9/", codec::RAW)
-        .await;
-    assert_eq!(http.code, status::PERMISSION_DENIED, "{}", text(&http));
-    assert!(
-        text(&http).starts_with("denied:"),
-        "net 为空时 http-get 必须由权限桩拒绝，实际: {}",
-        text(&http)
+    // 6. net 为空时多次发起带 RequestOptions 的 HTTP 请求，均走桩拒绝且不泄漏 RequestOptions 资源
+    for _ in 0..5 {
+        let http = loaded
+            .call("http-get", b"http://127.0.0.1:9/", codec::RAW)
+            .await;
+        assert_eq!(http.code, status::PERMISSION_DENIED, "{}", text(&http));
+        assert!(
+            text(&http).starts_with("denied:"),
+            "net 为空时 http-get 必须由权限桩拒绝，实际: {}",
+            text(&http)
+        );
+    }
+    assert_eq!(
+        loaded.http_request_options_count().await,
+        0,
+        "net 为空桩拒绝路径不得泄漏 RequestOptions 资源表条目"
     );
 
     // 7. bind 失败且原因为 denied
@@ -393,55 +384,50 @@ async fn 默认仅拥有_plugin_data_读写且环境变量与网络全部隔离(
 /// 场景 2：`env` 允许名单只注入列出的宿主变量，未列入变量与宿主不存在变量均读不到。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 环境变量仅暴露允许名单中的宿主变量() {
+    let expected_pkg = std::env::var("CARGO_PKG_NAME").expect("宿主应存在 CARGO_PKG_NAME");
+    let ungranted_manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("宿主应存在 CARGO_MANIFEST_DIR");
+    assert!(!expected_pkg.is_empty() && !ungranted_manifest_dir.is_empty());
+    assert!(
+        std::env::var(ABSENT_ENV_KEY).is_err(),
+        "测试选用的不存在键不应出现在宿主环境中"
+    );
+
     let temp = TempDir::new().expect("创建临时目录");
     let plugin_data = temp.path().join("plugins/probe");
     let perms = format!(
-        "env = [\"OPENAI_API_KEY\", \"ZPF_TEST_ALLOWED_KEY\", \"ZPF_TEST_ABSENT_KEY\"]\n\
+        "env = [\"CARGO_PKG_NAME\", {ABSENT_ENV_KEY:?}]\n\
          \"fs.write\" = [{:?}]\n",
         plugin_data.display().to_string()
     );
 
-    let loaded = {
-        let _lock = ENV_LOCK.lock().await;
-        let _env = EnvGuard::set(&[
-            ("OPENAI_API_KEY", Some("sk-allowed-key-123")),
-            ("ZPF_TEST_ALLOWED_KEY", Some("visible-value")),
-            ("ZPF_TEST_SECRET_KEY", Some("top-secret-never-leak")),
-            ("ZPF_TEST_ABSENT_KEY", None),
-        ]);
-        load_for_test(&probe_wasm(), perms.as_bytes(), None)
-            .await
-            .expect("装入探针组件")
-    };
+    let loaded = load_for_test(&probe_wasm(), perms.as_bytes(), None)
+        .await
+        .expect("装入探针组件");
 
-    let allowed1 = loaded.call("read-env", b"OPENAI_API_KEY", codec::RAW).await;
-    assert_eq!(allowed1.code, status::OK);
-    assert_eq!(allowed1.payload, b"sk-allowed-key-123");
+    let allowed = loaded.call("read-env", b"CARGO_PKG_NAME", codec::RAW).await;
+    assert_eq!(allowed.code, status::OK);
+    assert_eq!(allowed.payload, expected_pkg.as_bytes());
 
-    let allowed2 = loaded
-        .call("read-env", b"ZPF_TEST_ALLOWED_KEY", codec::RAW)
+    let ungranted = loaded
+        .call("read-env", b"CARGO_MANIFEST_DIR", codec::RAW)
         .await;
-    assert_eq!(allowed2.code, status::OK);
-    assert_eq!(allowed2.payload, b"visible-value");
-
-    let secret = loaded
-        .call("read-env", b"ZPF_TEST_SECRET_KEY", codec::RAW)
-        .await;
-    assert_eq!(secret.code, status::OK);
+    assert_eq!(ungranted.code, status::OK);
     assert!(
-        secret.payload.is_empty(),
-        "未列入 env 名单的变量不得暴露: {}",
-        text(&secret)
+        ungranted.payload.is_empty(),
+        "宿主存在但未列入 env 名单的变量不得暴露: {}",
+        text(&ungranted)
     );
 
     let absent = loaded
-        .call("read-env", b"ZPF_TEST_ABSENT_KEY", codec::RAW)
+        .call("read-env", ABSENT_ENV_KEY.as_bytes(), codec::RAW)
         .await;
     assert_eq!(absent.code, status::OK);
     assert!(absent.payload.is_empty());
 }
 
-/// 场景 3：只读目录、读写重叠目录、精确 `net` 白名单（区分 `refused` 与 `denied`）以及 `bind`/`listen` 桩拦截。
+/// 场景 3：只读目录、读写重叠目录、精确 `net` 白名单（区分 `refused` 与 `denied`）、
+/// HTTP `RequestOptions` 拒绝/放行零泄漏，以及 `bind`/`listen` 桩拦截。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 授予只读目录与精确网络白名单时区分连接拒绝与权限拒绝() {
     let temp = TempDir::new().expect("创建临时目录");
@@ -563,27 +549,35 @@ async fn 授予只读目录与精确网络白名单时区分连接拒绝与权�
         text(&denied_conn)
     );
 
-    // 7. HTTP GET：允许名单内的 http://127.0.0.1:9/ 得到连接拒绝（refused:）
-    let allowed_http = loaded
-        .call("http-get", b"http://127.0.0.1:9/", codec::RAW)
-        .await;
+    // 7. HTTP GET（带 RequestOptions）：多次调用放行路径，均得到连接拒绝（refused:）且不泄漏 RequestOptions
+    for _ in 0..4 {
+        let allowed_http = loaded
+            .call("http-get", b"http://127.0.0.1:9/", codec::RAW)
+            .await;
+        assert_eq!(
+            allowed_http.code,
+            status::UNAVAILABLE,
+            "{}",
+            text(&allowed_http)
+        );
+        assert!(
+            text(&allowed_http).starts_with("refused:"),
+            "允许名单内的 HTTP 目标应通过白名单并在连接阶段得到 refused，实际: {}",
+            text(&allowed_http)
+        );
+    }
     assert_eq!(
-        allowed_http.code,
-        status::UNAVAILABLE,
-        "{}",
-        text(&allowed_http)
-    );
-    assert!(
-        text(&allowed_http).starts_with("refused:"),
-        "允许名单内的 HTTP 目标应通过白名单并在连接阶段得到 refused，实际: {}",
-        text(&allowed_http)
+        loaded.http_request_options_count().await,
+        0,
+        "HTTP 放行路径不得泄漏 RequestOptions 资源表条目"
     );
 
-    // 8. HTTP GET：未授权端口与未授权域名在发起任何 DNS/TCP 前立即返回 denied:
+    // 8. HTTP GET（带 RequestOptions）：多次调用未授权端口与未授权域名，立即返回 denied: 且不泄漏 RequestOptions
     for url in [
         "http://127.0.0.1:10/",
         "http://evil.invalid:80/",
         "http://evil.invalid/",
+        "http://127.0.0.1:10/",
     ] {
         let denied_http = loaded.call("http-get", url.as_bytes(), codec::RAW).await;
         assert_eq!(
@@ -598,6 +592,11 @@ async fn 授予只读目录与精确网络白名单时区分连接拒绝与权�
             text(&denied_http)
         );
     }
+    assert_eq!(
+        loaded.http_request_options_count().await,
+        0,
+        "HTTP 白名单拒绝路径不得泄漏 RequestOptions 资源表条目"
+    );
 
     // 9. bind 与 start-listen 即使在 net 非空且含 127.0.0.1:0 时也必须得到 denied:
     let bind = loaded.call("bind", b"", codec::RAW).await;
@@ -610,7 +609,7 @@ async fn 授予只读目录与精确网络白名单时区分连接拒绝与权�
 }
 
 /// 场景 4：非 `$PLUGIN_DATA` 的预打开目录不存在、相对路径或非法权限 TOML 时，
-/// `load` 返回 `status::INVALID_ARGUMENT`，错误消息包含缺失路径，且绝不自动创建该目录。
+/// `load` 返回 `status::INVALID_ARGUMENT`，通过 `ZHostApi.log`（warn 级别 3）记录失败原因，且绝不自动创建该目录。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 预打开目录缺失或权限格式非法时返回_invalid_argument_且不创建目录() {
     let wasm = probe_wasm();
@@ -624,9 +623,12 @@ async fn 预打开目录缺失或权限格式非法时返回_invalid_argument_�
         mr = missing_read.display().to_string(),
         pd = plugin_data.display().to_string(),
     );
-    assert_eq!(
-        call_loader_vtable_load(&wasm, perms_missing_read.as_bytes()),
-        status::INVALID_ARGUMENT
+    let (code, logs) = call_loader_vtable_load(&wasm, perms_missing_read.as_bytes());
+    assert_eq!(code, status::INVALID_ARGUMENT);
+    assert!(
+        logs.iter()
+            .any(|(lvl, msg)| *lvl == 3 && msg.contains(&missing_read.display().to_string())),
+        "load_entry 失败时应通过 ZHostApi.log(warn=3) 输出缺失路径，实际日志: {logs:?}"
     );
     let err = load_for_test(&wasm, perms_missing_read.as_bytes(), None)
         .await
@@ -646,9 +648,12 @@ async fn 预打开目录缺失或权限格式非法时返回_invalid_argument_�
         mw = missing_write.display().to_string(),
         pd = plugin_data.display().to_string(),
     );
-    assert_eq!(
-        call_loader_vtable_load(&wasm, perms_missing_write.as_bytes()),
-        status::INVALID_ARGUMENT
+    let (code, logs) = call_loader_vtable_load(&wasm, perms_missing_write.as_bytes());
+    assert_eq!(code, status::INVALID_ARGUMENT);
+    assert!(
+        logs.iter()
+            .any(|(lvl, msg)| *lvl == 3 && msg.contains(&missing_write.display().to_string())),
+        "load_entry 失败时应通过 ZHostApi.log(warn=3) 输出缺失路径，实际日志: {logs:?}"
     );
     let err = load_for_test(&wasm, perms_missing_write.as_bytes(), None)
         .await
@@ -665,17 +670,13 @@ async fn 预打开目录缺失或权限格式非法时返回_invalid_argument_�
     );
 
     // 3. 相对路径非法
-    let rel_perms = "\"fs.read\" = [\"relative/dir\"]\n";
-    assert_eq!(
-        call_loader_vtable_load(&wasm, rel_perms.as_bytes()),
-        status::INVALID_ARGUMENT
-    );
-
-    let rel_write_perms = "\"fs.write\" = [\"relative/plugin-data\"]\n";
-    assert_eq!(
-        call_loader_vtable_load(&wasm, rel_write_perms.as_bytes()),
-        status::INVALID_ARGUMENT
-    );
+    for rel_perms in [
+        "\"fs.read\" = [\"relative/dir\"]\n",
+        "\"fs.write\" = [\"relative/plugin-data\"]\n",
+    ] {
+        let (code, _) = call_loader_vtable_load(&wasm, rel_perms.as_bytes());
+        assert_eq!(code, status::INVALID_ARGUMENT);
+    }
 
     // 4. 非法 TOML 或类型不符
     for bad in [
@@ -685,8 +686,9 @@ async fn 预打开目录缺失或权限格式非法时返回_invalid_argument_�
         &b"[fs]\nread = [\"/tmp\"]\n"[..],
         &[0xff, 0xfe, 0xfd][..],
     ] {
+        let (code, _) = call_loader_vtable_load(&wasm, bad);
         assert_eq!(
-            call_loader_vtable_load(&wasm, bad),
+            code,
             status::INVALID_ARGUMENT,
             "非法权限字节应返回 INVALID_ARGUMENT: {bad:?}"
         );

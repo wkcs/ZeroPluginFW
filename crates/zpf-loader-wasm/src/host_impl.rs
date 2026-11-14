@@ -337,6 +337,22 @@ fn deliver(ticket: &InvokeTicket, value: HostValue) {
     }
 }
 
+/// 不经过 `Store` 锁，直接通过 `HostSlot` 按宿主表 `size` 检查并输出一条日志。
+pub(crate) fn log_via_slot(slot: HostSlot, level: u32, message: &str) {
+    let Ok(table) = open_table_ptr(slot.get()) else {
+        return;
+    };
+    let Ok(log_fn) = read_field::<unsafe extern "C" fn(*mut c_void, u32, ZBytes)>(
+        table.ptr,
+        table.size,
+        offset_of!(ZHostApi, log),
+    ) else {
+        return;
+    };
+    let bytes = ZBytes::borrowed(message.as_bytes());
+    unsafe { log_fn(table.host.0, level, bytes) };
+}
+
 /// 不经过 `Store` 锁，直接通过 `HostSlot` 释放本实例名下未置位借用位的句柄。
 pub(crate) fn release_handles_via_slot(slot: HostSlot, ids: &[u64]) {
     if ids.is_empty() {

@@ -163,6 +163,11 @@ impl Adapter {
         }
     }
 
+    pub(crate) async fn http_request_options_count(&self) -> usize {
+        let mut store = self.store.lock().await;
+        store.data_mut().http_request_options_count()
+    }
+
     pub async fn call_init(&self, config: Vec<u8>) -> Result<(), GuestFail> {
         let mut store = self.store.lock().await;
         let entered = Busy::enter(&self.busy);

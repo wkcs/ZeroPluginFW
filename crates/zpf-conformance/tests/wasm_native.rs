@@ -191,29 +191,12 @@ async fn wasm_plugin_enforces_effective_permissions_end_to_end() {
     use zpf_kernel::router::{BindMode, InvokeOpts};
     use zpf_kernel::state::PluginState;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    struct ScopedEnv(Vec<(String, Option<String>)>);
-    impl ScopedEnv {
-        fn set(vars: &[(&str, &str)]) -> Self {
-            let mut saved = Vec::with_capacity(vars.len());
-            for &(k, v) in vars {
-                saved.push((k.to_string(), std::env::var(k).ok()));
-                std::env::set_var(k, v);
-            }
-            Self(saved)
-        }
-    }
-    impl Drop for ScopedEnv {
-        fn drop(&mut self) {
-            for (k, old) in self.0.drain(..).rev() {
-                match old {
-                    Some(v) => std::env::set_var(&k, v),
-                    None => std::env::remove_var(&k),
-                }
-            }
-        }
-    }
+    // 使用 Cargo 启动测试进程前已设置的只读宿主环境变量，避免多线程 set_var 竞态
+    let host_pkg = std::env::var("CARGO_PKG_NAME").expect("宿主应存在 CARGO_PKG_NAME");
+    let host_manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("宿主应存在 CARGO_MANIFEST_DIR");
+    let host_cargo = std::env::var("CARGO").expect("宿主应存在 CARGO");
+    assert!(!host_pkg.is_empty() && !host_manifest_dir.is_empty() && !host_cargo.is_empty());
 
     let app = App::new();
     let ro_granted = app.path().join("granted-ro");
@@ -223,7 +206,7 @@ async fn wasm_plugin_enforces_effective_permissions_end_to_end() {
     fs::write(ro_granted.join("ok.txt"), b"granted-file").unwrap();
     fs::write(ro_declared_only.join("secret.txt"), b"ungranted-file").unwrap();
 
-    // 清单声明了两个网络目标、两个只读目录与两个环境变量
+    // 清单声明了两个网络目标、两个只读目录与两个宿主环境变量
     let manifest = format!(
         "schema = 1\n\n[plugin]\nname = \"test.wasi-probe\"\nversion = \"1.0.0\"\n\
          publisher = \"{PUBLISHER}\"\n\n[runtime]\nloader = \"wasm\"\n\
@@ -233,7 +216,7 @@ async fn wasm_plugin_enforces_effective_permissions_end_to_end() {
          [permissions]\n\
          net = [\"127.0.0.1:9\", \"127.0.0.1:10\"]\n\
          \"fs.read\" = [{ro1:?}, {ro2:?}]\n\
-         env = [\"ZPF_E2E_GRANTED_KEY\", \"ZPF_E2E_DECLARED_ONLY_KEY\"]\n",
+         env = [\"CARGO_PKG_NAME\", \"CARGO_MANIFEST_DIR\"]\n",
         ro1 = ro_granted.display().to_string(),
         ro2 = ro_declared_only.display().to_string(),
     );
@@ -250,30 +233,21 @@ async fn wasm_plugin_enforces_effective_permissions_end_to_end() {
          [grants.\"test.wasi-probe\"]\n\
          net = [\"127.0.0.1:9\"]\n\
          \"fs.read\" = [{ro1:?}]\n\
-         env = [\"ZPF_E2E_GRANTED_KEY\"]\n",
+         env = [\"CARGO_PKG_NAME\"]\n",
         ro1 = ro_granted.display().to_string(),
     );
     fs::write(app.profile_path(), profile).unwrap();
 
     let driver = DriverFactory::new();
-    let kernel = {
-        let _guard = ENV_LOCK.lock().await;
-        let _env = ScopedEnv::set(&[
-            ("ZPF_E2E_GRANTED_KEY", "granted-secret-42"),
-            ("ZPF_E2E_DECLARED_ONLY_KEY", "not-granted"),
-            ("ZPF_E2E_UNDECLARED_KEY", "host-private"),
-        ]);
-        let kernel = app
-            .boot()
-            .static_plugin(&zpf_loader_wasm::PLUGIN)
-            .into_builder()
-            .expect("Boot 成功")
-            .plugin(driver.spec())
-            .build()
-            .expect("构建内核");
-        kernel.start().await.expect("启动内核");
-        kernel
-    };
+    let kernel = app
+        .boot()
+        .static_plugin(&zpf_loader_wasm::PLUGIN)
+        .into_builder()
+        .expect("Boot 成功")
+        .plugin(driver.spec())
+        .build()
+        .expect("构建内核");
+    kernel.start().await.expect("启动内核");
 
     for st in kernel.status() {
         assert_eq!(st.state, PluginState::Active, "{st:?}");
@@ -337,19 +311,19 @@ async fn wasm_plugin_enforces_effective_permissions_end_to_end() {
         .expect("读回 $PLUGIN_DATA 应成功");
     assert_eq!(&pd_back.payload[..], b"e2e-data");
 
-    // 3. 环境变量：只有声明 ∩ 授予的变量可读
-    let granted_env = invoke("read-env", b"ZPF_E2E_GRANTED_KEY")
+    // 3. 环境变量：只有声明 ∩ 授予的宿主变量可读
+    let granted_env = invoke("read-env", b"CARGO_PKG_NAME")
         .await
         .expect("read-env");
-    assert_eq!(&granted_env.payload[..], b"granted-secret-42");
+    assert_eq!(&granted_env.payload[..], host_pkg.as_bytes());
 
-    for blocked_key in ["ZPF_E2E_DECLARED_ONLY_KEY", "ZPF_E2E_UNDECLARED_KEY"] {
+    for blocked_key in ["CARGO_MANIFEST_DIR", "CARGO"] {
         let blocked = invoke("read-env", blocked_key.as_bytes())
             .await
             .expect("read-env");
         assert!(
             blocked.payload.is_empty(),
-            "环境变量 {blocked_key} 不应暴露给 guest"
+            "宿主环境变量 {blocked_key} 不应暴露给 guest"
         );
     }
 

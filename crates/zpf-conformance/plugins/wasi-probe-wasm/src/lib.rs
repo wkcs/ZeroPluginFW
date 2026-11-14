@@ -238,7 +238,7 @@ fn classify_http_error(err: wasi::http0_2_0::types::ErrorCode) -> Error {
 fn handle_http_get(payload: &[u8]) -> Result<Reply, Error> {
     use wasi::http0_2_0::{
         outgoing_handler,
-        types::{Fields, Method, OutgoingRequest},
+        types::{Fields, Method, OutgoingRequest, RequestOptions},
     };
 
     let url = parse_utf8(payload, "URL")?;
@@ -254,7 +254,11 @@ fn handle_http_get(payload: &[u8]) -> Result<Reply, Error> {
     req.set_path_with_query(Some(path))
         .map_err(|()| guest_error(4, "设置 HTTP path 失败"))?;
 
-    let fut = outgoing_handler::handle(req, None).map_err(classify_http_error)?;
+    let opts = RequestOptions::new();
+    opts.set_connect_timeout(Some(5_000_000_000))
+        .map_err(|()| guest_error(4, "设置 HTTP connect_timeout 失败"))?;
+
+    let fut = outgoing_handler::handle(req, Some(opts)).map_err(classify_http_error)?;
     loop {
         match fut.get() {
             Some(Ok(Ok(resp))) => {
