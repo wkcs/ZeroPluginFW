@@ -21,3 +21,7 @@ futures-util.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 zpf-loader-wasm = { path = "../zpf-loader-wasm" }
+
+[[bench]]
+name = "wasm_unary"
+harness = false

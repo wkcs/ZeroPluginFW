@@ -372,6 +372,12 @@ impl exports::zpf::guest::plugin::Guest for Echo {
         }
         match call.method.as_str() {
             "echo" => Ok(plain(call)),
+            // 原样回传载荷，不加插件名前缀、不做额外业务分配，专供一元调用延迟基准测量边界开销。
+            "raw-echo" => Ok(Reply {
+                payload: call.payload,
+                codec: call.codec,
+                handles: Vec::new(),
+            }),
             "sleep" => sleep_via_driver(&call.payload),
             "panic" => unreachable!(),
             "fail" => fail(&call.payload),
