@@ -517,6 +517,7 @@ impl Host for State {
     }
 
     async fn release(&mut self, h: u64) {
+        self.mark_inbound_handle_released(h);
         let Ok(table) = open_table(self) else {
             return;
         };
@@ -598,6 +599,9 @@ impl Host for State {
             complete: complete_invoke,
         };
         let _outbound = self.enter_outbound();
+        // 在调用宿主 `invoke_fn` 前扣除本次作为 own 传出的句柄：即使下游返回业务错误，
+        // 内核 `pass_handles` 也可能已完成转移并允许下游将该编号转回本插件其它槽位。
+        self.mark_outbound_own_handles_transferred(&handles);
         // 内核在这次调用返回前复制借用的缓冲。完成发生在之后，用 oneshot 等。
         unsafe { invoke_fn(host.0, target, call, done) };
 

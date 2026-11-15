@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use zpf_abi::{
-    codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZInstance, ZLoadRequest,
-    ZLoaderVTable, ZResult,
+    codec, frame_kind, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZInstance,
+    ZLoadRequest, ZLoaderVTable, ZResult,
 };
 use zpf_loader_wasm::{GuestOutcome, RawInbound, TestInstance};
 
@@ -159,14 +159,26 @@ struct ParkState {
     enter_counts: HashMap<String, usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedStreamFrame {
+    sid: u64,
+    kind: u32,
+    code: u32,
+    retryable: bool,
+    data: Vec<u8>,
+}
+
 #[derive(Default)]
 struct FakeHostHub {
     state: Mutex<ParkState>,
     cv: Condvar,
     logs: Mutex<Vec<(u32, String)>>,
     released_handles: Mutex<Vec<u64>>,
+    slot1_reacquired_handles: Mutex<HashSet<u64>>,
+    wrongly_deleted_slot1_handles: Mutex<Vec<u64>>,
+    released_before_rebuild_init: Mutex<Option<Vec<u64>>>,
     register_seq: AtomicUsize,
-    frames: Mutex<Vec<(u64, u32, Vec<u8>)>>,
+    frames: Mutex<Vec<RecordedStreamFrame>>,
 }
 
 impl FakeHostHub {
@@ -235,6 +247,45 @@ impl FakeHostHub {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn wrongly_deleted_slot1_handles(&self) -> Vec<u64> {
+        self.wrongly_deleted_slot1_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn released_before_rebuild_init(&self) -> Option<Vec<u64>> {
+        self.released_before_rebuild_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn wait_stream_frames(
+        &self,
+        sid: u64,
+        min_count: usize,
+        timeout: Duration,
+    ) -> Vec<RecordedStreamFrame> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let matched: Vec<_> = guard.iter().filter(|f| f.sid == sid).cloned().collect();
+            if matched.len() >= min_count {
+                return matched;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return matched;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
 }
 
 unsafe extern "C" fn fake_register(
@@ -292,11 +343,47 @@ unsafe extern "C" fn fake_invoke(
 ) {
     let method = String::from_utf8_lossy(unsafe { slice_of(&call.method) }).into_owned();
     let payload = String::from_utf8_lossy(unsafe { slice_of(&call.payload) }).into_owned();
+    let raw_handles = unsafe { slice_of(&call.handles) }.to_vec();
     unsafe { release_call(&mut call) };
+
+    if (method == "forward-own" || method == "forward-own-err" || method == "forward-own-then-spin")
+        && !host.is_null()
+    {
+        let hub = unsafe { &*host.cast::<FakeHostHub>() };
+        // 模拟内核 pass_handles 已将这批 own 句柄转给下游，且下游已将其转回本插件健康槽位 1 持有
+        let mut reacquired = hub
+            .slot1_reacquired_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for chunk in raw_handles.chunks_exact(8) {
+            let h = u64::from_le_bytes(chunk.try_into().unwrap());
+            if h & (1u64 << 63) == 0 {
+                reacquired.insert(h);
+            }
+        }
+        drop(reacquired);
+        let res = if method == "forward-own-err" {
+            ZResult::err(
+                status::INVALID_ARGUMENT,
+                false,
+                ZBytes::borrowed(b"downstream business error after taking own"),
+            )
+        } else {
+            ZResult::ok(ZBytes::EMPTY, codec::RAW)
+        };
+        unsafe { (done.complete)(done.ctx, res) };
+        return;
+    }
 
     if method == "park" && !host.is_null() {
         let hub = unsafe { &*host.cast::<FakeHostHub>() };
         let tag = payload.split(':').next().unwrap_or(&payload).to_string();
+        if tag == "rebuild-init" {
+            let snap = hub.released_handles();
+            *hub.released_before_rebuild_init
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        }
         {
             let mut guard = hub.state.lock().unwrap_or_else(|e| e.into_inner());
             *guard.enter_counts.entry(tag.clone()).or_insert(0) += 1;
@@ -327,13 +414,22 @@ unsafe extern "C" fn fake_open_stream(
 unsafe extern "C" fn fake_stream_frame(host: *mut c_void, sid: u64, mut frame: ZFrame) {
     let data = unsafe { slice_of(&frame.data) }.to_vec();
     let kind = frame.kind;
+    let code = frame.code;
+    let retryable = frame.retryable != 0;
     unsafe { frame.data.release() };
     if !host.is_null() {
         let hub = unsafe { &*host.cast::<FakeHostHub>() };
         hub.frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((sid, kind, data));
+            .push(RecordedStreamFrame {
+                sid,
+                kind,
+                code,
+                retryable,
+                data,
+            });
+        hub.cv.notify_all();
     }
 }
 
@@ -343,6 +439,17 @@ unsafe extern "C" fn fake_release(host: *mut c_void, h: u64) -> ZResult {
     // 42 为 fake_lookup_one 发放的探测句柄，不混入业务应答句柄统计
     if !host.is_null() && h != 42 {
         let hub = unsafe { &*host.cast::<FakeHostHub>() };
+        if hub
+            .slot1_reacquired_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&h)
+        {
+            hub.wrongly_deleted_slot1_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(h);
+        }
         hub.released_handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1202,4 +1309,249 @@ async fn classify_reply_with_mixed_borrow_flag_releases_sibling_own_handles() {
     assert_eq!(released_after, HashSet::from([41u64, 43u64, 51u64]));
 
     inst.destroy();
+}
+
+/// 回归测试（Issue 1）：槽位 0 收到入站 `own` 句柄 5、6、7（及借用句柄 8），
+/// 在 trap 之前通过 `host.invoke` 将 5 作为 `own` 转给宿主（模拟 5 已被下游转回同插件的槽位 1 合法持有；覆盖下游返回 Ok 与 Err），
+/// 并主动 `host.release(7)`，仅将 6 留在旧 `Store` 内后触发 `unreachable` trap：
+/// 1. `release_handle(5)` 绝不能被调用（绝不误删已转出又转回其它槽位的合法句柄）；
+/// 2. 未转出的 6 必须恰好释放 1 次，且释放发生在异步重建 `init` 开始之前；
+/// 3. 已主动释放的 7 只释放 1 次，不会在销毁 `Store` 时重复释放。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trap_reclaims_only_unclaimed_inbound_own_handles_before_rebuild_init_without_deleting_transferred(
+) {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().unwrap();
+    let opts = b"concurrency = \"pooled\"\npool_size = 2\n";
+
+    for (downstream_method, extra_opt, expected_code) in [
+        ("forward-own", "", status::PLUGIN_FAULT),
+        ("forward-own-err", "", status::PLUGIN_FAULT),
+        (
+            "forward-own-then-spin",
+            "fuel = 200000\n",
+            status::RESOURCE_EXHAUSTED,
+        ),
+    ] {
+        let perms = permissions_for(&temp, &format!("reclaim-{downstream_method}"));
+        let hub = FakeHostHub::default();
+        let api = make_host_api(&hub);
+        let full_opts = format!(
+            "{}{extra_opt}",
+            std::str::from_utf8(opts).expect("opts UTF-8")
+        );
+        let inst = TestInstance::open_with_lifecycle(
+            &wasm,
+            perms.as_bytes(),
+            full_opts.as_bytes(),
+            0,
+            1,
+            2,
+            None,
+            Some(&api),
+        )
+        .await
+        .expect("装入 pooled(2) 实例");
+        init_and_start(&inst, b"reclaim-cfg");
+
+        let arm = inst
+            .invoke_raw(inbound(1, "arm-rebuild-fault", b"park-init", 0))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(arm.code, status::OK);
+
+        let mut call = inbound(
+            2,
+            "transfer-first-own-then-trap",
+            downstream_method.as_bytes(),
+            0,
+        );
+        call.handles = [5u64, 6u64, 7u64, 8u64 | (1u64 << 63)]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+
+        let rx = inst.invoke_raw(call);
+        assert!(
+            hub.wait_entered("rebuild-init", Duration::from_secs(5)),
+            "{downstream_method}: 槽位 0 重建 init 应当进入门控挂起"
+        );
+
+        // 关键时序断言：在重建 init 刚刚开始、尚未放行（更未 drop(lease)）时，
+        // 句柄 6 必须已经完成释放，句柄 7 仅主动释放过 1 次，句柄 5 一次也未被误删！
+        assert_eq!(
+            hub.wrongly_deleted_slot1_handles(),
+            Vec::<u64>::new(),
+            "{downstream_method}: 已通过 host.invoke 转出的句柄 5 绝不能被误删"
+        );
+        assert_eq!(
+            hub.released_before_rebuild_init(),
+            Some(vec![7u64, 6u64]),
+            "{downstream_method}: 未转出的入站 own 句柄 6 必须在重建 init 开始前释放，且已主动释放的 7 不重复释放"
+        );
+
+        assert!(hub.release_one("rebuild-init", b"ok"));
+        let out = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("重建完成后调用返回");
+        assert_eq!(out.code, expected_code);
+        assert!(!out.fatal);
+
+        // 重建与租约释放全部结束后，依然不能有任何延迟/重复的 release_handle 调用
+        assert_eq!(
+            hub.wrongly_deleted_slot1_handles(),
+            Vec::<u64>::new(),
+            "{downstream_method}: 重建结束后句柄 5 仍不得被误删"
+        );
+        assert_eq!(
+            hub.released_handles(),
+            vec![7u64, 6u64],
+            "{downstream_method}: 重建结束后不得再发生任何额外句柄释放"
+        );
+
+        hub.release_all_remaining();
+        inst.destroy();
+    }
+}
+
+/// 回归测试（Issue 2）：入站流在 `accept_ok()` 打开成功**之后**于 `handle-stream` 读写期间发生 guest trap：
+/// 1. `max_restarts = 1` 时：先有一次一元 trap（连续计数 = 1） -> 打开 `stream-trap-after-accept`：
+///    `accept_ok()` 先将连续计数清零并返回 `OK`，随后流内 trap 将连续计数置为 `1`、以 `ERROR(PLUGIN_FAULT)` 帧终止流并原地重建槽位 ->
+///    紧接着再触发一次一元 trap 时，因计数已为 `1 == max_restarts`，立即返回 **fatal** `PluginFault`；
+/// 2. 超出 `max_restarts`（或 `restart = "never"`）的流内 trap 会将池置为失败态（`PoolFailed`），
+///    随后的任何 `invoke` / `open_stream` 立即返回 **fatal** `PluginFault`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_stream_trap_after_accept_updates_consecutive_count_and_fails_pool_when_exhausted()
+{
+    let wasm = probe_wasm();
+    let temp = TempDir::new().unwrap();
+
+    // 1. max_restarts = 1：accept_ok 清零前序计数 -> 流内 trap 计入 1 次并原地重建 -> 下一次 trap 达到上限返回 fatal
+    {
+        let perms = permissions_for(&temp, "stream-trap-after-1");
+        let hub = FakeHostHub::default();
+        let api = make_host_api(&hub);
+        let inst = TestInstance::open_with_lifecycle(
+            &wasm,
+            perms.as_bytes(),
+            b"",
+            0,
+            1,
+            1,
+            None,
+            Some(&api),
+        )
+        .await
+        .expect("装入实例");
+        init_and_start(&inst, b"");
+
+        // 先触发一次普通一元 trap（连续计数 = 1）
+        let t1 = inst
+            .invoke_raw(inbound(1, "trap", b"", 0))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(t1.code, status::PLUGIN_FAULT);
+        assert!(!t1.fatal);
+
+        // 打开 stream-trap-after-accept（wait-read 模式）：
+        // 先写一帧 "accepted" 触发 accept_ok（将计数清零并返回 OK），随后收到触发帧后在流内发生 trap（将计数重新置为 1 并重建槽位）
+        let open_res = inst
+            .begin_stream(2, 2, "stream-trap-after-accept", b"wait-read", 4, 4096)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("accept_ok 后流打开应当成功完成");
+        assert_eq!(
+            open_res.code,
+            status::OK,
+            "stream-trap-after-accept 打开阶段应返回 OK: {}",
+            text(&open_res)
+        );
+
+        inst.push_data(2, b"boom");
+        let frames = hub.wait_stream_frames(2, 2, Duration::from_secs(5));
+        assert_eq!(
+            frames.len(),
+            2,
+            "期望收到首帧 DATA 与终止 ERROR 帧: {frames:?}"
+        );
+        assert_eq!(frames[0].kind, frame_kind::DATA);
+        assert_eq!(frames[0].data, b"accepted");
+        assert_eq!(frames[1].kind, frame_kind::ERROR);
+        assert_eq!(frames[1].code, status::PLUGIN_FAULT);
+        assert!(frames[1].retryable);
+        assert!(
+            String::from_utf8_lossy(&frames[1].data).contains("trap"),
+            "流错误帧消息应含 trap: {:?}",
+            frames[1]
+        );
+
+        // 紧接着再触发一次一元 trap：因流内 trap 已将连续计数置为 1 == max_restarts(1)（且期间无成功调用清零），立即返回 fatal！
+        let t2 = inst
+            .invoke_raw(inbound(3, "trap", b"", 0))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(t2.code, status::PLUGIN_FAULT);
+        assert!(
+            t2.fatal,
+            "流内 trap 计入连续计数 1 后，下一次 trap 必须达到 max_restarts=1 返回 fatal: {}",
+            text(&t2)
+        );
+
+        inst.destroy();
+    }
+
+    // 2. restart = never（0）及 max_restarts = 0：流内 trap 超出额度后直接把池置为失败态（PoolFailed），
+    //    随后的 invoke 与 open_stream 立即返回 fatal PluginFault
+    for (label, restart, max_restarts) in [("never", 0u8, 3u32), ("zero-budget", 1u8, 0u32)] {
+        let perms = permissions_for(&temp, &format!("stream-trap-exhausted-{label}"));
+        let hub = FakeHostHub::default();
+        let api = make_host_api(&hub);
+        let inst = TestInstance::open_with_lifecycle(
+            &wasm,
+            perms.as_bytes(),
+            b"",
+            0,
+            restart,
+            max_restarts,
+            None,
+            Some(&api),
+        )
+        .await
+        .expect("装入实例");
+        init_and_start(&inst, b"");
+
+        let open_res = inst
+            .begin_stream(1, 2, "stream-trap-after-accept", b"wait-read", 4, 4096)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(open_res.code, status::OK, "{label}: 打开应先成功");
+
+        inst.push_data(2, b"boom");
+        let frames = hub.wait_stream_frames(2, 2, Duration::from_secs(5));
+        assert_eq!(frames.len(), 2, "{label}: {frames:?}");
+        assert_eq!(frames[1].kind, frame_kind::ERROR);
+        assert_eq!(frames[1].code, status::PLUGIN_FAULT);
+
+        // 随后的 invoke 与 open_stream 均命中 PoolFailed，立即返回 fatal PluginFault
+        let after_invoke = inst
+            .invoke_raw(inbound(2, "echo", b"hi", 0))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(after_invoke.code, status::PLUGIN_FAULT);
+        assert!(
+            after_invoke.fatal,
+            "{label}: 流内不可恢复 trap 后 invoke 必须返回 fatal PluginFault"
+        );
+
+        let after_stream = inst
+            .begin_stream(3, 4, "stream-echo", b"", 4, 4096)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(after_stream.code, status::PLUGIN_FAULT);
+        assert!(
+            after_stream.fatal,
+            "{label}: 流内不可恢复 trap 后 open_stream 必须返回 fatal PluginFault"
+        );
+
+        inst.destroy();
+    }
 }

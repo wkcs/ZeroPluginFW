@@ -387,6 +387,8 @@ pub struct State {
     epoch_tracker: Arc<EpochTracker>,
     /// 当前入站调用的传播作用域。非调用入口（init/start/stop）或离开入口后为空。
     inbound_scope: InboundScope,
+    /// 本次调用尚未移交出去（未 `Host::release` 且未通过 `Host::invoke` 作为 `own` 转出）的入站 `own` 句柄集合。
+    unclaimed_inbound_handles: HashSet<u64>,
     /// 整个池当前正在等待内核完成的出站调用数（`invoke` / `stream_open`）。
     outbound_inflight: Arc<AtomicUsize>,
     /// 池级出站 `call_id` 映射表。
@@ -413,6 +415,7 @@ impl State {
             call_stop: Arc::new(AtomicBool::new(false)),
             epoch_tracker: EpochTracker::unarmed(),
             inbound_scope: InboundScope::default(),
+            unclaimed_inbound_handles: HashSet::new(),
             outbound_inflight: deps.outbound_inflight,
             outbound_ids: deps.outbound_ids,
             registrations: deps.registrations,
@@ -468,17 +471,60 @@ impl State {
         &self.registrations
     }
 
-    /// 装上这次入口的取消标记与入站传播上下文。
-    pub(crate) fn bind_entry(&mut self, stop: Arc<AtomicBool>, scope: InboundScope) {
+    /// 装上这次入口的取消标记、入站传播上下文与待跟踪的入站 `own` 句柄集合。
+    pub(crate) fn bind_entry(
+        &mut self,
+        stop: Arc<AtomicBool>,
+        scope: InboundScope,
+        inbound_handles: &[u64],
+    ) {
         self.call_stop = stop;
         self.inbound_scope = scope;
+        self.unclaimed_inbound_handles.clear();
+        for &h in inbound_handles {
+            if h & zpf_abi::handle::BORROW_FLAG == 0 {
+                self.unclaimed_inbound_handles.insert(h);
+            }
+        }
     }
 
-    /// 入口结束。丢掉这次的标记与入站上下文，避免串到下一次入口。
+    /// 入口结束。丢掉这次的标记、入站上下文与残留句柄跟踪集，避免串到下一次入口。
     pub(crate) fn unbind_entry(&mut self) {
         self.call_stop = Arc::new(AtomicBool::new(false));
         self.disarm_epoch();
         self.inbound_scope = InboundScope::default();
+        self.unclaimed_inbound_handles.clear();
+    }
+
+    /// `Host::release(h)` 调用宿主 `release_handle` 前将 `h` 从未移交入站集合中移除。
+    pub(crate) fn mark_inbound_handle_released(&mut self, h: u64) {
+        self.unclaimed_inbound_handles
+            .remove(&(h & !zpf_abi::handle::BORROW_FLAG));
+    }
+
+    /// `Host::invoke` 调用宿主 `invoke_fn` 前将本次作为 `own`（未置位 `BORROW_FLAG`）传出的句柄从集合中移除。
+    pub(crate) fn mark_outbound_own_handles_transferred(&mut self, handles: &[u64]) {
+        for &h in handles {
+            if h & zpf_abi::handle::BORROW_FLAG == 0 {
+                self.unclaimed_inbound_handles.remove(&h);
+            }
+        }
+    }
+
+    /// 正常返回 `Ok(reply)` 时排除已放入 `reply.handles` 交回内核的句柄并清空集合。
+    pub(crate) fn clear_inbound_handles_on_ok_reply(&mut self, reply_handles: &[u64]) {
+        for &h in reply_handles {
+            self.unclaimed_inbound_handles
+                .remove(&(h & !zpf_abi::handle::BORROW_FLAG));
+        }
+        self.unclaimed_inbound_handles.clear();
+    }
+
+    /// 在旧 `Store` 因 wasm trap 报废销毁前取出尚未移交的残留入站 `own` 句柄列表并清空集合。
+    pub(crate) fn take_unclaimed_inbound_handles(&mut self) -> Vec<u64> {
+        let mut out: Vec<u64> = self.unclaimed_inbound_handles.drain().collect();
+        out.sort_unstable();
+        out
     }
 
     pub(crate) fn set_epoch_tracker(&mut self, tracker: Arc<EpochTracker>) {

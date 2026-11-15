@@ -636,6 +636,34 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
                 codec: call.codec,
                 handles: vec![41, 42 | (1u64 << 63), 43],
             }),
+            "transfer-first-own-then-trap" => {
+                // 约定：call.handles[0] 作为 own 通过 host.invoke 转出（payload 指定下游方法名，如 forward-own 或 forward-own-err）；
+                // call.handles[1] 留在旧 Store 不操作；若存在 call.handles[2]（未置借用位）则主动调用 host.release 一次；随后触发 trap。
+                let downstream_method = std::str::from_utf8(&call.payload).unwrap_or("forward-own");
+                let target = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+                let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+                if let Some(&first_own) = call.handles.first() {
+                    let _ = zpf::guest::host::invoke(
+                        target,
+                        call_id,
+                        downstream_method,
+                        b"",
+                        Codec::Raw,
+                        &[first_own],
+                        None,
+                    );
+                }
+                zpf::guest::host::release(target);
+                if let Some(&explicit_rel) = call.handles.get(2) {
+                    if explicit_rel & (1u64 << 63) == 0 {
+                        zpf::guest::host::release(explicit_rel);
+                    }
+                }
+                if downstream_method == "forward-own-then-spin" {
+                    spin_forever()
+                }
+                trap_now()
+            }
             "read-env" => handle_read_env(&call.payload),
             "read-file" => handle_read_file(&call.payload),
             "write-file" => handle_write_file(&call.payload),
@@ -670,6 +698,13 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn handle_stream(call: Call, sid: u64) -> Result<(), Error> {
         match call.method.as_str() {
             "stream-trap-open" => trap_now(),
+            "stream-trap-after-accept" => {
+                zpf::guest::host::stream_write(sid, &Frame::Data(b"accepted".to_vec()))?;
+                if call.payload == b"wait-read" {
+                    let _ = zpf::guest::host::stream_read(sid);
+                }
+                trap_now()
+            }
             "stream-noop" => Ok(()),
             "stream-spin-open" => spin_forever(),
             "stream-spin-after-accept" => {

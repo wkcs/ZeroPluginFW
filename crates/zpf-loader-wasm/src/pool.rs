@@ -277,8 +277,14 @@ impl Pool {
             drop(lease);
             return Err(broken_slot_fault());
         };
-        let timer_guard =
-            prepare_call_entry(&self.engine, &self.options, store, Arc::clone(&stop), scope);
+        let timer_guard = prepare_call_entry(
+            &self.engine,
+            &self.options,
+            store,
+            Arc::clone(&stop),
+            scope,
+            &call.handles,
+        );
         let raw = guest
             .zpf_guest_plugin()
             .call_handle_invoke(&mut *store, &call)
@@ -290,8 +296,8 @@ impl Pool {
                 inner,
                 timer_guard,
                 &stop,
-                &call.handles,
                 raw,
+                |reply, state| state.clear_inbound_handles_on_ok_reply(&reply.handles),
                 |reply| crate::host_impl::release_handles_via_slot(host, &reply.handles),
                 |reply| classify_reply(reply, host),
             )
@@ -317,8 +323,14 @@ impl Pool {
             drop(lease);
             return Err(broken_slot_fault());
         };
-        let timer_guard =
-            prepare_call_entry(&self.engine, &self.options, store, Arc::clone(&stop), scope);
+        let timer_guard = prepare_call_entry(
+            &self.engine,
+            &self.options,
+            store,
+            Arc::clone(&stop),
+            scope,
+            &call.handles,
+        );
         let raw = guest
             .zpf_guest_plugin()
             .call_handle_stream(&mut *store, &call, sid)
@@ -328,8 +340,8 @@ impl Pool {
             inner,
             timer_guard,
             &stop,
-            &call.handles,
             raw,
+            |(), state| state.clear_inbound_handles_on_ok_reply(&[]),
             |()| {},
             Ok,
         )
@@ -343,8 +355,8 @@ impl Pool {
         mut inner: tokio::sync::MutexGuard<'_, Option<SlotInner>>,
         timer_guard: EpochTimerGuard,
         stop: &AtomicBool,
-        inbound_handles: &[u64],
         raw: wasmtime::Result<Result<T, crate::bindings::zpf::guest::types::Error>>,
+        clear_inbound_on_ok: impl FnOnce(&T, &mut State),
         release_abandoned_ok: impl FnOnce(&T),
         map_ok: impl FnOnce(T) -> Result<Out, GuestFail>,
     ) -> Result<Out, GuestFail> {
@@ -357,12 +369,15 @@ impl Pool {
                 .is_some_and(|dl| tokio::time::Instant::now() >= dl);
         let epoch_trap_armed = timer_guard.should_trap_now() || deadline_expired;
         drop(timer_guard);
-        if let Some(slot_inner) = inner.as_mut() {
-            reset_after_entry(&mut slot_inner.store);
-        }
 
         match raw {
             Ok(guest_res) => {
+                if let Some(slot_inner) = inner.as_mut() {
+                    if let Ok(val) = &guest_res {
+                        clear_inbound_on_ok(val, slot_inner.store.data_mut());
+                    }
+                    reset_after_entry(&mut slot_inner.store);
+                }
                 // 先放下槽位 `Store` 锁，再释放 `lease` 把健康槽位编号归还进 `idle`。
                 drop(inner);
                 drop(lease);
@@ -388,7 +403,20 @@ impl Pool {
                 }
             }
             Err(wasm_err) => {
-                let outcome = match classify_limit_trap(&wasm_err, epoch_trap_armed) {
+                // 旧 Store 已因 wasm trap（含普通 trap、epoch、fuel）报废：
+                // 必须在持有 SlotLease 与 slot.inner 锁、调用 inner.take() 销毁旧 Store 的同一时刻
+                // （异步 rebuild_slot_in_place 与 drop(lease) 之前）取出尚未移交的残留入站 own 句柄并释放。
+                let unclaimed_inbound = if let Some(slot_inner) = inner.as_mut() {
+                    let unclaimed = slot_inner.store.data_mut().take_unclaimed_inbound_handles();
+                    reset_after_entry(&mut slot_inner.store);
+                    unclaimed
+                } else {
+                    Vec::new()
+                };
+                let _ = inner.take();
+                crate::host_impl::release_handles_via_slot(self.host, &unclaimed_inbound);
+
+                match classify_limit_trap(&wasm_err, epoch_trap_armed) {
                     Some(limit_break) => {
                         // epoch 或 fuel 打断：原地换实例，既不增加连续 trap 计数，也不清零连续 trap 计数。
                         match self.rebuild_slot_in_place(lease.index(), &mut inner).await {
@@ -442,8 +470,7 @@ impl Pool {
                                 }
                             }
                         } else {
-                            // restart == never、池已失败或连续 trap 已达 max_restarts：丢弃报废 Store 并退役槽位。
-                            let _ = inner.take();
+                            // restart == never、池已失败或连续 trap 已达 max_restarts：退役槽位并返回致命故障。
                             self.restart_tracker.mark_failed();
                             lease.retire_and_fail_pool();
                             drop(inner);
@@ -455,10 +482,7 @@ impl Pool {
                             ))
                         }
                     }
-                };
-                // 旧 Store 已报废丢弃：幂等回收本次入站调用残留在本插件名下的合法 own 句柄（跳过借用位）。
-                crate::host_impl::release_handles_via_slot(self.host, inbound_handles);
-                outcome
+                }
             }
         }
     }
@@ -597,7 +621,7 @@ fn prepare_lifecycle_entry(store: &mut Store<State>) {
         .expect("全局 Engine 已开启 consume_fuel");
     store.set_epoch_deadline(UNARMED_EPOCH_STEP);
     store.data_mut().disarm_epoch();
-    bind_entry(store, fresh_stop(), InboundScope::default());
+    bind_entry(store, fresh_stop(), InboundScope::default(), &[]);
 }
 
 fn prepare_call_entry(
@@ -606,6 +630,7 @@ fn prepare_call_entry(
     store: &mut Store<State>,
     stop: Arc<AtomicBool>,
     mut scope: InboundScope,
+    inbound_handles: &[u64],
 ) -> EpochTimerGuard {
     let now = tokio::time::Instant::now();
     let effective_deadline_instant = options.resolve_deadline_instant(now, scope.deadline);
@@ -617,7 +642,7 @@ fn prepare_call_entry(
     store
         .set_fuel(call_fuel)
         .expect("全局 Engine 已开启 consume_fuel");
-    bind_entry(store, stop, scope);
+    bind_entry(store, stop, scope, inbound_handles);
 
     let tracker = match effective_deadline {
         Some(dur) => {
@@ -665,6 +690,11 @@ fn fresh_stop() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
-fn bind_entry(store: &mut Store<State>, stop: Arc<AtomicBool>, scope: InboundScope) {
-    store.data_mut().bind_entry(stop, scope);
+fn bind_entry(
+    store: &mut Store<State>,
+    stop: Arc<AtomicBool>,
+    scope: InboundScope,
+    inbound_handles: &[u64],
+) {
+    store.data_mut().bind_entry(stop, scope, inbound_handles);
 }
