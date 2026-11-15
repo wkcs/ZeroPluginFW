@@ -11,10 +11,11 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use common::{
@@ -25,10 +26,19 @@ use tempfile::TempDir;
 use zpf_abi::{codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZResult};
 use zpf_loader_wasm::{load_for_test, Adapter, TestInstance};
 
+struct PendingPark {
+    done: ZCompletion,
+}
+
+// SAFETY: `ZCompletion` 按 ABI 约定可跨线程完成一次。
+unsafe impl Send for PendingPark {}
+
 #[derive(Default)]
 struct LogRecorder {
     logs: Mutex<Vec<(u32, String)>>,
     register_seq: AtomicUsize,
+    parked: Mutex<HashMap<String, PendingPark>>,
+    cv: Condvar,
 }
 
 impl LogRecorder {
@@ -47,6 +57,40 @@ impl LogRecorder {
 
     fn logs(&self) -> Vec<(u32, String)> {
         self.logs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn wait_parked(&self, tag: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.contains_key(tag) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    fn release_parked(&self, tag: &str, reply: &[u8]) -> bool {
+        let item = self
+            .parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tag);
+        let Some(pending) = item else {
+            return false;
+        };
+        self.cv.notify_all();
+        let res = ZResult::ok(owned_zbytes(reply), codec::RAW);
+        unsafe { (pending.done.complete)(pending.done.ctx, res) };
+        true
     }
 }
 
@@ -78,9 +122,13 @@ unsafe extern "C" fn rec_lookup_one(
     mut sel: ZBytes,
     _mode: u8,
 ) -> ZResult {
+    let iface = String::from_utf8_lossy(unsafe { slice_of(&req) }).into_owned();
     unsafe {
         req.release();
         sel.release();
+    }
+    if iface == "test.driver/probe@^1" {
+        return ZResult::ok(owned_zbytes(&1u64.to_le_bytes()), codec::RAW);
     }
     ZResult::err(status::NOT_FOUND, false, ZBytes::EMPTY)
 }
@@ -98,12 +146,27 @@ unsafe extern "C" fn rec_lookup_all(
 }
 
 unsafe extern "C" fn rec_invoke(
-    _host: *mut c_void,
+    host: *mut c_void,
     _target: u64,
     mut call: ZCall,
     done: ZCompletion,
 ) {
+    let method = String::from_utf8_lossy(unsafe { slice_of(&call.method) }).into_owned();
+    let payload = String::from_utf8_lossy(unsafe { slice_of(&call.payload) }).into_owned();
     unsafe { release_call(&mut call) };
+    if !host.is_null() && method == "park" {
+        let rec = unsafe { &*host.cast::<LogRecorder>() };
+        let tag = payload
+            .split_once(':')
+            .map(|(t, _)| t.to_string())
+            .unwrap_or(payload);
+        rec.parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag, PendingPark { done });
+        rec.cv.notify_all();
+        return;
+    }
     let res = ZResult::err(status::UNAVAILABLE, true, ZBytes::EMPTY);
     unsafe { (done.complete)(done.ctx, res) };
 }
@@ -638,4 +701,121 @@ async fn ordinary_trap_paths_with_or_without_rebuild_never_call_export_state() {
     assert_eq!(rec.count_log("probe-export-state-called"), 0);
 
     inst2.destroy();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_partial_slot_retirement_exports_from_healthy_peer_until_all_slots_corrupted() {
+    let wasm = probe_wasm();
+    let temp = TempDir::new().expect("创建临时目录");
+    let perms = permissions_for(&temp, "pooled-partial-retire");
+    let rec = LogRecorder::default();
+    let api = make_recorder_api(&rec);
+
+    // pooled(pool_size = 2), restart = "never" (0)
+    let inst = TestInstance::open_with_lifecycle(
+        &wasm,
+        perms.as_bytes(),
+        b"concurrency = \"pooled\"\npool_size = 2\n",
+        0,
+        0,
+        3,
+        None,
+        Some(&api),
+    )
+    .await
+    .expect("装入 pooled(2) 实例");
+    init_and_start(&inst, b"");
+
+    // 1. 先给槽位 0 写入状态 `slot0-doomed`，再占住槽位 0 使第二笔 `set-state` 精确写入槽位 1
+    let set0 = inst
+        .invoke_raw(plain_inbound(1, "set-state", b"slot0-doomed"))
+        .recv_timeout(Duration::from_secs(5))
+        .expect("槽位 0 set-state 完成");
+    assert_eq!(set0.code, status::OK);
+
+    let hold0 = inst.invoke_raw(plain_inbound(2, "park-invoke", b"hold-slot0"));
+    assert!(
+        rec.wait_parked("hold-slot0", Duration::from_secs(5)),
+        "槽位 0 应挂起在宿主回调内"
+    );
+
+    let set1 = inst
+        .invoke_raw(plain_inbound(3, "set-state", b"slot1-healthy"))
+        .recv_timeout(Duration::from_secs(5))
+        .expect("槽位 1 set-state 完成");
+    assert_eq!(set1.code, status::OK);
+
+    assert!(rec.release_parked("hold-slot0", b"released"));
+    assert_eq!(
+        hold0.recv_timeout(Duration::from_secs(5)).unwrap().code,
+        status::OK
+    );
+
+    // 2. 此时两个槽位都空闲，发起 `trap` 按最小编号命中槽位 0，restart = "never" 使槽位 0 退役并置池失败
+    rec.clear_logs();
+    let trap0 = inst
+        .invoke_raw(plain_inbound(4, "trap", b""))
+        .recv_timeout(Duration::from_secs(5))
+        .expect("槽位 0 trap 返回");
+    assert_eq!(trap0.code, status::PLUGIN_FAULT);
+    assert!(trap0.fatal);
+
+    // 普通 RPC 路径依然因池失败而拒绝后续调用
+    let rpc_after_fail = inst
+        .invoke_raw(plain_inbound(5, "echo", b"x"))
+        .recv_timeout(Duration::from_secs(5))
+        .expect("池失败后普通 RPC 立即返回");
+    assert_eq!(rpc_after_fail.code, status::PLUGIN_FAULT);
+
+    // 3. 槽位 1 从未发生 trap 依然健康：`export_state` 与 `import_state` 自动挑选健康的槽位 1 成功执行
+    let exported = inst
+        .export_state()
+        .await
+        .expect("槽位 0 退役后应挑选健康的槽位 1 成功导出状态");
+    assert_eq!(exported, b"slot1-healthy");
+    assert_eq!(rec.count_log("probe-export-state-called"), 1);
+
+    inst.import_state(b"slot1-updated".to_vec())
+        .await
+        .expect("应在健康的槽位 1 上成功导入状态");
+    assert_eq!(
+        inst.export_state()
+            .await
+            .expect("再次从槽位 1 导出更新后的状态"),
+        b"slot1-updated"
+    );
+
+    // 4. 让仅存的槽位 1 也在 import_state 期间发生 trap 退役 -> 池内已无任何健康成员
+    let trap1 = inst
+        .import_state(b"__trap_import__".to_vec())
+        .await
+        .expect_err("槽位 1 在 import_state 内 trap 应返回错误");
+    assert_eq!(trap1.code, status::PLUGIN_FAULT);
+    assert!(trap1.fatal);
+
+    rec.clear_logs();
+    let no_healthy_exp = inst
+        .export_state()
+        .await
+        .expect_err("全部槽位退役后无健康成员，export_state 必须失败");
+    assert_eq!(no_healthy_exp.code, status::PLUGIN_FAULT);
+    assert!(
+        no_healthy_exp.message.contains("已损坏"),
+        "无健康成员时错误消息必须包含 `已损坏`，实际: {}",
+        no_healthy_exp.message
+    );
+    assert_eq!(
+        rec.count_log("probe-export-state-called"),
+        0,
+        "无健康成员时不得调用 guest export-state"
+    );
+
+    let no_healthy_imp = inst
+        .import_state(b"never".to_vec())
+        .await
+        .expect_err("全部槽位退役后无健康成员，import_state 必须失败");
+    assert!(no_healthy_imp.message.contains("已损坏"));
+    assert_eq!(rec.count_log("probe-import-state-called"), 0);
+
+    inst.destroy();
 }

@@ -740,6 +740,10 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
                     handles: Vec::new(),
                 })
             }
+            "set-state" => {
+                *SAVED_STATE.lock().unwrap_or_else(PoisonError::into_inner) = call.payload;
+                Ok(ok_reply(b"ok".to_vec()))
+            }
             "trap" => trap_now(),
             "mixed-bad-handles" => Ok(Reply {
                 payload: Vec::new(),

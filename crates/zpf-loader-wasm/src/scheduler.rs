@@ -308,8 +308,8 @@ impl PoolScheduler {
 
     /// 为状态迁移（`export_state` / `import_state`）挑选一个健康未退役的槽位并获取独占租约。
     ///
-    /// - 若池已处于失败态或全部槽位均已退役，立即返回包含 `实例已损坏` 的 `PluginFault`，绝不等待也绝不进入 wasm；
-    /// - 若健康槽位正在执行在途调用，通过 `specific_notify` 等待其归还，避免抢走普通调用的 `idle_notify` 单次许可。
+    /// - 仅当全部槽位均已退役（池内已无健康成员）时立即返回包含 `实例已损坏` 的 `PluginFault`，绝不等待也绝不进入 wasm；
+    /// - 若仍有未退役的健康槽位正在执行在途调用，通过 `specific_notify` 等待其归还，避免抢走普通调用的 `idle_notify` 单次许可。
     pub(crate) async fn acquire_healthy_slot(
         &self,
         corrupted_message: &str,
@@ -329,7 +329,7 @@ impl PoolScheduler {
                     drop(sched);
                     return Err(GuestFail::new(status::CANCELLED, false, "实例已关闭"));
                 }
-                if sched.failed || sched.retired.len() >= sched.pool_size {
+                if sched.retired.len() >= sched.pool_size {
                     drop(sched);
                     return Err(GuestFail::new(
                         status::PLUGIN_FAULT,
@@ -589,5 +589,64 @@ mod tests {
         };
         assert_eq!(err_immediate.code, status::PLUGIN_FAULT);
         assert!(err_immediate.message.contains("实例已损坏"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_healthy_slot_picks_surviving_slot_when_peer_retires_in_pooled_mode() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let scheduler = PoolScheduler::new(2, shutdown);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut lease0 = match scheduler.acquire_slot(&stop, None, || false).await {
+            SlotAcquire::Ready { lease, .. } => lease,
+            _ => panic!("获取槽位 0 应成功"),
+        };
+        let lease1 = match scheduler.acquire_slot(&stop, None, || false).await {
+            SlotAcquire::Ready { lease, .. } => lease,
+            _ => panic!("获取槽位 1 应成功"),
+        };
+        assert_eq!(lease0.index(), 0);
+        assert_eq!(lease1.index(), 1);
+
+        // 两个槽位都在忙时发起状态迁移租约请求 -> 等待
+        let state_fut = scheduler.acquire_healthy_slot("组件实例已损坏");
+        tokio::pin!(state_fut);
+        assert!(poll_once(&mut state_fut).await.is_pending());
+
+        // 槽位 0 因未恢复 trap 退役（置 sched.failed = true），但槽位 1 仍存活且在忙 -> 继续等待槽位 1 归还，绝不提前报损坏
+        lease0.retire_and_fail_pool();
+        drop(lease0);
+        assert!(
+            matches!(
+                scheduler.acquire_slot(&stop, None, || false).await,
+                SlotAcquire::PoolFailed
+            ),
+            "普通 RPC 路径在 sched.failed 置位后仍应立即拒绝"
+        );
+        assert!(
+            poll_once(&mut state_fut).await.is_pending(),
+            "槽位 1 尚未退役且仍在执行时 acquire_healthy_slot 应等待槽位 1 归还"
+        );
+
+        // 槽位 1 正常归还 -> 状态迁移拿到健康的槽位 1
+        drop(lease1);
+        let mut surviving = match poll_once(&mut state_fut).await {
+            Poll::Ready(Ok(lease)) => lease,
+            other => panic!(
+                "槽位 1 归还后应选出健康槽位 1，实际: {:?}",
+                other.is_ready()
+            ),
+        };
+        assert_eq!(surviving.index(), 1);
+
+        // 槽位 1 也退役后 -> 池内已无任何健康成员，立即返回已损坏错误
+        surviving.retire_and_fail_pool();
+        drop(surviving);
+        let err = match scheduler.acquire_healthy_slot("组件实例已损坏").await {
+            Err(err) => err,
+            Ok(_) => panic!("全部槽位退役后必须返回已损坏错误"),
+        };
+        assert_eq!(err.code, status::PLUGIN_FAULT);
+        assert!(err.message.contains("实例已损坏"));
     }
 }

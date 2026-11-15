@@ -267,19 +267,15 @@ impl Pool {
 
     /// 在健康未退役的槽位上执行 guest 的 `export-state`，原样交回导出的状态字节。
     ///
-    /// - 若池已处于失败态、所有槽位均已退役或目标槽位无健康 `Store`，立即返回消息包含 `实例已损坏` 的错误，绝不进入 wasm；
+    /// - 若池内已无任何健康未退役的槽位（或目标槽位无健康 `Store`），立即返回消息包含 `实例已损坏` 的错误，绝不进入 wasm；
     /// - 若 guest 在 `export-state` 内部发生虚拟机 trap，立即销毁并退役该损坏 `Store`、将池标为失败并返回 `PluginFault`。
     pub async fn export_state(&self) -> Result<Vec<u8>, GuestFail> {
         const CORRUPTED_MSG: &str = "组件实例已损坏，拒绝调用 export-state";
-        let lease = self.acquire_state_lease(CORRUPTED_MSG).await?;
+        let mut lease = self.acquire_state_lease(CORRUPTED_MSG).await?;
         let slot = &self.slots[lease.index()];
         let mut inner = slot.inner.lock().await;
-        if self.restart_tracker.is_failed() {
-            drop(inner);
-            drop(lease);
-            return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
-        }
         let Some(SlotInner { store, guest }) = inner.as_mut() else {
+            lease.retire_and_fail_pool();
             drop(inner);
             drop(lease);
             return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
@@ -295,19 +291,15 @@ impl Pool {
 
     /// 在健康未退役的槽位上执行 guest 的 `import-state` 导入状态字节。
     ///
-    /// - 若池已处于失败态、所有槽位均已退役或目标槽位无健康 `Store`，立即返回消息包含 `实例已损坏` 的错误，绝不进入 wasm；
+    /// - 若池内已无任何健康未退役的槽位（或目标槽位无健康 `Store`），立即返回消息包含 `实例已损坏` 的错误，绝不进入 wasm；
     /// - 若 guest 在 `import-state` 内部发生虚拟机 trap，立即销毁并退役该损坏 `Store`、将池标为失败并返回 `PluginFault`。
     pub async fn import_state(&self, state: Vec<u8>) -> Result<(), GuestFail> {
         const CORRUPTED_MSG: &str = "组件实例已损坏，拒绝调用 import-state";
-        let lease = self.acquire_state_lease(CORRUPTED_MSG).await?;
+        let mut lease = self.acquire_state_lease(CORRUPTED_MSG).await?;
         let slot = &self.slots[lease.index()];
         let mut inner = slot.inner.lock().await;
-        if self.restart_tracker.is_failed() {
-            drop(inner);
-            drop(lease);
-            return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
-        }
         let Some(SlotInner { store, guest }) = inner.as_mut() else {
+            lease.retire_and_fail_pool();
             drop(inner);
             drop(lease);
             return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
@@ -322,9 +314,6 @@ impl Pool {
     }
 
     async fn acquire_state_lease(&self, corrupted_msg: &str) -> Result<SlotLease<'_>, GuestFail> {
-        if self.restart_tracker.is_failed() {
-            return Err(GuestFail::new(status::PLUGIN_FAULT, false, corrupted_msg));
-        }
         self.scheduler.acquire_healthy_slot(corrupted_msg).await
     }
 
