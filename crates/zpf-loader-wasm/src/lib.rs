@@ -4,7 +4,8 @@
 //! 的组件池（`serial` 池大小固定为 1，`pooled` 缺省池大小为 4），把适配对象填成 `ZInstance`：
 //! 空闲时选编号最小的槽位执行；满池时外部调用排队等待，自调用重入立即返回可重试的 `Unavailable`；
 //! 单次调用按 `epoch_deadline` / 调用级 `deadline` 与 `fuel` 打断失控计算并原地重建实例槽位；
-//! 普通 guest trap 按 `[runtime.lifecycle]` 的 `restart` 与 `max_restarts` 策略原地换实例并返回 non-fatal `PluginFault`。
+//! 普通 guest trap 按 `[runtime.lifecycle]` 的 `restart` 与 `max_restarts` 策略原地换实例并返回 non-fatal `PluginFault`；
+//! 具体类型提供仅针对健康实例的 `export_state` / `import_state` 状态迁移入口（绝不在 trap 路径调用）。
 
 mod adapter;
 mod bindings;
@@ -49,5 +50,7 @@ fn loader_this() -> *mut c_void {
 }
 
 pub use crate::state::HoldGate;
-pub use adapter::{CallCanceller, GuestOutcome, OpenError, RawInbound, TestInstance};
+pub use adapter::{
+    Adapter, CallCanceller, GuestFail, GuestOutcome, OpenError, RawInbound, TestInstance,
+};
 pub use load::{load_for_test, LoadedComponent};

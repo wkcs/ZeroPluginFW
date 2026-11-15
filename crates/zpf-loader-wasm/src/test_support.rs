@@ -11,7 +11,7 @@ use zpf_abi::{
 use crate::adapter::{clone_adapter, Adapter, INSTANCE_VTABLE};
 use crate::pool::LifecyclePolicy;
 use crate::state::{HoldGate, HostSlot};
-use crate::wire::{copy_bytes, GuestOutcome, OpenError, RawInbound};
+use crate::wire::{copy_bytes, GuestFail, GuestOutcome, OpenError, RawInbound};
 
 /// 虚表上的实例，给装入测试调用 `invoke` / `cancel` / `destroy`。
 ///
@@ -20,8 +20,10 @@ pub struct TestInstance {
     this: *mut c_void,
 }
 
-// SAFETY: `this` 指向 `Arc<Adapter>`，`Adapter` 是 `Send`。只在 `destroy` 前跨线程使用。
+// SAFETY: `this` 指向 `Arc<Adapter>`，`Adapter` 是 `Send + Sync`。共享方法只并发进入线程安全的虚表或克隆 `Arc`，`destroy` 需要独占所有权。
 unsafe impl Send for TestInstance {}
+// SAFETY: 同上。`&TestInstance` 在 `destroy` 前可安全跨线程共享并发调用。
+unsafe impl Sync for TestInstance {}
 
 /// 测试用的取消器。`this` 在 `destroy` 之前可从宿主回调线程调用。
 pub struct CallCanceller {
@@ -337,6 +339,34 @@ impl TestInstance {
         // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
         let adapter = unsafe { clone_adapter(self.this) };
         adapter.epoch_armed(call_deadline)
+    }
+
+    /// 在健康实例槽位上调用 guest 的 `export-state` 导出状态字节；若实例已损坏则返回包含 `实例已损坏` 的错误。
+    pub async fn export_state(&self) -> Result<Vec<u8>, GuestFail> {
+        if self.this.is_null() {
+            return Err(GuestFail::new(
+                status::INVALID_ARGUMENT,
+                false,
+                "实例已经销毁",
+            ));
+        }
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        let adapter = unsafe { clone_adapter(self.this) };
+        adapter.export_state().await
+    }
+
+    /// 在健康实例槽位上调用 guest 的 `import-state` 导入状态字节；若实例已损坏则返回包含 `实例已损坏` 的错误。
+    pub async fn import_state(&self, state: Vec<u8>) -> Result<(), GuestFail> {
+        if self.this.is_null() {
+            return Err(GuestFail::new(
+                status::INVALID_ARGUMENT,
+                false,
+                "实例已经销毁",
+            ));
+        }
+        // SAFETY: `this` 仍由本对象持有，`destroy` 还没调用。
+        let adapter = unsafe { clone_adapter(self.this) };
+        adapter.import_state(state).await
     }
 
     pub fn canceller(&self) -> CallCanceller {

@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use zpf_abi::{status, ZBytes, ZHostApi, ZInstance, ZLoadRequest, ZLoaderVTable};
 
-use crate::adapter::{Adapter, GuestOutcome, INSTANCE_VTABLE};
+use crate::adapter::{Adapter, GuestFail, GuestOutcome, INSTANCE_VTABLE};
 use crate::pool::LifecyclePolicy;
 use crate::state::HostSlot;
 
@@ -34,6 +34,10 @@ pub struct LoadedComponent {
 }
 
 impl LoadedComponent {
+    pub fn adapter(&self) -> &Adapter {
+        &self.adapter
+    }
+
     pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         self.adapter.invoke(payload).await
     }
@@ -44,6 +48,14 @@ impl LoadedComponent {
 
     pub async fn call(&self, method: &str, payload: &[u8], codec: u8) -> GuestOutcome {
         self.adapter.call_method(method, payload, codec).await
+    }
+
+    pub async fn export_state(&self) -> Result<Vec<u8>, GuestFail> {
+        self.adapter.export_state().await
+    }
+
+    pub async fn import_state(&self, state: Vec<u8>) -> Result<(), GuestFail> {
+        self.adapter.import_state(state).await
     }
 
     /// 测试辅助：返回池内全部 `Store` 资源表中残留的 `wasi:http/types.request-options` 条目总数。

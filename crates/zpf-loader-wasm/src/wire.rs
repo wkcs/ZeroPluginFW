@@ -40,12 +40,25 @@ pub(crate) struct GuestOk {
     pub(crate) handles: Vec<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestFail {
     pub code: u32,
     pub retryable: bool,
     pub fatal: bool,
     pub message: String,
 }
+
+impl std::fmt::Display for GuestFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GuestFail(code={}, retryable={}, fatal={}): {}",
+            self.code, self.retryable, self.fatal, self.message
+        )
+    }
+}
+
+impl std::error::Error for GuestFail {}
 
 impl GuestFail {
     pub(crate) fn new(code: u32, retryable: bool, message: impl Into<String>) -> Self {

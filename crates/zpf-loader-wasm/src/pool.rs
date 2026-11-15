@@ -185,7 +185,7 @@ impl Pool {
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = Some(config.clone());
         for slot in &self.slots {
-            let Some(lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
+            let Some(mut lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
                 continue;
             };
             let mut inner = slot.inner.lock().await;
@@ -193,13 +193,17 @@ impl Pool {
                 continue;
             };
             prepare_lifecycle_entry(store);
-            let result = map_empty(
-                guest
-                    .zpf_guest_plugin()
-                    .call_init(&mut *store, &config)
-                    .await,
-            );
+            let raw = guest
+                .zpf_guest_plugin()
+                .call_init(&mut *store, &config)
+                .await;
             reset_after_entry(store);
+            if raw.is_err() {
+                let _ = inner.take();
+                self.restart_tracker.mark_failed();
+                lease.retire_and_fail_pool();
+            }
+            let result = map_empty(raw);
             drop(inner);
             drop(lease);
             result?;
@@ -210,7 +214,7 @@ impl Pool {
     /// 按槽位顺序依次获取唯一槽位租约后执行每个成员的 guest `start()`。
     pub(crate) async fn call_start(&self) -> Result<(), GuestFail> {
         for slot in &self.slots {
-            let Some(lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
+            let Some(mut lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
                 continue;
             };
             let mut inner = slot.inner.lock().await;
@@ -218,8 +222,14 @@ impl Pool {
                 continue;
             };
             prepare_lifecycle_entry(store);
-            let result = map_empty(guest.zpf_guest_plugin().call_start(&mut *store).await);
+            let raw = guest.zpf_guest_plugin().call_start(&mut *store).await;
             reset_after_entry(store);
+            if raw.is_err() {
+                let _ = inner.take();
+                self.restart_tracker.mark_failed();
+                lease.retire_and_fail_pool();
+            }
+            let result = map_empty(raw);
             drop(inner);
             drop(lease);
             result?;
@@ -232,7 +242,7 @@ impl Pool {
     pub(crate) async fn call_stop(&self) -> Result<(), GuestFail> {
         self.started.store(false, Ordering::SeqCst);
         for slot in &self.slots {
-            let Some(lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
+            let Some(mut lease) = self.scheduler.acquire_specific_slot(slot.index).await? else {
                 continue;
             };
             let mut inner = slot.inner.lock().await;
@@ -240,13 +250,115 @@ impl Pool {
                 continue;
             };
             prepare_lifecycle_entry(store);
-            let result = map_empty(guest.zpf_guest_plugin().call_stop(&mut *store).await);
+            let raw = guest.zpf_guest_plugin().call_stop(&mut *store).await;
             reset_after_entry(store);
+            if raw.is_err() {
+                let _ = inner.take();
+                self.restart_tracker.mark_failed();
+                lease.retire_and_fail_pool();
+            }
+            let result = map_empty(raw);
             drop(inner);
             drop(lease);
             result?;
         }
         Ok(())
+    }
+
+    /// 在健康未退役的槽位上执行 guest 的 `export-state`，原样交回导出的状态字节。
+    ///
+    /// - 若池已处于失败态、所有槽位均已退役或目标槽位无健康 `Store`，立即返回消息包含 `实例已损坏` 的错误，绝不进入 wasm；
+    /// - 若 guest 在 `export-state` 内部发生虚拟机 trap，立即销毁并退役该损坏 `Store`、将池标为失败并返回 `PluginFault`。
+    pub async fn export_state(&self) -> Result<Vec<u8>, GuestFail> {
+        const CORRUPTED_MSG: &str = "组件实例已损坏，拒绝调用 export-state";
+        let lease = self.acquire_state_lease(CORRUPTED_MSG).await?;
+        let slot = &self.slots[lease.index()];
+        let mut inner = slot.inner.lock().await;
+        if self.restart_tracker.is_failed() {
+            drop(inner);
+            drop(lease);
+            return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
+        }
+        let Some(SlotInner { store, guest }) = inner.as_mut() else {
+            drop(inner);
+            drop(lease);
+            return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
+        };
+        prepare_lifecycle_entry(store);
+        let raw = guest
+            .zpf_guest_plugin()
+            .call_export_state(&mut *store)
+            .await;
+        reset_after_entry(store);
+        self.finish_state_call(lease, inner, raw, "export-state")
+    }
+
+    /// 在健康未退役的槽位上执行 guest 的 `import-state` 导入状态字节。
+    ///
+    /// - 若池已处于失败态、所有槽位均已退役或目标槽位无健康 `Store`，立即返回消息包含 `实例已损坏` 的错误，绝不进入 wasm；
+    /// - 若 guest 在 `import-state` 内部发生虚拟机 trap，立即销毁并退役该损坏 `Store`、将池标为失败并返回 `PluginFault`。
+    pub async fn import_state(&self, state: Vec<u8>) -> Result<(), GuestFail> {
+        const CORRUPTED_MSG: &str = "组件实例已损坏，拒绝调用 import-state";
+        let lease = self.acquire_state_lease(CORRUPTED_MSG).await?;
+        let slot = &self.slots[lease.index()];
+        let mut inner = slot.inner.lock().await;
+        if self.restart_tracker.is_failed() {
+            drop(inner);
+            drop(lease);
+            return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
+        }
+        let Some(SlotInner { store, guest }) = inner.as_mut() else {
+            drop(inner);
+            drop(lease);
+            return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
+        };
+        prepare_lifecycle_entry(store);
+        let raw = guest
+            .zpf_guest_plugin()
+            .call_import_state(&mut *store, &state)
+            .await;
+        reset_after_entry(store);
+        self.finish_state_call(lease, inner, raw, "import-state")
+    }
+
+    async fn acquire_state_lease(&self, corrupted_msg: &str) -> Result<SlotLease<'_>, GuestFail> {
+        if self.restart_tracker.is_failed() {
+            return Err(GuestFail::new(status::PLUGIN_FAULT, false, corrupted_msg));
+        }
+        self.scheduler.acquire_healthy_slot(corrupted_msg).await
+    }
+
+    fn finish_state_call<T>(
+        &self,
+        mut lease: SlotLease<'_>,
+        mut inner: tokio::sync::MutexGuard<'_, Option<SlotInner>>,
+        raw: wasmtime::Result<Result<T, crate::bindings::zpf::guest::types::Error>>,
+        op: &str,
+    ) -> Result<T, GuestFail> {
+        match raw {
+            Ok(Ok(val)) => {
+                drop(inner);
+                drop(lease);
+                Ok(val)
+            }
+            Ok(Err(err)) => {
+                drop(inner);
+                drop(lease);
+                Err(GuestFail::new(err.code, err.retryable, err.message))
+            }
+            Err(wasm_err) => {
+                let _ = inner.take();
+                self.restart_tracker.mark_failed();
+                lease.retire_and_fail_pool();
+                drop(inner);
+                drop(lease);
+                Err(GuestFail::new(
+                    status::PLUGIN_FAULT,
+                    false,
+                    format!("执行 {op} 期间组件发生 trap，实例已损坏: {wasm_err}"),
+                ))
+            }
+        }
     }
 
     /// 在同一把调度互斥锁下原子完成“选取最小编号空闲实例”与“满池时的自调用重入判定”。
@@ -297,7 +409,6 @@ impl Pool {
                 timer_guard,
                 &stop,
                 raw,
-                |reply, state| state.clear_inbound_handles_on_ok_reply(&reply.handles),
                 |reply| crate::host_impl::release_handles_via_slot(host, &reply.handles),
                 |reply| classify_reply(reply, host),
             )
@@ -335,17 +446,8 @@ impl Pool {
             .zpf_guest_plugin()
             .call_handle_stream(&mut *store, &call, sid)
             .await;
-        self.finish_call_and_maybe_rebuild(
-            lease,
-            inner,
-            timer_guard,
-            &stop,
-            raw,
-            |(), state| state.clear_inbound_handles_on_ok_reply(&[]),
-            |()| {},
-            Ok,
-        )
-        .await
+        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, &stop, raw, |()| {}, Ok)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -356,7 +458,6 @@ impl Pool {
         timer_guard: EpochTimerGuard,
         stop: &AtomicBool,
         raw: wasmtime::Result<Result<T, crate::bindings::zpf::guest::types::Error>>,
-        clear_inbound_on_ok: impl FnOnce(&T, &mut State),
         release_abandoned_ok: impl FnOnce(&T),
         map_ok: impl FnOnce(T) -> Result<Out, GuestFail>,
     ) -> Result<Out, GuestFail> {
@@ -373,9 +474,6 @@ impl Pool {
         match raw {
             Ok(guest_res) => {
                 if let Some(slot_inner) = inner.as_mut() {
-                    if let Ok(val) = &guest_res {
-                        clear_inbound_on_ok(val, slot_inner.store.data_mut());
-                    }
                     reset_after_entry(&mut slot_inner.store);
                 }
                 // 先放下槽位 `Store` 锁，再释放 `lease` 把健康槽位编号归还进 `idle`。

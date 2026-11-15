@@ -144,6 +144,11 @@ impl RestartTracker {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.failed = true;
     }
+
+    /// 返回本实例池是否已经因不可恢复故障进入失败态。
+    pub(crate) fn is_failed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).failed
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

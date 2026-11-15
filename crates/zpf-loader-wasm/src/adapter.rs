@@ -17,11 +17,11 @@ use crate::state::{HoldGate, HostSlot, InboundScope};
 use crate::streams::{decode_in_frame, StreamHub};
 use crate::wire::{
     copy_bytes, encode_handles, guest_call_and_scope, guest_zresult, inbound_call, release_zcall,
-    take_inbound, GuestFail,
+    take_inbound,
 };
 
 pub use crate::test_support::{CallCanceller, TestInstance};
-pub use crate::wire::{GuestOutcome, OpenError, RawInbound};
+pub use crate::wire::{GuestFail, GuestOutcome, OpenError, RawInbound};
 
 /// 已经实例化的组件池适配对象。测试和 `ZInstance` 虚表都通过它调用 guest。
 ///
@@ -60,7 +60,7 @@ impl Drop for Flight {
 }
 
 impl Adapter {
-    pub async fn open(
+    pub(crate) async fn open(
         engine: &Engine,
         path: &Path,
         permissions: &[u8],
@@ -119,6 +119,18 @@ impl Adapter {
         } else {
             Err(String::from_utf8_lossy(&outcome.payload).into_owned())
         }
+    }
+
+    /// 在健康实例槽位上调用 guest 的 `export-state` 导出状态字节；若实例已损坏则返回包含 `实例已损坏` 的错误。
+    pub async fn export_state(&self) -> Result<Vec<u8>, GuestFail> {
+        let _flight = Flight::enter(&self.flights);
+        self.pool.export_state().await
+    }
+
+    /// 在健康实例槽位上调用 guest 的 `import-state` 导入状态字节；若实例已损坏则返回包含 `实例已损坏` 的错误。
+    pub async fn import_state(&self, state: Vec<u8>) -> Result<(), GuestFail> {
+        let _flight = Flight::enter(&self.flights);
+        self.pool.import_state(state).await
     }
 
     pub(crate) async fn init_outcome(&self, config: Vec<u8>) -> GuestOutcome {
@@ -244,7 +256,7 @@ fn finish_stream(hub: &StreamHub, sid: u64, outcome: Result<(), GuestFail>) {
             }
         }
         Err(err) => {
-            if slot.reject(err.code, err.retryable, err.fatal, &err.message) {
+            if slot.reject(&err) {
                 hub.remove(sid);
                 return;
             }
@@ -507,7 +519,11 @@ unsafe extern "C" fn vt_stream_open(
     );
     if !adapter.streams().try_insert(sid, Arc::clone(&slot)) {
         crate::host_impl::release_handles_via_slot(host, &owned.handles);
-        slot.reject(status::INVALID_ARGUMENT, false, false, "流编号已经存在");
+        slot.reject(&GuestFail::new(
+            status::INVALID_ARGUMENT,
+            false,
+            "流编号已经存在",
+        ));
         unregister_call(&adapter, call_id);
         return;
     }

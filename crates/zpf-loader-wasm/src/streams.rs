@@ -13,6 +13,7 @@ use tokio::sync::{Notify, Semaphore};
 use zpf_abi::{frame_kind, status, ZBytes, ZCompletion, ZFrame, ZHostApi, ZResult, ZStreamParams};
 
 use crate::options::RestartTracker;
+use crate::wire::GuestFail;
 
 /// 内核送来的一帧。字节已经从 `ZFrame` 里复制出来。
 pub(crate) enum InFrame {
@@ -335,8 +336,8 @@ impl StreamSlot {
     }
 
     /// 还没接受时，用这次错误完成内核的 `done`。已经接受过则返回 `false`。
-    pub(crate) fn reject(&self, code: u32, retryable: bool, fatal: bool, message: &str) -> bool {
-        self.pending.reject(code, retryable, fatal, message)
+    pub(crate) fn reject(&self, err: &GuestFail) -> bool {
+        self.pending.reject(err)
     }
 
     pub(crate) fn set_params(&self, params: ZStreamParams) {
@@ -590,7 +591,7 @@ impl PendingDone {
         }
     }
 
-    fn reject(&self, code: u32, retryable: bool, fatal: bool, message: &str) -> bool {
+    fn reject(&self, err: &GuestFail) -> bool {
         let done = {
             let mut inner = lock_pending(&self.inner);
             if inner.accepted {
@@ -602,11 +603,7 @@ impl PendingDone {
         let Some(done) = done else {
             return false;
         };
-        let mut result = ZResult::err(code, retryable, ZBytes::borrowed(message.as_bytes()));
-        if code == status::PLUGIN_FAULT && !fatal {
-            result._pad[0] = 1;
-        }
-        finish_ptr(done, result);
+        finish_ptr(done, err.to_zresult());
         true
     }
 }
@@ -970,7 +967,7 @@ mod tests {
             },
             Arc::clone(&tracker),
         );
-        assert!(slot1.reject(status::PLUGIN_FAULT, true, false, "trap"));
+        assert!(slot1.reject(&GuestFail::non_fatal_plugin_fault("trap")));
         assert_eq!(rx1.recv().unwrap(), (status::PLUGIN_FAULT, [1, 0]));
 
         // 重新构造 1 次预算占用，验证 accept_ok 会将连续 trap 计数清零

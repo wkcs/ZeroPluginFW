@@ -511,15 +511,6 @@ impl State {
         }
     }
 
-    /// 正常返回 `Ok(reply)` 时排除已放入 `reply.handles` 交回内核的句柄并清空集合。
-    pub(crate) fn clear_inbound_handles_on_ok_reply(&mut self, reply_handles: &[u64]) {
-        for &h in reply_handles {
-            self.unclaimed_inbound_handles
-                .remove(&(h & !zpf_abi::handle::BORROW_FLAG));
-        }
-        self.unclaimed_inbound_handles.clear();
-    }
-
     /// 在旧 `Store` 因 wasm trap 报废销毁前取出尚未移交的残留入站 `own` 句柄列表并清空集合。
     pub(crate) fn take_unclaimed_inbound_handles(&mut self) -> Vec<u64> {
         let mut out: Vec<u64> = self.unclaimed_inbound_handles.drain().collect();

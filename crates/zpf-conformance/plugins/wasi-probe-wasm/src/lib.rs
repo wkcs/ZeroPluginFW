@@ -10,7 +10,10 @@
 //! - `bind`：尝试绑定 `127.0.0.1:0` 并调用 `start-listen`，验证监听与绑定均被权限桩拒绝；
 //! - `spin`：纯计算无限循环（不调用任何宿主函数），用于验证 epoch 与 fuel 打断；
 //! - `burn-steps` / `burn-ms`：有限步数或有限时长的纯计算循环，用于验证缺省/零值不限制及跨实例零串扰；
-//! - `arm-rebuild-fault`：在预打开数据目录写入重建故障指令，使换实例时的 `init` 或 `start` 返回错误或 trap。
+//! - `arm-rebuild-fault`：在预打开数据目录写入重建故障指令，使换实例时的 `init` 或 `start` 返回错误或 trap；
+//! - `arm-state-fault`：配置 `export-state` 主动返回业务错误或触发 wasm trap；
+//! - `echo` / `stateful-echo`：将 `import-state` 保存的实例状态字节作为前缀拼在载荷前返回；
+//! - `reenter`：在 `handle-invoke` 内通过 `host.invoke` 发起自调用或下一跳重入调用，将内层结果摘要编码进应答。
 
 wit_bindgen::generate!({
     path: "../../../zpf-loader-wasm/wit",
@@ -49,6 +52,8 @@ static INIT_CONFIG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static LAST_INIT_REG: Mutex<Option<u64>> = Mutex::new(None);
 static UNREGISTER_ON_STOP: Mutex<Option<u64>> = Mutex::new(None);
 static NEXT_OUTBOUND_ID: AtomicUsize = AtomicUsize::new(1_000);
+static SAVED_STATE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static EXPORT_FAULT_MODE: Mutex<Option<String>> = Mutex::new(None);
 
 struct WasiProbe;
 
@@ -545,6 +550,104 @@ fn read_armed_rebuild_fault() -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+fn handle_arm_state_fault(payload: &[u8]) -> Result<Reply, Error> {
+    let mode = parse_utf8(payload, "状态故障模式")?.trim();
+    let mut guard = EXPORT_FAULT_MODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match mode {
+        "clear" => *guard = None,
+        "fail-export" | "trap-export" => *guard = Some(mode.to_string()),
+        _ => return Err(guest_error(4, format!("不支持的状态故障模式 `{mode}`"))),
+    }
+    Ok(ok_reply(b"armed".to_vec()))
+}
+
+/// 发起一次自调用或经由指定接口的下一跳调用，将内层调用结果摘要写进应答载荷并正常返回 `Ok`。
+///
+/// 载荷格式：
+/// - 空载荷：默认 `lookup-one("test.echo/echo@^1")` 并调用 `"echo"`（载荷 `b"inner"`）；
+/// - `"<iface>|<method>|<next_payload>"`（按前两个 `|` 切分）：`<iface>` 为空时使用 `"test.echo/echo@^1"`，
+///   `<next_payload>` 原样转发给下一跳（可继续包含 `|` 以表达多层嵌套重入）。
+fn handle_reenter(call: &Call) -> Result<Reply, Error> {
+    let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    let (iface, next_method, next_payload) = if call.payload.is_empty() {
+        ("test.echo/echo@^1", "echo", &b"inner"[..])
+    } else {
+        let text = parse_utf8(&call.payload, "reenter 指令")?;
+        let mut parts = text.splitn(3, '|');
+        let raw_iface = parts.next().unwrap_or("");
+        let iface = if raw_iface.is_empty() {
+            "test.echo/echo@^1"
+        } else {
+            raw_iface
+        };
+        let method = parts
+            .next()
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| guest_error(4, "reenter 指令缺少目标方法名"))?;
+        let rest = parts.next().unwrap_or("").as_bytes();
+        (iface, method, rest)
+    };
+
+    let target = zpf::guest::host::lookup_one(iface, None)?;
+    let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let outcome = zpf::guest::host::invoke(
+        target,
+        call_id,
+        next_method,
+        next_payload,
+        Codec::Raw,
+        &call.handles,
+        None,
+    );
+    zpf::guest::host::release(target);
+
+    let summary = match outcome {
+        Ok(reply) => format!(
+            "seq={seq};inner=ok:{}",
+            String::from_utf8_lossy(&reply.payload)
+        ),
+        Err(err) => format!(
+            "seq={seq};inner=err:code={};retryable={};msg={}",
+            err.code, err.retryable, err.message
+        ),
+    };
+    Ok(ok_reply(summary.into_bytes()))
+}
+
+fn handle_reenter_stream(payload: &[u8]) -> Result<Reply, Error> {
+    let seq = INSTANCE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    let iface = if payload.is_empty() {
+        "test.echo/echo@^1"
+    } else {
+        parse_utf8(payload, "reenter-stream 接口")?.trim()
+    };
+    let target = zpf::guest::host::lookup_one(iface, None)?;
+    let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+    let outcome = zpf::guest::host::stream_open(
+        target,
+        call_id,
+        "stream-noop",
+        b"inner-stream",
+        Codec::Raw,
+        None,
+    );
+    zpf::guest::host::release(target);
+
+    let summary = match outcome {
+        Ok(sid) => {
+            zpf::guest::host::stream_cancel(sid);
+            format!("seq={seq};stream=ok:sid={sid}")
+        }
+        Err(err) => format!(
+            "seq={seq};stream=err:code={};retryable={};msg={}",
+            err.code, err.retryable, err.message
+        ),
+    };
+    Ok(ok_reply(summary.into_bytes()))
+}
+
 impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn init(config: Vec<u8>) -> Result<(), Error> {
         if config == b"fail-init" {
@@ -625,11 +728,18 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn handle_invoke(call: Call) -> Result<Reply, Error> {
         match call.method.as_str() {
             "noop" => Ok(ok_reply(Vec::new())),
-            "echo" => Ok(Reply {
-                payload: call.payload,
-                codec: call.codec,
-                handles: Vec::new(),
-            }),
+            "echo" | "stateful-echo" => {
+                let mut payload = SAVED_STATE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                payload.extend_from_slice(&call.payload);
+                Ok(Reply {
+                    payload,
+                    codec: call.codec,
+                    handles: Vec::new(),
+                })
+            }
             "trap" => trap_now(),
             "mixed-bad-handles" => Ok(Reply {
                 payload: Vec::new(),
@@ -688,6 +798,9 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             "burn-steps" => handle_burn_steps(&call.payload),
             "burn-ms" => handle_burn_ms(&call.payload),
             "arm-rebuild-fault" => handle_arm_rebuild_fault(&call.payload),
+            "arm-state-fault" => handle_arm_state_fault(&call.payload),
+            "reenter" => handle_reenter(&call),
+            "reenter-stream" => handle_reenter_stream(&call.payload),
             "swallow-host-wait" => handle_swallow_host_wait(),
             "short-probe-then-burn" => handle_short_probe_then_burn(&call.payload),
             "near-dl-probe-then-late-ok" => handle_near_dl_probe_then_late_ok(&call.payload),
@@ -737,10 +850,30 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
 
     fn export_state() -> Result<Vec<u8>, Error> {
         zpf::guest::host::log(1, "probe-export-state-called");
-        Ok(Vec::new())
+        let mode = EXPORT_FAULT_MODE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match mode.as_deref() {
+            Some("fail-export") => return Err(guest_error(2, "探针拒绝导出状态")),
+            Some("trap-export") => trap_now(),
+            _ => {}
+        }
+        Ok(SAVED_STATE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone())
     }
 
-    fn import_state(_state: Vec<u8>) -> Result<(), Error> {
+    fn import_state(state: Vec<u8>) -> Result<(), Error> {
+        zpf::guest::host::log(1, "probe-import-state-called");
+        if state == b"__fail_import__" {
+            return Err(guest_error(4, "探针拒绝导入该状态"));
+        }
+        if state == b"__trap_import__" {
+            trap_now();
+        }
+        *SAVED_STATE.lock().unwrap_or_else(PoisonError::into_inner) = state;
         Ok(())
     }
 }
