@@ -545,19 +545,6 @@ fn read_armed_rebuild_fault() -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
-fn check_once_marker(marker_name: &str) -> bool {
-    let Some(dir) = preopen_data_dir() else {
-        return false;
-    };
-    let path = format!("{dir}/{marker_name}");
-    if std::fs::metadata(&path).is_ok() {
-        true
-    } else {
-        let _ = std::fs::write(&path, b"1");
-        false
-    }
-}
-
 impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn init(config: Vec<u8>) -> Result<(), Error> {
         if config == b"fail-init" {
@@ -567,13 +554,6 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             Some("fail-init") => return Err(guest_error(4, "探针模拟换实例时 init 失败")),
             Some("trap-init") => trap_now(),
             _ => {}
-        }
-        let cfg_text = String::from_utf8_lossy(&config);
-        if cfg_text.contains("fail-reinit") && check_once_marker(".reinit_seen") {
-            return Err(guest_error(4, "探针按配置拒绝重建 init"));
-        }
-        if cfg_text.contains("trap-reinit") && check_once_marker(".reinit_seen") {
-            trap_now();
         }
         let unregister_in_init = config == b"register-and-unregister-in-init";
         let unregister_on_stop = config == b"unregister-on-stop";
@@ -608,13 +588,6 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
             Some("fail-start") => return Err(guest_error(4, "探针模拟换实例时 start 失败")),
             Some("trap-start") => trap_now(),
             _ => {}
-        }
-        let cfg_text = String::from_utf8_lossy(&cfg_bytes);
-        if cfg_text.contains("fail-restart") && check_once_marker(".restart_seen") {
-            return Err(guest_error(4, "探针按配置拒绝重建 start"));
-        }
-        if cfg_text.contains("trap-restart") && check_once_marker(".restart_seen") {
-            trap_now();
         }
         STARTED_FLAG.store(true, Ordering::SeqCst);
         zpf::guest::host::log(1, "probe-slot-start");

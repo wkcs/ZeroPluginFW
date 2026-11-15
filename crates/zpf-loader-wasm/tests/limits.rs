@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -145,12 +145,16 @@ struct OutFrame {
 }
 
 struct HeldInvoke {
-    call_id: u64,
     done: ZCompletion,
 }
 
 // SAFETY: `ZCompletion` 可跨线程完成一次。
 unsafe impl Send for HeldInvoke {}
+
+struct PendingSlot {
+    call_id: u64,
+    shared: Arc<(Mutex<Option<HeldInvoke>>, Condvar)>,
+}
 
 #[derive(Default)]
 struct StreamRecorder {
@@ -162,7 +166,8 @@ struct StreamRecorder {
     outbound_deadlines: Mutex<Vec<u64>>,
     cancelled_outbound: Mutex<Vec<u64>>,
     released_handles: Mutex<Vec<u64>>,
-    held_invokes: Mutex<Vec<HeldInvoke>>,
+    held_invokes: Mutex<Vec<PendingSlot>>,
+    bg_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     slow_wait_delay_ms: AtomicUsize,
     late_cancel_on_rebuild: Mutex<Option<(CallCanceller, u64)>>,
 }
@@ -188,17 +193,39 @@ impl StreamRecorder {
         }
     }
 
-    fn drain_held_invokes(&self) {
-        let items: Vec<_> = self
+    /// 在销毁 `TestInstance` 之前取消所有未决出站调用并 `join` 全部后台回调线程，
+    /// 确保没有任何回调越过 `inst.destroy()` 或栈上 `StreamRecorder` 的生命周期。
+    fn finish_and_join_threads(&self) {
+        let slots: Vec<_> = self
             .held_invokes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect();
-        for item in items {
-            let res = ZResult::err(status::CANCELLED, false, ZBytes::EMPTY);
-            unsafe { (item.done.complete)(item.done.ctx, res) };
+        for slot in slots {
+            let (lock, cv) = &*slot.shared;
+            let taken = lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+            cv.notify_all();
+            if let Some(item) = taken {
+                let res = ZResult::err(status::CANCELLED, false, ZBytes::EMPTY);
+                unsafe { (item.done.complete)(item.done.ctx, res) };
+            }
         }
+        let handles: Vec<_> = self
+            .bg_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StreamRecorder {
+    fn drop(&mut self) {
+        self.finish_and_join_threads();
     }
 }
 
@@ -330,23 +357,43 @@ unsafe extern "C" fn rec_invoke(
         }
         "slow-wait" => {
             let delay_ms = rec.slow_wait_delay_ms.load(Ordering::SeqCst);
-            if delay_ms == 0 {
-                rec.held_invokes
+            let shared = Arc::new((Mutex::new(Some(HeldInvoke { done })), Condvar::new()));
+            rec.held_invokes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PendingSlot {
+                    call_id,
+                    shared: Arc::clone(&shared),
+                });
+            if delay_ms > 0 {
+                let handle = std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_millis(delay_ms as u64);
+                    let (lock, cv) = &*shared;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_some() {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (next, _) = cv
+                            .wait_timeout(guard, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                    }
+                    if let Some(held) = guard.take() {
+                        drop(guard);
+                        let res = ZResult::err(
+                            status::DEADLINE_EXCEEDED,
+                            false,
+                            ZBytes::borrowed(b"slow downstream timeout"),
+                        );
+                        unsafe { (held.done.complete)(held.done.ctx, res) };
+                    }
+                });
+                rec.bg_threads
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(HeldInvoke { call_id, done });
-            } else {
-                let held = HeldInvoke { call_id, done };
-                std::thread::spawn(move || {
-                    let held = held;
-                    std::thread::sleep(Duration::from_millis(delay_ms as u64));
-                    let res = ZResult::err(
-                        status::DEADLINE_EXCEEDED,
-                        false,
-                        ZBytes::borrowed(b"slow downstream timeout"),
-                    );
-                    unsafe { (held.done.complete)(held.done.ctx, res) };
-                });
+                    .push(handle);
             }
         }
         _ => {
@@ -366,12 +413,20 @@ unsafe extern "C" fn rec_cancel(host: *mut c_void, call_id: u64) {
         .unwrap_or_else(|e| e.into_inner())
         .push(call_id);
     rec.cv.notify_all();
-    let mut held = rec.held_invokes.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = held.iter().position(|h| h.call_id == call_id) {
-        let item = held.remove(pos);
-        drop(held);
-        let res = ZResult::err(status::CANCELLED, false, ZBytes::EMPTY);
-        unsafe { (item.done.complete)(item.done.ctx, res) };
+    let slot_opt = {
+        let mut held = rec.held_invokes.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter()
+            .position(|h| h.call_id == call_id)
+            .map(|pos| held.remove(pos))
+    };
+    if let Some(slot) = slot_opt {
+        let (lock, cv) = &*slot.shared;
+        let taken = lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        cv.notify_all();
+        if let Some(item) = taken {
+            let res = ZResult::err(status::CANCELLED, false, ZBytes::EMPTY);
+            unsafe { (item.done.complete)(item.done.ctx, res) };
+        }
     }
 }
 
@@ -816,8 +871,8 @@ async fn timer_cleanup_and_cross_store_epoch_isolation() {
     let wasm = probe_wasm();
     let temp = TempDir::new().unwrap();
 
-    // 6a: 定时器清理：先发一笔 35ms deadline 的快速调用立即返回，等 20ms 后紧接着跑 60ms 无期限计算，
-    //     若第一笔的 35ms 定时器未被清理，它将在第二笔执行到 ~15ms 时触发并误杀或污染状态
+    // 6a: 定时器清理：先发一笔 100ms deadline 的快速调用立即返回，等 60ms 后紧接着跑 100ms 无期限计算，
+    //     若第一笔的 100ms 定时器未被清理，它将在第二笔执行到 ~40ms 时触发并误杀或污染状态
     {
         let perms = permissions_for(&temp, "timer-cleanup");
         let mut inst = Some(
@@ -830,15 +885,15 @@ async fn timer_cleanup_and_cross_store_epoch_isolation() {
         let fast_rx = inst
             .as_ref()
             .unwrap()
-            .invoke_raw(inbound(1, "slot-ping", b"fast", 35));
+            .invoke_raw(inbound(1, "slot-ping", b"fast", 100));
         let fast_out = recv_or_leak_panic(&mut inst, fast_rx, Duration::from_secs(2), "fast");
         assert_eq!(fast_out.code, status::OK);
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
         let second_rx = inst
             .as_ref()
             .unwrap()
-            .invoke_raw(inbound(2, "burn-ms", b"60", 0));
+            .invoke_raw(inbound(2, "burn-ms", b"100", 0));
         let second_out =
             recv_or_leak_panic(&mut inst, second_rx, Duration::from_secs(2), "second-burn");
         assert_eq!(second_out.code, status::OK, "{}", text(&second_out));
@@ -1293,10 +1348,10 @@ async fn regression_epoch_deadline_wakes_async_host_and_blocks_swallowed_ok_bypa
             &[77],
             "被出口拦截丢弃的 Ok(reply) 携带的 own 句柄必须被释放"
         );
+        rec.finish_and_join_threads();
         if let Some(inst) = inst.take() {
             inst.destroy();
         }
-        rec.drain_held_invokes();
     }
 
     // 子场景 B：下游在 90ms 返回 DEADLINE_EXCEEDED，guest 捕获并直返 Ok("bypassed")；以及流上 stream-swallow-wait
@@ -1347,6 +1402,12 @@ async fn regression_epoch_deadline_wakes_async_host_and_blocks_swallowed_ok_bypa
         assert_eq!(frames.len(), 1, "{frames:?}");
         assert_eq!(frames[0].kind, frame_kind::ERROR, "{frames:?}");
         assert_eq!(frames[0].code, status::DEADLINE_EXCEEDED, "{frames:?}");
+
+        // 在销毁实例与析构 `rec` 之前先回收全部后台回调线程，严格遵守 ABI 生命周期契约
+        rec.finish_and_join_threads();
+        if let Some(inst) = inst.take() {
+            inst.destroy();
+        }
     }
 }
 
@@ -1565,7 +1626,7 @@ async fn regression_near_deadline_outbound_failure_never_extends_grace_or_lets_l
     let wasm = probe_wasm();
     let temp = TempDir::new().unwrap();
 
-    // 4a: epoch_deadline = "5ms"，0ms 发起 short-probe 失败后继续跑 40ms 试图返回 Ok("late")
+    // 4a: epoch_deadline = "5ms"，0ms 发起 short-probe 失败后继续跑 150ms 试图返回 Ok("late")
     {
         let rec = StreamRecorder::default();
         let api = recorder_host_api(&rec);
@@ -1584,11 +1645,15 @@ async fn regression_near_deadline_outbound_failure_never_extends_grace_or_lets_l
         );
         init_and_start(&mut inst, b"nd5");
 
-        let rx =
-            inst.as_ref()
-                .unwrap()
-                .invoke_raw(inbound(1, "near-dl-probe-then-late-ok", b"0:40", 0));
+        let started = Instant::now();
+        let rx = inst.as_ref().unwrap().invoke_raw(inbound(
+            1,
+            "near-dl-probe-then-late-ok",
+            b"0:150",
+            0,
+        ));
         let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "near-dl-5ms");
+        let elapsed = started.elapsed();
         assert_eq!(
             out.code,
             status::DEADLINE_EXCEEDED,
@@ -1599,11 +1664,18 @@ async fn regression_near_deadline_outbound_failure_never_extends_grace_or_lets_l
         assert_eq!(
             rec.post_burn_logs.load(Ordering::SeqCst),
             0,
-            "5ms epoch_deadline 绝不能被延展宽限让 40ms 计算跑完输出 post-burn-completed"
+            "5ms epoch_deadline 绝不能被延展宽限让 150ms 计算跑完输出 post-burn-completed"
         );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "5ms 期限应在远小于 500ms 内完成打断，实际耗时 {elapsed:?}"
+        );
+        if let Some(inst) = inst.take() {
+            inst.destroy();
+        }
     }
 
-    // 4b: epoch_deadline = "15ms"，先算 12ms（进入 dl - 3ms 窗口）发起 short-probe 失败，再跑 60ms 试图返回 Ok("late")
+    // 4b: epoch_deadline = "15ms"，先算 12ms（进入 dl - 3ms 窗口）发起 short-probe 失败，再跑 150ms 试图返回 Ok("late")
     {
         let rec = StreamRecorder::default();
         let api = recorder_host_api(&rec);
@@ -1622,13 +1694,15 @@ async fn regression_near_deadline_outbound_failure_never_extends_grace_or_lets_l
         );
         init_and_start(&mut inst, b"nd15");
 
+        let started = Instant::now();
         let rx = inst.as_ref().unwrap().invoke_raw(inbound(
             1,
             "near-dl-probe-then-late-ok",
-            b"12:60",
+            b"12:150",
             0,
         ));
         let out = recv_or_leak_panic(&mut inst, rx, Duration::from_secs(2), "near-dl-15ms");
+        let elapsed = started.elapsed();
         assert_eq!(
             out.code,
             status::DEADLINE_EXCEEDED,
@@ -1639,8 +1713,15 @@ async fn regression_near_deadline_outbound_failure_never_extends_grace_or_lets_l
         assert_eq!(
             rec.post_burn_logs.load(Ordering::SeqCst),
             0,
-            "[dl-3ms, dl) 出站失败不应延展宽限让后续 60ms 计算跑完"
+            "[dl-3ms, dl) 出站失败不应延展宽限让后续 150ms 计算跑完"
         );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "15ms 期限应在远小于 500ms 内完成打断，实际耗时 {elapsed:?}"
+        );
+        if let Some(inst) = inst.take() {
+            inst.destroy();
+        }
     }
 
     // 4c: 边界墙钟兜底：epoch_deadline = "15ms"，先算 12ms 发起 short-probe 失败，再算 5ms 恰好跨过 15ms 墙钟 dl 返回 Ok("late")

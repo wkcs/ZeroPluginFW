@@ -7,9 +7,12 @@
 
 mod adapter;
 mod bindings;
+mod epoch;
 mod host_impl;
 mod load;
+mod options;
 mod pool;
+mod scheduler;
 mod state;
 mod streams;
 mod test_support;
