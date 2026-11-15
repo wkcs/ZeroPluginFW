@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use zpf_abi::{
-    codec, frame_kind, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZResult, ZStreamParams,
+    codec, frame_kind, status, ZBytes, ZCall, ZCompletion, ZFrame, ZHostApi, ZResult, ZStreamParams,
 };
 
 use crate::adapter::{clone_adapter, Adapter, INSTANCE_VTABLE};
@@ -63,10 +63,36 @@ impl TestInstance {
         hold: Option<Arc<HoldGate>>,
         host: Option<&ZHostApi>,
     ) -> Result<Self, OpenError> {
+        let default = LifecyclePolicy::default();
+        Self::open_with_lifecycle(
+            path,
+            permissions,
+            options,
+            upgrade,
+            default.restart,
+            default.max_restarts,
+            hold,
+            host,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_lifecycle(
+        path: &Path,
+        permissions: &[u8],
+        options: &[u8],
+        upgrade: u8,
+        restart: u8,
+        max_restarts: u32,
+        hold: Option<Arc<HoldGate>>,
+        host: Option<&ZHostApi>,
+    ) -> Result<Self, OpenError> {
         let host = HostSlot::new(host.map(std::ptr::from_ref).unwrap_or(std::ptr::null()));
         let lifecycle = LifecyclePolicy {
             upgrade,
-            ..LifecyclePolicy::default()
+            restart,
+            max_restarts,
         };
         let adapter = Adapter::open_request(
             crate::load::engine(),
@@ -360,6 +386,7 @@ unsafe extern "C" fn complete_outcome(ctx: *mut c_void, mut result: ZResult) {
     let outcome = GuestOutcome {
         code: result.code,
         retryable: result.retryable != 0,
+        fatal: result.code == status::PLUGIN_FAULT && result._pad[0] != 1,
         codec: result.codec,
         payload,
         handles,

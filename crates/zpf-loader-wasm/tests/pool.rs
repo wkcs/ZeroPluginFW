@@ -580,6 +580,7 @@ impl VtableLoaded {
             let out = GuestOutcome {
                 code: result.code,
                 retryable: result.retryable != 0,
+                fatal: result.code == status::PLUGIN_FAULT && result._pad[0] != 1,
                 codec: result.codec,
                 payload,
                 handles,

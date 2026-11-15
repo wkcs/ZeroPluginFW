@@ -1453,6 +1453,54 @@ fn error_details_survive_the_round_trip() {
     assert_eq!(back, err);
 }
 
+#[test]
+fn plugin_fault_nonfatal_round_trips_via_zresult_pad0() {
+    // 1. non_fatal() 的 PluginFault 经 zresult_err 写出 _pad[0] == 1，还原后 !fatal
+    let non_fatal_fault = crate::error::ZpfError::new(ErrorCode::PluginFault, "x").non_fatal();
+    let raw_non_fatal = zresult_err(&non_fatal_fault);
+    assert_eq!(raw_non_fatal._pad, [1, 0]);
+    let back_non_fatal = NativeResult::from_raw(raw_non_fatal)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(back_non_fatal.code, ErrorCode::PluginFault);
+    assert!(!back_non_fatal.fatal);
+    assert!(back_non_fatal.retryable);
+    assert_eq!(back_non_fatal, non_fatal_fault);
+
+    // 2. 默认 PluginFault 写出 _pad[0] == 0，还原后 fatal == true
+    let fatal_fault = crate::error::ZpfError::new(ErrorCode::PluginFault, "x");
+    let raw_fatal = zresult_err(&fatal_fault);
+    assert_eq!(raw_fatal._pad, [0, 0]);
+    let back_fatal = NativeResult::from_raw(raw_fatal).into_result().unwrap_err();
+    assert_eq!(back_fatal.code, ErrorCode::PluginFault);
+    assert!(back_fatal.fatal);
+    assert_eq!(back_fatal, fatal_fault);
+
+    // 3. _pad[0] 为其它值（2..=255）一律当作 0 处理，即 fatal == true
+    for invalid_flag in [2u8, 42, 255] {
+        let mut raw_other = ZResult::err(status::PLUGIN_FAULT, true, owned_string("x"));
+        raw_other._pad[0] = invalid_flag;
+        let back_other = NativeResult::from_raw(raw_other).into_result().unwrap_err();
+        assert_eq!(back_other.code, ErrorCode::PluginFault);
+        assert!(
+            back_other.fatal,
+            "_pad[0] = {invalid_flag} 应按默认致命处理"
+        );
+    }
+
+    // 4. 非 PluginFault 错误码：zresult_err 保持 _pad[0] == 0；即使入站 _pad[0] = 1 还原后仍为 fatal == false
+    let unavail = crate::error::ZpfError::new(ErrorCode::Unavailable, "u");
+    let raw_unavail = zresult_err(&unavail);
+    assert_eq!(raw_unavail._pad, [0, 0]);
+    let mut raw_unavail_pad1 = ZResult::err(status::UNAVAILABLE, true, owned_string("u"));
+    raw_unavail_pad1._pad[0] = 1;
+    let back_unavail = NativeResult::from_raw(raw_unavail_pad1)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(back_unavail.code, ErrorCode::Unavailable);
+    assert!(!back_unavail.fatal);
+}
+
 // ===========================================================================
 // 句柄与匿名服务（通过 C ABI）
 // ===========================================================================

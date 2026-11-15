@@ -148,6 +148,7 @@ pub(crate) struct NativeResult {
     pub(crate) code: u32,
     pub(crate) retryable: bool,
     pub(crate) codec: u8,
+    pub(crate) pad0: u8,
     pub(crate) payload: Bytes,
     pub(crate) details: Bytes,
     /// 应答携带的句柄数组原样（8 字节小端的 `u64` 序列），解析在使用处完成
@@ -172,6 +173,7 @@ impl NativeResult {
             code: raw.code,
             retryable: raw.retryable != 0,
             codec: raw.codec,
+            pad0: raw._pad[0],
             payload,
             details,
             handles,
@@ -185,14 +187,21 @@ impl NativeResult {
         }
         let message = String::from_utf8_lossy(&self.payload).into_owned();
         Err(match ErrorCode::from_u32(self.code) {
-            Some(code) => ZpfError {
-                code,
-                message,
-                details: (!self.details.is_empty()).then_some(self.details),
-                retryable: self.retryable,
-                // ABI 没有 fatal 位。`PluginFault` 与 `ZpfError::new` 一样默认致命。
-                fatal: code == ErrorCode::PluginFault,
-            },
+            Some(code) => {
+                let err = ZpfError {
+                    code,
+                    message,
+                    details: (!self.details.is_empty()).then_some(self.details),
+                    retryable: self.retryable,
+                    // `PluginFault` 默认致命；仅当 `_pad[0] == 1` 时还原为 non-fatal，其余值按 0 处理。
+                    fatal: code == ErrorCode::PluginFault,
+                };
+                if code == ErrorCode::PluginFault && self.pad0 == 1 {
+                    err.non_fatal()
+                } else {
+                    err
+                }
+            }
             // 未知状态码说明两边版本不一致或插件有 bug，不让它冒充任何已知的错误
             None => ZpfError::new(
                 ErrorCode::Internal,
@@ -217,6 +226,9 @@ pub(crate) fn zresult_reply(reply: Reply) -> ZResult {
 /// 把 [`ZpfError`] 变成交给插件的失败结果。
 pub(crate) fn zresult_err(err: &ZpfError) -> ZResult {
     let mut result = ZResult::err(err.code.as_u32(), err.retryable, owned_string(&err.message));
+    if err.code == ErrorCode::PluginFault && !err.fatal {
+        result._pad[0] = 1;
+    }
     if let Some(details) = &err.details {
         result.details = owned_bytes(details.clone());
     }

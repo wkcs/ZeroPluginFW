@@ -163,7 +163,12 @@ pub struct ZResult {
     pub retryable: u8,
     /// `payload` 的编码，见 [`codec`]。
     pub codec: u8,
-    /// 对齐填充，必须为 0。
+    /// 对齐填充。
+    ///
+    /// - `_pad[0]`：当 `code == status::PLUGIN_FAULT` 时，`0` 表示按默认致命处理（`fatal = true`，既有 native 插件填 `0`，行为不变）；
+    ///   `1` 表示该故障非致命（`fatal = false`，仅限加载器已经成功换好实例的 guest trap 置 `1`）；
+    ///   其它值（`2..=255`）一律按 `0` 处理。`code != status::PLUGIN_FAULT` 时应为 `0`。
+    /// - `_pad[1]`：必须为 `0`。
     pub _pad: [u8; 2],
     /// 成功：应答载荷（或各函数约定的返回值）；失败：UTF-8 错误消息。
     pub payload: ZBytes,

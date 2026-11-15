@@ -267,11 +267,7 @@ impl PoolScheduler {
         let never_stop = Arc::new(AtomicBool::new(false));
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
-                return Err(GuestFail {
-                    code: status::CANCELLED,
-                    retryable: false,
-                    message: "实例已关闭".into(),
-                });
+                return Err(GuestFail::new(status::CANCELLED, false, "实例已关闭"));
             }
             let notified = self.specific_notify.notified();
             tokio::pin!(notified);
@@ -281,11 +277,7 @@ impl PoolScheduler {
                 let mut sched = self.sched.lock().unwrap_or_else(|err| err.into_inner());
                 if self.shutdown.load(Ordering::SeqCst) {
                     drop(sched);
-                    return Err(GuestFail {
-                        code: status::CANCELLED,
-                        retryable: false,
-                        message: "实例已关闭".into(),
-                    });
+                    return Err(GuestFail::new(status::CANCELLED, false, "实例已关闭"));
                 }
                 if sched.retired.contains(&index) {
                     drop(sched);
@@ -304,11 +296,7 @@ impl PoolScheduler {
             tokio::select! {
                 biased;
                 () = crate::host_impl::until_stopped(Arc::clone(&self.shutdown), Arc::clone(&never_stop)) => {
-                    return Err(GuestFail {
-                        code: status::CANCELLED,
-                        retryable: false,
-                        message: "实例已关闭".into(),
-                    });
+                    return Err(GuestFail::new(status::CANCELLED, false, "实例已关闭"));
                 }
                 () = &mut notified => {}
             }

@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, Semaphore};
 use zpf_abi::{frame_kind, status, ZBytes, ZCompletion, ZFrame, ZHostApi, ZResult, ZStreamParams};
 
+use crate::options::RestartTracker;
+
 /// 内核送来的一帧。字节已经从 `ZFrame` 里复制出来。
 pub(crate) enum InFrame {
     Data(Vec<u8>),
@@ -73,6 +75,8 @@ pub(crate) struct StreamHub {
     sinks: Mutex<HashSet<u64>>,
     /// 调用 `stream_frame` / `stream_grant` 用。不形成 `&ZHostApi`。
     host: *const ZHostApi,
+    /// 入站流成功接受（`accept_ok`）时把池的连续 trap 计数清零。
+    restart_tracker: Arc<RestartTracker>,
 }
 
 // SAFETY: 指针在实例存活期间有效，函数表可跨线程调用。
@@ -81,13 +85,28 @@ unsafe impl Send for StreamHub {}
 unsafe impl Sync for StreamHub {}
 
 impl StreamHub {
-    pub(crate) fn new(host: *const ZHostApi) -> Self {
+    pub(crate) fn new(host: *const ZHostApi, restart_tracker: Arc<RestartTracker>) -> Self {
         Self {
             next_sid: AtomicU64::new(1),
             table: Mutex::new(HashMap::new()),
             sinks: Mutex::new(HashSet::new()),
             host,
+            restart_tracker,
         }
+    }
+
+    pub(crate) fn new_inbound_slot(
+        &self,
+        initial_credit: u32,
+        max_frame: usize,
+        done: ZCompletion,
+    ) -> Arc<StreamSlot> {
+        StreamSlot::from_kernel(
+            initial_credit,
+            max_frame,
+            done,
+            Arc::clone(&self.restart_tracker),
+        )
     }
 
     /// 与 `zpf-sdk` 相同：1、3、5……
@@ -286,6 +305,7 @@ impl StreamSlot {
         initial_credit: u32,
         max_frame: usize,
         done: ZCompletion,
+        restart_tracker: Arc<RestartTracker>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SlotState::fresh()),
@@ -294,7 +314,7 @@ impl StreamSlot {
             failed: Notify::new(),
             writer_fault: Mutex::new(None),
             max_frame: AtomicUsize::new(max_frame),
-            pending: PendingDone::inbound(done),
+            pending: PendingDone::inbound(done, restart_tracker),
         })
     }
 
@@ -315,8 +335,8 @@ impl StreamSlot {
     }
 
     /// 还没接受时，用这次错误完成内核的 `done`。已经接受过则返回 `false`。
-    pub(crate) fn reject(&self, code: u32, retryable: bool, message: &str) -> bool {
-        self.pending.reject(code, retryable, message)
+    pub(crate) fn reject(&self, code: u32, retryable: bool, fatal: bool, message: &str) -> bool {
+        self.pending.reject(code, retryable, fatal, message)
     }
 
     pub(crate) fn set_params(&self, params: ZStreamParams) {
@@ -511,6 +531,7 @@ fn permits(initial: u32) -> Semaphore {
 
 struct PendingDone {
     inner: Mutex<PendingInner>,
+    restart_tracker: Option<Arc<RestartTracker>>,
 }
 
 struct PendingInner {
@@ -529,7 +550,7 @@ unsafe impl Send for CompletionPtr {}
 unsafe impl Sync for CompletionPtr {}
 
 impl PendingDone {
-    fn inbound(done: ZCompletion) -> Self {
+    fn inbound(done: ZCompletion, restart_tracker: Arc<RestartTracker>) -> Self {
         Self {
             inner: Mutex::new(PendingInner {
                 done: Some(CompletionPtr {
@@ -538,6 +559,7 @@ impl PendingDone {
                 }),
                 accepted: false,
             }),
+            restart_tracker: Some(restart_tracker),
         }
     }
 
@@ -547,6 +569,7 @@ impl PendingDone {
                 done: None,
                 accepted: true,
             }),
+            restart_tracker: None,
         }
     }
 
@@ -560,11 +583,14 @@ impl PendingDone {
             inner.done.take()
         };
         if let Some(done) = done {
+            if let Some(tracker) = &self.restart_tracker {
+                tracker.on_call_succeeded();
+            }
             finish_ptr(done, ZResult::ok(ZBytes::EMPTY, zpf_abi::codec::RAW));
         }
     }
 
-    fn reject(&self, code: u32, retryable: bool, message: &str) -> bool {
+    fn reject(&self, code: u32, retryable: bool, fatal: bool, message: &str) -> bool {
         let done = {
             let mut inner = lock_pending(&self.inner);
             if inner.accepted {
@@ -576,7 +602,10 @@ impl PendingDone {
         let Some(done) = done else {
             return false;
         };
-        let result = ZResult::err(code, retryable, ZBytes::borrowed(message.as_bytes()));
+        let mut result = ZResult::err(code, retryable, ZBytes::borrowed(message.as_bytes()));
+        if code == status::PLUGIN_FAULT && !fatal {
+            result._pad[0] = 1;
+        }
         finish_ptr(done, result);
         true
     }
@@ -809,7 +838,11 @@ mod tests {
     }
 
     fn hub_with(api: &ZHostApi, sid: u64) -> StreamHub {
-        let hub = StreamHub::new(api);
+        let tracker = Arc::new(RestartTracker::new(
+            crate::options::RestartMode::OnFailure,
+            3,
+        ));
+        let hub = StreamHub::new(api, tracker);
         assert!(hub.try_insert(sid, StreamSlot::from_guest()));
         hub
     }
@@ -904,5 +937,63 @@ mod tests {
             Some(InFrame::Data(data)) => assert_eq!(data, b"queued"),
             _ => panic!("排在前面的数据帧应先被读到"),
         }
+    }
+
+    #[test]
+    fn pending_done_reject_sets_nonfatal_pad_and_accept_ok_resets_trap_budget() {
+        unsafe extern "C" fn capture_pad(ctx: *mut c_void, mut res: ZResult) {
+            let tx =
+                unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<(u32, [u8; 2])>>()) };
+            let out = (res.code, res._pad);
+            unsafe {
+                res.payload.release();
+                res.details.release();
+                res.handles.release();
+            }
+            let _ = tx.send(out);
+        }
+
+        let tracker = Arc::new(RestartTracker::new(
+            crate::options::RestartMode::OnFailure,
+            1,
+        ));
+        assert!(tracker.try_reserve_restart());
+
+        // non-fatal reject -> _pad[0] == 1，且不把已占用的 trap 计数清零
+        let (tx1, rx1) = std::sync::mpsc::channel::<(u32, [u8; 2])>();
+        let slot1 = StreamSlot::from_kernel(
+            4,
+            1024,
+            ZCompletion {
+                ctx: Box::into_raw(Box::new(tx1)).cast(),
+                complete: capture_pad,
+            },
+            Arc::clone(&tracker),
+        );
+        assert!(slot1.reject(status::PLUGIN_FAULT, true, false, "trap"));
+        assert_eq!(rx1.recv().unwrap(), (status::PLUGIN_FAULT, [1, 0]));
+
+        // 重新构造 1 次预算占用，验证 accept_ok 会将连续 trap 计数清零
+        let tracker2 = Arc::new(RestartTracker::new(
+            crate::options::RestartMode::OnFailure,
+            1,
+        ));
+        assert!(tracker2.try_reserve_restart());
+        let (tx2, rx2) = std::sync::mpsc::channel::<(u32, [u8; 2])>();
+        let slot2 = StreamSlot::from_kernel(
+            4,
+            1024,
+            ZCompletion {
+                ctx: Box::into_raw(Box::new(tx2)).cast(),
+                complete: capture_pad,
+            },
+            Arc::clone(&tracker2),
+        );
+        slot2.accept_ok();
+        assert_eq!(rx2.recv().unwrap(), (status::OK, [0, 0]));
+        assert!(
+            tracker2.try_reserve_restart(),
+            "accept_ok 应在回调前将连续 trap 计数清零"
+        );
     }
 }

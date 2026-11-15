@@ -522,7 +522,7 @@ fn handle_arm_rebuild_fault(payload: &[u8]) -> Result<Reply, Error> {
     let mode = parse_utf8(payload, "故障模式")?.trim();
     if !matches!(
         mode,
-        "fail-init" | "trap-init" | "fail-start" | "trap-start" | "clear"
+        "fail-init" | "trap-init" | "park-init" | "fail-start" | "trap-start" | "clear"
     ) {
         return Err(guest_error(4, format!("不支持的重建故障模式 `{mode}`")));
     }
@@ -553,6 +553,21 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
         match read_armed_rebuild_fault().as_deref() {
             Some("fail-init") => return Err(guest_error(4, "探针模拟换实例时 init 失败")),
             Some("trap-init") => trap_now(),
+            Some("park-init") => {
+                let target = zpf::guest::host::lookup_one("test.driver/probe@^1", None)?;
+                let call_id = NEXT_OUTBOUND_ID.fetch_add(1, Ordering::Relaxed) as u64;
+                let outcome = zpf::guest::host::invoke(
+                    target,
+                    call_id,
+                    "park",
+                    b"rebuild-init:seq=0",
+                    Codec::Raw,
+                    &[],
+                    None,
+                );
+                zpf::guest::host::release(target);
+                let _ = outcome?;
+            }
             _ => {}
         }
         let unregister_in_init = config == b"register-and-unregister-in-init";
@@ -610,6 +625,17 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
     fn handle_invoke(call: Call) -> Result<Reply, Error> {
         match call.method.as_str() {
             "noop" => Ok(ok_reply(Vec::new())),
+            "echo" => Ok(Reply {
+                payload: call.payload,
+                codec: call.codec,
+                handles: Vec::new(),
+            }),
+            "trap" => trap_now(),
+            "mixed-bad-handles" => Ok(Reply {
+                payload: Vec::new(),
+                codec: call.codec,
+                handles: vec![41, 42 | (1u64 << 63), 43],
+            }),
             "read-env" => handle_read_env(&call.payload),
             "read-file" => handle_read_file(&call.payload),
             "write-file" => handle_write_file(&call.payload),
@@ -643,6 +669,8 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
 
     fn handle_stream(call: Call, sid: u64) -> Result<(), Error> {
         match call.method.as_str() {
+            "stream-trap-open" => trap_now(),
+            "stream-noop" => Ok(()),
             "stream-spin-open" => spin_forever(),
             "stream-spin-after-accept" => {
                 zpf::guest::host::stream_write(sid, &Frame::Data(b"ready".to_vec()))?;
@@ -673,6 +701,7 @@ impl exports::zpf::guest::plugin::Guest for WasiProbe {
     }
 
     fn export_state() -> Result<Vec<u8>, Error> {
+        zpf::guest::host::log(1, "probe-export-state-called");
         Ok(Vec::new())
     }
 

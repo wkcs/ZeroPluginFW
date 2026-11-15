@@ -15,7 +15,7 @@ use crate::bindings::zpf::guest::types::Call;
 use crate::bindings::ZpfPlugin;
 use crate::epoch::{EpochTimerGuard, EpochTracker, UNARMED_EPOCH_STEP};
 pub(crate) use crate::options::LifecyclePolicy;
-use crate::options::WasmOptions;
+use crate::options::{RestartTracker, WasmOptions};
 pub(crate) use crate::scheduler::SlotAcquire;
 use crate::scheduler::{PoolScheduler, SlotLease};
 use crate::state::{
@@ -47,8 +47,7 @@ pub(crate) struct Pool {
     linker: Arc<Linker<State>>,
     policy: WasiPolicy,
     options: WasmOptions,
-    #[allow(dead_code)]
-    lifecycle: LifecyclePolicy,
+    restart_tracker: Arc<RestartTracker>,
     shared_deps: SharedSlotDeps,
     /// 保存 `vt_init` 传入的 `config` 字节副本，供池成员重建时重放 `init(&config)`。
     init_config: StdMutex<Option<Vec<u8>>>,
@@ -72,6 +71,7 @@ impl Pool {
         hold: Option<Arc<HoldGate>>,
         host: HostSlot,
     ) -> Result<Self, OpenError> {
+        let restart_mode = lifecycle.restart_mode()?;
         let wasm_options = WasmOptions::parse(options, lifecycle.upgrade)?;
         let component = Component::from_file(engine, path).map_err(|err| {
             OpenError::new(
@@ -91,10 +91,11 @@ impl Pool {
         .map_err(|err| OpenError::new(status::INTERNAL, format!("链接宿主失败: {err}")))?;
         let linker = Arc::new(linker);
 
+        let restart_tracker = Arc::new(RestartTracker::new(restart_mode, lifecycle.max_restarts));
         let outbound_inflight = Arc::new(AtomicUsize::new(0));
         let outbound_ids = Arc::new(OutboundCallIds::default());
         let shutdown = Arc::new(AtomicBool::new(false));
-        let streams = Arc::new(StreamHub::new(host.get()));
+        let streams = Arc::new(StreamHub::new(host.get(), Arc::clone(&restart_tracker)));
         let registrations = Arc::new(PoolRegistrations::default());
         let shared_deps = SharedSlotDeps {
             allowed_net: policy.allowed_net(),
@@ -126,7 +127,7 @@ impl Pool {
             linker,
             policy,
             options: wasm_options,
-            lifecycle,
+            restart_tracker,
             shared_deps,
             init_config: StdMutex::new(None),
             started: AtomicBool::new(false),
@@ -283,16 +284,22 @@ impl Pool {
             .call_handle_invoke(&mut *store, &call)
             .await;
         let host = self.host;
-        self.finish_call_and_maybe_rebuild(
-            lease,
-            inner,
-            timer_guard,
-            &stop,
-            raw,
-            |reply| crate::host_impl::release_handles_via_slot(host, &reply.handles),
-            classify_reply,
-        )
-        .await
+        let res = self
+            .finish_call_and_maybe_rebuild(
+                lease,
+                inner,
+                timer_guard,
+                &stop,
+                &call.handles,
+                raw,
+                |reply| crate::host_impl::release_handles_via_slot(host, &reply.handles),
+                |reply| classify_reply(reply, host),
+            )
+            .await;
+        if res.is_ok() {
+            self.restart_tracker.on_call_succeeded();
+        }
+        res
     }
 
     pub(crate) async fn run_stream_on_lease(
@@ -316,8 +323,17 @@ impl Pool {
             .zpf_guest_plugin()
             .call_handle_stream(&mut *store, &call, sid)
             .await;
-        self.finish_call_and_maybe_rebuild(lease, inner, timer_guard, &stop, raw, |()| {}, Ok)
-            .await
+        self.finish_call_and_maybe_rebuild(
+            lease,
+            inner,
+            timer_guard,
+            &stop,
+            &call.handles,
+            raw,
+            |()| {},
+            Ok,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -327,6 +343,7 @@ impl Pool {
         mut inner: tokio::sync::MutexGuard<'_, Option<SlotInner>>,
         timer_guard: EpochTimerGuard,
         stop: &AtomicBool,
+        inbound_handles: &[u64],
         raw: wasmtime::Result<Result<T, crate::bindings::zpf::guest::types::Error>>,
         release_abandoned_ok: impl FnOnce(&T),
         map_ok: impl FnOnce(T) -> Result<Out, GuestFail>,
@@ -353,80 +370,96 @@ impl Pool {
                     if let Ok(val) = &guest_res {
                         release_abandoned_ok(val);
                     }
-                    return Err(GuestFail {
-                        code: status::CANCELLED,
-                        retryable: false,
-                        message: "调用被取消".into(),
-                    });
+                    return Err(GuestFail::new(status::CANCELLED, false, "调用被取消"));
                 }
                 if deadline_expired {
                     if let Ok(val) = &guest_res {
                         release_abandoned_ok(val);
                     }
-                    return Err(GuestFail {
-                        code: status::DEADLINE_EXCEEDED,
-                        retryable: false,
-                        message: "调用超过 epoch 期限".into(),
-                    });
+                    return Err(GuestFail::new(
+                        status::DEADLINE_EXCEEDED,
+                        false,
+                        "调用超过 epoch 期限",
+                    ));
                 }
                 match guest_res {
                     Ok(val) => map_ok(val),
-                    Err(err) => Err(GuestFail {
-                        code: err.code,
-                        retryable: err.retryable,
-                        message: err.message,
-                    }),
+                    Err(err) => Err(GuestFail::new(err.code, err.retryable, err.message)),
                 }
             }
-            Err(wasm_err) => match classify_limit_trap(&wasm_err, epoch_trap_armed) {
-                Some(limit_break) => {
-                    match self.rebuild_slot_in_place(lease.index(), &mut inner).await {
-                        Ok(()) => {
-                            drop(inner);
-                            drop(lease);
-                            if cancelled_during_exec {
-                                Err(GuestFail {
-                                    code: status::CANCELLED,
-                                    retryable: false,
-                                    message: "调用被取消".into(),
-                                })
-                            } else {
-                                Err(match limit_break {
-                                    LimitBreak::EpochDeadline => GuestFail {
-                                        code: status::DEADLINE_EXCEEDED,
-                                        retryable: false,
-                                        message: "调用超过 epoch 期限".into(),
-                                    },
-                                    LimitBreak::OutOfFuel => GuestFail {
-                                        code: status::RESOURCE_EXHAUSTED,
-                                        retryable: false,
-                                        message: "调用耗尽 fuel 指令配额".into(),
-                                    },
-                                })
+            Err(wasm_err) => {
+                let outcome = match classify_limit_trap(&wasm_err, epoch_trap_armed) {
+                    Some(limit_break) => {
+                        // epoch 或 fuel 打断：原地换实例，既不增加连续 trap 计数，也不清零连续 trap 计数。
+                        match self.rebuild_slot_in_place(lease.index(), &mut inner).await {
+                            Ok(()) => {
+                                drop(inner);
+                                drop(lease);
+                                if cancelled_during_exec {
+                                    Err(GuestFail::new(status::CANCELLED, false, "调用被取消"))
+                                } else {
+                                    Err(match limit_break {
+                                        LimitBreak::EpochDeadline => GuestFail::new(
+                                            status::DEADLINE_EXCEEDED,
+                                            false,
+                                            "调用超过 epoch 期限",
+                                        ),
+                                        LimitBreak::OutOfFuel => GuestFail::new(
+                                            status::RESOURCE_EXHAUSTED,
+                                            false,
+                                            "调用耗尽 fuel 指令配额",
+                                        ),
+                                    })
+                                }
+                            }
+                            Err(rebuild_fault) => {
+                                // 优先级 1：换实例生命周期失败属于致命插件故障，绝不被取消吞掉。
+                                self.restart_tracker.mark_failed();
+                                lease.retire_and_fail_pool();
+                                drop(inner);
+                                drop(lease);
+                                Err(rebuild_fault)
                             }
                         }
-                        Err(rebuild_fault) => {
-                            // 优先级 1：换实例生命周期失败属于致命插件故障，绝不被取消吞掉。
+                    }
+                    None => {
+                        // 普通 guest trap（非 epoch、非 fuel）：原子预扣一次重启额度，严禁调用 export-state。
+                        if self.restart_tracker.try_reserve_restart() {
+                            match self.rebuild_slot_in_place(lease.index(), &mut inner).await {
+                                Ok(()) => {
+                                    drop(inner);
+                                    drop(lease);
+                                    Err(GuestFail::non_fatal_plugin_fault(format!(
+                                        "组件 trap，已重建实例: {wasm_err}"
+                                    )))
+                                }
+                                Err(rebuild_fault) => {
+                                    self.restart_tracker.mark_failed();
+                                    lease.retire_and_fail_pool();
+                                    drop(inner);
+                                    drop(lease);
+                                    Err(rebuild_fault)
+                                }
+                            }
+                        } else {
+                            // restart == never、池已失败或连续 trap 已达 max_restarts：丢弃报废 Store 并退役槽位。
+                            let _ = inner.take();
+                            self.restart_tracker.mark_failed();
                             lease.retire_and_fail_pool();
                             drop(inner);
                             drop(lease);
-                            Err(rebuild_fault)
+                            Err(GuestFail::new(
+                                status::PLUGIN_FAULT,
+                                true,
+                                format!("组件 trap，不再重建实例: {wasm_err}"),
+                            ))
                         }
                     }
-                }
-                None => {
-                    // 未恢复的普通 guest trap：丢弃已报废的 Store 并退役该槽位，绝不把损坏 Store 放回 idle。
-                    let _ = inner.take();
-                    lease.retire_and_fail_pool();
-                    drop(inner);
-                    drop(lease);
-                    Err(GuestFail {
-                        code: status::PLUGIN_FAULT,
-                        retryable: true,
-                        message: format!("组件陷阱: {wasm_err}"),
-                    })
-                }
-            },
+                };
+                // 旧 Store 已报废丢弃：幂等回收本次入站调用残留在本插件名下的合法 own 句柄（跳过借用位）。
+                crate::host_impl::release_handles_via_slot(self.host, inbound_handles);
+                outcome
+            }
         }
     }
 
@@ -448,10 +481,12 @@ impl Pool {
             &self.shared_deps,
         )
         .await
-        .map_err(|err| GuestFail {
-            code: status::PLUGIN_FAULT,
-            retryable: true,
-            message: format!("重建组件实例失败: {}", err.message),
+        .map_err(|err| {
+            GuestFail::new(
+                status::PLUGIN_FAULT,
+                true,
+                format!("重建组件实例失败: {}", err.message),
+            )
         })?;
 
         let saved_config = self
@@ -468,11 +503,7 @@ impl Pool {
                 .await;
             reset_after_entry(&mut fresh.store);
             if let Err(reason) = lifecycle_step_failure("init", init_res) {
-                return Err(GuestFail {
-                    code: status::PLUGIN_FAULT,
-                    retryable: true,
-                    message: reason,
-                });
+                return Err(GuestFail::new(status::PLUGIN_FAULT, true, reason));
             }
         }
 
@@ -485,11 +516,7 @@ impl Pool {
                 .await;
             reset_after_entry(&mut fresh.store);
             if let Err(reason) = lifecycle_step_failure("start", start_res) {
-                return Err(GuestFail {
-                    code: status::PLUGIN_FAULT,
-                    retryable: true,
-                    message: reason,
-                });
+                return Err(GuestFail::new(status::PLUGIN_FAULT, true, reason));
             }
         }
 
@@ -544,11 +571,7 @@ fn lifecycle_step_failure(
 }
 
 fn broken_slot_fault() -> GuestFail {
-    GuestFail {
-        code: status::PLUGIN_FAULT,
-        retryable: true,
-        message: "组件实例重建失败，槽位已不可用".into(),
-    }
+    GuestFail::new(status::PLUGIN_FAULT, true, "组件实例重建失败，槽位已不可用")
 }
 
 fn configure_new_store(store: &mut Store<State>) {

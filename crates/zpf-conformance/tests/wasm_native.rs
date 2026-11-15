@@ -1143,3 +1143,201 @@ async fn wasm_epoch_and_fuel_interrupt_spin_keep_plugin_active_and_fail_on_bad_r
         kernel.shutdown().await;
     }
 }
+
+async fn build_wasm_echo_with_lifecycle(restart: &str, max_restarts: u32) -> common::Env {
+    use common::dynamic::{library_path, provider_wasm_path, App};
+    use common::start_env;
+    use zpf_conformance::DriverFactory;
+
+    let raw_manifest = include_str!("../plugins/echo-provider-wasm/zpf.toml");
+    let manifest = raw_manifest.replace(
+        "restart = \"never\"",
+        &format!("restart = \"{restart}\"\nmax_restarts = {max_restarts}"),
+    );
+    assert_ne!(
+        manifest, raw_manifest,
+        "应当替换 echo-provider-wasm 清单中的 restart 配置"
+    );
+
+    let app = App::new();
+    app.install_wasm("echo", &manifest, provider_wasm_path());
+    app.install(
+        "consumer",
+        echo_consumer::PLUGIN.manifest,
+        &library_path("echo-consumer"),
+    );
+    app.write_profile(&["zpf.loader.wasm", "test.echo", "test.consumer"], None);
+
+    let builder = app
+        .boot()
+        .static_plugin(&zpf_loader_wasm::PLUGIN)
+        .into_builder()
+        .expect("Boot 解析清单成功");
+    start_env(Mode::Dynamic, builder, DriverFactory::new(), Some(app)).await
+}
+
+/// spec 8 & 9.1：`restart = "on-failure"` 且 `max_restarts = 1` 时，
+/// 第一次 trap 原地重建实例并返回 `fatal = false` 的 `PluginFault`（消息含 `trap`），插件保持 `Active` 且随后 `echo` 成功；
+/// 当连续发生超过 `max_restarts = 1` 次无成功调用穿插的 trap 时，第二次返回 `fatal = true` 的 `PluginFault`，
+/// 插件进入 `Failed`、能力撤回、再调 `echo` 得到 `Unavailable`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_trap_is_rebuilt_when_on_failure_allows_it() {
+    use zpf_kernel::error::ErrorCode;
+    use zpf_kernel::state::PluginState;
+
+    // 阶段 A：连续两次无成功调用穿插的 panic，验证第一次重建成功（Active）、紧接着第二次超上限（Failed）
+    {
+        let env = build_wasm_echo_with_lifecycle("on-failure", 1).await;
+
+        let err1 = env.call(env.echo, "panic", b"").await.unwrap_err();
+        assert_eq!(err1.code, ErrorCode::PluginFault, "{err1}");
+        assert!(err1.retryable, "{err1}");
+        assert!(!err1.fatal, "额度内首次 trap 应返回 non-fatal: {err1}");
+        assert!(
+            err1.message.contains("trap"),
+            "trap 错误消息应包含 `trap`: {err1}"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(env.state("test.echo"), PluginState::Active);
+
+        let err2 = env.call(env.echo, "panic", b"").await.unwrap_err();
+        assert_eq!(err2.code, ErrorCode::PluginFault, "{err2}");
+        assert!(err2.retryable, "{err2}");
+        assert!(err2.fatal, "连续第二次 trap 达到上限应返回 fatal: {err2}");
+
+        env.wait_state("test.echo", PluginState::Failed).await;
+        assert!(env
+            .kernel
+            .registry()
+            .list()
+            .iter()
+            .all(|entry| entry.plugin.name != "test.echo"));
+        let unavail = env
+            .call(env.echo, "echo", b"after-failed")
+            .await
+            .unwrap_err();
+        assert_eq!(unavail.code, ErrorCode::Unavailable, "{unavail}");
+
+        env.finish().await;
+    }
+
+    // 阶段 B：第一次 panic 后随后调 echo 成功（确认新换出的实例健康可用），紧接着连续两次 panic 使插件 Failed
+    {
+        let env = build_wasm_echo_with_lifecycle("on-failure", 1).await;
+
+        let err1 = env.call(env.echo, "panic", b"").await.unwrap_err();
+        assert_eq!(err1.code, ErrorCode::PluginFault, "{err1}");
+        assert!(!err1.fatal, "{err1}");
+        assert!(err1.message.contains("trap"), "{err1}");
+        assert_eq!(env.state("test.echo"), PluginState::Active);
+
+        // 随后 echo 成功（同时按规格将连续 trap 计数清零）
+        assert_eq!(
+            env.call_text(env.echo, "echo", b"rebuilt-ok").await,
+            "test.echo:rebuilt-ok"
+        );
+        assert_eq!(env.state("test.echo"), PluginState::Active);
+
+        // 接下来连续两次无成功调用穿插的 panic：第一次消耗额度（non-fatal），紧接着第二次达到上限（fatal -> Failed）
+        let trap_a = env.call(env.echo, "panic", b"").await.unwrap_err();
+        assert_eq!(trap_a.code, ErrorCode::PluginFault, "{trap_a}");
+        assert!(!trap_a.fatal, "{trap_a}");
+
+        let trap_b = env.call(env.echo, "panic", b"").await.unwrap_err();
+        assert_eq!(trap_b.code, ErrorCode::PluginFault, "{trap_b}");
+        assert!(trap_b.fatal, "{trap_b}");
+
+        env.wait_state("test.echo", PluginState::Failed).await;
+        assert!(env
+            .kernel
+            .registry()
+            .list()
+            .iter()
+            .all(|entry| entry.plugin.name != "test.echo"));
+        let unavail = env.call(env.echo, "echo", b"x").await.unwrap_err();
+        assert_eq!(unavail.code, ErrorCode::Unavailable, "{unavail}");
+
+        env.finish().await;
+    }
+}
+
+/// spec 8 & 9.1：`max_restarts = 1` 下，成功的 `invoke` 与成功的 `open_stream` 都会把连续 trap 计数清零：
+/// `panic` -> `echo` 成功 -> 再 `panic`（仍是 non-fatal，`Active`） -> 流打开成功 -> 再 `panic`（仍是 non-fatal，`Active`） -> `echo` 仍成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successful_call_resets_the_trap_count() {
+    use bytes::Bytes;
+    use zpf_kernel::error::ErrorCode;
+    use zpf_kernel::instance::Codec;
+    use zpf_kernel::router::InvokeOpts;
+    use zpf_kernel::state::PluginState;
+    use zpf_kernel::stream::Frame;
+
+    let env = build_wasm_echo_with_lifecycle("on-failure", 1).await;
+
+    // 1. 第一次 panic：重建 1 次（连续计数 = 1），返回 non-fatal
+    let err1 = env.call(env.echo, "panic", b"").await.unwrap_err();
+    assert_eq!(err1.code, ErrorCode::PluginFault, "{err1}");
+    assert!(!err1.fatal, "{err1}");
+    assert!(err1.message.contains("trap"), "{err1}");
+    assert_eq!(env.state("test.echo"), PluginState::Active);
+
+    // 2. 一次成功的 invoke（echo）：将连续 trap 计数清零
+    assert_eq!(
+        env.call_text(env.echo, "echo", b"reset-by-invoke").await,
+        "test.echo:reset-by-invoke"
+    );
+
+    // 3. 第二次 panic：因计数已清零，再次重建成功（连续计数 = 1），仍是 non-fatal，插件保持 Active
+    let err2 = env.call(env.echo, "panic", b"").await.unwrap_err();
+    assert_eq!(err2.code, ErrorCode::PluginFault, "{err2}");
+    assert!(
+        !err2.fatal,
+        "成功 invoke 清零计数后再次 panic 应仍为 non-fatal: {err2}"
+    );
+    assert!(err2.message.contains("trap"), "{err2}");
+    tokio::task::yield_now().await;
+    assert_eq!(env.state("test.echo"), PluginState::Active);
+
+    // 4. 一次成功的流打开（open_stream）：同样把连续 trap 计数清零
+    let mut stream = env
+        .host()
+        .open_stream(
+            env.echo,
+            "echo",
+            Bytes::new(),
+            Codec::Raw,
+            InvokeOpts::default(),
+        )
+        .await
+        .expect("重建后打开 echo 流应成功");
+    stream
+        .tx
+        .send(Frame::Data(Bytes::from_static(b"stream-reset")))
+        .await
+        .unwrap();
+    stream.tx.send(Frame::End).await.unwrap();
+    match stream.rx.recv().await {
+        Some(Frame::Data(data)) => assert_eq!(&data[..], b"stream-reset"),
+        other => panic!("期望收到回显数据帧，实际 {other:?}"),
+    }
+    assert!(matches!(stream.rx.recv().await, Some(Frame::End)));
+    drop(stream);
+
+    // 5. 第三次 panic：因成功的流打开已将连续 trap 计数清零，再次重建成功，仍是 non-fatal 且插件保持 Active
+    let err3 = env.call(env.echo, "panic", b"").await.unwrap_err();
+    assert_eq!(err3.code, ErrorCode::PluginFault, "{err3}");
+    assert!(
+        !err3.fatal,
+        "成功流打开清零计数后再次 panic 应仍为 non-fatal: {err3}"
+    );
+    assert_eq!(env.state("test.echo"), PluginState::Active);
+
+    // 6. 随后再调 echo 依然成功
+    assert_eq!(
+        env.call_text(env.echo, "echo", b"still-alive").await,
+        "test.echo:still-alive"
+    );
+
+    env.wait_idle().await;
+    env.finish().await;
+}

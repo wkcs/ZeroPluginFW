@@ -14,7 +14,7 @@ use zpf_abi::{
 
 use crate::pool::{LifecyclePolicy, Pool, SlotAcquire};
 use crate::state::{HoldGate, HostSlot, InboundScope};
-use crate::streams::{decode_in_frame, StreamHub, StreamSlot};
+use crate::streams::{decode_in_frame, StreamHub};
 use crate::wire::{
     copy_bytes, encode_handles, guest_call_and_scope, guest_zresult, inbound_call, release_zcall,
     take_inbound, GuestFail,
@@ -139,32 +139,32 @@ impl Adapter {
         let lease = match self.pool.acquire_slot(&[], &stop, None).await {
             SlotAcquire::Ready { lease, .. } => lease,
             SlotAcquire::SelfReentry => {
-                return GuestOutcome::from_fail(GuestFail {
-                    code: status::UNAVAILABLE,
-                    retryable: true,
-                    message: "没有空闲实例".into(),
-                });
+                return GuestOutcome::from_fail(GuestFail::new(
+                    status::UNAVAILABLE,
+                    true,
+                    "没有空闲实例",
+                ));
             }
             SlotAcquire::Cancelled => {
-                return GuestOutcome::from_fail(GuestFail {
-                    code: status::CANCELLED,
-                    retryable: false,
-                    message: "调用被取消".into(),
-                });
+                return GuestOutcome::from_fail(GuestFail::new(
+                    status::CANCELLED,
+                    false,
+                    "调用被取消",
+                ));
             }
             SlotAcquire::DeadlineExceeded => {
-                return GuestOutcome::from_fail(GuestFail {
-                    code: status::DEADLINE_EXCEEDED,
-                    retryable: false,
-                    message: "调用超过 deadline".into(),
-                });
+                return GuestOutcome::from_fail(GuestFail::new(
+                    status::DEADLINE_EXCEEDED,
+                    false,
+                    "调用超过 deadline",
+                ));
             }
             SlotAcquire::PoolFailed => {
-                return GuestOutcome::from_fail(GuestFail {
-                    code: status::PLUGIN_FAULT,
-                    retryable: true,
-                    message: "组件实例重建失败，池已不可用".into(),
-                });
+                return GuestOutcome::from_fail(GuestFail::new(
+                    status::PLUGIN_FAULT,
+                    true,
+                    "组件实例重建失败，池已不可用",
+                ));
             }
         };
         match self
@@ -224,7 +224,7 @@ impl Adapter {
 fn finish_empty(guard: DoneGuard, outcome: Result<(), GuestFail>) {
     match &outcome {
         Ok(()) => guard.finish(ZResult::ok(ZBytes::EMPTY, codec::RAW)),
-        Err(err) => guard.finish(guest_zresult(err.code, err.retryable, &err.message)),
+        Err(err) => guard.finish(err.to_zresult()),
     }
 }
 
@@ -244,7 +244,7 @@ fn finish_stream(hub: &StreamHub, sid: u64, outcome: Result<(), GuestFail>) {
             }
         }
         Err(err) => {
-            if slot.reject(err.code, err.retryable, &err.message) {
+            if slot.reject(err.code, err.retryable, err.fatal, &err.message) {
                 hub.remove(sid);
                 return;
             }
@@ -457,8 +457,7 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
                 guard.finish(result);
             }
             Err(err) => {
-                let result = guest_zresult(err.code, err.retryable, &err.message);
-                guard.finish(result);
+                guard.finish(err.to_zresult());
             }
         }
     });
@@ -501,10 +500,14 @@ unsafe extern "C" fn vt_stream_open(
     };
     let call_id = owned.id;
     let stop = register_call(&adapter, call_id);
-    let slot = StreamSlot::from_kernel(params.initial_credit, params.max_frame_size as usize, done);
+    let slot = adapter.streams().new_inbound_slot(
+        params.initial_credit,
+        params.max_frame_size as usize,
+        done,
+    );
     if !adapter.streams().try_insert(sid, Arc::clone(&slot)) {
         crate::host_impl::release_handles_via_slot(host, &owned.handles);
-        slot.reject(status::INVALID_ARGUMENT, false, "流编号已经存在");
+        slot.reject(status::INVALID_ARGUMENT, false, false, "流编号已经存在");
         unregister_call(&adapter, call_id);
         return;
     }
@@ -530,11 +533,7 @@ unsafe extern "C" fn vt_stream_open(
                 finish_stream(
                     task.streams(),
                     sid,
-                    Err(GuestFail {
-                        code: status::UNAVAILABLE,
-                        retryable: true,
-                        message: "没有空闲实例".into(),
-                    }),
+                    Err(GuestFail::new(status::UNAVAILABLE, true, "没有空闲实例")),
                 );
                 return;
             }
@@ -544,11 +543,7 @@ unsafe extern "C" fn vt_stream_open(
                 finish_stream(
                     task.streams(),
                     sid,
-                    Err(GuestFail {
-                        code: status::CANCELLED,
-                        retryable: false,
-                        message: "调用被取消".into(),
-                    }),
+                    Err(GuestFail::new(status::CANCELLED, false, "调用被取消")),
                 );
                 return;
             }
@@ -558,11 +553,11 @@ unsafe extern "C" fn vt_stream_open(
                 finish_stream(
                     task.streams(),
                     sid,
-                    Err(GuestFail {
-                        code: status::DEADLINE_EXCEEDED,
-                        retryable: false,
-                        message: "流打开排队等待超过 deadline".into(),
-                    }),
+                    Err(GuestFail::new(
+                        status::DEADLINE_EXCEEDED,
+                        false,
+                        "流打开排队等待超过 deadline",
+                    )),
                 );
                 return;
             }
@@ -572,11 +567,11 @@ unsafe extern "C" fn vt_stream_open(
                 finish_stream(
                     task.streams(),
                     sid,
-                    Err(GuestFail {
-                        code: status::PLUGIN_FAULT,
-                        retryable: true,
-                        message: "组件实例重建失败，池已不可用".into(),
-                    }),
+                    Err(GuestFail::new(
+                        status::PLUGIN_FAULT,
+                        true,
+                        "组件实例重建失败，池已不可用",
+                    )),
                 );
                 return;
             }

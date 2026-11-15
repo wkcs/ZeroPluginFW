@@ -50,13 +50,11 @@ impl Default for WasmOptions {
     }
 }
 
-/// 来自 `ZLoadRequest` 的生命周期策略参数（其中 `restart` / `max_restarts` 预留给 Task C4）。
+/// 来自 `ZLoadRequest` 的生命周期策略参数。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LifecyclePolicy {
     pub(crate) upgrade: u8,
-    #[allow(dead_code)]
     pub(crate) restart: u8,
-    #[allow(dead_code)]
     pub(crate) max_restarts: u32,
 }
 
@@ -67,6 +65,84 @@ impl Default for LifecyclePolicy {
             restart: 1,
             max_restarts: 3,
         }
+    }
+}
+
+/// 解析后的重启策略（`0 = never`，`1 = on-failure`，`2 = always`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartMode {
+    Never,
+    OnFailure,
+    Always,
+}
+
+impl LifecyclePolicy {
+    pub(crate) fn restart_mode(&self) -> Result<RestartMode, OpenError> {
+        match self.restart {
+            0 => Ok(RestartMode::Never),
+            1 => Ok(RestartMode::OnFailure),
+            2 => Ok(RestartMode::Always),
+            other => Err(OpenError::new(
+                status::INVALID_ARGUMENT,
+                format!("未知的 restart 策略编码 {other}"),
+            )),
+        }
+    }
+}
+
+struct RestartState {
+    consecutive_traps: u32,
+    failed: bool,
+}
+
+/// 池级连续 guest trap 计数与重启额度原子预扣状态机。
+///
+/// 内部使用短临界区同步互斥锁，绝不跨 `.await` 持有，因此任何槽位的原地重建都不会阻塞其它健康成员。
+pub(crate) struct RestartTracker {
+    mode: RestartMode,
+    max_restarts: u32,
+    state: std::sync::Mutex<RestartState>,
+}
+
+impl RestartTracker {
+    pub(crate) fn new(mode: RestartMode, max_restarts: u32) -> Self {
+        Self {
+            mode,
+            max_restarts,
+            state: std::sync::Mutex::new(RestartState {
+                consecutive_traps: 0,
+                failed: false,
+            }),
+        }
+    }
+
+    /// 发生普通 guest trap 时原子尝试预扣一次重启额度：
+    /// - 若 `mode == Never`、池已标记失败或 `consecutive_traps >= max_restarts`，标记 `failed = true` 并返回 `false`；
+    /// - 否则 `consecutive_traps += 1` 并返回 `true`。
+    pub(crate) fn try_reserve_restart(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.failed || self.mode == RestartMode::Never || st.consecutive_traps >= self.max_restarts
+        {
+            st.failed = true;
+            return false;
+        }
+        st.consecutive_traps += 1;
+        true
+    }
+
+    /// 成功的 `invoke` 或成功的入站流打开（`accept_ok`）后将连续 trap 计数清零。
+    /// 若池已进入不可恢复失败态，则不会清除 `failed` 标记。
+    pub(crate) fn on_call_succeeded(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.failed {
+            st.consecutive_traps = 0;
+        }
+    }
+
+    /// 换实例生命周期失败或不可恢复故障时将池标记为失败，阻止后续并发 trap 再预扣重启额度。
+    pub(crate) fn mark_failed(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.failed = true;
     }
 }
 
@@ -361,5 +437,51 @@ mod tests {
             armed.effective_epoch_deadline(Some(Duration::from_secs(2))),
             Some(Duration::from_millis(100))
         );
+    }
+
+    #[test]
+    fn restart_tracker_shares_budget_for_on_failure_and_always_and_resets_only_when_alive() {
+        for (raw_code, expected) in [
+            (0, RestartMode::Never),
+            (1, RestartMode::OnFailure),
+            (2, RestartMode::Always),
+        ] {
+            let p = LifecyclePolicy {
+                upgrade: 0,
+                restart: raw_code,
+                max_restarts: 1,
+            };
+            assert_eq!(p.restart_mode().unwrap(), expected);
+        }
+        assert_eq!(
+            LifecyclePolicy {
+                upgrade: 0,
+                restart: 9,
+                max_restarts: 1,
+            }
+            .restart_mode()
+            .unwrap_err()
+            .status,
+            status::INVALID_ARGUMENT
+        );
+
+        let never = RestartTracker::new(RestartMode::Never, 5);
+        assert!(!never.try_reserve_restart());
+        never.on_call_succeeded();
+        assert!(!never.try_reserve_restart());
+
+        for mode in [RestartMode::OnFailure, RestartMode::Always] {
+            let zero = RestartTracker::new(mode, 0);
+            assert!(!zero.try_reserve_restart());
+
+            let one = RestartTracker::new(mode, 1);
+            assert!(one.try_reserve_restart());
+            one.on_call_succeeded();
+            assert!(one.try_reserve_restart());
+            assert!(!one.try_reserve_restart());
+            // 一旦耗尽标记 failed，即使再有在途成功调用完成也不能复活重启预算
+            one.on_call_succeeded();
+            assert!(!one.try_reserve_restart());
+        }
     }
 }

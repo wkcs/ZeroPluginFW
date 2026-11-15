@@ -43,13 +43,48 @@ pub(crate) struct GuestOk {
 pub struct GuestFail {
     pub code: u32,
     pub retryable: bool,
+    pub fatal: bool,
     pub message: String,
+}
+
+impl GuestFail {
+    pub(crate) fn new(code: u32, retryable: bool, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            retryable,
+            fatal: code == status::PLUGIN_FAULT,
+            message: message.into(),
+        }
+    }
+
+    /// 仅用于已经成功换好实例的普通 guest trap（置 `ZResult._pad[0] = 1`）。
+    pub(crate) fn non_fatal_plugin_fault(message: impl Into<String>) -> Self {
+        Self {
+            code: status::PLUGIN_FAULT,
+            retryable: true,
+            fatal: false,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn to_zresult(&self) -> ZResult {
+        let mut result = ZResult::err(
+            self.code,
+            self.retryable,
+            ZBytes::borrowed(self.message.as_bytes()),
+        );
+        if self.code == status::PLUGIN_FAULT && !self.fatal {
+            result._pad[0] = 1;
+        }
+        result
+    }
 }
 
 /// 测试看到的一次 guest 调用结果。失败时 `payload` 是错误消息。
 pub struct GuestOutcome {
     pub code: u32,
     pub retryable: bool,
+    pub fatal: bool,
     pub codec: u8,
     pub payload: Vec<u8>,
     pub handles: Vec<u64>,
@@ -60,6 +95,7 @@ impl GuestOutcome {
         Self {
             code: status::OK,
             retryable: false,
+            fatal: false,
             codec,
             payload,
             handles,
@@ -70,6 +106,7 @@ impl GuestOutcome {
         Self {
             code: err.code,
             retryable: err.retryable,
+            fatal: err.code == status::PLUGIN_FAULT && err.fatal,
             codec: codec::RAW,
             payload: err.message.into_bytes(),
             handles: Vec::new(),
@@ -108,18 +145,19 @@ pub(crate) struct OwnedCall {
     pub(crate) deadline: Option<tokio::time::Instant>,
 }
 
-/// 应答句柄必须全是 own。出现借用位就当成插件故障，并且不把这张表交回内核。
-pub(crate) fn classify_reply(reply: types::Reply) -> Result<GuestOk, GuestFail> {
+/// 应答句柄必须全是 own。出现借用位就当成插件故障，释放同批未置借用位的合法 own 句柄，并且不把这张表交回内核。
+pub(crate) fn classify_reply(reply: types::Reply, host: HostSlot) -> Result<GuestOk, GuestFail> {
     if reply
         .handles
         .iter()
         .any(|item| item & handle::BORROW_FLAG != 0)
     {
-        return Err(GuestFail {
-            code: status::PLUGIN_FAULT,
-            retryable: true,
-            message: "应答句柄不允许置位借用标志".into(),
-        });
+        crate::host_impl::release_handles_via_slot(host, &reply.handles);
+        return Err(GuestFail::new(
+            status::PLUGIN_FAULT,
+            true,
+            "应答句柄不允许置位借用标志",
+        ));
     }
     Ok(GuestOk {
         payload: reply.payload,
@@ -133,16 +171,12 @@ pub(crate) fn map_empty(
 ) -> Result<(), GuestFail> {
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(GuestFail {
-            code: err.code,
-            retryable: err.retryable,
-            message: err.message,
-        }),
-        Err(err) => Err(GuestFail {
-            code: status::PLUGIN_FAULT,
-            retryable: true,
-            message: format!("组件陷阱: {err}"),
-        }),
+        Ok(Err(err)) => Err(GuestFail::new(err.code, err.retryable, err.message)),
+        Err(err) => Err(GuestFail::new(
+            status::PLUGIN_FAULT,
+            true,
+            format!("组件陷阱: {err}"),
+        )),
     }
 }
 
