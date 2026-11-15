@@ -17,7 +17,10 @@
 //!   本 crate 只提供无堆分配的遍历器 [`HandleList`]。
 //! - ABI 次版本 1 起 [`ZCall`]、[`ZResult`] 增加了 `handles` 等字段、`register_anonymous` 多了 `token` 参数，
 //!   与次版本 0 的结构布局不兼容，所以内核会拒绝 `abi_minor < 1` 的动态库（需要重新构建插件）。
-//! - ABI 次版本 2 只在 [`ZHostApi`] 末尾追加 `register_loader` 与 `unregister`；内核仍拒绝 `abi_minor < 1`。
+//! - ABI 次版本 2 只在 [`ZHostApi`] 末尾追加 `register_loader` 与 `unregister`（并新增 [`ZLoaderVTable`]、[`ZLoadRequest`]），
+//!   不改既有结构布局；内核仍拒绝 `abi_minor < 1`。
+//! - [`ZResult::_pad`] 的 `_pad[0]` 在 `code == status::PLUGIN_FAULT` 时传递非致命标记：`0` 为默认致命（既有 native 插件填 `0`，行为不变），
+//!   `1` 表示加载器已成功换好实例的 guest trap（`fatal = false`），其余值按 `0` 处理。
 
 #![no_std]
 
