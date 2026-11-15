@@ -449,6 +449,28 @@ async fn fail_按错误码失败且可重试与内核一致() {
     }
     let bad = loaded.call("fail", b"nope", codec::RAW).await;
     assert_eq!(bad.code, status::INVALID_ARGUMENT, "{}", text(&bad));
+    assert_eq!(bad.details, None);
+}
+
+#[tokio::test]
+async fn guest_返回_error_details_经虚表原样透传到宿主() {
+    let data = temp_data("fail-details");
+    let perms = permissions(&data);
+    let inst = TestInstance::open(&provider_wasm(), perms.as_bytes(), None, None)
+        .await
+        .expect("装入提供者");
+    let detail_bytes = vec![0x00, 0x7f, b'z', b'p', b'f', 0xff];
+    let out = wait_outcome(inst.invoke_raw(plain_inbound(31, 0, "fail-details", &detail_bytes)));
+    assert_eq!(out.code, status::INVALID_ARGUMENT, "{}", text(&out));
+    assert!(!out.retryable);
+    assert!(text(&out).contains("fail-details"), "{}", text(&out));
+    assert_eq!(out.details.as_deref(), Some(detail_bytes.as_slice()));
+
+    // 空 details 归一为 ZBytes::EMPTY（宿主收到 None）
+    let empty_out = wait_outcome(inst.invoke_raw(plain_inbound(32, 0, "fail-details", b"")));
+    assert_eq!(empty_out.code, status::INVALID_ARGUMENT);
+    assert_eq!(empty_out.details, None);
+    inst.destroy();
 }
 
 #[tokio::test]

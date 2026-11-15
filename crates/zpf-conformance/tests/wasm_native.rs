@@ -1341,3 +1341,109 @@ async fn a_successful_call_resets_the_trap_count() {
     env.wait_idle().await;
     env.finish().await;
 }
+
+/// 设计规格完成标准第 1 条：`zpf.loader.wasm` 作为动态库（`cdylib` + `zpf_export`）安装进应用目录，
+/// 不调用 `.static_plugin(&zpf_loader_wasm::PLUGIN)`，经 `Boot` / `DynamicFactory` `dlopen` 装入并登记 `kind = wasm`，
+/// 成功装入 wasm echo 提供者，完成一元调用、流调用并在 `shutdown` 后全部卸载为 `Unloaded`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasm_loader_works_when_loaded_dynamically_as_cdylib() {
+    use bytes::Bytes;
+    use common::dynamic::{library_path, loader_wasm_library_path, provider_wasm_path, App};
+    use common::start_env;
+    use zpf_conformance::DriverFactory;
+    use zpf_kernel::boot::DynamicFactory;
+    use zpf_kernel::router::InvokeOpts;
+    use zpf_kernel::state::PluginState;
+    use zpf_kernel::stream::Frame;
+
+    let loader_lib = loader_wasm_library_path();
+    let direct_factory = DynamicFactory::load(&loader_lib)
+        .expect("zpf-loader-wasm cdylib 应能经 DynamicFactory 装入");
+    assert!(direct_factory.path().is_absolute());
+
+    let app = App::new();
+    app.install("loader-wasm", zpf_loader_wasm::PLUGIN.manifest, &loader_lib);
+    app.install_wasm(
+        "echo",
+        include_str!("../plugins/echo-provider-wasm/zpf.toml"),
+        provider_wasm_path(),
+    );
+    app.install(
+        "consumer",
+        echo_consumer::PLUGIN.manifest,
+        &library_path("echo-consumer"),
+    );
+    app.write_profile(&["zpf.loader.wasm", "test.echo", "test.consumer"], None);
+
+    // 不调用 `.static_plugin(&zpf_loader_wasm::PLUGIN)`：由 Boot 经 DynamicFactory 动态装入
+    let builder = app
+        .boot()
+        .into_builder()
+        .expect("Boot 应经动态库装入 zpf.loader.wasm 与 wasm 组件");
+    let env = start_env(Mode::Dynamic, builder, DriverFactory::new(), Some(app)).await;
+
+    assert_eq!(env.state("zpf.loader.wasm"), PluginState::Active);
+    assert_eq!(env.state("test.echo"), PluginState::Active);
+    assert_eq!(env.state("test.consumer"), PluginState::Active);
+
+    // 1. 一元调用（直接调用 wasm 提供者 + 经 native consumer 转调）
+    assert_eq!(
+        env.call_text(env.echo, "echo", b"cdylib-unary").await,
+        "test.echo:cdylib-unary"
+    );
+    assert_eq!(
+        env.call_text(env.relay, "ping", b"cdylib-relay").await,
+        "test.echo:cdylib-relay"
+    );
+
+    // 2. 双向流调用与服务端流调用
+    let mut echo_stream = env
+        .open_stream(env.echo, "echo", b"", InvokeOpts::default())
+        .await
+        .expect("经动态装入的 wasm 加载器打开双向流应成功");
+    for chunk in [&b"alpha"[..], &b"beta"[..]] {
+        echo_stream
+            .tx
+            .send(Frame::Data(Bytes::copy_from_slice(chunk)))
+            .await
+            .unwrap();
+    }
+    echo_stream.tx.send(Frame::End).await.unwrap();
+    for expected in [&b"alpha"[..], &b"beta"[..]] {
+        match echo_stream.rx.recv().await {
+            Some(Frame::Data(data)) => assert_eq!(&data[..], expected),
+            other => panic!("期望流回显数据帧，实际 {other:?}"),
+        }
+    }
+    assert!(matches!(echo_stream.rx.recv().await, Some(Frame::End)));
+    drop(echo_stream);
+
+    let mut count_stream = env
+        .open_stream(env.echo, "count", b"3", InvokeOpts::default())
+        .await
+        .expect("打开 count 流应成功");
+    for expected in [&b"0"[..], &b"1"[..], &b"2"[..]] {
+        match count_stream.rx.recv().await {
+            Some(Frame::Data(data)) => assert_eq!(&data[..], expected),
+            other => panic!("期望 count 数据帧，实际 {other:?}"),
+        }
+    }
+    assert!(matches!(count_stream.rx.recv().await, Some(Frame::End)));
+    drop(count_stream);
+
+    // 3. 排空并正常 shutdown，全部插件（含动态装入的 zpf.loader.wasm 与 wasm 组件）卸载为 Unloaded
+    env.wait_idle().await;
+    env.kernel.shutdown().await;
+    assert_eq!(env.state("zpf.loader.wasm"), PluginState::Unloaded);
+    assert_eq!(env.state("test.echo"), PluginState::Unloaded);
+    assert_eq!(env.state("test.consumer"), PluginState::Unloaded);
+    for status in env.kernel.status() {
+        assert_eq!(
+            status.state,
+            PluginState::Unloaded,
+            "关闭后插件 {} 应当为 Unloaded: {:?}",
+            status.name,
+            status.reason
+        );
+    }
+}

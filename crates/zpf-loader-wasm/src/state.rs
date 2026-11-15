@@ -17,6 +17,7 @@ use crate::wasi_policy::PolicyHttpView;
 
 /// 测试专用的阻塞门。guest 调用 `host.log` 且消息是 `hold` 时停在这里，
 /// 直到这次调用被 `cancel` 或 `destroy` 取消，或测试调用 [`HoldGate::release`]。
+#[doc(hidden)]
 pub struct HoldGate {
     entered: AtomicBool,
     exited: AtomicBool,
@@ -242,12 +243,12 @@ impl PoolRegistrations {
 }
 
 /// 单个 wasm `Store` 的线性内存上限限制器（默认 `256MiB`）。
-pub struct MemoryLimiter {
+pub(crate) struct MemoryLimiter {
     max_memory: usize,
 }
 
 impl MemoryLimiter {
-    pub fn new(max_memory: usize) -> Self {
+    pub(crate) fn new(max_memory: usize) -> Self {
         Self { max_memory }
     }
 }
@@ -372,7 +373,7 @@ pub(crate) struct SharedSlotDeps {
 }
 
 /// 实例的宿主状态：WASI、HTTP、内存限制器，以及这次调用的取消标记与传播上下文。
-pub struct State {
+pub(crate) struct State {
     slot_index: usize,
     table: ResourceTable,
     wasi: WasiCtx,

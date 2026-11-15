@@ -16,6 +16,7 @@ use crate::state::HostSlot;
 /// 集成测试用的装入入口。不是内核 API。
 ///
 /// `host` 在实例存活期间必须一直有效。空指针表示这只组件不会调用宿主。
+#[doc(hidden)]
 pub async fn load_for_test(
     path: &Path,
     permissions: &[u8],
@@ -29,6 +30,7 @@ pub async fn load_for_test(
 }
 
 /// `load_for_test` 交回的组件，可以做一元调用。
+#[doc(hidden)]
 pub struct LoadedComponent {
     adapter: Adapter,
 }

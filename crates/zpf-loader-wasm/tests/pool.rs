@@ -572,6 +572,7 @@ impl VtableLoaded {
         unsafe extern "C" fn complete_outcome(ctx: *mut c_void, mut result: ZResult) {
             let tx = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<GuestOutcome>>()) };
             let payload = unsafe { slice_of(&result.payload) }.to_vec();
+            let details = unsafe { slice_of(&result.details) }.to_vec();
             let raw_handles = unsafe { slice_of(&result.handles) };
             let handles = raw_handles
                 .chunks_exact(8)
@@ -583,6 +584,7 @@ impl VtableLoaded {
                 fatal: result.code == status::PLUGIN_FAULT && result._pad[0] != 1,
                 codec: result.codec,
                 payload,
+                details: (!details.is_empty()).then_some(details),
                 handles,
             };
             unsafe {

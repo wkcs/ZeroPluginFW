@@ -20,8 +20,11 @@ use crate::wire::{
     take_inbound,
 };
 
+#[doc(hidden)]
 pub use crate::test_support::{CallCanceller, TestInstance};
-pub use crate::wire::{GuestFail, GuestOutcome, OpenError, RawInbound};
+pub use crate::wire::GuestFail;
+#[doc(hidden)]
+pub use crate::wire::{GuestOutcome, OpenError, RawInbound};
 
 /// 已经实例化的组件池适配对象。测试和 `ZInstance` 虚表都通过它调用 guest。
 ///
@@ -112,7 +115,7 @@ impl Adapter {
 
     /// 走 `probe`。该方法会在载荷后附加 `|zpf-guest`，用来确认调用进了 guest。
     /// `echo` 原样返回，不能用来做这个判断。
-    pub async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) async fn invoke(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let outcome = self.call_method("probe", payload, codec::RAW).await;
         if outcome.code == status::OK {
             Ok(outcome.payload)
@@ -344,7 +347,7 @@ pub(crate) unsafe fn clone_adapter(this: *mut c_void) -> Arc<Adapter> {
     unsafe { Arc::from_raw(ptr) }
 }
 
-pub static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
+pub(crate) static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     size: std::mem::size_of::<ZInstanceVTable>(),
     init: vt_init,
     start: vt_start,

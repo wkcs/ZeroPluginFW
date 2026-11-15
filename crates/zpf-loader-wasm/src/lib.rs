@@ -49,8 +49,11 @@ fn loader_this() -> *mut c_void {
     MARKER.as_ptr().cast()
 }
 
+pub use adapter::{Adapter, GuestFail};
+
+#[doc(hidden)]
 pub use crate::state::HoldGate;
-pub use adapter::{
-    Adapter, CallCanceller, GuestFail, GuestOutcome, OpenError, RawInbound, TestInstance,
-};
+#[doc(hidden)]
+pub use adapter::{CallCanceller, GuestOutcome, OpenError, RawInbound, TestInstance};
+#[doc(hidden)]
 pub use load::{load_for_test, LoadedComponent};

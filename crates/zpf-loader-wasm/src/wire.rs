@@ -8,6 +8,7 @@ use crate::bindings::zpf::guest::types::{self, Call, Codec, Metadata};
 use crate::state::{HostSlot, InboundScope};
 
 /// 装入 wasm 组件失败时的结构化错误。
+#[doc(hidden)]
 pub struct OpenError {
     pub status: u32,
     pub message: String,
@@ -46,6 +47,7 @@ pub struct GuestFail {
     pub retryable: bool,
     pub fatal: bool,
     pub message: String,
+    pub details: Option<Vec<u8>>,
 }
 
 impl std::fmt::Display for GuestFail {
@@ -67,6 +69,17 @@ impl GuestFail {
             retryable,
             fatal: code == status::PLUGIN_FAULT,
             message: message.into(),
+            details: None,
+        }
+    }
+
+    pub(crate) fn from_guest_error(err: types::Error) -> Self {
+        Self {
+            code: err.code,
+            retryable: err.retryable,
+            fatal: err.code == status::PLUGIN_FAULT,
+            message: err.message,
+            details: err.details,
         }
     }
 
@@ -77,6 +90,7 @@ impl GuestFail {
             retryable: true,
             fatal: false,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -86,6 +100,9 @@ impl GuestFail {
             self.retryable,
             ZBytes::borrowed(self.message.as_bytes()),
         );
+        if let Some(details) = self.details.as_deref().filter(|d| !d.is_empty()) {
+            result.details = ZBytes::borrowed(details);
+        }
         if self.code == status::PLUGIN_FAULT && !self.fatal {
             result._pad[0] = 1;
         }
@@ -94,12 +111,14 @@ impl GuestFail {
 }
 
 /// 测试看到的一次 guest 调用结果。失败时 `payload` 是错误消息。
+#[doc(hidden)]
 pub struct GuestOutcome {
     pub code: u32,
     pub retryable: bool,
     pub fatal: bool,
     pub codec: u8,
     pub payload: Vec<u8>,
+    pub details: Option<Vec<u8>>,
     pub handles: Vec<u64>,
 }
 
@@ -111,6 +130,7 @@ impl GuestOutcome {
             fatal: false,
             codec,
             payload,
+            details: None,
             handles,
         }
     }
@@ -122,12 +142,14 @@ impl GuestOutcome {
             fatal: err.code == status::PLUGIN_FAULT && err.fatal,
             codec: codec::RAW,
             payload: err.message.into_bytes(),
+            details: err.details.filter(|d| !d.is_empty()),
             handles: Vec::new(),
         }
     }
 }
 
 /// 测试直接填进 `ZCall` 的入站字段。字节串按 ABI 编码，不在这里再解释。
+#[doc(hidden)]
 pub struct RawInbound {
     pub call_id: u64,
     pub object_id: u64,
@@ -184,7 +206,7 @@ pub(crate) fn map_empty(
 ) -> Result<(), GuestFail> {
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(GuestFail::new(err.code, err.retryable, err.message)),
+        Ok(Err(err)) => Err(GuestFail::from_guest_error(err)),
         Err(err) => Err(GuestFail::new(
             status::PLUGIN_FAULT,
             true,
@@ -230,7 +252,7 @@ pub(crate) fn codec_from_u8(value: u8) -> Codec {
     }
 }
 
-pub fn codec_to_u8(value: Codec) -> u8 {
+pub(crate) fn codec_to_u8(value: Codec) -> u8 {
     match value {
         Codec::Cbor => codec::CBOR,
         Codec::Json => codec::JSON,
@@ -529,5 +551,54 @@ mod tests {
             unregister: stub_u64,
         };
         assert_eq!(read_plugin_ident(HostSlot::new(&api)), None);
+    }
+
+    #[test]
+    fn guest_fail_preserves_error_details_and_borrows_nonempty_slice_in_zresult() {
+        let fail_with_details = GuestFail::from_guest_error(types::Error {
+            code: status::INVALID_ARGUMENT,
+            message: "参数校验失败".into(),
+            details: Some(vec![0xca, 0xfe, 0xba, 0xbe]),
+            retryable: false,
+        });
+        assert_eq!(
+            fail_with_details.details.as_deref(),
+            Some(&[0xca, 0xfe, 0xba, 0xbe][..])
+        );
+        let mut zres = fail_with_details.to_zresult();
+        assert_eq!(zres.code, status::INVALID_ARGUMENT);
+        assert_eq!(copy_bytes(&zres.details), vec![0xca, 0xfe, 0xba, 0xbe]);
+        assert!(
+            zres.details.release.is_none(),
+            "非空 details 应使用 ZBytes::borrowed"
+        );
+        unsafe {
+            zres.payload.release();
+            zres.details.release();
+            zres.handles.release();
+        }
+
+        // map_empty 同样保留 guest 返回的 details
+        let mapped_err = map_empty(Ok(Err(types::Error {
+            code: status::PERMISSION_DENIED,
+            message: "拒绝".into(),
+            details: Some(b"extra-ctx".to_vec()),
+            retryable: false,
+        })))
+        .expect_err("应映射为 GuestFail");
+        assert_eq!(mapped_err.details.as_deref(), Some(&b"extra-ctx"[..]));
+
+        // details 为空切片或 None 时，ZResult.details 保持 ZBytes::EMPTY
+        for empty_case in [Some(Vec::new()), None] {
+            let fail_empty = GuestFail::from_guest_error(types::Error {
+                code: status::INTERNAL,
+                message: "无详情".into(),
+                details: empty_case.clone(),
+                retryable: false,
+            });
+            assert_eq!(fail_empty.details, empty_case);
+            let zempty = fail_empty.to_zresult();
+            assert!(zempty.details.ptr.is_null() && zempty.details.len == 0);
+        }
     }
 }

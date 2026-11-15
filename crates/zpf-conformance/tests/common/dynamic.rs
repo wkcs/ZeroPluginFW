@@ -98,6 +98,56 @@ pub fn library_path(crate_name: &str) -> PathBuf {
     path
 }
 
+/// 构建 `zpf-loader-wasm` cdylib 用的独立目标目录，避免与 `cargo test` 及纯 native 插件构建争用目录锁。
+pub fn loader_wasm_target_dir() -> PathBuf {
+    workspace_root()
+        .join("target")
+        .join("zpf-conformance-loader-wasm")
+}
+
+/// 按需构建开启 `zpf_export` 特性的 `zpf-loader-wasm` 动态库（整个进程只构建一次），返回产物路径。
+pub fn loader_wasm_library_path() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let root = workspace_root();
+            let target_dir = loader_wasm_target_dir();
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .arg("build")
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .arg("--offline")
+                .arg("-p")
+                .arg("zpf-loader-wasm")
+                .arg("--features")
+                .arg("zpf-loader-wasm/zpf_export")
+                .output()
+                .unwrap_or_else(|e| panic!("无法运行 cargo build 构建 zpf-loader-wasm: {e}"));
+            assert!(
+                output.status.success(),
+                "构建 zpf-loader-wasm cdylib 失败（{}）:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let file = format!(
+                "{}zpf_loader_wasm{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            );
+            let path = target_dir.join("debug").join(file);
+            assert!(
+                path.is_file(),
+                "构建之后找不到 zpf-loader-wasm 产物 {}",
+                path.display()
+            );
+            path
+        })
+        .clone()
+}
+
 fn wasm_target_installed() -> bool {
     let output = Command::new("rustc")
         .args(["--print", "sysroot"])

@@ -10,11 +10,11 @@ use zpf_abi::status;
 use crate::wire::OpenError;
 
 /// 线性内存默认上限：`256MiB`。
-pub const DEFAULT_MAX_MEMORY: usize = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_MEMORY: usize = 256 * 1024 * 1024;
 /// `concurrency = "pooled"` 时的默认实例数。
-pub const DEFAULT_POOL_SIZE: usize = 4;
+pub(crate) const DEFAULT_POOL_SIZE: usize = 4;
 /// `concurrency = "pooled"` 时允许的最大实例数上限，防止异常超大值导致容量分配溢出。
-pub const MAX_POOL_SIZE: usize = 1024;
+pub(crate) const MAX_POOL_SIZE: usize = 1024;
 
 /// 并发模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

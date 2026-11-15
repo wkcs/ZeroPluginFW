@@ -362,6 +362,9 @@ fn outcome_to_zresult(outcome: GuestOutcome) -> ZResult {
             outcome.retryable,
             owned_zbytes(&outcome.payload),
         );
+        if let Some(details) = outcome.details.as_deref().filter(|d| !d.is_empty()) {
+            res.details = owned_zbytes(details);
+        }
         if outcome.code == status::PLUGIN_FAULT && !outcome.fatal {
             res._pad[0] = 1;
         }

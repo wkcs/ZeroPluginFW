@@ -333,7 +333,7 @@ impl Pool {
             Ok(Err(err)) => {
                 drop(inner);
                 drop(lease);
-                Err(GuestFail::new(err.code, err.retryable, err.message))
+                Err(GuestFail::from_guest_error(err))
             }
             Err(wasm_err) => {
                 let _ = inner.take();
@@ -486,7 +486,7 @@ impl Pool {
                 }
                 match guest_res {
                     Ok(val) => map_ok(val),
-                    Err(err) => Err(GuestFail::new(err.code, err.retryable, err.message)),
+                    Err(err) => Err(GuestFail::from_guest_error(err)),
                 }
             }
             Err(wasm_err) => {

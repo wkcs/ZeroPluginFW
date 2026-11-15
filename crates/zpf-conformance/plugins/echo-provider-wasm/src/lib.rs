@@ -381,6 +381,12 @@ impl exports::zpf::guest::plugin::Guest for Echo {
             "sleep" => sleep_via_driver(&call.payload),
             "panic" => unreachable!(),
             "fail" => fail(&call.payload),
+            "fail-details" => Err(Error {
+                code: 4,
+                message: "fail-details 按请求附带详情".into(),
+                details: Some(call.payload),
+                retryable: false,
+            }),
             "whoami" => Ok(whoami_reply(&call)),
             // 只有这条会附加标记。实例化测试靠它确认调用进了 guest。
             "probe" => {

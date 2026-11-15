@@ -16,6 +16,7 @@ use crate::wire::{copy_bytes, GuestFail, GuestOutcome, OpenError, RawInbound};
 /// 虚表上的实例，给装入测试调用 `invoke` / `cancel` / `destroy`。
 ///
 /// `this` 与内核拿到的一样，是 `Arc::into_raw` 的指针。
+#[doc(hidden)]
 pub struct TestInstance {
     this: *mut c_void,
 }
@@ -26,6 +27,7 @@ unsafe impl Send for TestInstance {}
 unsafe impl Sync for TestInstance {}
 
 /// 测试用的取消器。`this` 在 `destroy` 之前可从宿主回调线程调用。
+#[doc(hidden)]
 pub struct CallCanceller {
     this: *mut c_void,
 }
@@ -412,6 +414,7 @@ unsafe extern "C" fn complete_outcome(ctx: *mut c_void, mut result: ZResult) {
     // SAFETY: `ctx` 是 `invoke_raw` 放进去的发送端，完成回调只触发一次。
     let tx = unsafe { Box::from_raw(ctx.cast::<std::sync::mpsc::Sender<GuestOutcome>>()) };
     let payload = copy_bytes(&result.payload);
+    let details = copy_bytes(&result.details);
     let handles = decode_handle_bytes(&result.handles);
     let outcome = GuestOutcome {
         code: result.code,
@@ -419,6 +422,7 @@ unsafe extern "C" fn complete_outcome(ctx: *mut c_void, mut result: ZResult) {
         fatal: result.code == status::PLUGIN_FAULT && result._pad[0] != 1,
         codec: result.codec,
         payload,
+        details: (!details.is_empty()).then_some(details),
         handles,
     };
     unsafe {
