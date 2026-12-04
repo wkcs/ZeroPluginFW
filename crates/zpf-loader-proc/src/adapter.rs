@@ -1409,6 +1409,7 @@ unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFr
     let kind = frame.kind;
     let code = frame.code;
     let retryable = frame.retryable != 0;
+    let pad0 = frame._pad[0];
     let data = Bytes::from(copy_zbytes(&frame.data));
     unsafe { frame.data.release() };
     if this.is_null() {
@@ -1436,13 +1437,14 @@ unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFr
             } else {
                 status::INTERNAL
             };
+            let fatal = (norm == status::PLUGIN_FAULT).then_some(pad0 != 1);
             // 若内核以 CANCELLED 终止流，同时释放宿主侧入站流 OriginLease
             lock(&adapter.session.streams).remove(&sid);
             StreamFrameParams {
                 sid,
                 kind: StreamFrameKind::Failed,
                 data: None,
-                error: Some(RpcError::new(norm, msg).with_data(retryable, None, None)),
+                error: Some(RpcError::new(norm, msg).with_data(retryable, None, fatal)),
             }
         }
         _ => return,

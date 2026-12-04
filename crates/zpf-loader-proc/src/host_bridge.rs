@@ -486,19 +486,23 @@ impl HostSlot {
                 data: ZBytes::EMPTY,
             },
             StreamFrameKind::Failed => {
-                let (code, retryable, msg) = match params.error {
-                    Some(err) => (
-                        err.normalized_code(),
-                        u8::from(err.is_retryable()),
-                        err.message,
-                    ),
-                    None => (status::INTERNAL, 0, "子进程流错误终止".to_string()),
+                let (code, retryable, non_fatal, msg) = match params.error {
+                    Some(err) => {
+                        let norm = err.normalized_code();
+                        let nf = norm == status::PLUGIN_FAULT && !err.is_fatal();
+                        (norm, u8::from(err.is_retryable()), nf, err.message)
+                    }
+                    None => (status::INTERNAL, 0, false, "子进程流错误终止".to_string()),
                 };
+                let mut pad = [0u8; 7];
+                if non_fatal {
+                    pad[0] = 1;
+                }
                 ZFrame {
                     kind: frame_kind::ERROR,
                     code,
                     retryable,
-                    _pad: [0; 7],
+                    _pad: pad,
                     data: owned_string(&msg),
                 }
             }

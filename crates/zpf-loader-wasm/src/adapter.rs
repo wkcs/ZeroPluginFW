@@ -263,7 +263,7 @@ fn finish_stream(hub: &StreamHub, sid: u64, outcome: Result<(), GuestFail>) {
             slot.fail_writers(err.code, err.retryable, err.message.clone());
             hub.mark_receiver_gone(sid);
             if send {
-                hub.send_error(sid, err.code, err.retryable, &err.message);
+                hub.send_error(sid, err.code, err.retryable, err.fatal, &err.message);
             }
         }
     }

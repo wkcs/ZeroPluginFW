@@ -42,6 +42,7 @@ use crate::loader::LoaderTable;
 use crate::manifest::{ActivationMode, LoaderKind, Manifest, When};
 use crate::profile::{AppProfile, PluginRequest};
 use crate::registry::Registry;
+use crate::registry_svc::RegistrySystemService;
 use crate::resolve::{resolve, ResolvedPlugin};
 use crate::router::{Caller, Router};
 use crate::selector::Selector;
@@ -342,23 +343,27 @@ impl KernelBuilder {
             package_resolver: self.package_resolver,
             staged_specs: Mutex::new(HashMap::new()),
             builtin_lifecycle_slot: OnceLock::new(),
+            builtin_registry_slot: OnceLock::new(),
         });
+
+        let kernel_plugin_id = PluginId {
+            name: "zpf.kernel".to_string(),
+            version: semver::Version::new(1, 0, 0),
+            publisher: String::new(),
+        };
+        let builtin_limits = PluginLimits {
+            default_deadline: None,
+            ..inner.cfg.plugin_limits
+        };
 
         let lifecycle_svc = Arc::new(LifecycleSystemService {
             inner: Arc::downgrade(&inner),
         });
         let lifecycle_slot = InstanceSlot::with_limits(
             InstanceId::next(),
-            PluginId {
-                name: "zpf.kernel".to_string(),
-                version: semver::Version::new(1, 0, 0),
-                publisher: String::new(),
-            },
+            kernel_plugin_id.clone(),
             lifecycle_svc,
-            PluginLimits {
-                default_deadline: None,
-                ..inner.cfg.plugin_limits
-            },
+            builtin_limits,
         );
         inner.router.attach_slot(&lifecycle_slot);
         inner.registry.register_builtin(
@@ -366,6 +371,20 @@ impl KernelBuilder {
             InterfaceId::parse("zpf.kernel/lifecycle@1.0.0").expect("内置接口标识必须合法"),
         );
         let _ = inner.builtin_lifecycle_slot.set(lifecycle_slot);
+
+        let registry_svc = Arc::new(RegistrySystemService::new(Arc::downgrade(&inner)));
+        let registry_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id,
+            registry_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&registry_slot);
+        inner.registry.register_builtin(
+            &registry_slot,
+            InterfaceId::parse("zpf.kernel/registry@1.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_registry_slot.set(registry_slot);
 
         Ok(Kernel { inner })
     }
@@ -469,6 +488,7 @@ pub(crate) struct Inner {
     package_resolver: Option<Arc<dyn RuntimePackageResolver>>,
     staged_specs: Mutex<HashMap<String, PluginSpec>>,
     builtin_lifecycle_slot: OnceLock<Arc<InstanceSlot>>,
+    builtin_registry_slot: OnceLock<Arc<InstanceSlot>>,
 }
 
 #[derive(Clone)]
@@ -623,6 +643,89 @@ impl Kernel {
 }
 
 impl Inner {
+    pub(crate) fn router(&self) -> &Arc<Router> {
+        &self.router
+    }
+
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    pub(crate) fn builtin_registry_slot(&self) -> Result<Arc<InstanceSlot>> {
+        self.builtin_registry_slot
+            .get()
+            .cloned()
+            .ok_or_else(|| ZpfError::new(ErrorCode::Internal, "内置 registry 服务槽位未初始化"))
+    }
+
+    /// 根据入站调用元数据中的 `caller` 身份还原其真实的 [`HostCtx`] 与是否具备全局只读可见性（`kernel.manage` 或内核内部上下文）。
+    pub(crate) fn caller_host_ctx(&self, caller: Option<&PluginId>) -> Result<(HostCtx, bool)> {
+        let Some(pid) = caller else {
+            return Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                "调用缺少可信的调用方身份标识",
+            ));
+        };
+        if pid.name == "host" && pid.publisher.is_empty() {
+            let ctx = HostCtx::new(
+                Caller {
+                    plugin: pid.clone(),
+                    instance: self.host_instance_id,
+                },
+                self.synthetic_manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .with_host_requires(self.host_requires.clone())
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            return Ok((ctx, false));
+        }
+        if pid.name == "zpf.kernel" && pid.publisher.is_empty() {
+            let ctx = HostCtx::new(
+                Caller {
+                    plugin: pid.clone(),
+                    instance: self.kernel_instance_id,
+                },
+                self.synthetic_manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .into_kernel_internal()
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            return Ok((ctx, true));
+        }
+        let nodes = self.nodes_snapshot();
+        for node in nodes {
+            if node.manifest.identity() != *pid {
+                continue;
+            }
+            let rt = node.runtime.lock().unwrap();
+            if rt.retired {
+                continue;
+            }
+            let inst_id = rt.instance_id;
+            drop(rt);
+            let ctx = HostCtx::new(
+                Caller {
+                    plugin: pid.clone(),
+                    instance: inst_id,
+                },
+                node.manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            return Ok((ctx, node.kernel_perms.kernel_manage));
+        }
+        Err(ZpfError::new(
+            ErrorCode::Unavailable,
+            format!("调用方插件 `{pid}` 当前不存在或已退役"),
+        ))
+    }
+
     pub(crate) fn subscribe_lifecycle(&self) -> broadcast::Receiver<LifecycleEvent> {
         self.events.subscribe()
     }
@@ -1874,6 +1977,7 @@ impl Inner {
 
         // 旧实例已在第二阶段排空完毕，执行 stop 并销毁制品
         if let Some(old_slot) = &old_slot_opt {
+            old_slot.mark_invalidated();
             if let Some(old_inst) = old_slot.instance() {
                 if let Err(reason) = self.run_stop(old_inst).await {
                     tracing::warn!("插件 {}: {reason}", old_slot.plugin());
@@ -2585,6 +2689,7 @@ impl Inner {
         // 先从快照移除，新的查找看不到它；再排空在途调用
         self.registry.withdraw(inst_id);
         if let Some(slot) = &slot {
+            slot.mark_invalidated();
             let drain_timeout = n
                 .manifest
                 .runtime

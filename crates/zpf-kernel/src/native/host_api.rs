@@ -200,7 +200,7 @@ impl Drop for OutboundGuard {
 
 /// 遗留事项 I-4：下游的 `PluginFault` 不原样交给调用方插件，否则健康的中间插件会被误判为故障。
 /// 转成可重试的 `Unavailable`，消息里注明来源。
-fn translate_downstream(err: ZpfError) -> ZpfError {
+pub(crate) fn translate_downstream(err: ZpfError) -> ZpfError {
     if err.code == ErrorCode::PluginFault {
         ZpfError {
             code: ErrorCode::Unavailable,
@@ -550,7 +550,7 @@ fn spawn_open_stream(
             zresult_ok(Bytes::copy_from_slice(&params.to_le_bytes()), codec::RAW)
         });
         if completed && !task_state.is_closed() {
-            stream_bridge::spawn(task_state, sid, end, entry, from_plugin, slot);
+            stream_bridge::spawn(task_state, sid, end, entry, from_plugin, slot, true);
         }
         // 否则 `end` 与 `slot` 在这里丢弃：对端得到“对端离开”的取消，流表条目被回收
     });

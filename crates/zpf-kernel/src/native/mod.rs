@@ -403,7 +403,9 @@ fn parse_origin(bytes: &[u8]) -> Result<Vec<PluginId>> {
         .chunks_exact(3)
         .map(|triple| {
             validate_plugin_name(triple[0]).map_err(|e| invalid(format!("origin: {e}")))?;
-            validate_publisher(triple[2]).map_err(|e| invalid(format!("origin: {e}")))?;
+            if !(triple[2].is_empty() && matches!(triple[0], "host" | "zpf.kernel")) {
+                validate_publisher(triple[2]).map_err(|e| invalid(format!("origin: {e}")))?;
+            }
             let version = semver::Version::parse(triple[1])
                 .map_err(|e| invalid(format!("origin 中的版本 `{}` 无效: {e}", triple[1])))?;
             Ok(PluginId {
@@ -494,7 +496,7 @@ impl RawFrame {
                         message,
                         details: None,
                         retryable: self.0.retryable != 0,
-                        fatal: code == ErrorCode::PluginFault,
+                        fatal: code == ErrorCode::PluginFault && self.0._pad[0] != 1,
                     },
                     None => ZpfError::new(
                         ErrorCode::Internal,
@@ -524,12 +526,18 @@ pub(crate) fn frame_to_z(frame: Frame) -> ZFrame {
             _pad: [0; 7],
             data: ZBytes::EMPTY,
         },
-        Frame::Error(err) => ZFrame {
-            kind: frame_kind::ERROR,
-            code: err.code.as_u32(),
-            retryable: u8::from(err.retryable),
-            _pad: [0; 7],
-            data: owned_string(&err.message),
-        },
+        Frame::Error(err) => {
+            let mut pad = [0u8; 7];
+            if err.code == ErrorCode::PluginFault && !err.fatal {
+                pad[0] = 1;
+            }
+            ZFrame {
+                kind: frame_kind::ERROR,
+                code: err.code.as_u32(),
+                retryable: u8::from(err.retryable),
+                _pad: pad,
+                data: owned_string(&err.message),
+            }
+        }
     }
 }

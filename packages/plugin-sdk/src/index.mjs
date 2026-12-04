@@ -99,6 +99,149 @@ export class Handle {
   }
 }
 
+const EMPTY_REC_DESC = { k: "record", fields: [] };
+const KERNEL_ERROR_DESC = {
+  k: "record",
+  fields: [
+    { wit: "code", js: "code", ty: { k: "u32" }, optional: false },
+    { wit: "message", js: "message", ty: { k: "string" }, optional: false },
+    { wit: "details", js: "details", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+    { wit: "retryable", js: "retryable", ty: { k: "bool" }, optional: false },
+  ],
+};
+const U64_RESULT_DESC = { k: "result", ok: { k: "u64" }, err: KERNEL_ERROR_DESC };
+const LOOKUP_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "interface-req", js: "interfaceReq", ty: { k: "string" }, optional: false },
+    { wit: "selector", js: "selector", ty: { k: "option", inner: { k: "string" } }, optional: true },
+  ],
+};
+const CAP_INFO_DESC = {
+  k: "record",
+  fields: [
+    { wit: "interface-id", js: "interfaceId", ty: { k: "string" }, optional: false },
+    { wit: "provider", js: "provider", ty: { k: "string" }, optional: false },
+    {
+      wit: "attributes",
+      js: "attributes",
+      ty: {
+        k: "list",
+        elem: {
+          k: "record",
+          fields: [
+            { wit: "key", js: "key", ty: { k: "string" }, optional: false },
+            { wit: "value", js: "value", ty: { k: "string" }, optional: false },
+          ],
+        },
+      },
+      optional: false,
+    },
+  ],
+};
+const SNAPSHOT_DESC = {
+  k: "record",
+  fields: [
+    { wit: "version", js: "version", ty: { k: "u64" }, optional: false },
+    { wit: "members", js: "members", ty: { k: "list", elem: CAP_INFO_DESC }, optional: false },
+  ],
+};
+const CAP_EVENT_DESC = {
+  k: "variant",
+  open: false,
+  cases: [
+    { wit: "added", js: "added", ty: CAP_INFO_DESC },
+    { wit: "removed", js: "removed", ty: CAP_INFO_DESC },
+  ],
+};
+
+function toAttrMap(attrList) {
+  const attrs = {};
+  if (Array.isArray(attrList)) {
+    for (const kv of attrList) {
+      if (kv && typeof kv === "object") {
+        attrs[String(kv.key)] = String(kv.value);
+      }
+    }
+  }
+  return attrs;
+}
+
+export class LiveServiceSet {
+  constructor(ctx, handle) {
+    this.#ctx = ctx;
+    this.#handle = handle;
+  }
+  #ctx;
+  #handle;
+
+  service() {
+    return this.#handle.service();
+  }
+
+  async version() {
+    const rep = await this.#ctx.invoke(
+      this.#handle.service(),
+      "version",
+      encodeCborValue(EMPTY_REC_DESC, {}),
+      Codec.CBOR,
+    );
+    return BigInt(decodeCborValue({ k: "u64" }, rep.payload));
+  }
+
+  async snapshot() {
+    const rep = await this.#ctx.invoke(
+      this.#handle.service(),
+      "snapshot",
+      encodeCborValue(EMPTY_REC_DESC, {}),
+      Codec.CBOR,
+    );
+    const decoded = decodeCborValue(SNAPSHOT_DESC, rep.payload);
+    const members = decoded.members.map((m, idx) => ({
+      info: {
+        interfaceId: m.interfaceId,
+        provider: m.provider,
+        attributes: toAttrMap(m.attributes),
+      },
+      handle: rep.handles[idx],
+    }));
+    return {
+      version: BigInt(decoded.version),
+      members,
+    };
+  }
+
+  async *watch(opts = {}) {
+    const session = await this.#ctx.openStream(
+      this.#handle.service(),
+      "watch",
+      encodeCborValue(EMPTY_REC_DESC, {}),
+      Codec.CBOR,
+      { ...opts, noDeadline: true },
+    );
+    for (;;) {
+      const frame = await session.recvFrame();
+      if (frame.kind === "end") break;
+      if (frame.kind === "failed") throw frame.error;
+      const ev = decodeCborValue(CAP_EVENT_DESC, frame.data);
+      if (ev.tag === "added" || ev.tag === "removed") {
+        yield {
+          kind: ev.tag,
+          info: {
+            interfaceId: ev.val.interfaceId,
+            provider: ev.val.provider,
+            attributes: toAttrMap(ev.val.attributes),
+          },
+        };
+      }
+    }
+  }
+
+  async release() {
+    await this.#handle.release();
+  }
+}
+
 function unflattenOrigin(flatList) {
   const entries = [];
   if (!Array.isArray(flatList)) return entries;
@@ -228,6 +371,64 @@ export class HostContext {
     }
     const res = await this.#conn.request(ZppMethod.HOST_LOOKUP_ALL, params);
     return (res.handles ?? []).map((h) => new ServiceRef(BigInt(h)));
+  }
+
+  /**
+   * 通过内置 `zpf.kernel/registry@^1` 查找动态活集合（01 章第 4.3 节）。
+   */
+  async lookupLiveSet(interfaceReq, selector = "") {
+    const regRef = await this.lookupOne("zpf.kernel/registry@^1", "", "rebindable");
+    try {
+      const args = {
+        interfaceReq: String(interfaceReq),
+        selector: selector && selector.length > 0 ? String(selector) : null,
+      };
+      const rep = await this.invoke(
+        regRef,
+        "lookup-all",
+        encodeCborValue(LOOKUP_ARGS_DESC, args),
+        Codec.CBOR,
+      );
+      const decoded = decodeCborValue(U64_RESULT_DESC, rep.payload);
+      if (decoded.tag === "ok") {
+        return new LiveServiceSet(this, new Handle(this, BigInt(decoded.val), true));
+      }
+      const errObj = decoded.val ?? {};
+      throw new ZpfError(
+        Number(errObj.code ?? ErrorCode.INTERNAL),
+        String(errObj.message ?? "lookup-all 失败"),
+        Boolean(errObj.retryable),
+      );
+    } finally {
+      await this.releaseQuietly(regRef.id);
+    }
+  }
+
+  /**
+   * 异步等待指定 Sticky ServiceRef 或匿名能力对象 Handle 的提供者离开（M-13）。
+   */
+  async waitHandleInvalidated(serviceOrHandle, opts = {}) {
+    const id =
+      serviceOrHandle instanceof Handle || serviceOrHandle instanceof ServiceRef
+        ? serviceOrHandle.id
+        : BigInt(serviceOrHandle);
+    const regRef = await this.lookupOne("zpf.kernel/registry@^1", "", "rebindable");
+    try {
+      const stream = await this.openStreamRaw(
+        regRef,
+        "watch-handle",
+        encodeCborValue(EMPTY_REC_DESC, {}),
+        Codec.CBOR,
+        { ...opts, noDeadline: true },
+        [id | BORROW_FLAG],
+      );
+      const frame = await stream.recvFrame();
+      if (frame.kind === "failed") {
+        throw frame.error;
+      }
+    } finally {
+      await this.releaseQuietly(regRef.id);
+    }
   }
 
   async release(serviceRef) {

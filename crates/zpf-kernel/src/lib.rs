@@ -20,6 +20,7 @@ pub mod manifest;
 pub mod native;
 pub mod profile;
 pub mod registry;
+pub(crate) mod registry_svc;
 pub mod resolve;
 pub mod router;
 pub mod selector;

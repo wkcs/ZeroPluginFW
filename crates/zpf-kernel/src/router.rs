@@ -448,6 +448,55 @@ impl Router {
         Ok(handle)
     }
 
+    /// 为指定槽位（例如内置 `zpf.kernel/registry`）创建一个直接归 `owner` 持有的匿名对象句柄。
+    pub(crate) fn register_anonymous_for_owner(
+        &self,
+        provider_slot: &Arc<InstanceSlot>,
+        owner: InstanceId,
+        token: u64,
+    ) -> Result<u64> {
+        if token == 0 {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "匿名服务的 token 不能为 0",
+            ));
+        }
+        let object = Arc::new(AnonGuard {
+            slot: provider_slot.clone(),
+            token,
+            runtime: self.runtime.clone(),
+        });
+        self.insert(owner, Target::Anonymous(object))
+    }
+
+    /// 取得 `owner` 名下指定 `Sticky` 句柄或匿名能力对象句柄的提供者失效通知令牌（M-13）。
+    ///
+    /// - 句柄不存在或不属于 `owner`：返回 `NotFound`；
+    /// - `Rebindable` 句柄会随提供者切换自动重绑，不绑定具体实例：返回 `InvalidArgument`。
+    pub(crate) fn invalidation_token(
+        &self,
+        owner: InstanceId,
+        handle: u64,
+    ) -> Result<CancellationToken> {
+        let bindings = self.lock_bindings();
+        let Some(binding) = bindings.map.get(&handle) else {
+            return Err(invalid_handle(handle));
+        };
+        if binding.owner != owner {
+            return Err(invalid_handle(handle));
+        }
+        match &binding.target {
+            Target::Sticky(slot, _) => Ok(slot.invalidation_token().clone()),
+            Target::Anonymous(guard) => Ok(guard.slot.invalidation_token().clone()),
+            Target::Rebindable(_) => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "句柄 {handle} 为 rebindable 模式，仅 sticky 句柄与能力对象支持实例失效通知"
+                ),
+            )),
+        }
+    }
+
     /// 登记或更新实例的内核级权限与是否属于内核内部上下文。
     pub(crate) fn set_caller_acl(
         &self,
@@ -829,12 +878,21 @@ impl Router {
         // `open_stream` 的返回是接受，不是处理函数结束；租约若在这里丢掉，
         // 处理函数随后通过借来的编号调用会找不到条目。
         // 丢弃顺序与一元调用相同：先租约，再在途数，再匿名对象。
-        let (consumer, provider, control) = stream::pair_with_fallback(
+        let (consumer, mut provider, control) = stream::pair_with_fallback(
             self.limits,
             slot.cancel_token(),
             fallback,
             (lease, guard, object),
         );
+        {
+            let faults = self.faults.clone();
+            let provider_id = slot.id();
+            provider.tx = provider.tx.with_error_hook(Arc::new(move |err| {
+                if err.code == ErrorCode::PluginFault && err.fatal {
+                    let _ = faults.send(provider_id);
+                }
+            }));
+        }
         if let Some(idle_timeout) = explicit_idle_timeout {
             control.abort_on_idle(idle_timeout);
         }

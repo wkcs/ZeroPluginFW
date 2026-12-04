@@ -29,3 +29,4 @@ zpf-abi.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+zpf-sdk.workspace = true

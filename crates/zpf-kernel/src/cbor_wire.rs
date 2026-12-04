@@ -14,6 +14,7 @@ use ciborium::value::Value as CValue;
 
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::kernel::{AuditEvent, GrantOutcome, PluginStatus, UnloadPolicy};
+use crate::registry::{Entry, RegistryEvent};
 use crate::state::{LifecycleEvent, PluginState};
 
 pub(crate) fn write_head(out: &mut Vec<u8>, major: u8, arg: u64) {
@@ -308,4 +309,190 @@ pub(crate) fn decode_update_grants_args(bytes: &[u8]) -> Result<(String, Bytes)>
     let plugin = require_str_field(&fields, "plugin")?;
     let grants = require_bytes_field(&fields, "grants")?;
     Ok((plugin, grants))
+}
+
+pub(crate) fn encode_capability_info_bytes(entry: &Entry) -> Vec<u8> {
+    let mut attrs_out = Vec::new();
+    write_head(&mut attrs_out, 4, entry.attrs.len() as u64);
+    for (k, v) in &entry.attrs {
+        let item = sorted_map_bytes(vec![
+            (text_bytes("key"), text_bytes(k)),
+            (text_bytes("value"), text_bytes(v)),
+        ]);
+        attrs_out.extend_from_slice(&item);
+    }
+    let provider = format!("{}@{}", entry.plugin.name, entry.plugin.version);
+    sorted_map_bytes(vec![
+        (
+            text_bytes("interface-id"),
+            text_bytes(&entry.interface.to_string()),
+        ),
+        (text_bytes("provider"), text_bytes(&provider)),
+        (text_bytes("attributes"), attrs_out),
+    ])
+}
+
+pub(crate) fn encode_capability_info_list(entries: &[std::sync::Arc<Entry>]) -> Bytes {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, entries.len() as u64);
+    for entry in entries {
+        out.extend_from_slice(&encode_capability_info_bytes(entry));
+    }
+    Bytes::from(out)
+}
+
+pub(crate) fn encode_capability_event(ev: &RegistryEvent) -> Bytes {
+    let map = match ev {
+        RegistryEvent::Added(entry) => sorted_map_bytes(vec![(
+            text_bytes("added"),
+            encode_capability_info_bytes(entry),
+        )]),
+        RegistryEvent::Removed(entry) => sorted_map_bytes(vec![(
+            text_bytes("removed"),
+            encode_capability_info_bytes(entry),
+        )]),
+    };
+    Bytes::from(map)
+}
+
+pub(crate) fn encode_u64_result(res: &Result<u64>) -> Bytes {
+    let map = match res {
+        Ok(v) => sorted_map_bytes(vec![(text_bytes("ok"), u64_bytes(*v))]),
+        Err(e) => sorted_map_bytes(vec![(text_bytes("err"), encode_kernel_error_bytes(e))]),
+    };
+    Bytes::from(map)
+}
+
+pub(crate) fn encode_u64_val(v: u64) -> Bytes {
+    Bytes::from(u64_bytes(v))
+}
+
+pub(crate) fn encode_serviceset_snapshot(version: u64, entries: &[std::sync::Arc<Entry>]) -> Bytes {
+    let members = encode_capability_info_list(entries);
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("version"), u64_bytes(version)),
+        (text_bytes("members"), members.to_vec()),
+    ]))
+}
+
+pub(crate) fn encode_handle_invalidated() -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![(
+        text_bytes("invalidated"),
+        bool_bytes(true),
+    )]))
+}
+
+pub(crate) fn decode_register_args(bytes: &[u8]) -> Result<(String, Vec<(String, String)>)> {
+    let fields = parse_cbor_map(bytes)?;
+    let iface = if fields.iter().any(|(k, _)| k == "interface-id") {
+        require_str_field(&fields, "interface-id")?
+    } else {
+        require_str_field(&fields, "interface")?
+    };
+    let mut attrs = Vec::new();
+    if let Some((_, val)) = fields.iter().find(|(k, _)| k == "attributes") {
+        match val {
+            CValue::Null => {}
+            CValue::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let CValue::Map(entries) = item else {
+                        return Err(ZpfError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("`attributes[{idx}]` 必须是包含 key/value 的 Map"),
+                        ));
+                    };
+                    let mut pair_fields = Vec::with_capacity(entries.len());
+                    for (k, v) in entries {
+                        if let CValue::Text(key) = k {
+                            pair_fields.push((key.clone(), v.clone()));
+                        }
+                    }
+                    let k = require_str_field(&pair_fields, "key")?;
+                    let v = require_str_field(&pair_fields, "value")?;
+                    attrs.push((k, v));
+                }
+            }
+            CValue::Map(entries) => {
+                for (k, v) in entries {
+                    let (CValue::Text(ks), CValue::Text(vs)) = (k, v) else {
+                        return Err(ZpfError::new(
+                            ErrorCode::InvalidArgument,
+                            "`attributes` Map 的键值必须全部是字符串",
+                        ));
+                    };
+                    attrs.push((ks.clone(), vs.clone()));
+                }
+            }
+            _ => {
+                return Err(ZpfError::new(
+                    ErrorCode::InvalidArgument,
+                    "参数 `attributes` 必须是属性列表或键值 Map",
+                ));
+            }
+        }
+    }
+    Ok((iface, attrs))
+}
+
+pub(crate) fn decode_unregister_args(bytes: &[u8]) -> Result<u64> {
+    let fields = parse_cbor_map(bytes)?;
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == "registration") else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "缺少必需参数 `registration`",
+        ));
+    };
+    let CValue::Integer(int) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "参数 `registration` 必须是无符号整数",
+        ));
+    };
+    u64::try_from(i128::from(*int)).map_err(|_| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "参数 `registration` 超出 u64 范围",
+        )
+    })
+}
+
+pub(crate) fn decode_lookup_args(bytes: &[u8]) -> Result<(String, Option<String>, Option<String>)> {
+    let fields = parse_cbor_map(bytes)?;
+    let req = require_str_field(&fields, "interface-req")?;
+    let selector = match fields.iter().find(|(k, _)| k == "selector") {
+        None | Some((_, CValue::Null)) => None,
+        Some((_, CValue::Text(s))) => Some(s.clone()),
+        Some(_) => {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "参数 `selector` 必须是字符串或 null",
+            ))
+        }
+    };
+    let mode = match fields.iter().find(|(k, _)| k == "mode") {
+        None | Some((_, CValue::Null)) => None,
+        Some((_, CValue::Text(s))) => Some(s.clone()),
+        Some(_) => {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "参数 `mode` 必须是字符串或 null",
+            ))
+        }
+    };
+    Ok((req, selector, mode))
+}
+
+pub(crate) fn decode_interface_req_args(bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let fields = parse_cbor_map(bytes)?;
+    match fields.iter().find(|(k, _)| k == "interface-req") {
+        None | Some((_, CValue::Null)) => Ok(String::new()),
+        Some((_, CValue::Text(s))) => Ok(s.clone()),
+        Some(_) => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "参数 `interface-req` 必须是字符串或 null",
+        )),
+    }
 }

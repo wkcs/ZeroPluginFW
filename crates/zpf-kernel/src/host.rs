@@ -276,6 +276,44 @@ impl HostCtx {
         self.router.release(self.caller.instance, target.0)
     }
 
+    /// 检查指定 `Sticky` 句柄或匿名能力对象的提供者是否已经离开（M-13）。
+    pub fn is_handle_invalidated(&self, target: ServiceRef) -> Result<bool> {
+        Ok(self
+            .router
+            .invalidation_token(self.caller.instance, target.0)?
+            .is_cancelled())
+    }
+
+    /// 异步等待指定 `Sticky` 句柄或匿名能力对象的提供者离开（停止、卸载、升级退役或崩溃，M-13）。
+    /// 若提供者已经离开则立即返回 `Ok(())`。
+    pub async fn wait_handle_invalidated(&self, target: ServiceRef) -> Result<()> {
+        let token = self
+            .router
+            .invalidation_token(self.caller.instance, target.0)?;
+        token.cancelled().await;
+        Ok(())
+    }
+
+    /// 检查当前调用方上下文是否有权看到某条已发布能力条目（用于 `registry.list("")` 与 `registry.watch("")` 裁剪）。
+    pub(crate) fn can_lookup_entry(&self, entry: &Entry) -> bool {
+        if self.is_kernel_internal {
+            return true;
+        }
+        let Ok(req) = InterfaceReq::parse(&format!(
+            "{}/{}@^{}",
+            entry.interface.package,
+            entry.interface.interface,
+            entry.interface.major()
+        )) else {
+            return false;
+        };
+        let pub_res = match &self.host_requires {
+            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req),
+            None => acl::resolve_lookup_publisher(&self.manifest, &req),
+        };
+        pub_res.is_ok_and(|p| p == entry.key.publisher)
+    }
+
     /// 解析查询文本并做查找 ACL：包必须是本插件（或 `[host].requires`）声明过的，且 `loader`/`source` 仅内核自身可查。
     fn query(&self, req: &str, selector: Option<&str>) -> Result<Query> {
         let req = InterfaceReq::parse(req).map_err(invalid_argument)?;

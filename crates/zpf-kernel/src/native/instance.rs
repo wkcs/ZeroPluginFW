@@ -393,7 +393,15 @@ impl Instance for NativeInstance {
         result.into_result()?;
 
         // 插件接受了这条流：从现在起由桥接任务负责，流表条目也由它们回收
-        stream_bridge::spawn(self.state.clone(), sid, end, entry, from_plugin, slot);
+        stream_bridge::spawn(
+            self.state.clone(),
+            sid,
+            end,
+            entry,
+            from_plugin,
+            slot,
+            false,
+        );
         Ok(())
     }
 
