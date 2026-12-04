@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+// zpf-js-host：兼容 Deno >= 2 与 Node >= 20 的 JS/TS 子进程托管入口。
+//
+// 支持三种启动模式：
+// 1. 单插件 stdio 模式（默认）：`zpf-js-host --plugin-id <id> --entry <file> [--codec msgpack|json]`
+// 2. 单插件 UDS 模式：`zpf-js-host --plugin-id <id> --entry <file> --socket <uds_path> [--codec msgpack|json]`
+// 3. host_group 共享进程模式：`zpf-js-host --group-control <uds_path> [--codec msgpack|json]`
+//    宿主经控制套接字发送 JSON 行命令 `{ "cmd": "mount", "plugin_id": "...", "entry": "...", "socket": "...", "net_allow": [...] }`，
+//    在同一 V8/JS 进程内动态加载新插件并为其建立独立 ZPP UDS 会话。
+
+import net from "node:net";
+import path from "node:path";
+import process from "node:process";
+import { Duplex, Readable, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
+import { runPluginSession, ZpfError } from "../src/index.mjs";
+
+function parseArgs(argv) {
+  const opts = {
+    pluginId: "",
+    entry: "",
+    socket: "",
+    groupControl: "",
+    codec: process.env.ZPF_ZPP_CODEC === "json" ? "json" : "msgpack",
+    netAllowRaw: process.env.ZPF_JS_NET_ALLOW ?? null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--plugin-id" && i + 1 < argv.length) opts.pluginId = argv[++i];
+    else if (a === "--entry" && i + 1 < argv.length) opts.entry = argv[++i];
+    else if (a === "--socket" && i + 1 < argv.length) opts.socket = argv[++i];
+    else if (a === "--group-control" && i + 1 < argv.length) opts.groupControl = argv[++i];
+    else if (a === "--codec" && i + 1 < argv.length) opts.codec = argv[++i];
+    else if (a === "--net-allow" && i + 1 < argv.length) opts.netAllowRaw = argv[++i];
+  }
+  return opts;
+}
+
+/**
+ * 安装进程内 `fetch` 出站主机端口白名单拦截器（03 章第 5.3 节：补齐 Node 网络限制）。
+ * `netAllowRaw`: `null` 表示不拦截（如已由 Deno 引擎层强制限制）；`""` 表示禁止一切出站网络；
+ * `"api.openai.com:443,example.com:80"` 表示仅允许白名单内的 `host:port`（支持 `*.domain:443` 通配）。
+ */
+function installFetchGuard(netAllowRaw) {
+  if (netAllowRaw === null || typeof globalThis.fetch !== "function") {
+    return;
+  }
+  const rules = netAllowRaw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0);
+
+  const origFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async function zpfGuardedFetch(input, init) {
+    let urlObj;
+    try {
+      if (input instanceof URL) {
+        urlObj = input;
+      } else if (typeof input === "string") {
+        urlObj = new URL(input);
+      } else if (input && typeof input.url === "string") {
+        urlObj = new URL(input.url);
+      } else {
+        urlObj = new URL(String(input));
+      }
+    } catch (e) {
+      throw ZpfError.invalidArgument(`无效的 fetch URL: ${e?.message ?? String(e)}`);
+    }
+
+    const host = urlObj.hostname.toLowerCase();
+    const port =
+      urlObj.port ||
+      (urlObj.protocol === "https:" || urlObj.protocol === "wss:"
+        ? "443"
+        : urlObj.protocol === "http:" || urlObj.protocol === "ws:"
+          ? "80"
+          : "");
+    const hostPort = `${host}:${port}`;
+
+    const allowed = rules.some((rule) => {
+      if (rule === "*" || rule === "*:*") return true;
+      if (rule === hostPort || rule === host) return true;
+      const [rHost, rPort] = rule.split(":");
+      if (rPort && rPort !== "*" && rPort !== port) return false;
+      if (rHost.startsWith("*.")) {
+        const suffix = rHost.slice(1); // ".domain.com"
+        return host.endsWith(suffix) && host.length > suffix.length;
+      }
+      return rHost === host;
+    });
+
+    if (!allowed) {
+      throw ZpfError.permissionDenied(`网络访问未获授权: ${hostPort}`);
+    }
+    return await origFetch(input, init);
+  };
+}
+
+function redirectConsoleToStderr() {
+  const writeStderr = (...args) => {
+    const line = args
+      .map((x) => (typeof x === "string" ? x : JSON.stringify(x)))
+      .join(" ");
+    process.stderr.write(line + "\n");
+  };
+  console.log = writeStderr;
+  console.info = writeStderr;
+  console.debug = writeStderr;
+  console.warn = writeStderr;
+}
+
+async function connectUdsStreams(socketPath) {
+  const sock = await new Promise((resolve, reject) => {
+    const s = net.createConnection({ path: socketPath });
+    s.once("connect", () => resolve(s));
+    s.once("error", reject);
+  });
+  const webDuplex = Duplex.toWeb(sock);
+  return { readable: webDuplex.readable, writable: webDuplex.writable, rawSocket: sock };
+}
+
+function getStdioStreams() {
+  // 保存原始 stdout 引用后再将 console.log 重定向至 stderr，防止污染 ZPP 二进制帧通道
+  const readable = Readable.toWeb(process.stdin);
+  const writable = Writable.toWeb(process.stdout);
+  redirectConsoleToStderr();
+  return { readable, writable };
+}
+
+async function importPluginEntry(entryPath) {
+  const resolved = path.resolve(entryPath);
+  const fileUrl = pathToFileURL(resolved).href;
+  const mod = await import(fileUrl);
+  const def = mod.default ?? mod.plugin;
+  if (!def || typeof def.init !== "function") {
+    throw ZpfError.incompatible(
+      `JS 插件入口 ${entryPath} 未默认导出有效的 definePlugin({ init }) 对象`,
+    );
+  }
+  return def;
+}
+
+async function launchSinglePlugin({ pluginId, entry, socket, codec }) {
+  const streams = socket ? await connectUdsStreams(socket) : getStdioStreams();
+  let pluginDef = null;
+  let loadError = null;
+  try {
+    pluginDef = await importPluginEntry(entry);
+  } catch (err) {
+    loadError =
+      err instanceof ZpfError
+        ? err
+        : ZpfError.pluginFault(`加载 JS 插件 ${entry} 失败: ${err?.message ?? String(err)}`);
+  }
+
+  await runPluginSession({
+    readable: streams.readable,
+    writable: streams.writable,
+    pluginId,
+    pluginDef,
+    loadError,
+    codec,
+  });
+}
+
+async function runHostGroupDaemon({ groupControl, codec }) {
+  redirectConsoleToStderr();
+  const ctrlSock = await new Promise((resolve, reject) => {
+    const s = net.createConnection({ path: groupControl });
+    s.once("connect", () => resolve(s));
+    s.once("error", reject);
+  });
+
+  const activeSessions = new Set();
+  let lineBuf = "";
+  ctrlSock.setEncoding("utf8");
+
+  ctrlSock.on("data", (chunk) => {
+    lineBuf += chunk;
+    let nl;
+    while ((nl = lineBuf.indexOf("\n")) >= 0) {
+      const line = lineBuf.slice(0, nl).trim();
+      lineBuf = lineBuf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.cmd === "mount") {
+        const { id, plugin_id: pluginId, entry, socket, codec: itemCodec } = msg;
+        const p = launchSinglePlugin({
+          pluginId,
+          entry,
+          socket,
+          codec: itemCodec ?? codec,
+        })
+          .catch((e) => {
+            process.stderr.write(`[zpf-js-host group] 插件 ${pluginId} 会话退出: ${e?.message ?? e}\n`);
+          })
+          .finally(() => {
+            activeSessions.delete(p);
+          });
+        activeSessions.add(p);
+        ctrlSock.write(JSON.stringify({ id, ok: true, pid: process.pid }) + "\n");
+      } else if (msg.cmd === "shutdown") {
+        ctrlSock.end();
+      }
+    }
+  });
+
+  await new Promise((resolve) => {
+    ctrlSock.once("close", resolve);
+    ctrlSock.once("end", resolve);
+  });
+  await Promise.allSettled([...activeSessions]);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  installFetchGuard(args.netAllowRaw);
+
+  if (args.groupControl) {
+    await runHostGroupDaemon(args);
+    process.exit(0);
+  }
+
+  if (!args.entry) {
+    process.stderr.write("用法: zpf-js-host --plugin-id <id> --entry <mjs> [--socket <uds>]\n");
+    process.exit(2);
+  }
+
+  await launchSinglePlugin(args);
+  process.exit(0);
+}
+
+main().catch((err) => {
+  process.stderr.write(`zpf-js-host 致命错误: ${err?.stack ?? err}\n`);
+  process.exit(1);
+});
