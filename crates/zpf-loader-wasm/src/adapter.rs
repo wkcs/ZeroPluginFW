@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
-use wasmtime::Engine;
 use zpf_abi::{
     codec, status, ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZResult, ZStreamParams,
 };
@@ -64,13 +63,11 @@ impl Drop for Flight {
 
 impl Adapter {
     pub(crate) async fn open(
-        engine: &Engine,
         path: &Path,
         permissions: &[u8],
         host: HostSlot,
     ) -> Result<Self, OpenError> {
         Self::open_request(
-            engine,
             path,
             permissions,
             &[],
@@ -82,7 +79,6 @@ impl Adapter {
     }
 
     pub(crate) async fn open_request(
-        engine: &Engine,
         path: &Path,
         permissions: &[u8],
         options: &[u8],
@@ -90,7 +86,7 @@ impl Adapter {
         hold: Option<Arc<HoldGate>>,
         host: HostSlot,
     ) -> Result<Self, OpenError> {
-        let pool = Pool::open(engine, path, permissions, options, lifecycle, hold, host).await?;
+        let pool = Pool::open(path, permissions, options, lifecycle, hold, host).await?;
         Ok(Self {
             pool,
             flights: Arc::new(Flights {

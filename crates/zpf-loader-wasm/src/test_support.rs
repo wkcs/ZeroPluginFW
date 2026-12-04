@@ -98,16 +98,8 @@ impl TestInstance {
             restart,
             max_restarts,
         };
-        let adapter = Adapter::open_request(
-            crate::load::engine(),
-            path,
-            permissions,
-            options,
-            lifecycle,
-            hold,
-            host,
-        )
-        .await?;
+        let adapter =
+            Adapter::open_request(path, permissions, options, lifecycle, hold, host).await?;
         Ok(Self {
             this: Arc::into_raw(Arc::new(adapter)).cast_mut().cast(),
         })
