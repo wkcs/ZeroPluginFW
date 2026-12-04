@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::{broadcast, oneshot};
-use zpf_bindgen::{generate, BindgenError, Options as BindgenOptions, Side};
+use zpf_bindgen::{generate_for_lang, BindgenError, Lang, Options as BindgenOptions, Side};
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::{Boot, BootError};
 
@@ -40,7 +40,7 @@ pub struct Cli {
 pub enum Command {
     /// 加载应用配置，启动全部插件，等待 Ctrl-C 或 SIGTERM，然后按启动的逆序停止
     Run(RunArgs),
-    /// 由 WIT 契约生成 Rust 绑定，写到 `<目录>/bindings.rs`（一个文件包含本次生成的全部包）
+    /// 由 WIT 契约生成绑定，写到 `<目录>/bindings.rs`（rust）或 `<目录>/bindings.ts`（ts）
     Bindgen(BindgenArgs),
 }
 
@@ -57,16 +57,16 @@ pub struct BindgenArgs {
     /// 契约路径：目录（依赖包在 `deps/`）或单个 `.wit` 文件
     #[arg(long, value_name = "路径")]
     pub contract: PathBuf,
-    /// 只生成这个包（形如 `ns:name`，不含版本）。默认生成路径下的全部包，仍写进同一个 bindings.rs
+    /// 只生成这个包（形如 `ns:name`，不含版本）。默认生成路径下的全部包，仍写进同一个 bindings.rs / bindings.ts
     #[arg(long, value_name = "ns:name")]
     pub package: Option<String>,
     /// 生成哪一侧：client、server 或 both
     #[arg(long, value_enum)]
     pub side: BindgenSide,
-    /// 输出目录。绑定写到该目录下的单个文件 `bindings.rs`
+    /// 输出目录。绑定写到该目录下的单个文件 `bindings.rs`（rust）或 `bindings.ts`（ts）
     #[arg(long, value_name = "目录")]
     pub out: PathBuf,
-    /// 绑定语言。默认 rust；ts 会报错（TypeScript 绑定在 M3 提供）
+    /// 绑定语言：rust（默认）或 ts（TypeScript）
     #[arg(long, value_enum, default_value = "rust")]
     pub lang: BindgenLang,
 }
@@ -87,7 +87,7 @@ pub enum BindgenSide {
 pub enum BindgenLang {
     /// Rust
     Rust,
-    /// TypeScript（M3 才提供）
+    /// TypeScript
     Ts,
 }
 
@@ -115,22 +115,25 @@ where
     }
 }
 
-/// 生成绑定并写到 `out/bindings.rs`。失败时把原因打到 stderr，退出码 2。
+/// 生成绑定并写到 `out/bindings.rs` 或 `out/bindings.ts`。失败时把原因打到 stderr，退出码 2。
 fn bindgen(args: BindgenArgs) -> ExitCode {
-    if args.lang == BindgenLang::Ts {
-        eprintln!("错误: TypeScript 绑定在 M3 提供");
-        return ExitCode::from(EXIT_BOOT_FAILED);
-    }
     let side = match args.side {
         BindgenSide::Client => Side::Client,
         BindgenSide::Server => Side::Server,
         BindgenSide::Both => Side::Both,
     };
-    let src = match generate(&BindgenOptions {
-        contract: args.contract,
-        package: args.package,
-        side,
-    }) {
+    let (lang, filename) = match args.lang {
+        BindgenLang::Rust => (Lang::Rust, "bindings.rs"),
+        BindgenLang::Ts => (Lang::Ts, "bindings.ts"),
+    };
+    let src = match generate_for_lang(
+        lang,
+        &BindgenOptions {
+            contract: args.contract,
+            package: args.package,
+            side,
+        },
+    ) {
         Ok(src) => src,
         Err(e) => return bindgen_failed(&e),
     };
@@ -138,7 +141,7 @@ fn bindgen(args: BindgenArgs) -> ExitCode {
         eprintln!("错误: 无法创建输出目录 {}: {e}", args.out.display());
         return ExitCode::from(EXIT_BOOT_FAILED);
     }
-    let dest = args.out.join("bindings.rs");
+    let dest = args.out.join(filename);
     if let Err(e) = std::fs::write(&dest, src) {
         eprintln!("错误: 无法写入 {}: {e}", dest.display());
         return ExitCode::from(EXIT_BOOT_FAILED);

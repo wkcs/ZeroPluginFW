@@ -71,7 +71,110 @@ pub fn screaming(name: &str) -> String {
     escape(snake_raw(name).to_ascii_uppercase())
 }
 
-/// 冲突检测：同一作用域里登记 `(Rust 名, WIT 原名)`，Rust 名重复时返回两个原名。
+/// TypeScript / JavaScript 保留字与严格模式关键字。
+const TS_KEYWORDS: &[&str] = &[
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "as",
+    "implements",
+    "interface",
+    "let",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "static",
+    "yield",
+    "await",
+    "constructor",
+    "eval",
+    "arguments",
+];
+
+/// 将拼好的标识符转义为合法的 TypeScript 标识符（撞关键字时追加 `_`）。
+pub fn ts_escape(ident: String) -> String {
+    if TS_KEYWORDS.contains(&ident.as_str()) {
+        format!("{ident}_")
+    } else {
+        ident
+    }
+}
+
+/// kebab-case → camelCase（未转义关键字）。
+pub fn camel_raw(name: &str) -> String {
+    let mut out = String::new();
+    for (idx, w) in words(name).enumerate() {
+        if idx == 0 {
+            out.push_str(&w.to_ascii_lowercase());
+        } else {
+            let mut chars = w.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.extend(chars.map(|c| c.to_ascii_lowercase()));
+            }
+        }
+    }
+    out
+}
+
+/// kebab-case → camelCase TypeScript 标识符（已转义关键字）。
+pub fn ts_camel(name: &str) -> String {
+    ts_escape(camel_raw(name))
+}
+
+/// kebab-case → PascalCase TypeScript 标识符（已转义关键字）。
+pub fn ts_pascal(name: &str) -> String {
+    let mut out = String::new();
+    for w in words(name) {
+        let mut chars = w.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars.map(|c| c.to_ascii_lowercase()));
+        }
+    }
+    ts_escape(out)
+}
+
+/// kebab-case → snake_case TypeScript 模块标识符（已转义关键字）。
+pub fn ts_snake(name: &str) -> String {
+    ts_escape(snake_raw(name))
+}
+
+/// 冲突检测：同一作用域里登记 `(目标语言名, WIT 原名)`，名字重复时返回两个原名。
 #[derive(Default)]
 pub struct Names {
     seen: BTreeMap<String, String>,
