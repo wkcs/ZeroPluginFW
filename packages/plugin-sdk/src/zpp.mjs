@@ -48,6 +48,23 @@ export class ZppStreamSession {
     this.sendEnded = false;
     this.recvEnded = false;
     this.cancelledReason = null;
+    this.accepted = true;
+    this.#acceptFn = null;
+  }
+  #acceptFn;
+
+  setDeferredAccept(fn) {
+    this.accepted = false;
+    this.#acceptFn = fn;
+  }
+
+  accept() {
+    if (this.accepted) return false;
+    this.accepted = true;
+    const fn = this.#acceptFn;
+    this.#acceptFn = null;
+    if (fn) fn();
+    return true;
   }
 
   onGrant(credit) {
@@ -70,8 +87,14 @@ export class ZppStreamSession {
       this.recvEnded = true;
       item = { kind: "end" };
     } else if (kind === "failed") {
+      const err = ZpfError.fromRpcError(params.error);
       this.recvEnded = true;
-      item = { kind: "failed", error: ZpfError.fromRpcError(params.error) };
+      this.sendEnded = true;
+      this.cancelledReason = err.message || "流因对端错误终止";
+      while (this.creditWaiters.length > 0) {
+        this.creditWaiters.shift().reject(err);
+      }
+      item = { kind: "failed", error: err };
     } else {
       return;
     }
@@ -121,6 +144,9 @@ export class ZppStreamSession {
   }
 
   async sendData(bytes) {
+    if (this.accept()) {
+      await Promise.resolve();
+    }
     if (this.sendEnded) {
       throw ZpfError.cancelled(this.cancelledReason ?? "流发送端已关闭");
     }
@@ -138,6 +164,9 @@ export class ZppStreamSession {
   }
 
   async sendEnd() {
+    if (this.accept()) {
+      await Promise.resolve();
+    }
     if (this.sendEnded) return;
     this.sendEnded = true;
     await this.conn.notify(ZppMethod.STREAM_FRAME, {
@@ -148,6 +177,9 @@ export class ZppStreamSession {
   }
 
   async sendFailed(err) {
+    if (this.accept()) {
+      await Promise.resolve();
+    }
     if (this.sendEnded) return;
     this.sendEnded = true;
     this.recvEnded = true;
@@ -172,6 +204,7 @@ export class ZppStreamSession {
   }
 
   async recvFrame() {
+    this.accept();
     let item;
     if (this.recvQueue.length > 0) {
       item = this.recvQueue.shift();

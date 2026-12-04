@@ -595,7 +595,11 @@ impl Inner {
                 Some(format!("插件 {name} 是 native 插件，但没有提供装入入口"))
             }
             LoaderKind::Native | LoaderKind::ContractOnly => None,
-            LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc if n.factory.is_some() => None,
+            LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc | LoaderKind::Exec
+                if n.factory.is_some() =>
+            {
+                None
+            }
             other => Some(format!(
                 "找不到加载器: 插件 {name} 需要 {} 加载器",
                 other.as_str()

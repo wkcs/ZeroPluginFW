@@ -1,0 +1,16 @@
+schema = 1
+
+[plugin]
+name = "test.echo"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "js"
+entry = "artifacts/index.mjs"
+
+[runtime.lifecycle]
+restart = "never"
+
+[[provides]]
+interface = "test.echo/echo@1.0.0"

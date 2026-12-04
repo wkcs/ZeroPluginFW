@@ -54,32 +54,48 @@ export class ServiceRef {
   }
 }
 
+const HANDLE_FINALIZER =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry(({ ctx, id, state }) => {
+        if (state.armed) {
+          state.armed = false;
+          void ctx.releaseQuietly(id);
+        }
+      })
+    : null;
+
 export class Handle {
   constructor(ctx, id, armed = true) {
     this.#ctx = ctx;
     this.id = BigInt(id);
-    this.#armed = Boolean(armed);
+    this.#state = { armed: Boolean(armed) };
+    if (this.#state.armed && HANDLE_FINALIZER) {
+      HANDLE_FINALIZER.register(this, { ctx, id: this.id, state: this.#state }, this);
+    }
   }
   #ctx;
-  #armed;
+  #state;
 
   service() {
     return new ServiceRef(this.id);
   }
 
   disarm() {
-    this.#armed = false;
+    if (!this.#state.armed) return;
+    this.#state.armed = false;
+    if (HANDLE_FINALIZER) HANDLE_FINALIZER.unregister(this);
   }
 
   intoWire() {
-    this.#armed = false;
+    this.disarm();
     return this.id;
   }
 
   async release() {
-    if (!this.#armed) return;
-    this.#armed = false;
-    await this.#ctx.release(this.service());
+    if (!this.#state.armed) return;
+    this.#state.armed = false;
+    if (HANDLE_FINALIZER) HANDLE_FINALIZER.unregister(this);
+    await this.#ctx.releaseQuietly(this.id);
   }
 }
 
@@ -544,8 +560,19 @@ export async function runPluginSession({
         throw ZpfError.invalidArgument(`未知的流方法: ${call.method}`);
       }
 
-      // 异步驱动流生命周期，先立即返回 stream/open 握手应答
-      queueMicrotask(() => {
+      // 延迟接受（deferred accept）：若在首次碰流（sendData/sendEnd/recvFrame）前抛错，
+      // 直接作为 stream/open 的 RPC 错误拒绝打开；碰流后抛错才发 failed 终止帧。
+      return await new Promise((resolveOpen, rejectOpen) => {
+        let settled = false;
+        streamSession.setDeferredAccept(() => {
+          if (settled) return;
+          settled = true;
+          resolveOpen({
+            initial_credit: conn.initialCredit,
+            max_frame_size: conn.maxFrameSize,
+          });
+        });
+
         void CALL_SCOPE_ALS.run(scope, async () => {
           try {
             if (matchedServer) {
@@ -554,16 +581,18 @@ export async function runPluginSession({
               await openFn.call(userInstance, call, streamSession, ctx);
               await streamSession.sendEnd();
             }
+            streamSession.accept();
           } catch (err) {
-            await streamSession.sendFailed(err).catch(() => {});
+            if (!settled) {
+              settled = true;
+              conn.streams.delete(sid);
+              rejectOpen(err);
+            } else {
+              await streamSession.sendFailed(err).catch(() => {});
+            }
           }
         });
       });
-
-      return {
-        initial_credit: conn.initialCredit,
-        max_frame_size: conn.maxFrameSize,
-      };
     }
 
     throw ZpfError.invalidArgument(`不支持的 ZPP 入站方法: ${method}`);

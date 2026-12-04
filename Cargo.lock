@@ -3779,9 +3779,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "zpf-abi",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-contract",
  "zpf-kernel",
+ "zpf-loader-js",
  "zpf-loader-proc",
  "zpf-loader-wasm",
+ "zpf-zpp",
 ]
 
 [[package]]
@@ -3827,6 +3832,25 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "zpf-abi",
+]
+
+[[package]]
+name = "zpf-loader-js"
+version = "0.1.0"
+dependencies = [
+ "humantime-serde",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "zpf-abi",
+ "zpf-loader-proc",
+ "zpf-sdk",
+ "zpf-zpp",
 ]
 
 [[package]]

@@ -40,6 +40,10 @@ export function normalizeErrorCode(code) {
   return ErrorCode.INTERNAL;
 }
 
+export function defaultRetryable(code) {
+  return code === ErrorCode.UNAVAILABLE || code === ErrorCode.PLUGIN_FAULT;
+}
+
 export class ZpfError extends Error {
   /**
    * @param {number} code
@@ -49,10 +53,13 @@ export class ZpfError extends Error {
   constructor(code, message, opts = {}) {
     super(String(message ?? ""));
     this.name = "ZpfError";
-    this.code = normalizeErrorCode(code);
-    this.retryable = Boolean(opts.retryable ?? false);
+    const normCode = normalizeErrorCode(code);
+    this.code = normCode;
+    this.retryable =
+      opts.retryable !== undefined ? Boolean(opts.retryable) : defaultRetryable(normCode);
     this.details = opts.details ?? null;
-    this.fatal = opts.fatal ?? null;
+    this.fatal =
+      opts.fatal !== undefined ? opts.fatal : normCode === ErrorCode.PLUGIN_FAULT ? true : null;
   }
 
   withRetryable(retryable = true) {

@@ -8,12 +8,25 @@
 //    宿主经控制套接字发送 JSON 行命令 `{ "cmd": "mount", "plugin_id": "...", "entry": "...", "socket": "...", "net_allow": [...] }`，
 //    在同一 V8/JS 进程内动态加载新插件并为其建立独立 ZPP UDS 会话。
 
+import Module from "node:module";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
 import { Duplex, Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { runPluginSession, ZpfError } from "../src/index.mjs";
+
+const SDK_ENTRY_URL = new URL("../src/index.mjs", import.meta.url).href;
+if (typeof Module.registerHooks === "function") {
+  Module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "@zpf/plugin-sdk") {
+        return { url: SDK_ENTRY_URL, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
 
 function parseArgs(argv) {
   const opts = {

@@ -332,7 +332,7 @@ fn plugin_spec(
             }
         },
         LoaderKind::ContractOnly => PluginSpec::contract_only(manifest),
-        LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc => {
+        LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc | LoaderKind::Exec => {
             let root = plugin
                 .root
                 .as_deref()
@@ -354,7 +354,7 @@ fn plugin_spec(
             let lifecycle = manifest.runtime.lifecycle.clone();
             let permissions =
                 deferred_permissions(&manifest, profile, config_dir).map_err(context)?;
-            let options = loader_option_bytes(&manifest, loader).map_err(context)?;
+            let options = loader_option_bytes(&manifest, loader, profile).map_err(context)?;
             let factory = Arc::new(DeferredLoaderFactory::new(
                 loader.as_str(),
                 absolute,
@@ -415,6 +415,7 @@ fn effective_loader(plugin: &ResolvedPlugin) -> Result<LoaderKind, String> {
         "wasm" => Ok(LoaderKind::Wasm),
         "js" => Ok(LoaderKind::Js),
         "proc" => Ok(LoaderKind::Proc),
+        "exec" => Ok(LoaderKind::Exec),
         "none" => Ok(LoaderKind::ContractOnly),
         other => Err(ZpfError::new(
             ErrorCode::InvalidArgument,
@@ -445,7 +446,7 @@ fn is_same_plugin(plugin: &StaticPlugin, manifest: &Manifest) -> bool {
     })
 }
 
-/// wasm / js / proc 的生效权限。native 不调用这里。
+/// wasm / js / proc / exec 的生效权限。native 不调用这里。
 fn deferred_permissions(
     manifest: &Manifest,
     profile: &AppProfile,
@@ -480,17 +481,45 @@ fn config_bytes(plugin: &ResolvedPlugin) -> Result<Bytes, String> {
     }
 }
 
-/// 清单里 `[runtime.<kind>]` 透传段，序列化成 TOML 文本；没有该段时为空。
-fn loader_option_bytes(manifest: &Manifest, loader: LoaderKind) -> Result<Bytes, String> {
-    match manifest.runtime.loader_options.get(loader.as_str()) {
-        None => Ok(Bytes::new()),
-        Some(value) => toml::to_string(value).map(Bytes::from).map_err(|e| {
-            format!(
-                "清单里的 [runtime.{}] 无法序列化为 TOML: {e}",
-                loader.as_str()
-            )
-        }),
+/// 清单里 `[runtime.<kind>]` 透传段序列化为 TOML；对 `js` 加载器额外附带应用级 `[debug] inspect` 与 `app.mode`。
+fn loader_option_bytes(
+    manifest: &Manifest,
+    loader: LoaderKind,
+    profile: &AppProfile,
+) -> Result<Bytes, String> {
+    let mut table = match manifest.runtime.loader_options.get(loader.as_str()) {
+        None => toml::Table::new(),
+        Some(toml::Value::Table(t)) => t.clone(),
+        Some(_) => return Err(format!("清单里的 [runtime.{}] 必须是表", loader.as_str())),
+    };
+
+    if loader == LoaderKind::Js {
+        let inspect =
+            profile.inspect_enabled_for(&manifest.plugin.name, &manifest.plugin.publisher);
+        if inspect {
+            tracing::warn!(
+                plugin = %manifest.identity(),
+                "安全警示：已为 JS 插件开启调试器（--inspect=127.0.0.1:0），仅绑定回环地址，严禁用于生产环境！"
+            );
+            table.insert("debug_inspect".into(), toml::Value::Boolean(true));
+        }
+        if profile.app.mode == crate::profile::AppMode::Production {
+            table.insert(
+                "app_mode".into(),
+                toml::Value::String(profile.app.mode.as_str().into()),
+            );
+        }
     }
+
+    if table.is_empty() {
+        return Ok(Bytes::new());
+    }
+    toml::to_string(&table).map(Bytes::from).map_err(|e| {
+        format!(
+            "清单里的 [runtime.{}] 无法序列化为 TOML: {e}",
+            loader.as_str()
+        )
+    })
 }
 
 #[cfg(test)]

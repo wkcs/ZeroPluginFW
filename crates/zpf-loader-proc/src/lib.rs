@@ -5,10 +5,10 @@
 
 pub mod adapter;
 pub mod env_policy;
-mod host_bridge;
+pub mod host_bridge;
 pub mod load;
 pub mod options;
-mod process;
+pub mod process;
 
 use std::ffi::c_void;
 
