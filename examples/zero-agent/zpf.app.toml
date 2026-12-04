@@ -1,0 +1,30 @@
+schema = 1
+
+[app]
+name = "zero-agent-mvp"
+data_dir = "./.zpf"
+workspace = "."
+
+[publishers]
+zero = { key = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k", trust = "full" }
+
+[sources]
+catalogs = ["dir:./plugins"]
+
+[plugins]
+"zero.tool"        = { version = "^1.0", publisher = "zero" }
+"zero.mcp"         = { version = "^1.0", publisher = "zero" }
+"zero.llm"         = { version = "^1.2", publisher = "zero", config = { default_model = "mock/coder-v1", fallback_model = "mock/coder-v1" } }
+"zero.llm.mock"    = { version = "^0.1", publisher = "zero" }
+"zero.llm.openai"  = { version = "^0.2", publisher = "zero", config = { api_key_env = "OPENAI_API_KEY" } }
+"zero.exec"        = { version = "^1.0", publisher = "zero" }
+"zero.tool.fs"     = { version = "^1.0", publisher = "zero" }
+"zero.tool.shell"  = { version = "^1.0", publisher = "zero" }
+"zero.mcp.bridge"  = { version = "^1.0", publisher = "zero" }
+"zero.hook.audit"  = { version = "^1.0", publisher = "zero" }
+"zero.agent"       = { version = "^1.0", publisher = "zero", config = { max_turns = 16 } }
+"zero.sdk-agent"   = { version = "^1.0", publisher = "zero" }
+
+[limits."zero.tool.shell"]
+max_inflight = 8
+default_deadline = "60s"

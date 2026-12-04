@@ -1,0 +1,20 @@
+schema = 1
+
+[plugin]
+name = "zero.mcp.bridge"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zero.mcp" = "^1.0"
+"zero.tool" = "^1.0"
+
+[[provides]]
+interface = "zero.mcp/bridge@1.0.0"
+
+# 清单 [[provides]] 白名单允许本插件在进入 Active 后随时动态注册/注销 zero.tool/tool@1.0.0（M3.5 ①）
+[[provides]]
+interface = "zero.tool/tool@1.0.0"
