@@ -17,8 +17,12 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::cbor::{enc_mismatch, int_range, is_option, is_u8, stream_error, type_label};
+use crate::cbor::{
+    enc_mismatch, int_range, is_option, is_u8, join_raw_error, order_flags, stream_error,
+    type_label, unknown_payload,
+};
 use crate::error::{CodecError, Result};
+use crate::serde_support::{check_raw, RawValue};
 use crate::value::Value;
 use zpf_contract::{XDef, XType};
 
@@ -351,13 +355,41 @@ fn enc_named(ty: &XType, def: &XDef, v: &Value, path: &str, out: &mut String) ->
             out.push('}');
             Ok(())
         }
+        XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => {
+            enc_choice(ty, def, v, path, out, false)
+        }
+        XDef::Open(inner) => enc_choice(ty, inner, v, path, out, true),
+    }
+}
+
+/// variant、enum、flags 的编码；`open` 为真时允许未知分支（ADR-015）。
+fn enc_choice(
+    ty: &XType,
+    def: &XDef,
+    v: &Value,
+    path: &str,
+    out: &mut String,
+    open: bool,
+) -> Result<()> {
+    match def {
         XDef::Variant(cases) => {
             let Value::Variant { case, payload } = v else {
                 return Err(enc_mismatch(ty, v, path));
             };
             let child = format!("{path}.{case}");
             let Some((_, decl)) = cases.iter().find(|(n, _)| n == case) else {
-                return Err(CodecError::new(child, "类型中没有这个分支"));
+                if !open {
+                    return Err(CodecError::new(child, "类型中没有这个分支"));
+                }
+                match unknown_payload(payload.as_deref(), &child)? {
+                    None => write_str(out, case),
+                    Some(raw) => {
+                        let mut body = String::new();
+                        write_raw(&mut body, raw, &child)?;
+                        write_single(out, case, &body);
+                    }
+                }
+                return Ok(());
             };
             match (decl, payload) {
                 (None, None) => write_str(out, case),
@@ -377,7 +409,7 @@ fn enc_named(ty: &XType, def: &XDef, v: &Value, path: &str, out: &mut String) ->
             let Value::Enum(name) = v else {
                 return Err(enc_mismatch(ty, v, path));
             };
-            if !names.contains(name) {
+            if !open && !names.contains(name) {
                 return Err(CodecError::new(path, format!("类型中没有分支 `{name}`")));
             }
             write_str(out, name);
@@ -387,31 +419,73 @@ fn enc_named(ty: &XType, def: &XDef, v: &Value, path: &str, out: &mut String) ->
             let Value::Flags(set) = v else {
                 return Err(enc_mismatch(ty, v, path));
             };
-            let mut picked = vec![false; names.len()];
-            for f in set {
-                let Some(idx) = names.iter().position(|n| n == f) else {
-                    return Err(CodecError::new(path, format!("类型中没有标志 `{f}`")));
-                };
-                if picked[idx] {
-                    return Err(CodecError::new(path, format!("标志 `{f}` 重复")));
-                }
-                picked[idx] = true;
-            }
+            let ordered = order_flags(names, set.iter().map(String::as_str), open, |_| {
+                path.to_string()
+            })?;
             out.push('[');
-            let mut first = true;
-            for (name, on) in names.iter().zip(&picked) {
-                if *on {
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    write_str(out, name);
+            for (i, name) in ordered.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
                 }
+                write_str(out, name);
             }
             out.push(']');
             Ok(())
         }
+        _ => unreachable!("enc_choice 只处理 variant、enum、flags"),
     }
+}
+
+/// 按 CBOR 通用数据模型把未知载荷写成 JSON：字节串写成标准 base64，超 2^53 整数与
+/// NaN/±Infinity 写成字符串，map 按原有条目顺序写出。调用方已用 [`check_raw`] 校验过。
+fn write_raw(out: &mut String, v: &RawValue, path: &str) -> Result<()> {
+    match v {
+        RawValue::Null => out.push_str("null"),
+        RawValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        RawValue::Integer(i) => {
+            let n = i128::from(*i);
+            if n.abs() <= SAFE_INT {
+                out.push_str(&n.to_string());
+            } else {
+                out.push_str(&format!("\"{n}\""));
+            }
+        }
+        RawValue::Float(x) => write_float(out, *x),
+        RawValue::Text(s) => write_str(out, s),
+        RawValue::Bytes(b) => write_str(out, &STANDARD.encode(b)),
+        RawValue::Array(items) => {
+            out.push('[');
+            for (i, x) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_raw(out, x, path)?;
+            }
+            out.push(']');
+        }
+        RawValue::Map(entries) => {
+            out.push('{');
+            for (i, (k, x)) in entries.iter().enumerate() {
+                let RawValue::Text(key) = k else {
+                    return Err(CodecError::new(path, "未知分支载荷中 map 的键必须是文本"));
+                };
+                if i > 0 {
+                    out.push(',');
+                }
+                write_str(out, key);
+                out.push(':');
+                write_raw(out, x, path)?;
+            }
+            out.push('}');
+        }
+        _ => {
+            return Err(CodecError::new(
+                path,
+                "未知分支的载荷含无法编码为 JSON 的 CBOR 值",
+            ))
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +718,14 @@ fn dec_named(ty: &XType, def: &XDef, jv: &JVal, path: &str) -> Result<Value> {
             }
             Ok(Value::Record(out))
         }
+        XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => dec_choice(ty, def, jv, path, false),
+        XDef::Open(inner) => dec_choice(ty, inner, jv, path, true),
+    }
+}
+
+/// variant、enum、flags 的解码；`open` 为真时未知分支保留下来（ADR-015）。
+fn dec_choice(ty: &XType, def: &XDef, jv: &JVal, path: &str, open: bool) -> Result<Value> {
+    match def {
         XDef::Variant(cases) => {
             if let JVal::Str(name) = jv {
                 return match cases.iter().find(|(n, _)| n == name) {
@@ -655,6 +737,10 @@ fn dec_named(ty: &XType, def: &XDef, jv: &JVal, path: &str) -> Result<Value> {
                         format!("{path}.{name}"),
                         "该分支有载荷，必须编码为单键对象",
                     )),
+                    None if open => Ok(Value::Variant {
+                        case: name.clone(),
+                        payload: None,
+                    }),
                     None => Err(CodecError::new(
                         path,
                         format!("未知的 variant 分支 `{name}`"),
@@ -671,6 +757,14 @@ fn dec_named(ty: &XType, def: &XDef, jv: &JVal, path: &str) -> Result<Value> {
                     payload: Some(Box::new(dec(t, payload, &child)?)),
                 }),
                 Some((_, None)) => Err(CodecError::new(child, "该分支没有载荷，必须编码为字符串")),
+                None if open => {
+                    let raw = jval_to_raw(payload, &child)?;
+                    check_raw(&raw).map_err(|e| join_raw_error(&child, e))?;
+                    Ok(Value::Variant {
+                        case: key.to_string(),
+                        payload: Some(Box::new(Value::Raw(raw))),
+                    })
+                }
                 None => Err(CodecError::new(
                     path,
                     format!("未知的 variant 分支 `{key}`"),
@@ -678,7 +772,7 @@ fn dec_named(ty: &XType, def: &XDef, jv: &JVal, path: &str) -> Result<Value> {
             }
         }
         XDef::Enum(names) => match jv {
-            JVal::Str(name) if names.contains(name) => Ok(Value::Enum(name.clone())),
+            JVal::Str(name) if open || names.contains(name) => Ok(Value::Enum(name.clone())),
             JVal::Str(name) => Err(CodecError::new(path, format!("未知的 enum 分支 `{name}`"))),
             _ => Err(dec_mismatch(ty, jv, path)),
         },
@@ -686,33 +780,51 @@ fn dec_named(ty: &XType, def: &XDef, jv: &JVal, path: &str) -> Result<Value> {
             let JVal::Arr(items) = jv else {
                 return Err(dec_mismatch(ty, jv, path));
             };
-            let mut picked = vec![false; names.len()];
+            let mut given = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 let JVal::Str(f) = item else {
                     return Err(dec_mismatch(&XType::String, item, &format!("{path}[{i}]")));
                 };
-                let Some(idx) = names.iter().position(|n| n == f) else {
-                    return Err(CodecError::new(
-                        format!("{path}[{i}]"),
-                        format!("未知的标志 `{f}`"),
-                    ));
-                };
-                if picked[idx] {
-                    return Err(CodecError::new(
-                        format!("{path}[{i}]"),
-                        format!("标志 `{f}` 重复"),
-                    ));
-                }
-                picked[idx] = true;
+                given.push(f.as_str());
             }
+            let ordered = order_flags(names, given.into_iter(), open, |i| format!("{path}[{i}]"))
+                .map_err(|e| {
+                CodecError::new(e.path, e.message.replace("类型中没有标志", "未知的标志"))
+            })?;
             Ok(Value::Flags(
-                names
-                    .iter()
-                    .zip(&picked)
-                    .filter(|(_, on)| **on)
-                    .map(|(n, _)| n.clone())
-                    .collect(),
+                ordered.into_iter().map(str::to_string).collect(),
             ))
         }
+        _ => unreachable!("dec_choice 只处理 variant、enum、flags"),
     }
+}
+
+fn jval_to_raw(jv: &JVal, path: &str) -> Result<RawValue> {
+    Ok(match jv {
+        JVal::Null => RawValue::Null,
+        JVal::Bool(b) => RawValue::Bool(*b),
+        JVal::Int(i) => ciborium::value::Integer::try_from(*i)
+            .map(RawValue::Integer)
+            .map_err(|_| CodecError::new(path, format!("整数 {i} 超出 CBOR 整数的取值范围")))?,
+        JVal::Float(x) => RawValue::Float(*x),
+        JVal::Str(s) => RawValue::Text(s.clone()),
+        JVal::Arr(items) => RawValue::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, x)| jval_to_raw(x, &format!("{path}[{i}]")))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        JVal::Obj(entries) => RawValue::Map(
+            entries
+                .iter()
+                .map(|(k, x)| {
+                    Ok((
+                        RawValue::Text(k.clone()),
+                        jval_to_raw(x, &format!("{path}.{k}"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    })
 }

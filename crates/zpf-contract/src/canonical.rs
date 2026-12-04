@@ -139,27 +139,43 @@ fn write_def(out: &mut String, d: &XDef) {
             write_array(out, fields, |o, (n, t)| write_named_type(o, n, Some(t)));
             out.push('}');
         }
-        XDef::Variant(cases) => {
-            out.push_str("{\"variant\":");
-            write_array(out, cases, |o, (n, t)| write_named_type(o, n, t.as_ref()));
-            out.push('}');
-        }
-        XDef::Enum(names) => {
-            out.push_str("{\"enum\":");
-            write_array(out, names, |o, n| write_str(o, n));
-            out.push('}');
-        }
-        XDef::Flags(names) => {
-            out.push_str("{\"flags\":");
-            write_array(out, names, |o, n| write_str(o, n));
-            out.push('}');
-        }
         XDef::Alias(t) => {
             out.push_str("{\"alias\":");
             write_type(out, t);
             out.push('}');
         }
+        XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => write_choice(out, d, false),
+        XDef::Open(inner) => write_choice(out, inner, true),
     }
+}
+
+/// 写出 variant、enum、flags；开放类型多一个 `"open":true` 键（封闭类型不写，旧指纹不变）。
+/// 键按字典序：enum、flags、open、variant。
+fn write_choice(out: &mut String, d: &XDef, open: bool) {
+    match d {
+        XDef::Variant(cases) => {
+            out.push_str(if open {
+                "{\"open\":true,\"variant\":"
+            } else {
+                "{\"variant\":"
+            });
+            write_array(out, cases, |o, (n, t)| write_named_type(o, n, t.as_ref()));
+        }
+        XDef::Enum(names) | XDef::Flags(names) => {
+            out.push_str(if matches!(d, XDef::Enum(_)) {
+                "{\"enum\":"
+            } else {
+                "{\"flags\":"
+            });
+            write_array(out, names, |o, n| write_str(o, n));
+            if open {
+                out.push_str(",\"open\":true");
+            }
+        }
+        // 展开器保证 Open 只包 variant、enum、flags，且不会嵌套。
+        _ => unreachable!("write_choice 只处理 variant、enum、flags"),
+    }
+    out.push('}');
 }
 
 fn write_wrapped(out: &mut String, key: &str, t: &XType) {
@@ -356,6 +372,25 @@ fn read_boxed(v: &Value, path: &str) -> Result<Box<XType>> {
 
 fn read_def(v: &Value, path: &str) -> Result<XDef> {
     let obj = as_object(v, path)?;
+    if let Some(flag) = obj.get("open") {
+        // 开放类型：`open` 只能是 true，其余恰好一个 variant、enum 或 flags 键。
+        if flag != &Value::Bool(true) {
+            return Err(ContractError::new(join(path, "open"), "只能为 true"));
+        }
+        let rest: Map<String, Value> = obj
+            .iter()
+            .filter(|(k, _)| k.as_str() != "open")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let inner = read_def(&Value::Object(rest), path)?;
+        return match inner {
+            XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => Ok(XDef::Open(Box::new(inner))),
+            _ => Err(ContractError::new(
+                path,
+                "`open` 只能与 variant、enum、flags 一起出现",
+            )),
+        };
+    }
     let (key, val) = single_entry(obj, path)?;
     let p = join(path, key);
     let strings = |val: &Value| {

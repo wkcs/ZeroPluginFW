@@ -5,7 +5,7 @@
 //! 引用关系，也与 `wit-parser` 的内部 id 无关。
 
 use crate::error::{ContractError, Result};
-use crate::model::{Contract, FuncKind, Type, TypeDefKind, TypeRef};
+use crate::model::{Contract, FuncKind, Type, TypeDef, TypeDefKind, TypeRef};
 
 /// 展开后的接口。
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +42,24 @@ pub enum XDef {
     Flags(Vec<String>),
     /// 类型别名。
     Alias(XType),
+    /// 标注了 `@open` 的开放类型（ADR-015）。内层只会是 [`XDef::Variant`]、[`XDef::Enum`]
+    /// 或 [`XDef::Flags`]，不会嵌套 `Open`。
+    Open(Box<XDef>),
+}
+
+impl XDef {
+    /// 是否是开放类型。
+    pub fn is_open(&self) -> bool {
+        matches!(self, XDef::Open(_))
+    }
+
+    /// 剥掉 `Open` 包装，返回内层定义与是否开放。
+    pub fn peel(&self) -> (&XDef, bool) {
+        match self {
+            XDef::Open(inner) => (inner, true),
+            other => (other, false),
+        }
+    }
 }
 
 /// 展开后的类型表达式，不含任何对命名类型的引用。
@@ -145,7 +163,7 @@ impl Contract {
                 interface: interface.to_string(),
                 name: t.name.clone(),
             });
-            let def = ex.def(&t.kind, &path);
+            let def = ex.def(t, &path);
             ex.stack.pop();
             types.push(ExpandedTypeDef {
                 name: t.name.clone(),
@@ -190,7 +208,21 @@ struct Expander<'a> {
 }
 
 impl Expander<'_> {
-    fn def(&mut self, kind: &TypeDefKind, path: &str) -> Result<XDef> {
+    fn def(&mut self, td: &TypeDef, path: &str) -> Result<XDef> {
+        let inner = self.kind(&td.kind, path)?;
+        if !td.open {
+            return Ok(inner);
+        }
+        match inner {
+            XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => Ok(XDef::Open(Box::new(inner))),
+            _ => Err(ContractError::new(
+                path,
+                "`@open` 只能标注在 variant、enum、flags 上",
+            )),
+        }
+    }
+
+    fn kind(&mut self, kind: &TypeDefKind, path: &str) -> Result<XDef> {
         Ok(match kind {
             TypeDefKind::Record(fields) => XDef::Record(
                 fields
@@ -280,7 +312,7 @@ impl Expander<'_> {
                     )
                 })?;
                 self.stack.push(r.clone());
-                let inner = self.def(&def.kind, &format!("{path}<{}>", r.name));
+                let inner = self.def(def, &format!("{path}<{}>", r.name));
                 self.stack.pop();
                 XType::Named {
                     name: r.name.clone(),

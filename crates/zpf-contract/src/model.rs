@@ -42,6 +42,8 @@ pub struct TypeDef {
     pub docs: String,
     /// 类型定义。
     pub kind: TypeDefKind,
+    /// 文档里是否标注了 `@open`（开放变体，见 ADR-015）。只可能出现在 variant、enum、flags 上。
+    pub open: bool,
 }
 
 /// 命名类型的定义。

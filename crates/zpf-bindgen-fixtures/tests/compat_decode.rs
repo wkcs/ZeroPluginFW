@@ -114,3 +114,83 @@ fn 缺失非_option_字段或未知分支则失败() {
         "未知的有载荷分支"
     );
 }
+
+// ───────────────────────────── ADR-015 开放变体 ─────────────────────────────
+
+#[test]
+fn 开放类型_v1_与_v2_互通且未知分支透传逐字节一致() {
+    use zpf_bindgen_fixtures::open_v1::zpf_events::feed as v1;
+    use zpf_bindgen_fixtures::open_v2::zpf_events::feed as v2;
+    use zpf_codec::serde_support::to_vec;
+    use zpf_contract::{classify, is_minor_compatible_subset, Change, ExpandedInterface};
+
+    let tree_v1 = ExpandedInterface::from_canonical_json(v1::CONTRACT_TREE).unwrap();
+    let tree_v2 = ExpandedInterface::from_canonical_json(v2::CONTRACT_TREE).unwrap();
+    assert_eq!(classify(&tree_v1, &tree_v2), Change::Minor);
+    assert!(is_minor_compatible_subset(&tree_v1, &tree_v2));
+    assert!(!is_minor_compatible_subset(&tree_v2, &tree_v1));
+
+    // 1. 开放 variant：新增的无载荷分支与嵌套载荷分支经 v1 转发后逐字节不变。
+    for msg in [
+        v2::Event::Text("hello".into()),
+        v2::Event::Heartbeat,
+        v2::Event::Metric(v2::MetricData {
+            count: u64::MAX,
+            ratio: -0.25,
+            raw: vec![0xca, 0xfe, 0x00, 0x01],
+        }),
+        v2::Event::Done,
+    ] {
+        let wire = to_vec(&msg).unwrap();
+        let seen: v1::Event = from_slice(&wire).expect("v1 消费者应能解码 v2 的全部开放分支");
+        match (&msg, &seen) {
+            (v2::Event::Heartbeat, v1::Event::Unknown(u)) => {
+                assert_eq!(u.case, "heartbeat");
+                assert!(u.payload.is_none());
+            }
+            (v2::Event::Metric(_), v1::Event::Unknown(u)) => {
+                assert_eq!(u.case, "metric");
+                assert!(u.payload.is_some());
+            }
+            (v2::Event::Text(a), v1::Event::Text(b)) => assert_eq!(a, b),
+            (v2::Event::Done, v1::Event::Done) => {}
+            other => panic!("意外的解码配对：{other:?}"),
+        }
+        let forwarded = to_vec(&seen).unwrap();
+        assert_eq!(forwarded, wire, "v1 透传未知分支必须逐字节一致");
+        assert_eq!(from_slice::<v2::Event>(&forwarded).unwrap(), msg);
+    }
+
+    // 2. 开放 enum：新增分支解码为 Unknown(String) 并原样写回。
+    let wire_stage = to_vec(&v2::Stage::Archived).unwrap();
+    let stage_v1: v1::Stage = from_slice(&wire_stage).unwrap();
+    assert_eq!(stage_v1, v1::Stage::Unknown("archived".into()));
+    assert_eq!(to_vec(&stage_v1).unwrap(), wire_stage);
+    assert_eq!(
+        from_slice::<v2::Stage>(&to_vec(&stage_v1).unwrap()).unwrap(),
+        v2::Stage::Archived
+    );
+
+    // 3. 开放 flags：已知位照常工作，未知标志保留在 unknown() 中并透传回 v2。
+    let caps_v2 = v2::Caps::READ | v2::Caps::COMPRESS;
+    let wire_caps = to_vec(&caps_v2).unwrap();
+    let mut caps_v1: v1::Caps = from_slice(&wire_caps).unwrap();
+    assert!(caps_v1.contains(v1::Caps::READ));
+    assert!(!caps_v1.contains(v1::Caps::WRITE));
+    assert_eq!(caps_v1.unknown(), &["compress".to_string()]);
+    assert!(!caps_v1.is_empty());
+    assert_eq!(to_vec(&caps_v1).unwrap(), wire_caps);
+    assert_eq!(
+        from_slice::<v2::Caps>(&to_vec(&caps_v1).unwrap()).unwrap(),
+        caps_v2
+    );
+
+    // 开放 flags 的位运算与去重。
+    let other_v1 = caps_v1.clone();
+    assert!(caps_v1.contains(&other_v1));
+    caps_v1 |= v1::Caps::WRITE;
+    assert!(caps_v1.contains(v1::Caps::all()));
+    caps_v1.remove(&other_v1);
+    assert_eq!(caps_v1, v1::Caps::WRITE);
+    assert!(caps_v1.unknown().is_empty());
+}

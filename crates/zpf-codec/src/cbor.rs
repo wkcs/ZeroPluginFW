@@ -7,6 +7,7 @@
 use ciborium::value::Value as CValue;
 
 use crate::error::{CodecError, Result};
+use crate::serde_support::{check_raw, RawValue};
 use crate::value::Value;
 use zpf_contract::{XDef, XType};
 
@@ -115,6 +116,7 @@ fn value_label(v: &Value) -> &'static str {
         Value::Flags(_) => "Flags",
         Value::Result(_) => "Result",
         Value::Handle(_) => "Handle",
+        Value::Raw(_) => "Raw",
     }
 }
 
@@ -407,13 +409,41 @@ fn enc_named(ty: &XType, def: &XDef, v: &Value, path: &str, out: &mut Vec<u8>) -
             write_sorted_map(out, entries);
             Ok(())
         }
+        XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => {
+            enc_choice(ty, def, v, path, out, false)
+        }
+        XDef::Open(inner) => enc_choice(ty, inner, v, path, out, true),
+    }
+}
+
+/// variant、enum、flags 的编码；`open` 为真时允许未知分支（ADR-015）。
+fn enc_choice(
+    ty: &XType,
+    def: &XDef,
+    v: &Value,
+    path: &str,
+    out: &mut Vec<u8>,
+    open: bool,
+) -> Result<()> {
+    match def {
         XDef::Variant(cases) => {
             let Value::Variant { case, payload } = v else {
                 return Err(enc_mismatch(ty, v, path));
             };
             let child = format!("{path}.{case}");
             let Some((_, decl)) = cases.iter().find(|(n, _)| n == case) else {
-                return Err(CodecError::new(child, "类型中没有这个分支"));
+                if !open {
+                    return Err(CodecError::new(child, "类型中没有这个分支"));
+                }
+                match unknown_payload(payload.as_deref(), &child)? {
+                    None => write_text(out, case),
+                    Some(raw) => {
+                        write_head(out, 5, 1);
+                        write_text(out, case);
+                        write_raw(out, raw, &child)?;
+                    }
+                }
+                return Ok(());
             };
             match (decl, payload) {
                 (None, None) => write_text(out, case),
@@ -433,7 +463,7 @@ fn enc_named(ty: &XType, def: &XDef, v: &Value, path: &str, out: &mut Vec<u8>) -
             let Value::Enum(name) = v else {
                 return Err(enc_mismatch(ty, v, path));
             };
-            if !names.contains(name) {
+            if !open && !names.contains(name) {
                 return Err(CodecError::new(path, format!("类型中没有分支 `{name}`")));
             }
             write_text(out, name);
@@ -443,25 +473,109 @@ fn enc_named(ty: &XType, def: &XDef, v: &Value, path: &str, out: &mut Vec<u8>) -
             let Value::Flags(set) = v else {
                 return Err(enc_mismatch(ty, v, path));
             };
-            let mut picked = vec![false; names.len()];
-            for f in set {
-                let Some(idx) = names.iter().position(|n| n == f) else {
-                    return Err(CodecError::new(path, format!("类型中没有标志 `{f}`")));
-                };
-                if picked[idx] {
-                    return Err(CodecError::new(path, format!("标志 `{f}` 重复")));
-                }
-                picked[idx] = true;
-            }
-            write_head(out, 4, picked.iter().filter(|b| **b).count() as u64);
-            for (name, on) in names.iter().zip(&picked) {
-                if *on {
-                    write_text(out, name);
-                }
+            let ordered = order_flags(names, set.iter().map(String::as_str), open, |_| {
+                path.to_string()
+            })?;
+            write_head(out, 4, ordered.len() as u64);
+            for name in ordered {
+                write_text(out, name);
             }
             Ok(())
         }
+        _ => unreachable!("enc_choice 只处理 variant、enum、flags"),
     }
+}
+
+/// 未知分支的载荷：只能没有，或者是通过 [`check_raw`] 的 [`Value::Raw`]。
+pub(crate) fn unknown_payload<'a>(
+    payload: Option<&'a Value>,
+    path: &str,
+) -> Result<Option<&'a RawValue>> {
+    match payload {
+        None => Ok(None),
+        Some(Value::Raw(raw)) => {
+            check_raw(raw).map_err(|e| join_raw_error(path, e))?;
+            Ok(Some(raw))
+        }
+        Some(other) => Err(CodecError::new(
+            path,
+            format!(
+                "类型中没有这个分支；未知分支的载荷必须是 Raw，实际是 {}",
+                value_label(other)
+            ),
+        )),
+    }
+}
+
+/// 把 [`check_raw`] 给出的相对路径接到 `base` 后面。
+pub(crate) fn join_raw_error(base: &str, e: CodecError) -> CodecError {
+    CodecError::new(format!("{base}{}", e.path), e.message)
+}
+
+/// 校验 flags 的名字并排好顺序：已知标志按声明顺序，开放 flags 的未知标志排在后面、
+/// 保持给出的顺序。名字重复、或封闭 flags 出现未知名字时报错；`at(i)` 给出第 i 个名字的路径。
+pub(crate) fn order_flags<'a>(
+    names: &'a [String],
+    given: impl Iterator<Item = &'a str>,
+    open: bool,
+    at: impl Fn(usize) -> String,
+) -> Result<Vec<&'a str>> {
+    let mut picked = vec![false; names.len()];
+    let mut unknown: Vec<&str> = Vec::new();
+    for (i, f) in given.enumerate() {
+        match names.iter().position(|n| n == f) {
+            Some(idx) if picked[idx] => {
+                return Err(CodecError::new(at(i), format!("标志 `{f}` 重复")));
+            }
+            Some(idx) => picked[idx] = true,
+            None if !open => {
+                return Err(CodecError::new(at(i), format!("类型中没有标志 `{f}`")));
+            }
+            None if unknown.contains(&f) => {
+                return Err(CodecError::new(at(i), format!("标志 `{f}` 重复")));
+            }
+            None => unknown.push(f),
+        }
+    }
+    let mut out: Vec<&str> = names
+        .iter()
+        .zip(&picked)
+        .filter(|(_, on)| **on)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    out.extend(unknown);
+    Ok(out)
+}
+
+/// 写出未知载荷：map 保持原有的条目顺序，整数、长度与浮点用最短形式（与 `ciborium` 序列化
+/// [`RawValue`] 的输出一致，见 `serde_support::to_vec`）。调用方已用 [`check_raw`] 校验过。
+fn write_raw(out: &mut Vec<u8>, v: &RawValue, path: &str) -> Result<()> {
+    match v {
+        RawValue::Integer(i) => write_int(out, i128::from(*i)),
+        RawValue::Bytes(b) => {
+            write_head(out, 2, b.len() as u64);
+            out.extend_from_slice(b);
+        }
+        RawValue::Float(x) => write_float(out, *x),
+        RawValue::Text(s) => write_text(out, s),
+        RawValue::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
+        RawValue::Null => out.push(0xf6),
+        RawValue::Array(items) => {
+            write_head(out, 4, items.len() as u64);
+            for x in items {
+                write_raw(out, x, path)?;
+            }
+        }
+        RawValue::Map(entries) => {
+            write_head(out, 5, entries.len() as u64);
+            for (k, x) in entries {
+                write_raw(out, k, path)?;
+                write_raw(out, x, path)?;
+            }
+        }
+        _ => return Err(CodecError::new(path, "未知分支的载荷含无法编码的 CBOR 值")),
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +801,14 @@ fn dec_named(ty: &XType, def: &XDef, cv: &CValue, path: &str) -> Result<Value> {
             }
             Ok(Value::Record(out))
         }
+        XDef::Variant(_) | XDef::Enum(_) | XDef::Flags(_) => dec_choice(ty, def, cv, path, false),
+        XDef::Open(inner) => dec_choice(ty, inner, cv, path, true),
+    }
+}
+
+/// variant、enum、flags 的解码；`open` 为真时未知分支保留下来（ADR-015）。
+fn dec_choice(ty: &XType, def: &XDef, cv: &CValue, path: &str, open: bool) -> Result<Value> {
+    match def {
         XDef::Variant(cases) => {
             if let CValue::Text(name) = cv {
                 return match cases.iter().find(|(n, _)| n == name) {
@@ -698,6 +820,10 @@ fn dec_named(ty: &XType, def: &XDef, cv: &CValue, path: &str) -> Result<Value> {
                         format!("{path}.{name}"),
                         "该分支有载荷，必须编码为单键 map",
                     )),
+                    None if open => Ok(Value::Variant {
+                        case: name.clone(),
+                        payload: None,
+                    }),
                     None => Err(CodecError::new(
                         path,
                         format!("未知的 variant 分支 `{name}`"),
@@ -714,6 +840,13 @@ fn dec_named(ty: &XType, def: &XDef, cv: &CValue, path: &str) -> Result<Value> {
                     payload: Some(Box::new(dec(t, payload, &child)?)),
                 }),
                 Some((_, None)) => Err(CodecError::new(child, "该分支没有载荷，必须编码为文本")),
+                None if open => {
+                    check_raw(payload).map_err(|e| join_raw_error(&child, e))?;
+                    Ok(Value::Variant {
+                        case: key.to_string(),
+                        payload: Some(Box::new(Value::Raw(payload.clone()))),
+                    })
+                }
                 None => Err(CodecError::new(
                     path,
                     format!("未知的 variant 分支 `{key}`"),
@@ -721,7 +854,7 @@ fn dec_named(ty: &XType, def: &XDef, cv: &CValue, path: &str) -> Result<Value> {
             }
         }
         XDef::Enum(names) => match cv {
-            CValue::Text(name) if names.contains(name) => Ok(Value::Enum(name.clone())),
+            CValue::Text(name) if open || names.contains(name) => Ok(Value::Enum(name.clone())),
             CValue::Text(name) => Err(CodecError::new(path, format!("未知的 enum 分支 `{name}`"))),
             _ => Err(dec_mismatch(ty, cv, path)),
         },
@@ -729,33 +862,21 @@ fn dec_named(ty: &XType, def: &XDef, cv: &CValue, path: &str) -> Result<Value> {
             let CValue::Array(items) = cv else {
                 return Err(dec_mismatch(ty, cv, path));
             };
-            let mut picked = vec![false; names.len()];
+            let mut given = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 let CValue::Text(f) = item else {
                     return Err(dec_mismatch(&XType::String, item, &format!("{path}[{i}]")));
                 };
-                let Some(idx) = names.iter().position(|n| n == f) else {
-                    return Err(CodecError::new(
-                        format!("{path}[{i}]"),
-                        format!("未知的标志 `{f}`"),
-                    ));
-                };
-                if picked[idx] {
-                    return Err(CodecError::new(
-                        format!("{path}[{i}]"),
-                        format!("标志 `{f}` 重复"),
-                    ));
-                }
-                picked[idx] = true;
+                given.push(f.as_str());
             }
+            let ordered = order_flags(names, given.into_iter(), open, |i| format!("{path}[{i}]"))
+                .map_err(|e| {
+                CodecError::new(e.path, e.message.replace("类型中没有标志", "未知的标志"))
+            })?;
             Ok(Value::Flags(
-                names
-                    .iter()
-                    .zip(&picked)
-                    .filter(|(_, on)| **on)
-                    .map(|(n, _)| n.clone())
-                    .collect(),
+                ordered.into_iter().map(str::to_string).collect(),
             ))
         }
+        _ => unreachable!("dec_choice 只处理 variant、enum、flags"),
     }
 }

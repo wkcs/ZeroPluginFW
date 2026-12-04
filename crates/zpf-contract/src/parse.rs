@@ -80,17 +80,23 @@ impl Cx<'_> {
     }
 
     fn interface(&self, name: &str, iface: &wp::Interface) -> Result<Interface> {
+        let docs = docs_text(&iface.docs);
+        reject_open(&docs, name, "接口")?;
         let mut types = Vec::new();
         let mut resources = Vec::new();
         for (tname, tid) in &iface.types {
             let td = &self.resolve.types[*tid];
             let path = format!("{name}.{tname}");
             match &td.kind {
-                wp::TypeDefKind::Resource => resources.push(tname.clone()),
+                wp::TypeDefKind::Resource => {
+                    reject_open(&docs_text(&td.docs), &path, " resource ")?;
+                    resources.push(tname.clone());
+                }
                 // `use` 进来的类型：是指向另一个接口里原类型的别名，不属于本接口。
                 wp::TypeDefKind::Type(wp::Type::Id(origin)) if self.is_use_alias(*tid, *origin) => {
                 }
                 wp::TypeDefKind::Record(r) => {
+                    reject_open(&docs_text(&td.docs), &path, " record ")?;
                     let fields = r
                         .fields
                         .iter()
@@ -130,6 +136,7 @@ impl Cx<'_> {
                 }
                 // 其余（`type x = list<u8>` 之类）都是别名。
                 other => {
+                    reject_open(&docs_text(&td.docs), &path, "类型别名")?;
                     let ty = self.structural(other, &path)?;
                     types.push(typedef(tname, td, TypeDefKind::Alias(ty)));
                 }
@@ -144,7 +151,7 @@ impl Cx<'_> {
 
         Ok(Interface {
             name: name.to_string(),
-            docs: docs_text(&iface.docs),
+            docs,
             types,
             resources,
             functions,
@@ -220,6 +227,7 @@ impl Cx<'_> {
         };
 
         let docs = docs_text(&f.docs);
+        reject_open(&docs, &path, "函数")?;
         let idempotent = is_idempotent(&docs);
         Ok(Function {
             name: item,
@@ -419,10 +427,13 @@ impl Cx<'_> {
 }
 
 fn typedef(name: &str, td: &wp::TypeDef, kind: TypeDefKind) -> TypeDef {
+    let docs = docs_text(&td.docs);
+    let open = has_annotation(&docs, OPEN);
     TypeDef {
         name: name.to_string(),
-        docs: docs_text(&td.docs),
+        docs,
         kind,
+        open,
     }
 }
 
@@ -430,14 +441,35 @@ fn docs_text(docs: &wp::Docs) -> String {
     docs.contents.clone().unwrap_or_default()
 }
 
+/// 开放变体注解（ADR-015）。
+const OPEN: &str = "@open";
+/// 幂等函数注解。
+const IDEMPOTENT: &str = "@idempotent";
+
 /// 文档里有以 `@idempotent` 开头的一行（忽略前导空白与 `///`）。
 fn is_idempotent(docs: &str) -> bool {
+    has_annotation(docs, IDEMPOTENT)
+}
+
+/// 文档里有以 `annotation` 开头的一行（忽略前导空白与 `///`），且注解后为空或空白。
+fn has_annotation(docs: &str, annotation: &str) -> bool {
     docs.lines().any(|line| {
         let line = line.trim_start();
         let line = line.strip_prefix("///").unwrap_or(line).trim_start();
-        match line.strip_prefix("@idempotent") {
+        match line.strip_prefix(annotation) {
             Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
             None => false,
         }
     })
+}
+
+/// `@open` 只能标注在 variant、enum、flags 上；出现在其他位置时报错。
+fn reject_open(docs: &str, path: &str, what: &str) -> Result<()> {
+    if has_annotation(docs, OPEN) {
+        return Err(ContractError::new(
+            path,
+            format!("`@open` 只能标注在 variant、enum、flags 上，不能标注在{what}上"),
+        ));
+    }
+    Ok(())
 }

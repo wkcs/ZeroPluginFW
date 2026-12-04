@@ -1,0 +1,46 @@
+package zpf:events@1.1.0;
+
+/// 开放类型演进夹具（v2）：相对 v1 新增了开放分支与标志。
+interface feed {
+  resource cursor {
+    position: func() -> u32;
+  }
+
+  record metric-data {
+    count: u64,
+    raw: list<u8>,
+    ratio: f64,
+  }
+
+  /// @open
+  variant event {
+    text(string),
+    metric(metric-data),
+    heartbeat,
+    done,
+  }
+
+  /// @open
+  variant cursor-op {
+    inspect(borrow<cursor>),
+    seek(u32),
+    reset,
+  }
+
+  /// @open
+  enum stage {
+    init,
+    running,
+    archived,
+  }
+
+  /// @open
+  flags caps {
+    read,
+    write,
+    compress,
+  }
+
+  next: func(s: stage, c: caps) -> event;
+  apply: func(op: cursor-op) -> u32;
+}

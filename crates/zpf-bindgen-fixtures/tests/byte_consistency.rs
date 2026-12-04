@@ -379,3 +379,60 @@ fn session_绑定已生成() {
     let _ = ChatClient::duplex;
     let _ = ChatClient::duplex_result;
 }
+
+#[test]
+fn 开放类型的已知与未知随机值都与动态路径逐字节相同() {
+    use zpf_bindgen_fixtures::open_v1::zpf_events::feed::{Caps, Event, Stage, __FeedNextArgs};
+
+    let open_contract = zpf_contract::parse_dir(&common::manifest().join("contracts/open-v1"))
+        .expect("解析 open-v1 契约");
+    let expanded = open_contract
+        .expand_interface("zpf:events", "feed")
+        .expect("展开 zpf:events/feed");
+
+    let mut items: Vec<Target> = Vec::new();
+    for t in &expanded.types {
+        let go: fn(&str, &XType, &Value) = match t.name.as_str() {
+            "event" => check::<Event>,
+            "stage" => check::<Stage>,
+            "caps" => check::<Caps>,
+            // cursor-op 含资源句柄，由句柄测试覆盖。
+            "cursor-op" => continue,
+            other => panic!("未覆盖的开放类型 {other}"),
+        };
+        items.push(Target {
+            label: format!("zpf:events/feed.{}", t.name),
+            ty: XType::Named {
+                name: t.name.clone(),
+                def: Box::new(t.def.clone()),
+            },
+            go,
+        });
+    }
+    let next = expanded
+        .functions
+        .iter()
+        .find(|f| f.name == "next")
+        .unwrap();
+    items.push(Target {
+        label: "zpf:events/feed.next 参数".into(),
+        ty: args_type(next),
+        go: check::<__FeedNextArgs>,
+    });
+
+    let mut config = ProptestConfig::with_cases(48);
+    config.failure_persistence = None;
+    let mut runner = TestRunner::new(config);
+    for target in items {
+        let ty = target.ty.clone();
+        let go = target.go;
+        let label = target.label.clone();
+        let strategy = value_strategy(&ty);
+        if let Err(e) = runner.run(&strategy, move |v| {
+            go(&label, &ty, &v);
+            Ok(())
+        }) {
+            panic!("{}", describe(&target.label, e));
+        }
+    }
+}
