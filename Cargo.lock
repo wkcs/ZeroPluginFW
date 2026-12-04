@@ -4214,6 +4214,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-plan"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "proptest",
+ "semver",
+ "serde",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.23",
+ "tracing",
+ "zpf-contract",
+ "zpf-kernel",
+ "zpf-pack",
+]
+
+[[package]]
 name = "zpf-plugin-host"
 version = "0.1.0"
 dependencies = [

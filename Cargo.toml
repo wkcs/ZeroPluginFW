@@ -24,6 +24,7 @@ members = [
     "crates/zpf-loader-proc",
     "crates/zpf-loader-wasm",
     "crates/zpf-pack",
+    "crates/zpf-plan",
     "crates/zpf-plugin-host",
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
@@ -89,6 +90,7 @@ zpf-loader-js = { path = "crates/zpf-loader-js" }
 zpf-loader-proc = { path = "crates/zpf-loader-proc" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
 zpf-pack = { path = "crates/zpf-pack" }
+zpf-plan = { path = "crates/zpf-plan" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
 zpf-sdk-wasm = { path = "crates/zpf-sdk-wasm" }

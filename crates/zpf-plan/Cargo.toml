@@ -1,0 +1,22 @@
+[package]
+name = "zpf-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zpf 规划期依赖求解器（PubGrub 回溯求解）、能力检查、锁文件与分层应用配置"
+
+[dependencies]
+blake3.workspace = true
+semver.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+zpf-contract.workspace = true
+zpf-kernel = { path = "../zpf-kernel" }
+zpf-pack.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
