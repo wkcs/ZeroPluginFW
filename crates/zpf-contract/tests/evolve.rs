@@ -313,3 +313,134 @@ fn different_interface_names_are_major() {
     b.name = "other".into();
     assert_eq!(classify(&a, &b), Change::Major);
 }
+
+// ───────────────────────────── ADR-015 开放变体 ─────────────────────────────
+
+#[test]
+fn adr_015_open_evolution_rules_table() {
+    let cases: Vec<(&str, String, String, Change)> = vec![
+        (
+            "开放 variant 相同（顺序不同）",
+            wrap("/// @open\nvariant v { a(u8), b }\nf: func(x: v);"),
+            wrap("/// @open\nvariant v { b, a(u8) }\nf: func(x: v);"),
+            Change::Identical,
+        ),
+        (
+            "开放 variant 新增无载荷分支",
+            wrap("/// @open\nvariant v { a, b }\nf: func(x: v);"),
+            wrap("/// @open\nvariant v { a, b, c }\nf: func(x: v);"),
+            Change::Minor,
+        ),
+        (
+            "开放 variant 新增有载荷分支",
+            wrap("/// @open\nvariant v { a(string) }\nf: func() -> v;"),
+            wrap("record meta { tokens: u32 }\n/// @open\nvariant v { a(string), done(meta) }\nf: func() -> v;"),
+            Change::Minor,
+        ),
+        (
+            "开放 enum 新增分支",
+            wrap("/// @open\nenum e { a }\nf: func(x: e);"),
+            wrap("/// @open\nenum e { a, b }\nf: func(x: e);"),
+            Change::Minor,
+        ),
+        (
+            "开放 flags 新增标志",
+            wrap("/// @open\nflags p { r }\nf: func(x: p);"),
+            wrap("/// @open\nflags p { r, w }\nf: func(x: p);"),
+            Change::Minor,
+        ),
+        (
+            "开放 variant 删除分支",
+            wrap("/// @open\nvariant v { a, b }\nf: func(x: v);"),
+            wrap("/// @open\nvariant v { a }\nf: func(x: v);"),
+            Change::Major,
+        ),
+        (
+            "开放 variant 重命名分支",
+            wrap("/// @open\nvariant v { a(u8) }\nf: func(x: v);"),
+            wrap("/// @open\nvariant v { b(u8) }\nf: func(x: v);"),
+            Change::Major,
+        ),
+        (
+            "开放 enum 删除分支",
+            wrap("/// @open\nenum e { a, b }\nf: func(x: e);"),
+            wrap("/// @open\nenum e { a }\nf: func(x: e);"),
+            Change::Major,
+        ),
+        (
+            "开放 flags 删除标志",
+            wrap("/// @open\nflags p { r, w }\nf: func(x: p);"),
+            wrap("/// @open\nflags p { r }\nf: func(x: p);"),
+            Change::Major,
+        ),
+        (
+            "封闭 variant 改为开放（不新增分支）",
+            wrap("variant v { a, b(u8) }\nf: func(x: v);"),
+            wrap("/// @open\nvariant v { a, b(u8) }\nf: func(x: v);"),
+            Change::Minor,
+        ),
+        (
+            "封闭 enum 改为开放（不新增分支）",
+            wrap("enum e { a, b }\nf: func(x: e);"),
+            wrap("/// @open\nenum e { a, b }\nf: func(x: e);"),
+            Change::Minor,
+        ),
+        (
+            "封闭 flags 改为开放（不新增标志）",
+            wrap("flags p { r, w }\nf: func(x: p);"),
+            wrap("/// @open\nflags p { r, w }\nf: func(x: p);"),
+            Change::Minor,
+        ),
+        (
+            "封闭改为开放同时新增分支",
+            wrap("variant v { a }\nf: func(x: v);"),
+            wrap("/// @open\nvariant v { a, b }\nf: func(x: v);"),
+            Change::Major,
+        ),
+        (
+            "开放 variant 改为封闭",
+            wrap("/// @open\nvariant v { a, b }\nf: func(x: v);"),
+            wrap("variant v { a, b }\nf: func(x: v);"),
+            Change::Major,
+        ),
+        (
+            "开放 enum 改为封闭",
+            wrap("/// @open\nenum e { a, b }\nf: func(x: e);"),
+            wrap("enum e { a, b }\nf: func(x: e);"),
+            Change::Major,
+        ),
+        (
+            "开放 flags 改为封闭",
+            wrap("/// @open\nflags p { r, w }\nf: func(x: p);"),
+            wrap("flags p { r, w }\nf: func(x: p);"),
+            Change::Major,
+        ),
+        (
+            "开放 variant 新增含 own 句柄的分支",
+            wrap("resource r { constructor(); }\n/// @open\nvariant v { text(string) }\nf: func() -> v;"),
+            wrap("resource r { constructor(); }\n/// @open\nvariant v { text(string), h(own<r>) }\nf: func() -> v;"),
+            Change::Major,
+        ),
+        (
+            "开放 variant 新增嵌套含 borrow 句柄的分支",
+            wrap("resource r { constructor(); }\n/// @open\nvariant v { text(string) }\nf: func(x: v);"),
+            wrap("resource r { constructor(); }\nrecord wrap-r { inner: borrow<r> }\n/// @open\nvariant v { text(string), h(list<wrap-r>) }\nf: func(x: v);"),
+            Change::Major,
+        ),
+    ];
+    for (what, old, new, want) in cases {
+        assert_eq!(classify(&iface(&old), &iface(&new)), want, "{what}");
+    }
+}
+
+#[test]
+fn open_variant_inside_stream_is_minor_compatible_subset() {
+    let v1 = iface(&wrap(
+        "/// @open\nvariant chunk { text(string), done }\nrun: func() -> stream<chunk>;",
+    ));
+    let v2 = iface(&wrap(
+        "/// @open\nvariant chunk { text(string), reasoning(string), done }\nrun: func() -> stream<chunk>;",
+    ));
+    assert!(is_minor_compatible_subset(&v1, &v2));
+    assert!(!is_minor_compatible_subset(&v2, &v1));
+}

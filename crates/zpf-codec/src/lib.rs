@@ -28,7 +28,7 @@ pub mod value;
 pub use error::{CodecError, Result};
 /// 重新导出，生成代码用 `::zpf_codec::serde` 与 `#[serde(crate = "::zpf_codec::serde")]`。
 pub use serde;
-pub use serde_support::{HandleIndex, WitResult};
+pub use serde_support::{HandleIndex, RawValue, UnknownCase, WitResult};
 #[cfg(feature = "dynamic")]
 pub use value::Value;
 

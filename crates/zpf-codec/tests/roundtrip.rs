@@ -86,26 +86,33 @@ fn xtype() -> impl Strategy<Value = XType> {
             }),
             (
                 0..4u8,
+                any::<bool>(),
                 prop::collection::vec(prop::option::of(inner.clone()), 1..4)
             )
-                .prop_map(|(n, cases)| {
+                .prop_map(|(n, open, cases)| {
                     let cases = cases
                         .into_iter()
                         .enumerate()
                         .map(|(i, t)| (format!("c{i}"), t))
                         .collect();
-                    named(format!("t{n}"), XDef::Variant(cases))
+                    let def = XDef::Variant(cases);
+                    named(
+                        format!("t{n}"),
+                        if open { XDef::Open(Box::new(def)) } else { def },
+                    )
                 }),
-            (0..4u8, 1..5usize).prop_map(|(n, count)| {
+            (0..4u8, any::<bool>(), 1..5usize).prop_map(|(n, open, count)| {
+                let def = XDef::Enum((0..count).map(|i| format!("e{i}")).collect());
                 named(
                     format!("t{n}"),
-                    XDef::Enum((0..count).map(|i| format!("e{i}")).collect()),
+                    if open { XDef::Open(Box::new(def)) } else { def },
                 )
             }),
-            (0..4u8, 1..5usize).prop_map(|(n, count)| {
+            (0..4u8, any::<bool>(), 1..5usize).prop_map(|(n, open, count)| {
+                let def = XDef::Flags((0..count).map(|i| format!("b{i}")).collect());
                 named(
                     format!("t{n}"),
-                    XDef::Flags((0..count).map(|i| format!("b{i}")).collect()),
+                    if open { XDef::Open(Box::new(def)) } else { def },
                 )
             }),
             (0..4u8, inner).prop_map(|(n, t)| named(format!("t{n}"), XDef::Alias(t))),
@@ -263,59 +270,114 @@ fn value_strategy(ty: &XType) -> BoxedStrategy<Value> {
             any::<u32>().prop_map(Value::Handle),
         ]
         .boxed(),
-        XType::Named { def, .. } => match &**def {
-            XDef::Alias(inner) => value_strategy(inner),
-            XDef::Record(fields) => fields
+        XType::Named { def, .. } => def_strategy(def, false),
+    }
+}
+
+/// JSON 与 CBOR 共用的原始值（不含字节串、超 2^53 整数与非有限浮点，以保证无 schema 时跨格式等价）。
+fn shared_raw_strategy(depth: usize) -> BoxedStrategy<zpf_codec::RawValue> {
+    use zpf_codec::RawValue;
+    let safe = 1i64 << 53;
+    let leaf = prop_oneof![
+        Just(RawValue::Null),
+        any::<bool>().prop_map(RawValue::Bool),
+        (-safe..=safe).prop_map(|n| RawValue::Integer(n.into())),
+        prop::sample::select(vec![0.5f64, -1.25, 3.125, 1e20]).prop_map(RawValue::Float),
+        any::<String>().prop_map(RawValue::Text),
+    ]
+    .boxed();
+    if depth == 0 {
+        return leaf;
+    }
+    let key = "[a-z][a-z0-9]{0,5}".prop_map(RawValue::Text);
+    prop_oneof![
+        leaf,
+        prop::collection::vec(shared_raw_strategy(depth - 1), 0..3).prop_map(RawValue::Array),
+        prop::collection::vec((key, shared_raw_strategy(depth - 1)), 0..3).prop_map(RawValue::Map),
+    ]
+    .boxed()
+}
+
+fn def_strategy(def: &XDef, open: bool) -> BoxedStrategy<Value> {
+    match def {
+        XDef::Alias(inner) => value_strategy(inner),
+        XDef::Open(inner) => def_strategy(inner, true),
+        XDef::Record(fields) => fields
+            .iter()
+            .map(|(name, fty)| {
+                let name = name.clone();
+                value_strategy(fty).prop_map(move |v| (name.clone(), v))
+            })
+            .collect::<Vec<_>>()
+            .prop_map(Value::Record)
+            .boxed(),
+        XDef::Variant(cases) => {
+            let mut strategies: Vec<BoxedStrategy<Value>> = cases
                 .iter()
-                .map(|(name, fty)| {
+                .map(|(name, payload)| {
                     let name = name.clone();
-                    value_strategy(fty).prop_map(move |v| (name.clone(), v))
-                })
-                .collect::<Vec<_>>()
-                .prop_map(Value::Record)
-                .boxed(),
-            XDef::Variant(cases) => {
-                let strategies: Vec<BoxedStrategy<Value>> = cases
-                    .iter()
-                    .map(|(name, payload)| {
-                        let name = name.clone();
-                        match payload {
-                            None => Just(Value::Variant {
-                                case: name,
-                                payload: None,
+                    match payload {
+                        None => Just(Value::Variant {
+                            case: name,
+                            payload: None,
+                        })
+                        .boxed(),
+                        Some(t) => value_strategy(t)
+                            .prop_map(move |v| Value::Variant {
+                                case: name.clone(),
+                                payload: Some(Box::new(v)),
                             })
                             .boxed(),
-                            Some(t) => value_strategy(t)
-                                .prop_map(move |v| Value::Variant {
-                                    case: name.clone(),
-                                    payload: Some(Box::new(v)),
-                                })
-                                .boxed(),
-                        }
-                    })
-                    .collect();
-                prop::strategy::Union::new(strategies).boxed()
+                    }
+                })
+                .collect();
+            if open {
+                strategies.push(
+                    (
+                        (0..4u8).prop_map(|i| format!("u{i}")),
+                        prop_oneof![
+                            Just(None),
+                            shared_raw_strategy(1).prop_map(|r| Some(Box::new(Value::Raw(r)))),
+                        ],
+                    )
+                        .prop_map(|(case, payload)| Value::Variant { case, payload })
+                        .boxed(),
+                );
             }
-            XDef::Enum(names) => prop::sample::select(names.clone())
+            prop::strategy::Union::new(strategies).boxed()
+        }
+        XDef::Enum(names) => {
+            let known = prop::sample::select(names.clone())
                 .prop_map(Value::Enum)
-                .boxed(),
-            XDef::Flags(names) => {
-                // 取声明顺序的子集
-                let names = names.clone();
-                prop::collection::vec(any::<bool>(), names.len())
-                    .prop_map(move |mask| {
-                        Value::Flags(
-                            names
-                                .iter()
-                                .zip(mask)
-                                .filter(|(_, on)| *on)
-                                .map(|(n, _)| n.clone())
-                                .collect(),
-                        )
+                .boxed();
+            if open {
+                prop_oneof![known, (0..4u8).prop_map(|i| Value::Enum(format!("u{i}")))].boxed()
+            } else {
+                known
+            }
+        }
+        XDef::Flags(names) => {
+            let known_names = names.clone();
+            let base =
+                prop::collection::vec(any::<bool>(), known_names.len()).prop_map(move |mask| {
+                    known_names
+                        .iter()
+                        .zip(mask)
+                        .filter(|(_, on)| *on)
+                        .map(|(n, _)| n.clone())
+                        .collect::<Vec<_>>()
+                });
+            if open {
+                (base, prop::collection::btree_set(0..3u8, 0..3))
+                    .prop_map(|(mut set, extra)| {
+                        set.extend(extra.into_iter().map(|i| format!("u{i}")));
+                        Value::Flags(set)
                     })
                     .boxed()
+            } else {
+                base.prop_map(Value::Flags).boxed()
             }
-        },
+        }
     }
 }
 
@@ -478,6 +540,16 @@ fn collect_shapes(ty: &XType, out: &mut std::collections::BTreeSet<&'static str>
             }
             XDef::Flags(_) => {
                 out.insert("flags");
+            }
+            XDef::Open(inner) => {
+                out.insert("open");
+                collect_shapes(
+                    &XType::Named {
+                        name: "open".into(),
+                        def: inner.clone(),
+                    },
+                    out,
+                );
             }
         },
         XType::F32 => {

@@ -11,6 +11,8 @@ fn main() {
     for (file, rel) in [
         ("types_only.rs", "contracts/types-only"),
         ("session.rs", "contracts/session"),
+        ("open_v1.rs", "contracts/open-v1"),
+        ("open_v2.rs", "contracts/open-v2"),
     ] {
         let contract = manifest.join(rel);
         watch(&contract);

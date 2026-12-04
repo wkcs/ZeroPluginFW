@@ -1,6 +1,6 @@
 //! 契约演进规则判定：把“旧 → 新”两份 [`ExpandedInterface`] 归类为 [`Change`]。
 //!
-//! 规则对应 08 章第 6 节，**没有列出的变更一律按 Major 处理**。判定在每个层级取最大值：
+//! 规则对应 08 章第 6 节与 ADR-015 第 4 小节（开放类型），**没有列出的变更一律按 Major 处理**。判定在每个层级取最大值：
 //! 接口的结果是所有函数、类型、resource 变化中最大的那个；被引用的命名类型
 //! “同名、内部按同一套规则演进”时，按内部的结果算。
 //!
@@ -197,13 +197,26 @@ fn classify_opt(old: Option<&XType>, new: Option<&XType>) -> Change {
 fn classify_def(old: &XDef, new: &XDef) -> Change {
     match (old, new) {
         (XDef::Record(o), XDef::Record(n)) => classify_record(o, n),
+        (XDef::Alias(o), XDef::Alias(n)) => classify_type(o, n),
+        // 开放类型（ADR-015 第 4 小节）。
+        (XDef::Open(o), XDef::Open(n)) => classify_choice(o, n, true),
+        // 封闭改开放：分支集合不变时为 minor（同时新增分支仍按封闭规则为 major）。
+        (o, XDef::Open(n)) => classify_choice(o, n, false).max(Change::Minor),
+        // 开放改封闭：已存在的未知分支会让新消费者解码失败。
+        (XDef::Open(_), _) => Change::Major,
+        (o, n) => classify_choice(o, n, false),
+    }
+}
+
+/// variant、enum、flags 的比较。`open` 为真时按开放类型的规则：新增分支为 minor
+/// （但新增分支的载荷含句柄时为 major：旧端无法以未知分支的形式接收句柄），删除分支为 major。
+/// 封闭类型分支集合不同（含新增）一律 major。分支按名字配对，顺序不比较。
+fn classify_choice(old: &XDef, new: &XDef, open: bool) -> Change {
+    match (old, new) {
         (XDef::Variant(o), XDef::Variant(n)) => {
-            // 分支按名字配对，分支集合不同（含新增）一律 Major；顺序不比较。
             let new_cases: HashMap<&str, &Option<XType>> =
                 n.iter().map(|(k, t)| (k.as_str(), t)).collect();
-            if o.len() != n.len() {
-                return Change::Major;
-            }
+            let old_names: BTreeSet<&str> = o.iter().map(|(k, _)| k.as_str()).collect();
             let mut result = Change::Identical;
             for (name, old_ty) in o {
                 match new_cases.get(name.as_str()) {
@@ -213,6 +226,15 @@ fn classify_def(old: &XDef, new: &XDef) -> Change {
                     }
                 }
             }
+            for (name, ty) in n {
+                if old_names.contains(name.as_str()) {
+                    continue;
+                }
+                if !open || ty.as_ref().is_some_and(has_handle) {
+                    return Change::Major;
+                }
+                result = result.max(Change::Minor);
+            }
             result
         }
         (XDef::Enum(o), XDef::Enum(n)) | (XDef::Flags(o), XDef::Flags(n)) => {
@@ -220,12 +242,39 @@ fn classify_def(old: &XDef, new: &XDef) -> Change {
             let n: BTreeSet<&String> = n.iter().collect();
             if o == n {
                 Change::Identical
+            } else if open && o.is_subset(&n) {
+                Change::Minor
             } else {
                 Change::Major
             }
         }
-        (XDef::Alias(o), XDef::Alias(n)) => classify_type(o, n),
         _ => Change::Major,
+    }
+}
+
+/// 类型里（递归地，穿过命名类型）是否含有句柄（`own<R>` 或 `borrow<R>`）。
+fn has_handle(t: &XType) -> bool {
+    match t {
+        XType::Own(_) | XType::Borrow(_) => true,
+        XType::List(i) | XType::Option(i) | XType::Stream(i) => has_handle(i),
+        XType::Tuple(items) => items.iter().any(has_handle),
+        XType::Result { ok, err } => {
+            ok.as_deref().is_some_and(has_handle) || err.as_deref().is_some_and(has_handle)
+        }
+        XType::Named { def, .. } => def_has_handle(def),
+        _ => false,
+    }
+}
+
+fn def_has_handle(d: &XDef) -> bool {
+    match d {
+        XDef::Record(fields) => fields.iter().any(|(_, t)| has_handle(t)),
+        XDef::Variant(cases) => cases
+            .iter()
+            .any(|(_, t)| t.as_ref().is_some_and(has_handle)),
+        XDef::Enum(_) | XDef::Flags(_) => false,
+        XDef::Alias(t) => has_handle(t),
+        XDef::Open(inner) => def_has_handle(inner),
     }
 }
 

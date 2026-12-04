@@ -287,3 +287,72 @@ fn fingerprint_golden_value_is_pinned() {
         "b54495e6379e60b14c6c9fc11595c7e5cba6d1e047d73b457a063e8a9d597f49"
     );
 }
+
+// ───────────────────────────── ADR-015 开放变体 ─────────────────────────────
+
+#[test]
+fn open_types_canonical_json_sorts_keys_and_omits_open_when_closed() {
+    // 未标注契约不含 "open" 字段（ADR-015 判定标准 2）。
+    assert!(!expanded(SESSION, "types")
+        .to_canonical_json()
+        .contains("\"open\""));
+
+    let wit = r#"
+package test:probe@1.0.0;
+interface types {
+  /// @open
+  variant ev { text(string), done }
+  /// @open
+  enum color { red, green }
+  /// @open
+  flags perm { read, write }
+  variant closed { a }
+}
+interface api {
+  use types.{ev};
+  next: func() -> ev;
+}
+"#;
+    let types = expanded(wit, "types");
+    assert_eq!(
+        types.to_canonical_json(),
+        concat!(
+            r#"{"functions":[],"name":"types","resources":[],"types":["#,
+            r#"{"def":{"open":true,"variant":[{"name":"text","type":"string"},{"name":"done","type":null}]},"name":"ev"},"#,
+            r#"{"def":{"enum":["red","green"],"open":true},"name":"color"},"#,
+            r#"{"def":{"flags":["read","write"],"open":true},"name":"perm"},"#,
+            r#"{"def":{"variant":[{"name":"a","type":null}]},"name":"closed"}"#,
+            r#"]}"#
+        )
+    );
+    assert_eq!(
+        ExpandedInterface::from_canonical_json(&types.to_canonical_json()).unwrap(),
+        types
+    );
+    assert!(types.types[0].def.is_open());
+    assert!(!types.types[3].def.is_open());
+
+    // 跨接口内联后，被引用的开放类型同样保留 open 标记并改变指纹。
+    let api = expanded(wit, "api");
+    let api_closed = expanded(&wit.replace("/// @open", ""), "api");
+    assert_ne!(api.fingerprint(), api_closed.fingerprint());
+    assert_eq!(
+        ExpandedInterface::from_canonical_json(&api.to_canonical_json()).unwrap(),
+        api
+    );
+}
+
+#[test]
+fn from_canonical_json_validates_open_field() {
+    for bad in [
+        r#"{"functions":[],"name":"x","resources":[],"types":[{"def":{"open":false,"variant":[]},"name":"v"}]}"#,
+        r#"{"functions":[],"name":"x","resources":[],"types":[{"def":{"open":1,"variant":[]},"name":"v"}]}"#,
+        r#"{"functions":[],"name":"x","resources":[],"types":[{"def":{"open":true,"record":[]},"name":"r"}]}"#,
+        r#"{"functions":[],"name":"x","resources":[],"types":[{"def":{"alias":"u8","open":true},"name":"a"}]}"#,
+    ] {
+        assert!(
+            ExpandedInterface::from_canonical_json(bad).is_err(),
+            "{bad} 应被拒绝"
+        );
+    }
+}

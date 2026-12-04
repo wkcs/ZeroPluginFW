@@ -1290,3 +1290,109 @@ fn 两个接口的服务端共用一张对象表() {
         "item 的 on_release 要在 local 时放进回调，beta 返回它时也能释放：\n{out}"
     );
 }
+
+// ───────────────────────────── ADR-015 开放变体 ─────────────────────────────
+
+#[test]
+fn 开放类型生成_non_exhaustive_与_unknown_兜底() {
+    let out = gen_ok(
+        "package t:open@1.0.0;\n\
+         interface feed {\n\
+           resource cursor {\n\
+             step: func() -> u32;\n\
+           }\n\
+           /// @open\n\
+           variant event {\n\
+             text(string),\n\
+             done,\n\
+           }\n\
+           /// 只有单元分支的开放 variant\n\
+           /// @open\n\
+           variant only-unit {\n\
+             idle,\n\
+           }\n\
+           /// 只有载荷分支且含 borrow 的开放 variant\n\
+           /// @open\n\
+           variant borrowed-op {\n\
+             peek(borrow<cursor>),\n\
+           }\n\
+           /// @open\n\
+           enum stage {\n\
+             init,\n\
+             ready,\n\
+           }\n\
+           /// @open\n\
+           flags caps {\n\
+             read,\n\
+             write,\n\
+           }\n\
+           variant closed-decision {\n\
+             allow,\n\
+             deny,\n\
+           }\n\
+           apply: func(op: borrowed-op, s: stage, c: caps) -> event;\n\
+         }\n",
+    );
+
+    assert!(
+        out.contains("#[non_exhaustive]\n        pub enum Event {"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Unknown(::zpf_codec::serde_support::UnknownCase),"),
+        "{out}"
+    );
+    assert!(
+        out.contains("只用于接收与透传，业务代码不应主动构造"),
+        "{out}"
+    );
+    assert!(
+        out.contains("impl ::zpf_codec::serde_support::OpenVariant for Event"),
+        "{out}"
+    );
+    assert!(
+        out.contains("impl ::zpf_codec::serde_support::OpenVariant for OnlyUnit"),
+        "{out}"
+    );
+    assert!(
+        out.contains("#[non_exhaustive]\n        pub enum Stage {")
+            && out.contains("Unknown(::std::string::String),"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn unknown(&self) -> &[::std::string::String]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("enum __SerBorrowedOp<'a>")
+            && out.contains("Unknown(&'a ::zpf_codec::serde_support::UnknownCase),"),
+        "含 borrow 的开放 variant 借用序列化类型也应带 Unknown 分支：\n{out}"
+    );
+    assert!(
+        out.contains(
+            "#[derive(Debug, Clone, PartialEq, __serde::Serialize, __serde::Deserialize)]\n        #[serde(crate = \"::zpf_codec::serde\")]\n        pub enum ClosedDecision {"
+        ),
+        "未标注 @open 的封闭类型生成结果应保持不变：\n{out}"
+    );
+}
+
+#[test]
+fn 开放类型分支与_unknown_保留名冲突时报错() {
+    let e = gen_err(
+        "package t:open@1.0.0;\n\
+         interface i {\n\
+           /// @open\n\
+           variant v { ok, unknown }\n\
+         }\n",
+    );
+    assert_err(&e, "i.v.unknown", "Unknown");
+
+    let e = gen_err(
+        "package t:open@1.0.0;\n\
+         interface i {\n\
+           /// @open\n\
+           enum e { ok, unknown }\n\
+         }\n",
+    );
+    assert_err(&e, "i.e.unknown", "Unknown");
+}

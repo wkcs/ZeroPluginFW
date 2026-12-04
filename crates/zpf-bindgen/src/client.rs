@@ -344,10 +344,10 @@ impl Gen<'_> {
             "/// `{}.{}` 的客户端参数形式：`borrow` 按借出序列化，不转移句柄。",
             ty.interface, ty.name
         ));
-        out.line("#[derive(Debug, __serde::Serialize)]");
-        out.line(SERDE_CRATE);
         match &def.kind {
             TypeDefKind::Record(fields) => {
+                out.line("#[derive(Debug, __serde::Serialize)]");
+                out.line(SERDE_CRATE);
                 let mut sorted: Vec<_> = fields.iter().collect();
                 sorted.sort_by(|a, b| {
                     (a.name.len(), a.name.as_bytes()).cmp(&(b.name.len(), b.name.as_bytes()))
@@ -366,7 +366,45 @@ impl Gen<'_> {
                 }
                 out.close("}");
             }
+            TypeDefKind::Variant(cases) if def.open => {
+                out.line("#[derive(Debug)]");
+                out.open(format!("enum {name}<'a> {{"));
+                for c in cases {
+                    match &c.ty {
+                        Some(t) => {
+                            out.line(format!("{}({}),", pascal(&c.name), self.ref_ty(t, false)))
+                        }
+                        None => out.line(format!("{},", pascal(&c.name))),
+                    }
+                }
+                out.line("Unknown(&'a ::zpf_codec::serde_support::UnknownCase),");
+                out.close("}");
+                out.sep();
+                out.open(format!("impl __serde::Serialize for {name}<'_> {{"));
+                out.open(
+                    "fn serialize<S: __serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {",
+                );
+                out.open("match self {");
+                for c in cases {
+                    let case = pascal(&c.name);
+                    let w = &c.name;
+                    match &c.ty {
+                        None => out.line(format!(
+                            "Self::{case} => ::zpf_codec::serde_support::ser_unit(s, \"{w}\"),"
+                        )),
+                        Some(_) => out.line(format!(
+                            "Self::{case}(v) => ::zpf_codec::serde_support::ser_payload(s, \"{w}\", v),"
+                        )),
+                    }
+                }
+                out.line("Self::Unknown(u) => __serde::Serialize::serialize(u, s),");
+                out.close("}");
+                out.close("}");
+                out.close("}");
+            }
             TypeDefKind::Variant(cases) => {
+                out.line("#[derive(Debug, __serde::Serialize)]");
+                out.line(SERDE_CRATE);
                 if cases.is_empty() {
                     unreachable!("空 variant 不含 borrow，不会生成借用序列化类型");
                 }
@@ -1204,7 +1242,7 @@ impl Gen<'_> {
                     TypeDefKind::Variant(cases) => {
                         let enum_name = pascal(&r.name);
                         let bind = format!("__p{depth}");
-                        let arms: Vec<String> = cases
+                        let mut arms: Vec<String> = cases
                             .iter()
                             .map(|c| match &c.ty {
                                 None => format!(
@@ -1222,6 +1260,11 @@ impl Gen<'_> {
                                 }
                             })
                             .collect();
+                        if def.open {
+                            arms.push(format!(
+                                "{enum_name}::Unknown({bind}) => {ser}::Unknown({bind})"
+                            ));
+                        }
                         format!("match {place} {{ {} }}", arms.join(", "))
                     }
                     _ => unreachable!("含 borrow 的命名类型在这里只能是 record 或 variant"),
@@ -1461,7 +1504,7 @@ impl Gen<'_> {
                 )
             }
             TypeDefKind::Variant(cases) => {
-                let arms: Vec<String> = cases
+                let mut arms: Vec<String> = cases
                     .iter()
                     .map(|c| {
                         let case = pascal(&c.name);
@@ -1477,6 +1520,11 @@ impl Gen<'_> {
                         }
                     })
                     .collect();
+                if def.open {
+                    arms.push(format!(
+                        "{name}::Unknown(__u) => ::zpf_sdk::Result::Ok({name}::Unknown(::std::clone::Clone::clone(__u)))"
+                    ));
+                }
                 format!("match {place} {{ {} }}", arms.join(", "))
             }
             TypeDefKind::Alias(inner) => self.to_local(inner, place, form, depth),

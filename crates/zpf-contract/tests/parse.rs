@@ -307,3 +307,59 @@ fn idempotent_marker_must_be_an_exact_token_on_its_own_line() {
     let flags: Vec<_> = i.functions.iter().map(|f| f.idempotent).collect();
     assert_eq!(flags, [true, false, false]);
 }
+
+// ───────────────────────────── ADR-015 开放变体 ─────────────────────────────
+
+#[test]
+fn open_annotation_marks_variant_enum_and_flags_only_at_line_start() {
+    let wit = r#"
+package t:p@1.0.0;
+interface i {
+  /// 事件集合
+  /// @open 后续 minor 会追加分支
+  variant ev { text(string), done }
+
+  /// @open
+  enum level { low, high }
+
+  /// @open
+  flags perm { read, write }
+
+  /// 句子中间的 @open 不算注解
+  variant closed-mid { a, b }
+
+  /// @openly 词前缀也不算
+  enum closed-prefix { x, y }
+}
+"#;
+    let c = parse_str("t.wit", wit).unwrap();
+    let i = c.package("t:p").unwrap().interface("i").unwrap();
+    let open: Vec<(&str, bool)> = i.types.iter().map(|t| (t.name.as_str(), t.open)).collect();
+    assert_eq!(
+        open,
+        vec![
+            ("ev", true),
+            ("level", true),
+            ("perm", true),
+            ("closed-mid", false),
+            ("closed-prefix", false),
+        ]
+    );
+}
+
+#[test]
+fn rejects_open_annotation_on_non_choice_items() {
+    for (what, body) in [
+        ("record", "/// @open\n  record r { a: u8 }"),
+        ("alias", "/// @open\n  type a = u8;"),
+        ("resource", "/// @open\n  resource res { constructor(); }"),
+        ("function", "/// @open\n  f: func();"),
+        ("method", "resource res { /// @open\n    m: func(); }"),
+    ] {
+        let e = reject(&format!("package t:p@1.0.0;\ninterface i {{\n  {body}\n}}"));
+        assert!(e.message.contains("@open"), "{what} 应拒绝 @open：{e}");
+    }
+    let e = reject("package t:p@1.0.0;\n/// @open\ninterface i { f: func(); }");
+    assert!(e.message.contains("@open"), "接口应拒绝 @open：{e}");
+    assert_eq!(e.path, "i");
+}

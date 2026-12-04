@@ -164,7 +164,7 @@ resource 的构造函数占用内核方法名 `<resource>.new`。resource 的方
 1. record 中**未知的键会被忽略**。
 2. record 中缺失的 `option` 字段视为 none。缺失非 option 字段时，返回 `InvalidArgument`。
 3. **封闭**的 variant、enum、flags 遇到未知分支时，返回 `InvalidArgument`，所以给它们新增分支属于 major 变更（见第 6 节）。
-4. **开放**（标注了 `@open`，ADR-015）的类型遇到未知分支时不报错：variant 解码为 `Unknown { case, payload }`，enum 解码为 `Unknown(case)`，flags 把未知标志名收集到 `unknown` 中。重新编码 `Unknown` 时原样写回分支名与原始载荷，转发者因此可以透传自己不认识的分支。已知分支的线上格式与上表完全相同。
+4. **开放**（标注了 `@open`，ADR-015）的类型遇到未知分支时不报错：variant 解码为 `Unknown { case, payload }`，enum 解码为 `Unknown(case)`，flags 把未知标志名收集到 `unknown` 中。重新编码 `Unknown` 时原样写回分支名与原始载荷，转发者因此可以透传自己不认识的分支（开放 flags 按“已知标志在前、未知标志在后”输出）。未知分支的载荷不得含句柄（标签 `40101` 或 `"$handle"`）。已知分支的线上格式与上表完全相同。
 
 ## 5. resource 的映射：能力对象
 
@@ -199,7 +199,8 @@ interface session {
 | interface 中新增函数，或 resource 中新增方法 | minor |
 | record 新增 `option<T>` 字段，或函数末尾追加 `option<T>` 参数 | minor |
 | 新增 record、variant、enum 类型（但不改动已有类型） | minor |
-| **开放**的 variant、enum、flags 新增分支（ADR-015） | minor |
+| **开放**的 variant、enum、flags 新增分支（载荷不含句柄，ADR-015） | minor |
+| **开放**的 variant 新增载荷含 `own<R>` / `borrow<R>` 的分支 | **major** |
 | **封闭**的 variant、enum、flags 新增分支 | **major** |
 | 封闭类型改为开放（同时不新增分支） | minor |
 | 开放类型改为封闭 | major |

@@ -326,6 +326,225 @@ impl<'de> Deserialize<'de> for F64 {
 }
 
 // ---------------------------------------------------------------------------
+// 开放类型（ADR-015）
+// ---------------------------------------------------------------------------
+
+/// 未知分支的原始载荷：CBOR 通用数据模型的值，原样保留以便透传。
+///
+/// 重新编码时 map 保持收到时的条目顺序，整数与浮点用最短形式；因此只要发送方的输出是
+/// 确定性编码（zpf 的两条编码路径都是），透传就逐字节一致。
+pub type RawValue = ciborium::value::Value;
+
+/// JSON 编码里句柄的写法 `{"$handle": 下标}` 用到的键。
+pub const JSON_HANDLE_KEY: &str = "$handle";
+
+/// 检查未知载荷能否被接收与透传。失败时 [`CodecError::path`] 是相对载荷根的路径。
+///
+/// - 不得含 CBOR 标签：zpf 的载荷只用句柄标签（40101），而句柄不能作为未知载荷传递——
+///   接收方不知道它的资源类型，也就无法接管或归还（所以开放 variant 新增含句柄的分支是 major，
+///   见 ADR-015 与 `zpf_contract::classify`）；
+/// - map 的键必须是文本（record 与 variant 的键都是文本），且不能是 `$handle`（JSON 中句柄的写法）。
+pub fn check_raw(v: &RawValue) -> Result<()> {
+    fn walk(v: &RawValue, path: &mut String) -> Result<()> {
+        match v {
+            RawValue::Tag(tag, _) if *tag == HANDLE_TAG => Err(CodecError::new(
+                path.clone(),
+                format!("未知分支的载荷不能含句柄（标签 {HANDLE_TAG}）"),
+            )),
+            RawValue::Tag(tag, _) => Err(CodecError::new(
+                path.clone(),
+                format!("未知分支的载荷不能含 CBOR 标签（{tag}）"),
+            )),
+            RawValue::Array(items) => {
+                for (i, x) in items.iter().enumerate() {
+                    let len = path.len();
+                    path.push_str(&format!("[{i}]"));
+                    walk(x, path)?;
+                    path.truncate(len);
+                }
+                Ok(())
+            }
+            RawValue::Map(entries) => {
+                for (k, x) in entries {
+                    let RawValue::Text(key) = k else {
+                        return Err(CodecError::new(
+                            path.clone(),
+                            "未知分支载荷中 map 的键必须是文本",
+                        ));
+                    };
+                    if key == JSON_HANDLE_KEY {
+                        return Err(CodecError::new(
+                            path.clone(),
+                            format!("未知分支的载荷不能含句柄（`{JSON_HANDLE_KEY}` 键）"),
+                        ));
+                    }
+                    let len = path.len();
+                    path.push('.');
+                    path.push_str(key);
+                    walk(x, path)?;
+                    path.truncate(len);
+                }
+                Ok(())
+            }
+            RawValue::Integer(_)
+            | RawValue::Bytes(_)
+            | RawValue::Float(_)
+            | RawValue::Text(_)
+            | RawValue::Bool(_)
+            | RawValue::Null => Ok(()),
+            _ => Err(CodecError::new(
+                path.clone(),
+                "未知分支的载荷含无法识别的 CBOR 值",
+            )),
+        }
+    }
+    walk(v, &mut String::new())
+}
+
+/// 把 [`check_raw`] 的错误转成 serde 错误：路径为空时只有说明。
+fn raw_error(e: CodecError) -> String {
+    if e.path.is_empty() {
+        e.message
+    } else {
+        e.to_string()
+    }
+}
+
+/// 开放 variant 中、本端契约不认识的分支。只用于接收与透传，业务代码不应主动构造。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownCase {
+    /// 分支名。
+    pub case: String,
+    /// 原始载荷；`None` 表示收到的是无载荷分支（编码为文本）。
+    pub payload: Option<RawValue>,
+}
+
+impl Serialize for UnknownCase {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match &self.payload {
+            None => ser_unit(s, &self.case),
+            Some(raw) => {
+                check_raw(raw).map_err(|e| serde::ser::Error::custom(raw_error(e)))?;
+                ser_payload(s, &self.case, raw)
+            }
+        }
+    }
+}
+
+/// 无载荷分支的编码：分支名文本。与 derive 生成的单元分支逐字节相同。
+pub fn ser_unit<S: Serializer>(s: S, case: &str) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(case)
+}
+
+/// 有载荷分支的编码：`{分支名: 载荷}`。与 derive 生成的 newtype 分支逐字节相同。
+pub fn ser_payload<S: Serializer, T: Serialize + ?Sized>(
+    s: S,
+    case: &str,
+    payload: &T,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut m = s.serialize_map(Some(1))?;
+    m.serialize_entry(case, payload)?;
+    m.end()
+}
+
+/// bindgen 为开放 variant 生成的实现，供 [`deserialize_open_variant`] 分派已知分支。
+pub trait OpenVariant: Sized {
+    /// WIT 中的类型名，用于错误信息。
+    const NAME: &'static str;
+
+    /// 已知的无载荷分支；不认识或该分支有载荷时返回 `None`。
+    fn unit(case: &str) -> Option<Self>;
+
+    /// `case` 是否是已知的、有载荷的分支。
+    fn has_payload(case: &str) -> bool;
+
+    /// 从 `map` 读出已知有载荷分支 `case` 的载荷（调用方保证 `has_payload(case)`）。
+    fn payload<'de, A: MapAccess<'de>>(
+        case: &str,
+        map: &mut A,
+    ) -> std::result::Result<Self, A::Error>;
+
+    /// 包装未知分支。
+    fn unknown(u: UnknownCase) -> Self;
+}
+
+/// 开放 variant 的反序列化：已知分支照常解码，未知分支保留为 [`UnknownCase`]。
+///
+/// 规则与动态路径一致：已知的有载荷分支写成文本、已知的无载荷分支写成 map 都报错；
+/// map 必须恰好一个键；未知载荷须通过 [`check_raw`]。
+pub fn deserialize_open_variant<'de, D: Deserializer<'de>, T: OpenVariant>(
+    d: D,
+) -> std::result::Result<T, D::Error> {
+    struct OpenVisitor<T>(PhantomData<fn() -> T>);
+
+    impl<'de, T: OpenVariant> Visitor<'de> for OpenVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "variant `{}`：分支名文本或恰好含一个键的 map", T::NAME)
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<T, E> {
+            if let Some(x) = T::unit(v) {
+                return Ok(x);
+            }
+            if T::has_payload(v) {
+                return Err(E::custom(format!(
+                    "variant `{}` 的分支 `{v}` 有载荷，必须编码为单键 map",
+                    T::NAME
+                )));
+            }
+            Ok(T::unknown(UnknownCase {
+                case: v.to_string(),
+                payload: None,
+            }))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<T, A::Error> {
+            let Some(case) = map.next_key::<String>()? else {
+                return Err(de::Error::custom(format!(
+                    "variant `{}` 的 map 必须恰好含一个键，实际为空",
+                    T::NAME
+                )));
+            };
+            let out = if T::has_payload(&case) {
+                T::payload(&case, &mut map)?
+            } else if T::unit(&case).is_some() {
+                return Err(de::Error::custom(format!(
+                    "variant `{}` 的分支 `{case}` 没有载荷，必须编码为文本",
+                    T::NAME
+                )));
+            } else {
+                struct CheckedRaw(RawValue);
+                impl<'de> Deserialize<'de> for CheckedRaw {
+                    fn deserialize<D: Deserializer<'de>>(
+                        d: D,
+                    ) -> std::result::Result<Self, D::Error> {
+                        let raw = RawValue::deserialize(d)?;
+                        check_raw(&raw).map_err(|e| de::Error::custom(raw_error(e)))?;
+                        Ok(CheckedRaw(raw))
+                    }
+                }
+                let CheckedRaw(raw) = map.next_value::<CheckedRaw>()?;
+                T::unknown(UnknownCase {
+                    case,
+                    payload: Some(raw),
+                })
+            };
+            if map.next_key::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom(format!(
+                    "variant `{}` 的 map 必须恰好含一个键，实际不止一个",
+                    T::NAME
+                )));
+            }
+            Ok(out)
+        }
+    }
+
+    d.deserialize_any(OpenVisitor(PhantomData))
+}
+
+// ---------------------------------------------------------------------------
 // to_vec / from_slice
 // ---------------------------------------------------------------------------
 

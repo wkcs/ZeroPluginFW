@@ -1,0 +1,39 @@
+package zpf:events@1.0.0;
+
+/// 开放类型演进夹具（v1）：测试旧消费者与新提供者互通以及未知分支透传。
+interface feed {
+  resource cursor {
+    position: func() -> u32;
+  }
+
+  /// 开放事件：后续 minor 版本会追加分支。
+  /// @open
+  variant event {
+    text(string),
+    done,
+  }
+
+  /// 含借用句柄的开放 variant：验证客户端借用序列化与本地转发都支持 Unknown。
+  /// @open
+  variant cursor-op {
+    inspect(borrow<cursor>),
+    reset,
+  }
+
+  /// 开放枚举。
+  /// @open
+  enum stage {
+    init,
+    running,
+  }
+
+  /// 开放标志集合。
+  /// @open
+  flags caps {
+    read,
+    write,
+  }
+
+  next: func(s: stage, c: caps) -> event;
+  apply: func(op: cursor-op) -> u32;
+}

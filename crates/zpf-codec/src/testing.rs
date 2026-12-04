@@ -7,6 +7,7 @@
 use proptest::prelude::*;
 use zpf_contract::{XDef, XType};
 
+use crate::serde_support::{RawValue, JSON_HANDLE_KEY};
 use crate::Value;
 
 /// 沿着类型别名走到底层类型。
@@ -186,57 +187,139 @@ pub fn value_strategy(ty: &XType) -> BoxedStrategy<Value> {
             any::<u32>().prop_map(Value::Handle),
         ]
         .boxed(),
-        XType::Named { def, .. } => match &**def {
-            XDef::Alias(inner) => value_strategy(inner),
-            XDef::Record(fields) => fields
+        XType::Named { def, .. } => def_strategy(def, false),
+    }
+}
+
+fn def_strategy(def: &XDef, open: bool) -> BoxedStrategy<Value> {
+    match def {
+        XDef::Alias(inner) => value_strategy(inner),
+        XDef::Open(inner) => def_strategy(inner, true),
+        XDef::Record(fields) => fields
+            .iter()
+            .map(|(name, fty)| {
+                let name = name.clone();
+                value_strategy(fty).prop_map(move |v| (name.clone(), v))
+            })
+            .collect::<Vec<_>>()
+            .prop_map(Value::Record)
+            .boxed(),
+        XDef::Variant(cases) => {
+            let mut strategies: Vec<BoxedStrategy<Value>> = cases
                 .iter()
-                .map(|(name, fty)| {
+                .map(|(name, payload)| {
                     let name = name.clone();
-                    value_strategy(fty).prop_map(move |v| (name.clone(), v))
-                })
-                .collect::<Vec<_>>()
-                .prop_map(Value::Record)
-                .boxed(),
-            XDef::Variant(cases) => {
-                let strategies: Vec<BoxedStrategy<Value>> = cases
-                    .iter()
-                    .map(|(name, payload)| {
-                        let name = name.clone();
-                        match payload {
-                            None => Just(Value::Variant {
-                                case: name,
-                                payload: None,
+                    match payload {
+                        None => Just(Value::Variant {
+                            case: name,
+                            payload: None,
+                        })
+                        .boxed(),
+                        Some(t) => value_strategy(t)
+                            .prop_map(move |v| Value::Variant {
+                                case: name.clone(),
+                                payload: Some(Box::new(v)),
                             })
                             .boxed(),
-                            Some(t) => value_strategy(t)
-                                .prop_map(move |v| Value::Variant {
-                                    case: name.clone(),
-                                    payload: Some(Box::new(v)),
-                                })
-                                .boxed(),
-                        }
-                    })
-                    .collect();
-                prop::strategy::Union::new(strategies).boxed()
+                    }
+                })
+                .collect();
+            if open {
+                let known: Vec<String> = cases.iter().map(|(n, _)| n.clone()).collect();
+                strategies.push(
+                    (
+                        unknown_name_strategy(known),
+                        prop_oneof![
+                            Just(None),
+                            raw_strategy(2).prop_map(|r| Some(Box::new(Value::Raw(r)))),
+                        ],
+                    )
+                        .prop_map(|(case, payload)| Value::Variant { case, payload })
+                        .boxed(),
+                );
             }
-            XDef::Enum(names) => prop::sample::select(names.clone())
+            prop::strategy::Union::new(strategies).boxed()
+        }
+        XDef::Enum(names) => {
+            let known = prop::sample::select(names.clone())
                 .prop_map(Value::Enum)
-                .boxed(),
-            XDef::Flags(names) => {
-                let names = names.clone();
-                prop::collection::vec(any::<bool>(), names.len())
-                    .prop_map(move |mask| {
-                        Value::Flags(
-                            names
-                                .iter()
-                                .zip(mask)
-                                .filter(|(_, on)| *on)
-                                .map(|(n, _)| n.clone())
-                                .collect(),
-                        )
+                .boxed();
+            if open {
+                prop_oneof![
+                    known,
+                    unknown_name_strategy(names.clone()).prop_map(Value::Enum),
+                ]
+                .boxed()
+            } else {
+                known
+            }
+        }
+        XDef::Flags(names) => {
+            let known_names = names.clone();
+            let base =
+                prop::collection::vec(any::<bool>(), known_names.len()).prop_map(move |mask| {
+                    known_names
+                        .iter()
+                        .zip(mask)
+                        .filter(|(_, on)| *on)
+                        .map(|(n, _)| n.clone())
+                        .collect::<Vec<_>>()
+                });
+            if open {
+                let avoid = names.clone();
+                (
+                    base,
+                    prop::collection::btree_set(unknown_name_strategy(avoid), 0..3),
+                )
+                    .prop_map(|(mut set, extra)| {
+                        set.extend(extra);
+                        Value::Flags(set)
                     })
                     .boxed()
+            } else {
+                base.prop_map(Value::Flags).boxed()
             }
-        },
+        }
     }
+}
+
+fn unknown_name_strategy(avoid: Vec<String>) -> BoxedStrategy<String> {
+    "[a-z][a-z0-9-]{0,10}"
+        .prop_map(move |mut s| {
+            while avoid.contains(&s) {
+                s.push_str("-x");
+            }
+            s
+        })
+        .boxed()
+}
+
+/// 生成通过 `check_raw` 的原始 CBOR 值（不含标签、不含 `$handle` 键、map 键为文本）。
+fn raw_strategy(depth: usize) -> BoxedStrategy<RawValue> {
+    let leaf = prop_oneof![
+        Just(RawValue::Null),
+        any::<bool>().prop_map(RawValue::Bool),
+        any::<i64>().prop_map(|n| RawValue::Integer(n.into())),
+        any::<u64>().prop_map(|n| RawValue::Integer(n.into())),
+        prop::collection::vec(any::<u8>(), 0..16).prop_map(RawValue::Bytes),
+        prop::sample::select(f64_edges()).prop_map(RawValue::Float),
+        any::<String>().prop_map(RawValue::Text),
+    ]
+    .boxed();
+    if depth == 0 {
+        return leaf;
+    }
+    let key = any::<String>().prop_map(|s| {
+        if s == JSON_HANDLE_KEY {
+            RawValue::Text("handle".into())
+        } else {
+            RawValue::Text(s)
+        }
+    });
+    prop_oneof![
+        leaf,
+        prop::collection::vec(raw_strategy(depth - 1), 0..3).prop_map(RawValue::Array),
+        prop::collection::vec((key, raw_strategy(depth - 1)), 0..3).prop_map(RawValue::Map),
+    ]
+    .boxed()
 }
