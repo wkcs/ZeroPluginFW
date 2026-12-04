@@ -1,5 +1,7 @@
 # 09 场景示例：用插件组装一个 Agent
 
+> **定位（ADR-017）**：本章是框架的**使用示例**，不是框架的组成部分。示例的代码和 `zero:*` 契约放在独立仓库 `zero-agent-kit` 中，只通过 zpf 的公开 API（SDK、清单、契约工具链、命令行）使用框架，不进入框架的里程碑。示例暴露出的框架缺口，必须先抽象成与领域无关的需求，再在框架内用中性名称（`test.*`、`demo.*`）的插件编写一致性测试。
+
 本章用一个完整的 Agent 场景来检验前面各章的设计。需要强调的是：**框架本身对“Agent”一无所知**。下面出现的每一个契约、每一项能力，都由插件定义和提供；内核只负责加载这些插件，并在它们之间路由调用。
 
 本章的插件分属两个发布者：
@@ -103,6 +105,7 @@ interface types {
     parameters-schema: string,       // JSON Schema 文本
   }
   record tool-output { content: string, is-error: bool }
+  /// @open
   variant tool-error { invalid-arguments(string), denied(string), failed(string) }
 }
 
@@ -131,6 +134,8 @@ interface types {
     max-turns: option<u32>,
   }
 
+  /// 会话事件，后续会以 minor 版本新增事件类型（思考块、子任务进度等）
+  /// @open
   variant agent-event {
     text-delta(string),
     tool-started(tool-call),
@@ -142,6 +147,8 @@ interface types {
 
   record hook-context { session-id: string, turn: u32 }
 
+  /// 刻意保持封闭：这是安全决策，旧版 Agent 不能把自己不认识的决策
+  /// 当成 Unknown 放行。新增决策分支属于 major 变更。
   variant tool-decision {
     allow,
     deny(string),
@@ -340,6 +347,8 @@ sequenceDiagram
 4. `zero.acp` 收到失效事件之后，用 `session-id` 重新获取会话：`zero:agent` 在 minor 版本中可以新增一个 `session.resume(id)` 构造函数。随后 `zero.acp` 向编辑器发送一次状态刷新。
 
 这是契约层面的设计决策，框架只提供完成这件事所需的原语。
+
+> **推荐做法**：把会话历史外置到一个存储插件（例如按 `session-id` 存取的键值存储），`zero.agent` 本身只保留可重建的缓存。这样升级时 `export_state` 只需导出很少的数据，进程崩溃后会话也能恢复。
 
 ## 7. 去中心化的体现
 
