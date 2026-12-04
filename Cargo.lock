@@ -3775,10 +3775,12 @@ dependencies = [
  "echo-consumer",
  "echo-provider",
  "futures-util",
+ "libc",
  "tempfile",
  "tokio",
  "zpf-abi",
  "zpf-kernel",
+ "zpf-loader-proc",
  "zpf-loader-wasm",
 ]
 

@@ -39,7 +39,7 @@ impl Plugin for ProcLoader {
     }
 }
 
-pub use adapter::child_pid_for_plugin;
+pub use adapter::{child_pid_for_data_dir, child_pid_for_plugin};
 
 /// 测试辅助：获取底层 `ZLoaderVTable`（供不经过内核的加载器集成测试直接调用 `load`）。
 #[doc(hidden)]

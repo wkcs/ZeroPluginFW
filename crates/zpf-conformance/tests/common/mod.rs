@@ -51,6 +51,8 @@ pub enum Runtime {
     Native,
     /// Wasm 组件插件（`loader = "wasm"`，由 `zpf.loader.wasm` 装入）
     Wasm,
+    /// 原生插件在独立子进程运行（`loader_override = "proc"`，由 `zpf.loader.proc` + `zpf-plugin-host` 装入）
+    Proc,
 }
 
 /// 构造环境时的可选项。
@@ -214,6 +216,14 @@ pub fn text(reply: &Reply) -> String {
 }
 
 impl Env {
+    /// 动态模式临时应用根目录。
+    pub fn app_path(&self) -> &std::path::Path {
+        self.app
+            .as_ref()
+            .expect("动态模式应持有临时应用目录")
+            .path()
+    }
+
     /// 驱动插件的宿主上下文。
     pub fn host(&self) -> HostCtx {
         self.driver.host()

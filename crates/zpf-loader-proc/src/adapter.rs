@@ -45,10 +45,11 @@ fn pid_registry() -> &'static Mutex<HashMap<String, u32>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn record_plugin_pid(plugin_id: &str, pid: Option<u32>) {
+pub(crate) fn record_plugin_pid(plugin_id: &str, plugin_data: &Path, pid: Option<u32>) {
     if let Some(pid) = pid {
         let mut map = lock(pid_registry());
         map.insert(plugin_id.to_owned(), pid);
+        map.insert(plugin_data.to_string_lossy().into_owned(), pid);
         if let Some(name) = plugin_id.split('@').next() {
             map.insert(name.to_owned(), pid);
         }
@@ -59,6 +60,14 @@ pub(crate) fn record_plugin_pid(plugin_id: &str, pid: Option<u32>) {
 #[doc(hidden)]
 pub fn child_pid_for_plugin(name_or_id: &str) -> Option<u32> {
     lock(pid_registry()).get(name_or_id).copied()
+}
+
+/// 按唯一的 `$PLUGIN_DATA` 目录路径精确查询该实例的子进程 PID（支持多内核并发同名测试无冲突）。
+#[doc(hidden)]
+pub fn child_pid_for_data_dir(plugin_data: &Path) -> Option<u32> {
+    lock(pid_registry())
+        .get(plugin_data.to_string_lossy().as_ref())
+        .copied()
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +684,7 @@ impl ProcAdapter {
         }
 
         conn.set_max_frame_size(options.max_frame_size);
-        record_plugin_pid(&plugin_id, child.pid());
+        record_plugin_pid(&plugin_id, env_policy.plugin_data(), child.pid());
 
         let (ping_stop_tx, ping_stop_rx) = watch::channel(false);
         if !options.ping_interval.is_zero() {
