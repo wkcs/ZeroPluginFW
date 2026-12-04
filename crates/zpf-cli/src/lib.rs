@@ -1,11 +1,11 @@
-//! `zpf` 命令行（库部分）：`zpf run <app.toml>` 与 `zpf bindgen`。
+//! `zpf` 命令行（库部分）：`zpf run`、`zpf dev`、`zpf bindgen` 与 `zpf call`。
 //!
 //! 流程：`Boot` 读取应用配置并构建内核 -> 订阅生命周期事件并逐行打印到 stdout -> `start`
 //! -> 等待 Ctrl-C（SIGINT）或 SIGTERM -> `shutdown` -> 打印每个插件的最终状态。
 //!
 //! 日志（`tracing`）输出到 stderr，stdout 只有格式固定的事件行与状态行（见 [`format`]）。
 //!
-//! 退出码：0 正常；1 停止之后有插件处于 `Failed`；2 引导失败、`bindgen` 失败或命令行用法错误。
+//! 退出码：0 正常；1 停止之后有插件处于 `Failed` 或动态调用失败；2 引导失败、`bindgen` 失败、参数校验失败或命令行用法错误。
 //!
 //! `main` 只是调用 [`run`]；事件格式化与退出码计算在 [`format`] 里，是不做 I/O 的纯函数。
 
@@ -15,13 +15,16 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::{broadcast, oneshot};
-use zpf_bindgen::{generate, BindgenError, Options as BindgenOptions, Side};
+use zpf_bindgen::{generate_for_lang, BindgenError, Lang, Options as BindgenOptions, Side};
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::{Boot, BootError};
 
+pub mod call;
+pub mod dev;
 pub mod format;
 
 use format::{
@@ -40,8 +43,12 @@ pub struct Cli {
 pub enum Command {
     /// 加载应用配置，启动全部插件，等待 Ctrl-C 或 SIGTERM，然后按启动的逆序停止
     Run(RunArgs),
-    /// 由 WIT 契约生成 Rust 绑定，写到 `<目录>/bindings.rs`（一个文件包含本次生成的全部包）
+    /// 开发模式：目录插件免签名，监听配置与插件文件变更后按“停止 -> 卸载 -> 重新装入”自动重载
+    Dev(DevArgs),
+    /// 由 WIT 契约生成绑定，写到 `<目录>/bindings.rs`（rust）或 `<目录>/bindings.ts`（ts）
     Bindgen(BindgenArgs),
+    /// 运行期加载 WIT 契约，校验 JSON 入参并动态发起一元调用或流调用
+    Call(call::CallArgs),
 }
 
 #[derive(Debug, Args)]
@@ -51,22 +58,32 @@ pub struct RunArgs {
     pub app: PathBuf,
 }
 
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    /// 应用配置文件（zpf.app.toml）的路径
+    #[arg(value_name = "app.toml")]
+    pub app: PathBuf,
+    /// 文件变更轮询间隔（毫秒）
+    #[arg(long, default_value_t = 250, value_name = "毫秒")]
+    pub poll_ms: u64,
+}
+
 /// `zpf bindgen` 的参数。
 #[derive(Debug, Args)]
 pub struct BindgenArgs {
     /// 契约路径：目录（依赖包在 `deps/`）或单个 `.wit` 文件
     #[arg(long, value_name = "路径")]
     pub contract: PathBuf,
-    /// 只生成这个包（形如 `ns:name`，不含版本）。默认生成路径下的全部包，仍写进同一个 bindings.rs
+    /// 只生成这个包（形如 `ns:name`，不含版本）。默认生成路径下的全部包，仍写进同一个 bindings.rs / bindings.ts
     #[arg(long, value_name = "ns:name")]
     pub package: Option<String>,
     /// 生成哪一侧：client、server 或 both
     #[arg(long, value_enum)]
     pub side: BindgenSide,
-    /// 输出目录。绑定写到该目录下的单个文件 `bindings.rs`
+    /// 输出目录。绑定写到该目录下的单个文件 `bindings.rs`（rust）或 `bindings.ts`（ts）
     #[arg(long, value_name = "目录")]
     pub out: PathBuf,
-    /// 绑定语言。默认 rust；ts 会报错（TypeScript 绑定在 M3 提供）
+    /// 绑定语言：rust（默认）或 ts（TypeScript）
     #[arg(long, value_enum, default_value = "rust")]
     pub lang: BindgenLang,
 }
@@ -87,7 +104,7 @@ pub enum BindgenSide {
 pub enum BindgenLang {
     /// Rust
     Rust,
-    /// TypeScript（M3 才提供）
+    /// TypeScript
     Ts,
 }
 
@@ -111,26 +128,31 @@ where
     init_tracing();
     match cli.command {
         Command::Run(args) => run_app(args),
+        Command::Dev(args) => dev_app(args),
         Command::Bindgen(args) => bindgen(args),
+        Command::Call(args) => call_app(args),
     }
 }
 
-/// 生成绑定并写到 `out/bindings.rs`。失败时把原因打到 stderr，退出码 2。
+/// 生成绑定并写到 `out/bindings.rs` 或 `out/bindings.ts`。失败时把原因打到 stderr，退出码 2。
 fn bindgen(args: BindgenArgs) -> ExitCode {
-    if args.lang == BindgenLang::Ts {
-        eprintln!("错误: TypeScript 绑定在 M3 提供");
-        return ExitCode::from(EXIT_BOOT_FAILED);
-    }
     let side = match args.side {
         BindgenSide::Client => Side::Client,
         BindgenSide::Server => Side::Server,
         BindgenSide::Both => Side::Both,
     };
-    let src = match generate(&BindgenOptions {
-        contract: args.contract,
-        package: args.package,
-        side,
-    }) {
+    let (lang, filename) = match args.lang {
+        BindgenLang::Rust => (Lang::Rust, "bindings.rs"),
+        BindgenLang::Ts => (Lang::Ts, "bindings.ts"),
+    };
+    let src = match generate_for_lang(
+        lang,
+        &BindgenOptions {
+            contract: args.contract,
+            package: args.package,
+            side,
+        },
+    ) {
         Ok(src) => src,
         Err(e) => return bindgen_failed(&e),
     };
@@ -138,7 +160,7 @@ fn bindgen(args: BindgenArgs) -> ExitCode {
         eprintln!("错误: 无法创建输出目录 {}: {e}", args.out.display());
         return ExitCode::from(EXIT_BOOT_FAILED);
     }
-    let dest = args.out.join("bindings.rs");
+    let dest = args.out.join(filename);
     if let Err(e) = std::fs::write(&dest, src) {
         eprintln!("错误: 无法写入 {}: {e}", dest.display());
         return ExitCode::from(EXIT_BOOT_FAILED);
@@ -199,12 +221,71 @@ fn run_app(args: RunArgs) -> ExitCode {
     ExitCode::from(code)
 }
 
+fn dev_app(args: DevArgs) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("错误: 无法创建 tokio 运行时: {e}");
+            return ExitCode::from(format::EXIT_PLUGIN_FAILED);
+        }
+    };
+    let poll = Duration::from_millis(args.poll_ms.max(10));
+    let code = runtime.block_on(async {
+        let mut signals = match Signals::install() {
+            Ok(signals) => signals,
+            Err(e) => {
+                eprintln!("错误: 无法登记退出信号处理: {e}");
+                return format::EXIT_PLUGIN_FAILED;
+            }
+        };
+        let out: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
+        let shutdown = async move {
+            let name = signals.recv().await;
+            tracing::info!("收到 {name}，退出 zpf dev");
+        };
+        match dev::execute_dev(&args.app, poll, out, shutdown).await {
+            Ok(outcome) => outcome.exit_code(),
+            Err(e) => {
+                eprintln!("{}", format_error_chain(&e));
+                EXIT_BOOT_FAILED
+            }
+        }
+    });
+    ExitCode::from(code)
+}
+
+fn call_app(args: call::CallArgs) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("错误: 无法创建 tokio 运行时: {e}");
+            return ExitCode::from(format::EXIT_PLUGIN_FAILED);
+        }
+    };
+    let out: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
+    let err_out: SharedWriter = Arc::new(Mutex::new(std::io::stderr()));
+    let code = runtime.block_on(call::execute_call(&args, out, err_out));
+    ExitCode::from(code)
+}
+
 /// 应用目录（`zpf.app.toml` 所在目录）下存放契约（`*.wit`）的子目录名。
 pub const CONTRACTS_DIR: &str = "contracts";
 
-/// 由应用配置构造 [`Boot`]：应用目录下有 `contracts/` 目录时，接入基于它的契约注册表。
-fn app_boot(app: &Path) -> Boot {
-    let boot = Boot::new().profile(app);
+/// 由应用配置构造 [`Boot`]：预挂载官方加载器（仅在配置 `[plugins]` 显式声明时启用，遵循 ADR-013），
+/// 并在应用目录下有 `contracts/` 目录时接入契约注册表。
+pub(crate) fn app_boot(app: &Path) -> Boot {
+    let boot = Boot::new()
+        .profile(app)
+        .static_plugin(&zpf_loader_wasm::PLUGIN)
+        .static_plugin(&zpf_loader_proc::PLUGIN)
+        .static_plugin(&zpf_loader_js::PLUGIN)
+        .static_plugin(&zpf_loader_exec::PLUGIN);
     match load_contracts(app) {
         Some(registry) => boot.contracts(registry),
         None => boot,
@@ -236,7 +317,7 @@ pub type SharedWriter = Arc<Mutex<dyn Write + Send>>;
 
 /// 写一行并立刻刷新（stdout 被管道读取时，调用方希望一有事件就能看到）。
 /// 写失败（例如读端已关闭）不应该让内核停不下来，所以忽略错误。
-fn write_line(out: &SharedWriter, line: &str) {
+pub(crate) fn write_line(out: &SharedWriter, line: &str) {
     let mut guard: MutexGuard<'_, dyn Write + Send> =
         out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let _ = writeln!(guard, "{line}");
@@ -303,7 +384,7 @@ pub async fn execute(
 }
 
 /// 打印事件，直到收到 `flush` 信号（再排空缓冲里剩下的）或者发送端关闭。
-async fn print_events(
+pub(crate) async fn print_events(
     mut events: broadcast::Receiver<zpf_kernel::state::LifecycleEvent>,
     out: SharedWriter,
     mut flush: oneshot::Receiver<()>,
@@ -571,5 +652,15 @@ mod tests {
             panic!("应为 run");
         };
         assert_eq!(args.app, PathBuf::from("a/b.toml"));
+    }
+
+    #[test]
+    fn cli_parses_dev_with_poll_ms() {
+        let cli = Cli::try_parse_from(["zpf", "dev", "a/b.toml", "--poll-ms", "100"]).unwrap();
+        let Command::Dev(args) = cli.command else {
+            panic!("应为 dev");
+        };
+        assert_eq!(args.app, PathBuf::from("a/b.toml"));
+        assert_eq!(args.poll_ms, 100);
     }
 }

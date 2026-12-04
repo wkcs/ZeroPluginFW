@@ -266,7 +266,7 @@ impl Drop for KernelCompGuard {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub(crate) struct HostSlot(*const ZHostApi);
+pub struct HostSlot(*const ZHostApi);
 
 unsafe impl Send for HostSlot {}
 unsafe impl Sync for HostSlot {}
@@ -539,7 +539,10 @@ impl HostSlot {
     }
 
     /// 异步调用内核 `ZHostApi.invoke`，返回原始 `KernelResult` 以便调用方在连接已断时回收孤儿句柄。
-    pub async fn invoke_raw(&self, params: &HostInvokeParams) -> Result<KernelResult, RpcError> {
+    pub(crate) async fn invoke_raw(
+        &self,
+        params: &HostInvokeParams,
+    ) -> Result<KernelResult, RpcError> {
         let (_, size, host) = self.open()?;
         let func = self.read_field::<InvokeFn>(size, offset_of!(ZHostApi, invoke))?;
         let zcall = build_outbound_zcall(

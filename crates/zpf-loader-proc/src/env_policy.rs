@@ -9,11 +9,15 @@ use crate::options::ProcLoadError;
 
 const ALLOWED_PERMISSION_KEYS: [&str; 5] = ["net", "fs.read", "fs.write", "env", "process.spawn"];
 
-/// 解析通过后的子进程工作目录、环境变量白名单与 UDS 套接字运行目录策略。
+/// 解析通过后的子进程工作目录、环境变量白名单、文件系统/网络/子进程权限与 UDS 运行目录策略。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvPolicy {
     plugin_data: PathBuf,
     allowed_env: Vec<String>,
+    fs_read: Vec<String>,
+    fs_write: Vec<String>,
+    net: Vec<String>,
+    process_spawn: Vec<String>,
 }
 
 impl EnvPolicy {
@@ -36,9 +40,9 @@ impl EnvPolicy {
         artifact_path: &Path,
         fallback_base: &Path,
     ) -> Result<Self, ProcLoadError> {
-        let (fs_write, env_list) = parse_permissions_toml(permissions)?;
+        let parsed = parse_permissions_toml(permissions)?;
 
-        let plugin_data = match fs_write.last() {
+        let plugin_data = match parsed.fs_write.last() {
             Some(last) => {
                 let p = PathBuf::from(last);
                 if !p.is_absolute() {
@@ -60,7 +64,8 @@ impl EnvPolicy {
         })?;
 
         let mut seen = BTreeSet::new();
-        let allowed_env = env_list
+        let allowed_env = parsed
+            .env
             .into_iter()
             .filter(|k| !k.is_empty() && seen.insert(k.clone()))
             .collect();
@@ -68,6 +73,10 @@ impl EnvPolicy {
         Ok(Self {
             plugin_data,
             allowed_env,
+            fs_read: parsed.fs_read,
+            fs_write: parsed.fs_write,
+            net: parsed.net,
+            process_spawn: parsed.process_spawn,
         })
     }
 
@@ -79,6 +88,26 @@ impl EnvPolicy {
     /// 授权的环境变量名列表。
     pub fn allowed_env_keys(&self) -> &[String] {
         &self.allowed_env
+    }
+
+    /// 授权的只读文件系统路径列表。
+    pub fn fs_read(&self) -> &[String] {
+        &self.fs_read
+    }
+
+    /// 授权的可写文件系统路径列表。
+    pub fn fs_write(&self) -> &[String] {
+        &self.fs_write
+    }
+
+    /// 授权的出站网络主机端口列表（如 `api.openai.com:443`）。
+    pub fn net(&self) -> &[String] {
+        &self.net
+    }
+
+    /// 授权启动的外部命令列表。
+    pub fn process_spawn(&self) -> &[String] {
+        &self.process_spawn
     }
 
     /// 从宿主 `std::env::var_os` 仅提取白名单中当前存在的环境变量键值对。
@@ -124,9 +153,18 @@ fn fallback_plugin_data(base: &Path, artifact_path: &Path) -> PathBuf {
     base.join(".zpf").join("plugins").join(stem)
 }
 
-fn parse_permissions_toml(raw: &[u8]) -> Result<(Vec<String>, Vec<String>), ProcLoadError> {
+#[derive(Default)]
+struct ParsedPermissions {
+    net: Vec<String>,
+    fs_read: Vec<String>,
+    fs_write: Vec<String>,
+    env: Vec<String>,
+    process_spawn: Vec<String>,
+}
+
+fn parse_permissions_toml(raw: &[u8]) -> Result<ParsedPermissions, ProcLoadError> {
     if raw.is_empty() || raw.iter().all(u8::is_ascii_whitespace) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ParsedPermissions::default());
     }
     let text = std::str::from_utf8(raw)
         .map_err(|_| ProcLoadError::new(status::INVALID_ARGUMENT, "生效权限不是合法 UTF-8"))?;
@@ -144,9 +182,13 @@ fn parse_permissions_toml(raw: &[u8]) -> Result<(Vec<String>, Vec<String>), Proc
             ));
         }
     }
-    let fs_write = extract_str_array(&table, "fs.write")?;
-    let env_list = extract_str_array(&table, "env")?;
-    Ok((fs_write, env_list))
+    Ok(ParsedPermissions {
+        net: extract_str_array(&table, "net")?,
+        fs_read: extract_str_array(&table, "fs.read")?,
+        fs_write: extract_str_array(&table, "fs.write")?,
+        env: extract_str_array(&table, "env")?,
+        process_spawn: extract_str_array(&table, "process.spawn")?,
+    })
 }
 
 fn extract_str_array(table: &toml::Table, key: &str) -> Result<Vec<String>, ProcLoadError> {

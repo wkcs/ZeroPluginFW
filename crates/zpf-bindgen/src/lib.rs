@@ -128,11 +128,22 @@ mod client;
 mod emit;
 mod naming;
 mod server;
+mod ts;
 mod types;
 mod writer;
 
 use std::fmt;
 use std::path::PathBuf;
+
+/// 目标生成语言。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lang {
+    /// Rust（写出 `bindings.rs`）
+    #[default]
+    Rust,
+    /// TypeScript（写出 `bindings.ts`）
+    Ts,
+}
 
 /// 生成选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +154,25 @@ pub struct Options {
     pub package: Option<String>,
     /// 生成哪一侧的代码。
     pub side: Side,
+}
+
+/// TypeScript 专属附加生成选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsOptions {
+    /// 通用契约与侧别选项。
+    pub base: Options,
+    /// 运行时 SDK 导入路径，默认 `"@zpf/plugin-sdk"`。
+    pub sdk_import: String,
+}
+
+impl TsOptions {
+    /// 以默认 `"@zpf/plugin-sdk"` 导入路径构造 TypeScript 生成选项。
+    pub fn new(base: Options) -> Self {
+        Self {
+            base,
+            sdk_import: "@zpf/plugin-sdk".to_string(),
+        }
+    }
 }
 
 /// 生成哪一侧的代码；类型与常量与它无关，总是生成。
@@ -184,4 +214,22 @@ impl std::error::Error for BindgenError {}
 /// 按 `options` 生成 Rust 源码。
 pub fn generate(options: &Options) -> Result<String, BindgenError> {
     emit::generate(options)
+}
+
+/// 按 `options` 生成 TypeScript 源码（默认导入 `"@zpf/plugin-sdk"`）。
+pub fn generate_ts(options: &Options) -> Result<String, BindgenError> {
+    ts::generate(&TsOptions::new(options.clone()))
+}
+
+/// 按自定义 [`TsOptions`] 生成 TypeScript 源码（可指定自定义 SDK 导入路径供测试或打包器使用）。
+pub fn generate_ts_with(options: &TsOptions) -> Result<String, BindgenError> {
+    ts::generate(options)
+}
+
+/// 按指定目标语言 [`Lang`] 生成绑定源码。
+pub fn generate_for_lang(lang: Lang, options: &Options) -> Result<String, BindgenError> {
+    match lang {
+        Lang::Rust => generate(options),
+        Lang::Ts => generate_ts(options),
+    }
 }

@@ -1,0 +1,267 @@
+//! `zpf.loader.js` 加载器配置与 `[runtime.js]` 插件选项解析校验。
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Deserialize;
+use zpf_abi::status;
+use zpf_loader_proc::options::{ProcLoadError, ProcOptions, ProcTransport};
+
+const DEFAULT_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+const MIN_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+const DEFAULT_MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
+const MIN_MAX_FRAME_SIZE: u64 = 64 * 1024;
+const MAX_MAX_FRAME_SIZE: u64 = 256 * 1024 * 1024;
+
+/// `zpf.loader.js` 自身的插件配置（`[plugins."zpf.loader.js".config]`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsLoaderConfig {
+    /// 显式指定 Deno 可执行文件路径（不联网下载）。
+    pub deno_bin: Option<PathBuf>,
+    /// 显式指定 Node 可执行文件路径（不联网下载）。
+    pub node_bin: Option<PathBuf>,
+    /// 显式指定 `zpf-js-host.mjs` 入口脚本路径。
+    pub js_host: Option<PathBuf>,
+    /// 是否强制处于生产环境（生产环境下拒绝开启 `--inspect`）。
+    #[serde(default)]
+    pub production: bool,
+}
+
+impl JsLoaderConfig {
+    pub fn parse(raw: &[u8]) -> Result<Self, String> {
+        if raw.is_empty() || raw.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        let text = std::str::from_utf8(raw).map_err(|_| "加载器配置不是合法 UTF-8".to_string())?;
+        toml::from_str(text).map_err(|e| format!("解析 zpf.loader.js 配置失败: {e}"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJsOptions {
+    engines: Option<Vec<String>>,
+    host_group: Option<String>,
+    memory_limit: Option<SizeVal>,
+    transport: Option<ProcTransport>,
+    #[serde(default, with = "humantime_serde")]
+    ping_interval: Option<Duration>,
+    #[serde(default, with = "humantime_serde")]
+    ping_timeout: Option<Duration>,
+    ping_max_misses: Option<u32>,
+    #[serde(default, with = "humantime_serde")]
+    shutdown_grace: Option<Duration>,
+    #[serde(default, with = "humantime_serde")]
+    handshake_timeout: Option<Duration>,
+    max_frame_size: Option<SizeVal>,
+    #[serde(default)]
+    debug_inspect: bool,
+    inspect_host: Option<String>,
+    app_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SizeVal {
+    Int(u64),
+    Text(String),
+}
+
+impl SizeVal {
+    fn into_bytes(self, field: &str) -> Result<u64, ProcLoadError> {
+        match self {
+            Self::Int(v) => Ok(v),
+            Self::Text(s) => parse_size_str(&s).map_err(|why| {
+                ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    format!("[runtime.js] {field} 无效: {why}"),
+                )
+            }),
+        }
+    }
+}
+
+fn parse_size_str(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_part, unit_part) = s.split_at(split);
+    let n: u64 = num_part
+        .parse()
+        .map_err(|_| format!("无法解析大小数值 `{s}`"))?;
+    let mult: u64 = match unit_part.trim() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        other => return Err(format!("不支持的大小单位 `{other}`")),
+    };
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("大小 `{s}` 溢出"))
+}
+
+/// 解析校验后的单插件 `[runtime.js]` 选项。
+#[derive(Debug, Clone)]
+pub struct JsRuntimeOptions {
+    /// 按优先级排列的引擎版本要求，默认 `["deno>=2", "node>=20"]`（ADR-009）。
+    pub engines: Vec<String>,
+    /// 非空时同组插件共享同一个 JS 守护进程。
+    pub host_group: String,
+    /// V8 堆内存上限字节数（默认 `512MiB`）。
+    pub memory_limit: u64,
+    pub transport: ProcTransport,
+    pub ping_interval: Duration,
+    pub ping_timeout: Duration,
+    pub ping_max_misses: u32,
+    pub shutdown_grace: Duration,
+    pub handshake_timeout: Duration,
+    pub max_frame_size: u32,
+    pub debug_inspect: bool,
+}
+
+impl Default for JsRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            engines: vec!["deno>=2".to_string(), "node>=20".to_string()],
+            host_group: String::new(),
+            memory_limit: DEFAULT_MEMORY_LIMIT,
+            transport: ProcTransport::Stdio,
+            ping_interval: Duration::from_secs(5),
+            ping_timeout: Duration::from_secs(5),
+            ping_max_misses: 3,
+            shutdown_grace: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(10),
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            debug_inspect: false,
+        }
+    }
+}
+
+impl JsRuntimeOptions {
+    pub fn parse(raw: &[u8], loader_cfg: &JsLoaderConfig) -> Result<Self, ProcLoadError> {
+        let mut out = Self::default();
+        if raw.is_empty() || raw.iter().all(u8::is_ascii_whitespace) {
+            return Ok(out);
+        }
+        let text = std::str::from_utf8(raw).map_err(|_| {
+            ProcLoadError::new(status::INVALID_ARGUMENT, "[runtime.js] 选项不是合法 UTF-8")
+        })?;
+        let parsed: RawJsOptions = toml::from_str(text).map_err(|e| {
+            ProcLoadError::new(
+                status::INVALID_ARGUMENT,
+                format!("解析 [runtime.js] 失败: {e}"),
+            )
+        })?;
+
+        if let Some(engines) = parsed.engines {
+            if engines.is_empty() {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    "[runtime.js] engines 不能为空列表",
+                ));
+            }
+            out.engines = engines;
+        }
+        if let Some(group) = parsed.host_group {
+            out.host_group = group.trim().to_owned();
+        }
+        if let Some(mem) = parsed.memory_limit {
+            let bytes = mem.into_bytes("memory_limit")?;
+            if bytes < MIN_MEMORY_LIMIT {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    format!(
+                        "[runtime.js] memory_limit ({bytes}) 不能小于 {MIN_MEMORY_LIMIT} (16MiB)"
+                    ),
+                ));
+            }
+            out.memory_limit = bytes;
+        }
+        if let Some(t) = parsed.transport {
+            out.transport = t;
+        }
+        if let Some(d) = parsed.ping_interval {
+            out.ping_interval = d;
+        }
+        if let Some(d) = parsed.ping_timeout {
+            if d.is_zero() {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    "[runtime.js] ping_timeout 必须大于 0",
+                ));
+            }
+            out.ping_timeout = d;
+        }
+        if let Some(m) = parsed.ping_max_misses {
+            if m == 0 {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    "[runtime.js] ping_max_misses 必须大于 0",
+                ));
+            }
+            out.ping_max_misses = m;
+        }
+        if let Some(d) = parsed.shutdown_grace {
+            out.shutdown_grace = d;
+        }
+        if let Some(d) = parsed.handshake_timeout {
+            if d.is_zero() {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    "[runtime.js] handshake_timeout 必须大于 0",
+                ));
+            }
+            out.handshake_timeout = d;
+        }
+        if let Some(sz) = parsed.max_frame_size {
+            let bytes = sz.into_bytes("max_frame_size")?;
+            if !(MIN_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&bytes) {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    format!(
+                        "[runtime.js] max_frame_size ({bytes}) 必须在 {MIN_MAX_FRAME_SIZE}..={MAX_MAX_FRAME_SIZE} 范围内"
+                    ),
+                ));
+            }
+            out.max_frame_size = bytes as u32;
+        }
+
+        if let Some(host) = &parsed.inspect_host {
+            if host != "127.0.0.1" {
+                return Err(ProcLoadError::new(
+                    status::PERMISSION_DENIED,
+                    format!("[debug] inspect 只允许绑定 127.0.0.1，拒绝 `{host}`（ADR-010）"),
+                ));
+            }
+        }
+        if parsed.debug_inspect {
+            let is_prod = loader_cfg.production
+                || parsed
+                    .app_mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("production"));
+            if is_prod {
+                return Err(ProcLoadError::new(
+                    status::PERMISSION_DENIED,
+                    "生产环境禁止开启 JS --inspect 调试端口（ADR-010）",
+                ));
+            }
+            out.debug_inspect = true;
+        }
+
+        Ok(out)
+    }
+
+    pub fn to_proc_options(&self) -> ProcOptions {
+        ProcOptions {
+            transport: self.transport,
+            host_bin: None,
+            ping_interval: self.ping_interval,
+            ping_timeout: self.ping_timeout,
+            ping_max_misses: self.ping_max_misses,
+            shutdown_grace: self.shutdown_grace,
+            handshake_timeout: self.handshake_timeout,
+            max_frame_size: self.max_frame_size,
+        }
+    }
+}

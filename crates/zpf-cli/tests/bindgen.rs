@@ -53,25 +53,32 @@ fn 成功生成_rust_绑定() {
 }
 
 #[test]
-fn lang_ts_返回明确错误且退出码为_2() {
+fn 成功生成_ts_绑定且包含开放类型与客户端服务端() {
     let dir = tempfile::tempdir().unwrap();
+    let contract = dir.path().join("ping.wit");
+    fs::write(
+        &contract,
+        "package t:ok@1.0.0;\ninterface ping {\n  /// @open\n  variant ev { text(string), end }\n  echo: func(m: string) -> ev;\n}\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out-ts");
     let output = zpf(&[
         "bindgen",
         "--contract",
-        dir.path().join("missing.wit").to_str().unwrap(),
+        contract.to_str().unwrap(),
         "--side",
-        "client",
+        "both",
         "--lang",
         "ts",
         "--out",
-        dir.path().to_str().unwrap(),
+        out.to_str().unwrap(),
     ]);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("TypeScript 绑定在 M3 提供"),
-        "{}",
-        stderr(&output)
-    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = fs::read_to_string(out.join("bindings.ts")).expect("应写出 bindings.ts");
+    assert!(text.contains("export const t_ok = {"), "{text}");
+    assert!(text.contains("export class PingClient"), "{text}");
+    assert!(text.contains("export function implementPing"), "{text}");
+    assert!(text.contains("$unknown: string"), "{text}");
 }
 
 #[test]

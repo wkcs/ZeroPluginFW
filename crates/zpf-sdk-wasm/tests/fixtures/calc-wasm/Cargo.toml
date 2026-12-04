@@ -1,0 +1,18 @@
+# 独立工作区：编译为 wasm32-wasip2 组件，验证 zpf-sdk-wasm 零改动对接 zpf-bindgen 生成代码。
+[workspace]
+
+[package]
+name = "calc-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zpf-codec = { path = "../../../../zpf-codec", default-features = false }
+zpf-sdk = { package = "zpf-sdk-wasm", path = "../../.." }
+
+[build-dependencies]
+zpf-bindgen = { path = "../../../../zpf-bindgen" }

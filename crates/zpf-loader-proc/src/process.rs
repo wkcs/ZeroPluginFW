@@ -1,8 +1,9 @@
-//! `zpf-plugin-host` 子进程启动、环境清理、stderr 采集与优雅/强制终止回收。
+//! 子进程启动、环境清理、stderr 采集与优雅/强制终止回收（由 `proc`、`js`、`exec` 加载器共享）。
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -19,15 +20,50 @@ use crate::options::{ProcLoadError, ProcOptions, ProcTransport};
 /// 单行 stderr / stdout 日志最大保留字节数（16 KiB），防恶意无换行输出膨胀内存。
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 
-/// 托管的子进程句柄与 UDS 套接字清理守卫。
-pub(crate) struct ManagedChild {
+struct SharedSessionHooks {
+    on_graceful: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_force: Box<dyn Fn() + Send + Sync>,
+}
+
+/// 通用子进程命令行描述（供 `proc`、`js`、`exec` 加载器统一启动独立子进程）。
+#[derive(Debug, Clone)]
+pub struct CustomCommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub extra_env: Vec<(String, OsString)>,
+    pub uds_flag: &'static str,
+    pub log_prefix: &'static str,
+}
+
+/// 托管的子进程句柄（或共享进程会话守卫）与 UDS 套接字清理守卫。
+pub struct ManagedChild {
     pid: Option<u32>,
     child: AsyncMutex<Option<Child>>,
+    shared_hooks: Option<SharedSessionHooks>,
     #[cfg(unix)]
-    uds_guard: std::sync::Mutex<Option<zpf_zpp::transport::UdsCleanupGuard>>,
+    uds_guard: Mutex<Option<zpf_zpp::transport::UdsCleanupGuard>>,
 }
 
 impl ManagedChild {
+    /// 为共享宿主进程（如 JS `host_group`）中的单个插件会话构造受管句柄。
+    #[cfg(unix)]
+    pub fn shared_session(
+        pid: Option<u32>,
+        uds_guard: zpf_zpp::transport::UdsCleanupGuard,
+        on_graceful: impl FnOnce() + Send + 'static,
+        on_force: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pid,
+            child: AsyncMutex::new(None),
+            shared_hooks: Some(SharedSessionHooks {
+                on_graceful: Mutex::new(Some(Box::new(on_graceful))),
+                on_force: Box::new(on_force),
+            }),
+            uds_guard: Mutex::new(Some(uds_guard)),
+        })
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -44,6 +80,20 @@ impl ManagedChild {
 
     /// 正常销毁路径：`zpp/shutdown` -> 等待 `grace` -> `SIGTERM` -> 等待 `grace` -> `SIGKILL` + `wait` 回收。
     pub async fn graceful_shutdown(&self, conn: &Connection, grace: Duration) {
+        if let Some(hooks) = &self.shared_hooks {
+            // 共享进程会话：通知该会话退出后给对端短暂排空窗口，随后清理本插件的 UDS 并递减组引用计数
+            let _ = tokio::time::timeout(
+                grace.min(Duration::from_millis(500)),
+                conn.request::<_, EmptyObject>(method::ZPP_SHUTDOWN, &EmptyObject {}),
+            )
+            .await;
+            self.cleanup_uds();
+            if let Some(cb) = lock(&hooks.on_graceful).take() {
+                cb();
+            }
+            return;
+        }
+
         let _ = conn.notify(method::ZPP_SHUTDOWN, &EmptyObject {}).await;
 
         let mut guard = self.child.lock().await;
@@ -76,6 +126,12 @@ impl ManagedChild {
 
     /// 故障或握手失败路径：立即强杀并 `wait` 回收子进程，清理 UDS 套接字文件。
     pub async fn force_kill_and_reap(&self) {
+        if let Some(hooks) = &self.shared_hooks {
+            let _ = lock(&hooks.on_graceful).take();
+            (hooks.on_force)();
+            self.cleanup_uds();
+            return;
+        }
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
             let _ = child.kill().await;
@@ -87,6 +143,13 @@ impl ManagedChild {
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
+        if let Some(hooks) = &self.shared_hooks {
+            if let Some(cb) = lock(&hooks.on_graceful).take() {
+                cb();
+            }
+            self.cleanup_uds();
+            return;
+        }
         // 兜底防孤儿进程：若因异常路径未异步回收，同步执行 kill + try_wait
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
@@ -98,13 +161,46 @@ impl Drop for ManagedChild {
     }
 }
 
-/// 启动 `zpf-plugin-host` 子进程并建立底层 `Connection`（尚未完成 `zpp/hello` 协商）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
+/// 构建 `zpf-plugin-host` 的命令行描述。
+pub(crate) fn plugin_host_command_spec(
     host_bin: &Path,
     library_path: &Path,
     plugin_id: &str,
     worker_threads: u32,
+    options: &ProcOptions,
+    wire_codec: ZppCodec,
+) -> CustomCommandSpec {
+    let args = vec![
+        OsString::from("--library"),
+        library_path.as_os_str().to_owned(),
+        OsString::from("--transport"),
+        OsString::from(options.transport.as_str()),
+        OsString::from("--codec"),
+        OsString::from(wire_codec.as_str()),
+        OsString::from("--plugin-id"),
+        OsString::from(plugin_id),
+        OsString::from("--worker-threads"),
+        OsString::from(worker_threads.to_string()),
+        OsString::from("--max-frame-size"),
+        OsString::from(
+            options
+                .max_frame_size
+                .min(HANDSHAKE_MAX_FRAME_SIZE)
+                .to_string(),
+        ),
+    ];
+    CustomCommandSpec {
+        program: host_bin.to_path_buf(),
+        args,
+        extra_env: Vec::new(),
+        uds_flag: "--uds",
+        log_prefix: "proc",
+    }
+}
+
+/// 按通用命令行描述启动独立子进程并建立底层 ZPP `Connection`（尚未完成 `zpp/hello` 协商）。
+pub async fn spawn_custom_process<H: RpcHandler>(
+    spec: &CustomCommandSpec,
     options: &ProcOptions,
     env_policy: &EnvPolicy,
     wire_codec: ZppCodec,
@@ -115,15 +211,7 @@ pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
 
     match options.transport {
         ProcTransport::Stdio => {
-            let mut cmd = build_base_command(
-                host_bin,
-                library_path,
-                plugin_id,
-                worker_threads,
-                options,
-                env_policy,
-                wire_codec,
-            );
+            let mut cmd = build_command_from_spec(spec, env_policy);
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -131,22 +219,23 @@ pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
             let mut child = cmd.spawn().map_err(|e| {
                 ProcLoadError::new(
                     status::INTERNAL,
-                    format!("启动子进程 `{}` 失败: {e}", host_bin.display()),
+                    format!("启动子进程 `{}` 失败: {e}", spec.program.display()),
                 )
             })?;
             let pid = child.id();
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
             if let Some(stderr) = child.stderr.take() {
-                spawn_line_logger(stderr, host_slot, "stderr");
+                spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");
             }
 
             let conn = Connection::spawn(stdout, stdin, wire_codec, handshake_limit, handler);
             let managed = Arc::new(ManagedChild {
                 pid,
                 child: AsyncMutex::new(Some(child)),
+                shared_hooks: None,
                 #[cfg(unix)]
-                uds_guard: std::sync::Mutex::new(None),
+                uds_guard: Mutex::new(None),
             });
             Ok((conn, managed))
         }
@@ -162,16 +251,8 @@ pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
                 })?;
                 let sock_path = server.path().to_path_buf();
 
-                let mut cmd = build_base_command(
-                    host_bin,
-                    library_path,
-                    plugin_id,
-                    worker_threads,
-                    options,
-                    env_policy,
-                    wire_codec,
-                );
-                cmd.arg("--uds")
+                let mut cmd = build_command_from_spec(spec, env_policy);
+                cmd.arg(spec.uds_flag)
                     .arg(&sock_path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -180,15 +261,15 @@ pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
                 let mut child = cmd.spawn().map_err(|e| {
                     ProcLoadError::new(
                         status::INTERNAL,
-                        format!("启动 UDS 子进程 `{}` 失败: {e}", host_bin.display()),
+                        format!("启动 UDS 子进程 `{}` 失败: {e}", spec.program.display()),
                     )
                 })?;
                 let pid = child.id();
                 if let Some(stdout) = child.stdout.take() {
-                    spawn_line_logger(stdout, host_slot, "stdout");
+                    spawn_stream_logger(stdout, host_slot, spec.log_prefix, "stdout");
                 }
                 if let Some(stderr) = child.stderr.take() {
-                    spawn_line_logger(stderr, host_slot, "stderr");
+                    spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");
                 }
 
                 let accept_res =
@@ -217,17 +298,15 @@ pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
                 let managed = Arc::new(ManagedChild {
                     pid,
                     child: AsyncMutex::new(Some(child)),
-                    uds_guard: std::sync::Mutex::new(Some(uds_guard)),
+                    shared_hooks: None,
+                    uds_guard: Mutex::new(Some(uds_guard)),
                 });
                 Ok((conn, managed))
             }
             #[cfg(not(unix))]
             {
                 let _ = (
-                    host_bin,
-                    library_path,
-                    plugin_id,
-                    worker_threads,
+                    spec,
                     env_policy,
                     wire_codec,
                     host_slot,
@@ -243,43 +322,22 @@ pub(crate) async fn spawn_plugin_process<H: RpcHandler>(
     }
 }
 
-fn build_base_command(
-    host_bin: &Path,
-    library_path: &Path,
-    plugin_id: &str,
-    worker_threads: u32,
-    options: &ProcOptions,
-    env_policy: &EnvPolicy,
-    wire_codec: ZppCodec,
-) -> Command {
-    let mut cmd = Command::new(host_bin);
-    // 07 章 3.2 节强制项：清空全部继承环境变量，仅注入白名单中存在的变量
+fn build_command_from_spec(spec: &CustomCommandSpec, env_policy: &EnvPolicy) -> Command {
+    let mut cmd = Command::new(&spec.program);
+    // 07 章 3.2 节强制项：清空全部继承环境变量，仅注入白名单与加载器受控协议变量
     cmd.env_clear()
         .envs(env_policy.filtered_env())
+        .envs(spec.extra_env.iter().cloned())
         .current_dir(env_policy.plugin_data())
-        .arg("--library")
-        .arg(library_path)
-        .arg("--transport")
-        .arg(options.transport.as_str())
-        .arg("--codec")
-        .arg(wire_codec.as_str())
-        .arg("--plugin-id")
-        .arg(plugin_id)
-        .arg("--worker-threads")
-        .arg(worker_threads.to_string())
-        .arg("--max-frame-size")
-        .arg(
-            options
-                .max_frame_size
-                .min(HANDSHAKE_MAX_FRAME_SIZE)
-                .to_string(),
-        );
+        .args(&spec.args);
     cmd
 }
 
-fn spawn_line_logger<R: AsyncRead + Unpin + Send + 'static>(
+/// 逐行采集子进程输出流并转发至 `ZHostApi.log`（超长行截断至 16 KiB）。
+pub fn spawn_stream_logger<R: AsyncRead + Unpin + Send + 'static>(
     reader: R,
     host: HostSlot,
+    prefix: &'static str,
     stream_name: &'static str,
 ) {
     tokio::spawn(async move {
@@ -300,7 +358,7 @@ fn spawn_line_logger<R: AsyncRead + Unpin + Send + 'static>(
                     };
                     let text = String::from_utf8_lossy(truncated);
                     // level = 3 (WARN)
-                    host.log(3, &format!("[proc:{stream_name}] {text}"));
+                    host.log(3, &format!("[{prefix}:{stream_name}] {text}"));
                 }
             }
         }

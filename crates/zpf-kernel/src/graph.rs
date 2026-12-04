@@ -173,7 +173,7 @@ impl Graph {
     fn add_loader_edges(&mut self, i: usize, m: &Manifest, provided: &[Provided<'_>]) {
         if !matches!(
             m.runtime.loader,
-            LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc
+            LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc | LoaderKind::Exec
         ) {
             return;
         }

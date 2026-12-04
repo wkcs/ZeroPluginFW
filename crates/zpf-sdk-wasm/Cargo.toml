@@ -1,0 +1,31 @@
+[package]
+name = "zpf-sdk-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zpf Wasm 组件（zpf:guest@1）插件 SDK，零改动兼容 zpf-bindgen 生成的强类型绑定"
+
+[features]
+default = ["contract"]
+contract = []
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+zpf-abi.workspace = true
+zpf-codec.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = "0.58"
+
+[dev-dependencies]
+serde.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+zpf-bindgen = { path = "../zpf-bindgen" }
+zpf-conformance = { path = "../zpf-conformance" }
+zpf-contract-kernel = { path = "../zpf-contract-kernel" }
+zpf-kernel = { path = "../zpf-kernel" }
+zpf-loader-wasm.workspace = true
+zpf-sdk.workspace = true
