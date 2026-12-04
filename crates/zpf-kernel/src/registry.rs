@@ -121,19 +121,54 @@ struct Pending {
     priority: i64,
 }
 
-struct PublishedInstance {
-    slot: std::sync::Weak<InstanceSlot>,
-    activated: u64,
+enum InstancePubState {
+    /// 懒激活预发布态：静态 `[[provides]]` 已进入快照，但插件真正激活期间（`init`/`start`）
+    /// 调用的 `register` 暂存到 `pending`，在 `promote_prepublished` 时原子替换。
+    Prepublished {
+        activated: u64,
+        reg_ids: HashSet<RegistrationId>,
+    },
+    /// 正式 Active 态：运行期 `register` 立即进入快照并广播事件。
+    Active {
+        slot: std::sync::Weak<InstanceSlot>,
+        activated: u64,
+    },
 }
 
 #[derive(Default)]
 struct Inner {
     pending: HashMap<InstanceId, Vec<Pending>>,
     published: Vec<Arc<Entry>>,
-    published_instances: HashMap<InstanceId, PublishedInstance>,
+    published_instances: HashMap<InstanceId, InstancePubState>,
     withdrawn_instances: HashSet<InstanceId>,
     next_reg: RegistrationId,
     next_activation: u64,
+}
+
+fn sanitize_attrs(mut attrs: BTreeMap<String, String>) -> Result<(BTreeMap<String, String>, i64)> {
+    let mut priority = 0i64;
+    for (key, value) in &attrs {
+        if key == FINGERPRINT_KEY {
+            validate_fingerprint(value)?;
+        } else if key == CONTRACT_TREE_KEY {
+            // 内容由 ContractRegistry 解释，这里不检查
+        } else if key == PRIORITY_KEY {
+            priority = value.parse().map_err(|_| {
+                ZpfError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("`{PRIORITY_KEY}` 必须是整数，实际是 `{value}`"),
+                )
+            })?;
+        } else if key.starts_with(RESERVED_PREFIX) {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("属性 `{key}` 使用了内核保留前缀 `{RESERVED_PREFIX}`"),
+            ));
+        }
+    }
+    attrs.remove(FINGERPRINT_KEY);
+    attrs.remove(CONTRACT_TREE_KEY);
+    Ok((attrs, priority))
 }
 
 pub struct Registry {
@@ -159,7 +194,7 @@ impl Registry {
     }
 
     /// 注册一项能力：
-    /// - 实例尚未发布（`init`/`start`）时进入“待发布”队列，待 `publish` 时统一可见；
+    /// - 实例尚未发布（`init`/`start`）或处于懒激活预发布激活中时进入“待发布”队列；
     /// - 实例已处于 `Active` 时立即写入快照并广播 `Added` 事件；
     /// - 实例已撤回（`Stopping`/`Failed`/`Unloaded`）时返回 `Unavailable`。
     ///
@@ -173,29 +208,7 @@ impl Registry {
         interface: InterfaceId,
         attrs: BTreeMap<String, String>,
     ) -> Result<RegistrationId> {
-        let mut priority = 0i64;
-        let mut attrs = attrs;
-        for (key, value) in &attrs {
-            if key == FINGERPRINT_KEY {
-                validate_fingerprint(value)?;
-            } else if key == CONTRACT_TREE_KEY {
-                // 内容由 ContractRegistry 解释，这里不检查
-            } else if key == PRIORITY_KEY {
-                priority = value.parse().map_err(|_| {
-                    ZpfError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("`{PRIORITY_KEY}` 必须是整数，实际是 `{value}`"),
-                    )
-                })?;
-            } else if key.starts_with(RESERVED_PREFIX) {
-                return Err(ZpfError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("属性 `{key}` 使用了内核保留前缀 `{RESERVED_PREFIX}`"),
-                ));
-            }
-        }
-        attrs.remove(FINGERPRINT_KEY);
-        attrs.remove(CONTRACT_TREE_KEY);
+        let (mut attrs, priority) = sanitize_attrs(attrs)?;
         let mut inner = self.inner.lock().unwrap();
         if inner.withdrawn_instances.contains(&instance) {
             return Err(ZpfError::new(
@@ -203,8 +216,10 @@ impl Registry {
                 "插件实例已停止发布能力，不能再注册",
             ));
         }
-        if let Some(pub_inst) = inner.published_instances.get(&instance) {
-            let Some(slot) = pub_inst.slot.upgrade() else {
+        if let Some(InstancePubState::Active { slot, activated }) =
+            inner.published_instances.get(&instance)
+        {
+            let Some(slot) = slot.upgrade() else {
                 return Err(ZpfError::new(
                     ErrorCode::Unavailable,
                     "插件实例槽位已释放，不能再注册",
@@ -216,7 +231,7 @@ impl Registry {
                     "插件实例槽位已关闭，不能再注册",
                 ));
             }
-            let activated = pub_inst.activated;
+            let activated = *activated;
             inner.next_reg += 1;
             let id = inner.next_reg;
             attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
@@ -246,6 +261,112 @@ impl Registry {
         Ok(id)
     }
 
+    /// 懒激活插件在启动期预发布清单中静态声明的 `[[provides]]`。
+    /// 预发布条目立即可被查找；待首次调用触发激活完成后由 [`Registry::promote_prepublished`] 转正。
+    pub(crate) fn prepublish(
+        &self,
+        slot: &Arc<InstanceSlot>,
+        provides: &[crate::manifest::Provide],
+    ) -> Result<usize> {
+        let mut prepared = Vec::with_capacity(provides.len());
+        for p in provides {
+            let interface = p
+                .id()
+                .map_err(|m| ZpfError::new(ErrorCode::InvalidArgument, m))?;
+            let (attrs, priority) = sanitize_attrs(p.attributes.clone())?;
+            prepared.push((interface, attrs, priority));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.published_instances.contains_key(&slot.id()) {
+            return Ok(0);
+        }
+        inner.next_activation += 1;
+        let activated = inner.next_activation;
+        let mut reg_ids = HashSet::with_capacity(prepared.len());
+        let mut added = Vec::with_capacity(prepared.len());
+        for (interface, mut attrs, priority) in prepared {
+            inner.next_reg += 1;
+            let id = inner.next_reg;
+            reg_ids.insert(id);
+            attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+            let entry = Arc::new(Entry {
+                reg_id: id,
+                key: InterfaceKey::new(&slot.plugin().publisher, &interface),
+                interface,
+                plugin: slot.plugin().clone(),
+                slot: slot.clone(),
+                attrs,
+                priority,
+                activated,
+            });
+            inner.published.push(entry.clone());
+            added.push(entry);
+        }
+        inner.published_instances.insert(
+            slot.id(),
+            InstancePubState::Prepublished { activated, reg_ids },
+        );
+        self.snapshot.store(Arc::new(inner.published.clone()));
+        for entry in &added {
+            let _ = self.events.send(RegistryEvent::Added(entry.clone()));
+        }
+        Ok(added.len())
+    }
+
+    /// 将懒激活插件从预发布态转正为正式 `Active` 态：
+    /// - 若插件在 `init`/`start` 期间显式调用了 `register`（`pending` 非空），在同一临界区内用正式注册
+    ///   替换预发布占位条目并单次更新快照，读路径不存在任何空窗；
+    /// - 若 `pending` 为空，保留原有预发布条目并直接转正。
+    pub(crate) fn promote_prepublished(&self, slot: &Arc<InstanceSlot>) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(InstancePubState::Prepublished { activated, reg_ids }) =
+            inner.published_instances.remove(&slot.id())
+        else {
+            return 0;
+        };
+        let pending = inner.pending.remove(&slot.id()).unwrap_or_default();
+        inner.published_instances.insert(
+            slot.id(),
+            InstancePubState::Active {
+                slot: Arc::downgrade(slot),
+                activated,
+            },
+        );
+        if pending.is_empty() {
+            return reg_ids.len();
+        }
+        let (removed, kept): (Vec<_>, Vec<_>) = inner
+            .published
+            .drain(..)
+            .partition(|e| e.instance_id() == slot.id() && reg_ids.contains(&e.reg_id));
+        inner.published = kept;
+        let mut added = Vec::with_capacity(pending.len());
+        for p in pending {
+            let mut attrs = p.attrs;
+            attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+            let entry = Arc::new(Entry {
+                reg_id: p.id,
+                key: InterfaceKey::new(&slot.plugin().publisher, &p.interface),
+                interface: p.interface,
+                plugin: slot.plugin().clone(),
+                slot: slot.clone(),
+                attrs,
+                priority: p.priority,
+                activated,
+            });
+            inner.published.push(entry.clone());
+            added.push(entry);
+        }
+        self.snapshot.store(Arc::new(inner.published.clone()));
+        for entry in &removed {
+            let _ = self.events.send(RegistryEvent::Removed(entry.clone()));
+        }
+        for entry in &added {
+            let _ = self.events.send(RegistryEvent::Added(entry.clone()));
+        }
+        added.len()
+    }
+
     /// 发布该实例的全部待发布能力，返回发布的条数。对已经发布的实例是空操作，返回 0。
     ///
     /// 事件在持锁时发送：事件顺序与快照的变化顺序一致，订阅者不会先看到 `Removed` 再看到 `Added`。
@@ -261,7 +382,7 @@ impl Registry {
             let activated = inner.next_activation;
             inner.published_instances.insert(
                 slot.id(),
-                PublishedInstance {
+                InstancePubState::Active {
                     slot: Arc::downgrade(slot),
                     activated,
                 },

@@ -45,6 +45,7 @@ impl PluginState {
             (Discovered, Resolved)
                 | (Discovered, Failed)
                 | (Resolved, Loaded)
+                | (Resolved, Unloaded)
                 | (Resolved, Failed)
                 | (Loaded, Initialized)
                 | (Loaded, Failed)
@@ -152,6 +153,7 @@ mod tests {
         (Discovered, Resolved),
         (Discovered, Failed),
         (Resolved, Loaded),
+        (Resolved, Unloaded),
         (Resolved, Failed),
         (Loaded, Initialized),
         (Loaded, Failed),

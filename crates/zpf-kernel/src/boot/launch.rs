@@ -288,8 +288,20 @@ fn plugin_spec(
                     .native_artifact(HOST_TARGET)
                     .map_err(|e| context(e.to_string()))?;
                 let path = artifact_path(root, relative).map_err(|e| context(e.to_string()))?;
-                let factory = DynamicFactory::load(&path).map_err(|e| context(e.to_string()))?;
-                PluginSpec::new(manifest, factory.into_factory())
+                let factory = if manifest.runtime.lifecycle.activation
+                    == crate::manifest::ActivationMode::Lazy
+                {
+                    ensure_artifact_file(&path).map_err(context)?;
+                    let absolute = std::path::absolute(&path).map_err(|e| {
+                        context(format!("无法确定产物 {} 的绝对路径: {e}", path.display()))
+                    })?;
+                    DynamicFactory::deferred(absolute)
+                } else {
+                    DynamicFactory::load(&path)
+                        .map_err(|e| context(e.to_string()))?
+                        .into_factory()
+                };
+                PluginSpec::new(manifest, factory)
             }
         },
         LoaderKind::ContractOnly => PluginSpec::contract_only(manifest),

@@ -102,6 +102,12 @@ impl InstanceSlot {
         self.instance.lock().unwrap().clone()
     }
 
+    /// 懒激活完成时，把槽位内的占位实例原地替换为真实实例，使既有 Sticky 句柄和在途守卫无缝衔接。
+    pub fn replace_instance(&self, instance: Arc<dyn Instance>) {
+        let old = self.instance.lock().unwrap().replace(instance);
+        drop(old);
+    }
+
     /// 卸载：丢弃槽位持有的实例引用。仍在执行中的调用持有各自的引用，会自然结束。
     pub fn release_instance(&self) {
         let released = self.instance.lock().unwrap().take();

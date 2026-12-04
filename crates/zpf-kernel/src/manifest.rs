@@ -118,9 +118,19 @@ pub struct NativeRuntime {
     pub worker_threads: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivationMode {
+    #[default]
+    Eager,
+    Lazy,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleOptions {
+    #[serde(default)]
+    pub activation: ActivationMode,
     pub restart: Option<String>,
     pub max_restarts: Option<u32>,
     pub restart_backoff: Option<String>,
@@ -401,6 +411,50 @@ impl Manifest {
                     "permissions",
                     "loader = \"none\" 的包没有代码，不能声明 [permissions]".into(),
                 ));
+            }
+            if self.runtime.lifecycle.activation == ActivationMode::Lazy {
+                return Err(err(
+                    "runtime.lifecycle.activation",
+                    "loader = \"none\" 的包没有代码，不能声明 activation = \"lazy\"".into(),
+                ));
+            }
+        }
+        if self.runtime.lifecycle.activation == ActivationMode::Lazy {
+            if self.provides.is_empty() {
+                return Err(err(
+                    "runtime.lifecycle.activation",
+                    "activation = \"lazy\" 的插件至少需要声明一条 [[provides]]，否则无法触发激活"
+                        .into(),
+                ));
+            }
+            for (i, p) in self.provides.iter().enumerate() {
+                if let Ok(id) = p.id() {
+                    if id.package == KERNEL_PACKAGE && id.interface == "loader" {
+                        return Err(err(
+                            "runtime.lifecycle.activation",
+                            "提供 zpf.kernel/loader 的加载器插件必须在启动期就绪，不能声明 activation = \"lazy\""
+                                .into(),
+                        ));
+                    }
+                }
+                for (key, value) in &p.attributes {
+                    if key == crate::registry::PRIORITY_KEY {
+                        if value.parse::<i64>().is_err() {
+                            return Err(err(
+                                &format!("provides[{i}].attributes.{key}"),
+                                format!(
+                                    "`{}` 必须是整数，实际是 `{value}`",
+                                    crate::registry::PRIORITY_KEY
+                                ),
+                            ));
+                        }
+                    } else if key.starts_with("zpf.") {
+                        return Err(err(
+                            &format!("provides[{i}].attributes.{key}"),
+                            format!("静态属性 `{key}` 使用了内核保留前缀 `zpf.`"),
+                        ));
+                    }
+                }
             }
         }
         if let Some(message) = self.reject_wasm_process_spawn() {
@@ -951,5 +1005,86 @@ min = 2
         let m = Manifest::parse(&text, "zpf.toml").unwrap();
         let e = m.native_artifact("aarch64-apple-darwin").unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn lazy_activation_manifest_validation() {
+        let ok = Manifest::parse(
+            &manifest_toml(
+                "demo.tool",
+                "1.0.0",
+                r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[provides]]
+interface = "demo.tool/run@1.0.0"
+attributes = { category = "fs", "zpf.priority" = "10" }
+"#,
+            ),
+            "zpf.toml",
+        )
+        .unwrap();
+        assert_eq!(ok.runtime.lifecycle.activation, ActivationMode::Lazy);
+
+        // 无 provides 不可声明 lazy
+        let err = Manifest::parse(
+            &manifest_toml(
+                "demo.empty",
+                "1.0.0",
+                "[runtime.lifecycle]\nactivation = \"lazy\"\n",
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "runtime.lifecycle.activation");
+
+        // loader = "none" 不可声明 lazy
+        let none_text = manifest_toml(
+            "demo.contracts",
+            "1.0.0",
+            "[runtime.lifecycle]\nactivation = \"lazy\"\n",
+        )
+        .replace("loader = \"native\"", "loader = \"none\"");
+        let err = Manifest::parse(&none_text, "zpf.toml").unwrap_err();
+        assert_eq!(err.field, "runtime.lifecycle.activation");
+
+        // 提供 zpf.kernel/loader 的插件不可声明 lazy
+        let err = Manifest::parse(
+            &manifest_toml(
+                "demo.loader",
+                "1.0.0",
+                r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[provides]]
+interface = "zpf.kernel/loader@1.0.0"
+attributes = { kind = "wasm" }
+"#,
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "runtime.lifecycle.activation");
+
+        // 静态属性含非法保留键
+        let err = Manifest::parse(
+            &manifest_toml(
+                "demo.badattr",
+                "1.0.0",
+                r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[provides]]
+interface = "demo.badattr/run@1.0.0"
+attributes = { "zpf.provider" = "spoof" }
+"#,
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "provides[0].attributes.zpf.provider");
     }
 }
