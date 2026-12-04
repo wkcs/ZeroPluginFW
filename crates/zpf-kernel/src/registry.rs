@@ -121,11 +121,17 @@ struct Pending {
     priority: i64,
 }
 
+struct PublishedInstance {
+    slot: std::sync::Weak<InstanceSlot>,
+    activated: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     pending: HashMap<InstanceId, Vec<Pending>>,
     published: Vec<Arc<Entry>>,
-    published_instances: HashSet<InstanceId>,
+    published_instances: HashMap<InstanceId, PublishedInstance>,
+    withdrawn_instances: HashSet<InstanceId>,
     next_reg: RegistrationId,
     next_activation: u64,
 }
@@ -152,13 +158,15 @@ impl Registry {
         }
     }
 
-    /// 注册一项能力，进入“待发布”状态。
+    /// 注册一项能力：
+    /// - 实例尚未发布（`init`/`start`）时进入“待发布”队列，待 `publish` 时统一可见；
+    /// - 实例已处于 `Active` 时立即写入快照并广播 `Added` 事件；
+    /// - 实例已撤回（`Stopping`/`Failed`/`Unloaded`）时返回 `Unavailable`。
     ///
     /// 属性键以 `zpf.` 开头的归内核保留，插件只能设置 `zpf.priority`（整数）、
     /// `zpf.fingerprint`（64 位小写十六进制）与 `zpf.contract-tree`。后两者由 `HostCtx::register`
     /// 取走并交给 `ContractRegistry` 校验；这里即使收到也只做格式检查，**不保存**，
     /// 所以它们不会出现在注册表条目或查找结果里。
-    /// 插件已经发布（`Active`）之后不能再注册。
     pub(crate) fn register(
         &self,
         instance: InstanceId,
@@ -189,11 +197,43 @@ impl Registry {
         attrs.remove(FINGERPRINT_KEY);
         attrs.remove(CONTRACT_TREE_KEY);
         let mut inner = self.inner.lock().unwrap();
-        if inner.published_instances.contains(&instance) {
+        if inner.withdrawn_instances.contains(&instance) {
             return Err(ZpfError::new(
-                ErrorCode::InvalidArgument,
-                "插件已经发布，只能在 init 阶段注册能力",
+                ErrorCode::Unavailable,
+                "插件实例已停止发布能力，不能再注册",
             ));
+        }
+        if let Some(pub_inst) = inner.published_instances.get(&instance) {
+            let Some(slot) = pub_inst.slot.upgrade() else {
+                return Err(ZpfError::new(
+                    ErrorCode::Unavailable,
+                    "插件实例槽位已释放，不能再注册",
+                ));
+            };
+            if !slot.is_accepting() {
+                return Err(ZpfError::new(
+                    ErrorCode::Unavailable,
+                    "插件实例槽位已关闭，不能再注册",
+                ));
+            }
+            let activated = pub_inst.activated;
+            inner.next_reg += 1;
+            let id = inner.next_reg;
+            attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+            let entry = Arc::new(Entry {
+                reg_id: id,
+                key: InterfaceKey::new(&slot.plugin().publisher, &interface),
+                interface,
+                plugin: slot.plugin().clone(),
+                slot,
+                attrs,
+                priority,
+                activated,
+            });
+            inner.published.push(entry.clone());
+            self.snapshot.store(Arc::new(inner.published.clone()));
+            let _ = self.events.send(RegistryEvent::Added(entry));
+            return Ok(id);
         }
         inner.next_reg += 1;
         let id = inner.next_reg;
@@ -213,13 +253,19 @@ impl Registry {
     pub(crate) fn publish(&self, slot: &Arc<InstanceSlot>) -> usize {
         let added = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.published_instances.contains(&slot.id()) {
+            if inner.published_instances.contains_key(&slot.id()) {
                 return 0;
             }
             let pending = inner.pending.remove(&slot.id()).unwrap_or_default();
-            inner.published_instances.insert(slot.id());
             inner.next_activation += 1;
             let activated = inner.next_activation;
+            inner.published_instances.insert(
+                slot.id(),
+                PublishedInstance {
+                    slot: Arc::downgrade(slot),
+                    activated,
+                },
+            );
             let mut added = Vec::with_capacity(pending.len());
             for p in pending {
                 let mut attrs = p.attrs;
@@ -291,7 +337,9 @@ impl Registry {
         let removed = {
             let mut inner = self.inner.lock().unwrap();
             inner.pending.remove(&instance);
-            inner.published_instances.remove(&instance);
+            if inner.published_instances.remove(&instance).is_some() {
+                inner.withdrawn_instances.insert(instance);
+            }
             let (removed, kept): (Vec<_>, Vec<_>) = inner
                 .published
                 .drain(..)
@@ -554,13 +602,58 @@ mod tests {
     }
 
     #[test]
-    fn cannot_register_after_publish() {
+    fn register_after_publish_is_immediately_visible_and_rejected_after_withdraw() {
         let reg = Registry::new();
-        let slot = provider(&reg, "a", "1.0.0", &[]);
+        let mut rx = reg.watch();
+        let slot = provider(&reg, "demo.bridge", "1.0.0", &[("tool", "a")]);
+        assert!(matches!(rx.try_recv(), Ok(RegistryEvent::Added(_))));
+
+        // Active 阶段继续注册第二条同接口不同属性能力：立即可见并推送 Added 事件
+        let reg2 = reg
+            .register(
+                slot.id(),
+                iface("test.echo/echo@1.0.0"),
+                attrs(&[("tool", "b")]),
+            )
+            .expect("Active 阶段应允许继续动态注册能力");
+        assert_eq!(
+            reg.pending_count(),
+            0,
+            "动态注册直接进入已发布快照，不进 pending"
+        );
+
+        match rx.try_recv() {
+            Ok(RegistryEvent::Added(e)) => {
+                assert_eq!(e.reg_id, reg2);
+                assert_eq!(e.attrs.get("tool").map(String::as_str), Some("b"));
+                assert_eq!(
+                    e.attrs.get("zpf.provider").map(String::as_str),
+                    Some("demo.bridge")
+                );
+            }
+            other => panic!("期望收到动态注册的 Added 事件，实际: {other:?}"),
+        }
+
+        let found_b = reg.lookup_all(&query(&fp(), "test.echo/echo@^1", "tool=b"));
+        assert_eq!(found_b.len(), 1);
+        assert_eq!(found_b[0].reg_id, reg2);
+
+        // 动态 unregister 立即生效
+        reg.unregister(slot.id(), reg2).unwrap();
+        assert!(reg
+            .lookup_all(&query(&fp(), "test.echo/echo@^1", "tool=b"))
+            .is_empty());
+
+        // 实例停止 withdraw 后再尝试注册，必须返回 Unavailable 防止泄漏
+        reg.withdraw(slot.id());
         let err = reg
-            .register(slot.id(), iface("test.echo/echo@1.0.0"), attrs(&[]))
+            .register(
+                slot.id(),
+                iface("test.echo/echo@1.0.0"),
+                attrs(&[("tool", "c")]),
+            )
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(err.code, ErrorCode::Unavailable);
     }
 
     #[test]

@@ -1794,4 +1794,244 @@ mod tests {
         assert!(kernel.registry().list().is_empty());
         assert_eq!(kernel.registry().pending_count(), 0, "待发布的注册也被清掉");
     }
+
+    #[tokio::test]
+    async fn active_plugin_dynamically_registers_and_unregisters_within_provides_whitelist() {
+        struct DynamicBridge {
+            host: HostCtx,
+        }
+
+        #[async_trait::async_trait]
+        impl Instance for DynamicBridge {
+            async fn init(&self, _config: Bytes) -> Result<()> {
+                // init 阶段不注册任何子能力，等进入 Active 后按请求动态挂载
+                Ok(())
+            }
+
+            async fn start(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn stop(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn open_stream(
+                &self,
+                _call: crate::instance::Call,
+                _end: crate::stream::StreamEnd,
+            ) -> Result<()> {
+                Err(ZpfError::new(ErrorCode::NotFound, "no stream"))
+            }
+
+            async fn invoke(&self, call: crate::instance::Call) -> Result<crate::instance::Reply> {
+                let text = std::str::from_utf8(&call.payload).unwrap_or_default();
+                match call.method.as_str() {
+                    "mount" => {
+                        let id = self
+                            .host
+                            .register("demo.bridge/tool@1.0.0", &[("tool", text)])?;
+                        Ok(crate::instance::Reply {
+                            payload: Bytes::from(id.to_string()),
+                            codec: crate::instance::Codec::Raw,
+                            handles: vec![],
+                        })
+                    }
+                    "unmount" => {
+                        let id: u64 = text.parse().unwrap();
+                        self.host.unregister(id)?;
+                        Ok(crate::instance::Reply {
+                            payload: Bytes::from_static(b"unmounted"),
+                            codec: crate::instance::Codec::Raw,
+                            handles: vec![],
+                        })
+                    }
+                    "mount-undeclared" => {
+                        self.host.register("demo.bridge/undeclared@1.0.0", &[])?;
+                        Ok(crate::instance::Reply {
+                            payload: Bytes::from_static(b"unexpected"),
+                            codec: crate::instance::Codec::Raw,
+                            handles: vec![],
+                        })
+                    }
+                    "run" => Ok(crate::instance::Reply {
+                        payload: Bytes::from(format!("ran:{text}")),
+                        codec: crate::instance::Codec::Raw,
+                        handles: vec![],
+                    }),
+                    other => Err(ZpfError::new(ErrorCode::NotFound, other)),
+                }
+            }
+        }
+
+        struct BridgeFactory {
+            captured_host: Mutex<Option<HostCtx>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PluginFactory for BridgeFactory {
+            async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+                // 只在 init 注册控制面接口 ctrl，tool 接口留到 Active 动态注册
+                host.register("demo.bridge/ctrl@1.0.0", &[])?;
+                *self.captured_host.lock().unwrap() = Some(host.clone());
+                Ok(Arc::new(DynamicBridge { host }))
+            }
+        }
+
+        struct CallerCapture {
+            host: Mutex<Option<HostCtx>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PluginFactory for CallerCapture {
+            async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+                *self.host.lock().unwrap() = Some(host);
+                Ok(Arc::new(MockInstance::new("demo.caller")))
+            }
+        }
+
+        let bridge_extra = "\
+            [[provides]]\ninterface = \"demo.bridge/ctrl@1.0.0\"\n\
+            [[provides]]\ninterface = \"demo.bridge/tool@1.0.0\"\n";
+        let caller_extra = "\
+            [contracts]\n\"demo.bridge\" = \"^1\"\n";
+
+        let bf = Arc::new(BridgeFactory {
+            captured_host: Mutex::new(None),
+        });
+        let cf = Arc::new(CallerCapture {
+            host: Mutex::new(None),
+        });
+
+        let bridge_spec = PluginSpec::new(
+            Manifest::parse(
+                &manifest_toml("demo.bridge", "1.0.0", bridge_extra),
+                "b.toml",
+            )
+            .unwrap(),
+            bf,
+        );
+        let caller_spec = PluginSpec::new(
+            Manifest::parse(
+                &manifest_toml("demo.caller", "1.0.0", caller_extra),
+                "c.toml",
+            )
+            .unwrap(),
+            cf.clone(),
+        );
+
+        let kernel = Kernel::builder()
+            .plugin(bridge_spec)
+            .plugin(caller_spec)
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("demo.bridge"), Some(Active));
+        assert_eq!(kernel.state("demo.caller"), Some(Active));
+
+        let caller_host = cf.host.lock().unwrap().clone().unwrap();
+        let ctrl = caller_host
+            .lookup_one(
+                "demo.bridge/ctrl@^1",
+                None,
+                crate::router::BindMode::Rebindable,
+            )
+            .unwrap();
+
+        // 挂载前查找 tool=alpha 返回 NotFound
+        assert_eq!(
+            caller_host
+                .lookup_one(
+                    "demo.bridge/tool@^1",
+                    Some("tool=alpha"),
+                    crate::router::BindMode::Rebindable
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Active 期间通过 invoke("mount") 动态注册 tool=alpha，立即可被 lookup_one 查到并调用
+        let mount_reply = caller_host
+            .invoke(
+                ctrl,
+                "mount",
+                Bytes::from_static(b"alpha"),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let reg_id_str = std::str::from_utf8(&mount_reply.payload)
+            .unwrap()
+            .to_owned();
+
+        let alpha = caller_host
+            .lookup_one(
+                "demo.bridge/tool@^1",
+                Some("tool=alpha"),
+                crate::router::BindMode::Rebindable,
+            )
+            .expect("动态注册的能力应立即可见");
+        let run_reply = caller_host
+            .invoke(
+                alpha,
+                "run",
+                Bytes::from_static(b"job1"),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_reply.payload.as_ref(), b"ran:job1");
+
+        // 尝试在 Active 阶段注册未在 [[provides]] 声明的接口：严格被 ACL 拦截为 PermissionDenied
+        let undeclared_err = caller_host
+            .invoke(
+                ctrl,
+                "mount-undeclared",
+                Bytes::new(),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(undeclared_err.code, ErrorCode::PermissionDenied);
+
+        // 动态注销后，新查找返回 NotFound，原 rebindable 句柄调用返回 Unavailable
+        caller_host
+            .invoke(
+                ctrl,
+                "unmount",
+                Bytes::from(reg_id_str),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            caller_host
+                .lookup_one(
+                    "demo.bridge/tool@^1",
+                    Some("tool=alpha"),
+                    crate::router::BindMode::Rebindable
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let after_unmount = caller_host
+            .invoke(
+                alpha,
+                "run",
+                Bytes::from_static(b"job2"),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(after_unmount.code, ErrorCode::Unavailable);
+
+        kernel.shutdown().await;
+    }
 }
