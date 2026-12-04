@@ -17,6 +17,7 @@ members = [
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-ffi",
     "crates/zpf-contract",
     "crates/zpf-contract-kernel",
+    "crates/zpf-dynamic",
     "crates/zpf-kernel",
     "crates/zpf-loader-exec",
     "crates/zpf-loader-js",
@@ -26,9 +27,13 @@ members = [
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
+    "crates/zpf-sdk-wasm",
     "crates/zpf-zpp",
 ]
-exclude = ["examples/zero-agent"]
+exclude = [
+    "examples/zero-agent",
+    "crates/zpf-sdk-wasm/tests/fixtures/calc-wasm",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -72,10 +77,12 @@ zpf-abi = { path = "crates/zpf-abi" }
 # 默认只开 serde 路径；需要动态路径的成员自己加 `features = ["dynamic"]`
 zpf-codec = { path = "crates/zpf-codec", default-features = false }
 zpf-contract = { path = "crates/zpf-contract" }
+zpf-dynamic = { path = "crates/zpf-dynamic" }
 zpf-loader-exec = { path = "crates/zpf-loader-exec" }
 zpf-loader-js = { path = "crates/zpf-loader-js" }
 zpf-loader-proc = { path = "crates/zpf-loader-proc" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
+zpf-sdk-wasm = { path = "crates/zpf-sdk-wasm" }
 zpf-zpp = { path = "crates/zpf-zpp" }
