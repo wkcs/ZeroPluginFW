@@ -298,14 +298,17 @@ fn plugin_spec(
                 .root
                 .as_deref()
                 .ok_or_else(|| context("静态插件的加载器必须是 native".into()))?;
-            let entry = manifest
-                .runtime
-                .entry
-                .as_deref()
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .ok_or_else(|| context("清单缺少 `entry`".into()))?;
-            let path = artifact_path(root, entry).map_err(|e| context(e.to_string()))?;
+            let relative = match loader {
+                LoaderKind::Proc => proc_artifact_relative(&manifest).map_err(context)?,
+                _ => manifest
+                    .runtime
+                    .entry
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .ok_or_else(|| context("清单缺少 `entry`".into()))?,
+            };
+            let path = artifact_path(root, relative).map_err(|e| context(e.to_string()))?;
             ensure_artifact_file(&path).map_err(context)?;
             let absolute = std::path::absolute(&path)
                 .map_err(|e| context(format!("无法确定产物 {} 的绝对路径: {e}", path.display())))?;
@@ -325,6 +328,38 @@ fn plugin_spec(
         }
     };
     Ok(spec.with_config(config))
+}
+
+/// `proc` 加载器的产物路径：显式 `runtime.entry` 优先；缺失时回退按当前宿主 `HOST_TARGET`
+/// 读取 `[runtime.native.targets]`，从而使既有 `loader = "native"` 插件可直接通过 `loader_override = "proc"` 运行。
+fn proc_artifact_relative(manifest: &Manifest) -> std::result::Result<&str, String> {
+    if let Some(entry) = manifest
+        .runtime
+        .entry
+        .as_deref()
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        return Ok(entry);
+    }
+    let targets = &manifest.runtime.native.targets;
+    if targets.is_empty() {
+        return Err(
+            "清单缺少 `entry`，且 `[runtime.native.targets]` 为空（无法确定 proc 产物）".into(),
+        );
+    }
+    targets.get(HOST_TARGET).map(String::as_str).ok_or_else(|| {
+        let available: Vec<&str> = targets.keys().map(String::as_str).collect();
+        ZpfError::new(
+            ErrorCode::Incompatible,
+            format!(
+                "插件 {} 不支持当前目标 {HOST_TARGET}，可用目标: {}",
+                manifest.plugin.name,
+                available.join(", ")
+            ),
+        )
+        .to_string()
+    })
 }
 
 /// 有 `loader_override` 时用它，否则用清单的 `runtime.loader`。
@@ -1700,5 +1735,123 @@ mod tests {
         kernel.start().await.unwrap();
         assert_eq!(status_of(&kernel, "test.echo").state, PluginState::Active);
         kernel.shutdown().await;
+    }
+
+    fn proc_loader_spec() -> (PluginSpec, Arc<NativeLoaderFactory>) {
+        let loader = Arc::new(NativeLoaderFactory {
+            kind: "proc",
+            ctrl: Some(Arc::new(LoaderCtrl {
+                path: Mutex::new(None),
+                permissions: Mutex::new(None),
+                options: Mutex::new(None),
+                idle: true,
+            })),
+            host: Mutex::new(None),
+        });
+        let extra = "[[provides]]\ninterface = \"zpf.kernel/loader@1.0.0\"\n\
+                     attributes = { kind = \"proc\" }\n";
+        let manifest =
+            Manifest::parse(&manifest_toml("test.proc-loader", "1.0.0", extra), "t.toml").unwrap();
+        (PluginSpec::new(manifest, loader.clone()), loader)
+    }
+
+    #[tokio::test]
+    async fn native_plugin_overridden_to_proc_resolves_target_artifact() {
+        let app = App::new();
+        let target_line = format!("\"{HOST_TARGET}\" = \"artifacts/libguest.so\"");
+        app.write_native("guest", "test.guest", "1.0.0", "", &target_line);
+        let artifact = app.plugins_dir().join("guest/artifacts/libguest.so");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"stub").unwrap();
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"proc\" }",
+            "",
+        );
+
+        let (loader_spec, loader) = proc_loader_spec();
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(loader_spec)
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let loaded_path = loader
+            .ctrl
+            .as_ref()
+            .unwrap()
+            .path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("proc load 应被调用");
+        assert!(
+            loaded_path.ends_with("artifacts/libguest.so"),
+            "proc 加载器应收到目标动态库绝对路径: {loaded_path}"
+        );
+        assert!(Path::new(&loaded_path).is_absolute());
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Active);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proc_manifest_with_explicit_entry_prefers_entry() {
+        let app = App::new();
+        let root = app.plugins_dir().join("guest");
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        let text = manifest_toml(
+            "test.guest",
+            "1.0.0",
+            "entry = \"artifacts/explicit.so\"\n\
+             [runtime.native.targets]\n\
+             \"other-unknown-none\" = \"artifacts/ignored.so\"\n",
+        )
+        .replace("loader = \"native\"", "loader = \"proc\"");
+        fs::write(root.join("zpf.toml"), text).unwrap();
+        fs::write(root.join("artifacts/explicit.so"), b"stub").unwrap();
+        app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+
+        let (loader_spec, loader) = proc_loader_spec();
+        let kernel = app
+            .boot()
+            .into_builder()
+            .unwrap()
+            .plugin(loader_spec)
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let loaded_path = loader
+            .ctrl
+            .as_ref()
+            .unwrap()
+            .path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("proc load 应被调用");
+        assert!(
+            loaded_path.ends_with("artifacts/explicit.so"),
+            "显式 entry 应优先于 targets: {loaded_path}"
+        );
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Active);
+        kernel.shutdown().await;
+    }
+
+    #[test]
+    fn proc_override_without_entry_or_host_target_fails_cleanly() {
+        let app = App::new();
+        app.write_native("guest", "test.guest", "1.0.0", "", FAKE_TARGET);
+        app.write_profile(
+            "\"test.guest\" = { version = \"^1\", loader_override = \"proc\" }",
+            "",
+        );
+        let kernel = app.boot().build().unwrap();
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Failed);
+        let reason = reason_of(&kernel, "test.guest");
+        assert!(
+            reason.contains(HOST_TARGET) && reason.contains("fake-unknown-none"),
+            "应说明不支持当前目标并列出可用目标: {reason}"
+        );
     }
 }

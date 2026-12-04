@@ -148,6 +148,87 @@ pub fn loader_wasm_library_path() -> PathBuf {
         .clone()
 }
 
+/// 按需构建 `zpf-plugin-host` 可执行文件（独立 target 目录，整个测试进程只构建一次）。
+pub fn plugin_host_bin_path() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let root = workspace_root();
+            let target_dir = root.join("target").join("zpf-conformance-proc-host");
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .arg("build")
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .arg("--offline")
+                .arg("-p")
+                .arg("zpf-plugin-host")
+                .output()
+                .unwrap_or_else(|e| panic!("无法运行 cargo build 构建 zpf-plugin-host: {e}"));
+            assert!(
+                output.status.success(),
+                "构建 zpf-plugin-host 失败（{}）:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let path = target_dir
+                .join("debug")
+                .join(format!("zpf-plugin-host{}", std::env::consts::EXE_SUFFIX));
+            assert!(
+                path.is_file(),
+                "构建之后找不到 zpf-plugin-host 产物 {}",
+                path.display()
+            );
+            path
+        })
+        .clone()
+}
+
+/// 按需构建开启 `zpf_export` 特性的 `zpf-loader-proc` cdylib 动态库（整个进程只构建一次）。
+pub fn loader_proc_library_path() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let root = workspace_root();
+            let target_dir = root.join("target").join("zpf-conformance-loader-proc");
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .arg("build")
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .arg("--offline")
+                .arg("-p")
+                .arg("zpf-loader-proc")
+                .arg("--features")
+                .arg("zpf-loader-proc/zpf_export")
+                .output()
+                .unwrap_or_else(|e| panic!("无法运行 cargo build 构建 zpf-loader-proc: {e}"));
+            assert!(
+                output.status.success(),
+                "构建 zpf-loader-proc cdylib 失败（{}）:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let file = format!(
+                "{}zpf_loader_proc{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            );
+            let path = target_dir.join("debug").join(file);
+            assert!(
+                path.is_file(),
+                "构建之后找不到 zpf-loader-proc 产物 {}",
+                path.display()
+            );
+            path
+        })
+        .clone()
+}
+
 fn wasm_target_installed() -> bool {
     let output = Command::new("rustc")
         .args(["--print", "sysroot"])
@@ -239,7 +320,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let dir = tempfile::Builder::new()
+            .prefix("zpf")
+            .tempdir()
+            .expect("创建临时目录失败");
         fs::create_dir(dir.path().join("plugins")).unwrap();
         Self { dir }
     }
@@ -306,9 +390,18 @@ impl App {
 
     /// 写应用配置：请求 `plugins` 里的插件（名称，版本要求统一为 `^1`）。
     pub fn write_profile(&self, plugins: &[&str], initial_credit: Option<u32>) {
-        let requests: String = plugins
+        let entries: Vec<(&str, String)> = plugins
             .iter()
-            .map(|name| format!("\"{name}\" = {{ version = \"^1\" }}\n"))
+            .map(|&name| (name, "{ version = \"^1\" }".to_string()))
+            .collect();
+        self.write_profile_entries(&entries, initial_credit);
+    }
+
+    /// 写带自定义条目属性（如 `loader_override`、`config`）的应用配置。
+    pub fn write_profile_entries(&self, entries: &[(&str, String)], initial_credit: Option<u32>) {
+        let requests: String = entries
+            .iter()
+            .map(|(name, spec)| format!("\"{name}\" = {spec}\n"))
             .collect();
         let kernel = initial_credit
             .map(|credit| format!("[kernel]\nstream_initial_credit = {credit}\n"))
@@ -336,43 +429,56 @@ impl App {
 pub fn builder(options: &Options) -> (KernelBuilder, App) {
     let app = App::new();
     let needs_wasm_loader = options.provider == Runtime::Wasm || options.consumer == Runtime::Wasm;
+    let needs_proc_loader = options.provider == Runtime::Proc || options.consumer == Runtime::Proc;
 
-    let mut names = Vec::new();
+    let mut entries: Vec<(&str, String)> = Vec::new();
     if needs_wasm_loader {
-        names.push("zpf.loader.wasm");
+        entries.push(("zpf.loader.wasm", "{ version = \"^1\" }".to_string()));
+    }
+    if needs_proc_loader {
+        let host_bin = plugin_host_bin_path();
+        entries.push((
+            "zpf.loader.proc",
+            format!("{{ version = \"^1\", config = {{ host_bin = {host_bin:?} }} }}"),
+        ));
     }
 
+    let entry_spec = |rt: Runtime| match rt {
+        Runtime::Proc => "{ version = \"^1\", loader_override = \"proc\" }".to_string(),
+        Runtime::Native | Runtime::Wasm => "{ version = \"^1\" }".to_string(),
+    };
+
     match options.provider {
-        Runtime::Native => {
+        Runtime::Native | Runtime::Proc => {
             let provider_lib = library_path("echo-provider");
             app.install("echo", echo_provider::PLUGIN.manifest, &provider_lib);
-            names.push("test.echo");
+            entries.push(("test.echo", entry_spec(options.provider)));
             if options.second_provider {
                 app.install(
                     "echo2",
                     &echo2_manifest(echo_provider::PLUGIN.manifest),
                     &provider_lib,
                 );
-                names.push("test.echo2");
+                entries.push(("test.echo2", entry_spec(options.provider)));
             }
         }
         Runtime::Wasm => {
             let provider_wasm = provider_wasm_path();
             app.install_wasm("echo", ECHO_PROVIDER_WASM_MANIFEST, provider_wasm);
-            names.push("test.echo");
+            entries.push(("test.echo", entry_spec(Runtime::Wasm)));
             if options.second_provider {
                 app.install_wasm(
                     "echo2",
                     &echo2_manifest(ECHO_PROVIDER_WASM_MANIFEST),
                     provider_wasm,
                 );
-                names.push("test.echo2");
+                entries.push(("test.echo2", entry_spec(Runtime::Wasm)));
             }
         }
     }
 
     match options.consumer {
-        Runtime::Native => {
+        Runtime::Native | Runtime::Proc => {
             let consumer_lib = library_path("echo-consumer");
             app.install("consumer", echo_consumer::PLUGIN.manifest, &consumer_lib);
         }
@@ -381,12 +487,15 @@ pub fn builder(options: &Options) -> (KernelBuilder, App) {
             app.install_wasm("consumer", ECHO_CONSUMER_WASM_MANIFEST, consumer_wasm);
         }
     }
-    names.push("test.consumer");
+    entries.push(("test.consumer", entry_spec(options.consumer)));
 
-    app.write_profile(&names, options.initial_credit);
+    app.write_profile_entries(&entries, options.initial_credit);
     let mut boot = app.boot();
     if needs_wasm_loader {
         boot = boot.static_plugin(&zpf_loader_wasm::PLUGIN);
+    }
+    if needs_proc_loader {
+        boot = boot.static_plugin(&zpf_loader_proc::PLUGIN);
     }
     let builder = boot
         .into_builder()

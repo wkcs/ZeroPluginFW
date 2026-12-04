@@ -1,0 +1,25 @@
+[package]
+name = "zpf-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zpf 进程外原生插件子进程宿主（dlopen + C ABI ↔ ZPP 透明桥接）"
+
+[[bin]]
+name = "zpf-plugin-host"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+libloading.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+zpf-abi.workspace = true
+zpf-zpp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
