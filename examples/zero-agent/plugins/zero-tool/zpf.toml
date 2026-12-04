@@ -1,0 +1,12 @@
+schema = 1
+
+[plugin]
+name = "zero.tool"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "none"
+
+[contract]
+wit_package = "zero:tool"

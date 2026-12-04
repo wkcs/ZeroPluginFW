@@ -9,6 +9,7 @@
 
 mod adapter;
 mod bindings;
+mod cache;
 mod epoch;
 mod host_impl;
 mod load;
@@ -55,5 +56,7 @@ pub use adapter::{Adapter, GuestFail};
 pub use crate::state::HoldGate;
 #[doc(hidden)]
 pub use adapter::{CallCanceller, GuestOutcome, OpenError, RawInbound, TestInstance};
+#[doc(hidden)]
+pub use cache::wasm_cache_stats;
 #[doc(hidden)]
 pub use load::{load_for_test, LoadedComponent};

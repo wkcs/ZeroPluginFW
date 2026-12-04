@@ -7,8 +7,8 @@ use wit_parser as wp;
 
 use crate::error::{ContractError, Result};
 use crate::model::{
-    Case, Contract, Field, FuncKind, Function, Interface, Package, Param, Type, TypeDef,
-    TypeDefKind, TypeRef,
+    Case, Contract, Field, FuncKind, Function, Interface, MethodTimeout, Package, Param, Type,
+    TypeDef, TypeDefKind, TypeRef,
 };
 
 /// 解析一段 WIT 文本。`file_name` 只用于错误信息。
@@ -82,21 +82,24 @@ impl Cx<'_> {
     fn interface(&self, name: &str, iface: &wp::Interface) -> Result<Interface> {
         let docs = docs_text(&iface.docs);
         reject_open(&docs, name, "接口")?;
+        reject_timeout(&docs, name, "接口")?;
         let mut types = Vec::new();
         let mut resources = Vec::new();
         for (tname, tid) in &iface.types {
             let td = &self.resolve.types[*tid];
             let path = format!("{name}.{tname}");
+            let tdocs = docs_text(&td.docs);
+            reject_timeout(&tdocs, &path, "类型或资源")?;
             match &td.kind {
                 wp::TypeDefKind::Resource => {
-                    reject_open(&docs_text(&td.docs), &path, " resource ")?;
+                    reject_open(&tdocs, &path, " resource ")?;
                     resources.push(tname.clone());
                 }
                 // `use` 进来的类型：是指向另一个接口里原类型的别名，不属于本接口。
                 wp::TypeDefKind::Type(wp::Type::Id(origin)) if self.is_use_alias(*tid, *origin) => {
                 }
                 wp::TypeDefKind::Record(r) => {
-                    reject_open(&docs_text(&td.docs), &path, " record ")?;
+                    reject_open(&tdocs, &path, " record ")?;
                     let fields = r
                         .fields
                         .iter()
@@ -136,7 +139,7 @@ impl Cx<'_> {
                 }
                 // 其余（`type x = list<u8>` 之类）都是别名。
                 other => {
-                    reject_open(&docs_text(&td.docs), &path, "类型别名")?;
+                    reject_open(&tdocs, &path, "类型别名")?;
                     let ty = self.structural(other, &path)?;
                     types.push(typedef(tname, td, TypeDefKind::Alias(ty)));
                 }
@@ -229,6 +232,7 @@ impl Cx<'_> {
         let docs = docs_text(&f.docs);
         reject_open(&docs, &path, "函数")?;
         let idempotent = is_idempotent(&docs);
+        let timeout = parse_timeout(&docs, &path)?;
         Ok(Function {
             name: item,
             docs,
@@ -236,6 +240,7 @@ impl Cx<'_> {
             params,
             result,
             idempotent,
+            timeout,
         })
     }
 
@@ -472,4 +477,115 @@ fn reject_open(docs: &str, path: &str, what: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 方法级超时注解。
+const TIMEOUT: &str = "@timeout";
+
+/// `@timeout` 只能标注在函数上；出现在其他位置时报错。
+fn reject_timeout(docs: &str, path: &str, what: &str) -> Result<()> {
+    let found = docs.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("///").unwrap_or(line).trim_start();
+        match line.strip_prefix(TIMEOUT) {
+            Some(rest) => {
+                rest.is_empty() || rest.starts_with('(') || rest.starts_with(char::is_whitespace)
+            }
+            None => false,
+        }
+    });
+    if found {
+        return Err(ContractError::new(
+            path,
+            format!("`@timeout` 只能标注在函数上，不能标注在{what}上"),
+        ));
+    }
+    Ok(())
+}
+
+/// 解析函数文档中的 `@timeout(none)` 或 `@timeout(<duration>)`（亦兼容 `@timeout(duration = "...")`）。
+fn parse_timeout(docs: &str, path: &str) -> Result<Option<MethodTimeout>> {
+    let mut result: Option<MethodTimeout> = None;
+    for raw_line in docs.lines() {
+        let line = raw_line.trim_start();
+        let line = line.strip_prefix("///").unwrap_or(line).trim_start();
+        let Some(rest) = line.strip_prefix(TIMEOUT) else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with('(') && !rest.starts_with(char::is_whitespace) {
+            // 例如 `@timeout_other` 不是 `@timeout` 注解。
+            continue;
+        }
+        if result.is_some() {
+            return Err(ContractError::new(
+                path,
+                "同一个函数不能重复标注 `@timeout`",
+            ));
+        }
+        let rest = rest.trim_start();
+        let Some(after_open) = rest.strip_prefix('(') else {
+            return Err(ContractError::new(
+                path,
+                "`@timeout` 必须带括号参数，例如 `@timeout(30s)` 或 `@timeout(none)`",
+            ));
+        };
+        let Some((inside, tail)) = after_open.split_once(')') else {
+            return Err(ContractError::new(path, "`@timeout(...)` 缺少右括号 `)`"));
+        };
+        let _ = tail; // 右括号后的说明文字忽略（与 `@idempotent 说明` 一致）
+        let mut arg = inside.trim();
+        if let Some(kv_val) = arg.strip_prefix("duration") {
+            let kv_val = kv_val.trim_start();
+            let Some(rhs) = kv_val.strip_prefix('=') else {
+                return Err(ContractError::new(path, "无效的 `@timeout` 参数语法"));
+            };
+            arg = rhs.trim();
+        }
+        if let Some(stripped) = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            arg = stripped.trim();
+        }
+        let parsed = if arg == "none" {
+            MethodTimeout::None
+        } else {
+            let ms = parse_duration_ms(arg).map_err(|msg| ContractError::new(path, msg))?;
+            MethodTimeout::DurationMs(ms)
+        };
+        result = Some(parsed);
+    }
+    Ok(result)
+}
+
+fn parse_duration_ms(s: &str) -> std::result::Result<u64, String> {
+    if s.is_empty() {
+        return Err("`@timeout` 参数不能为空".into());
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split);
+    if num_str.is_empty() {
+        return Err(format!("无效的 `@timeout` 时长 `{s}`"));
+    }
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| format!("无效的 `@timeout` 数值 `{s}`"))?;
+    if n == 0 {
+        return Err("`@timeout` 时长必须大于 0，若需禁用默认超时请写 `@timeout(none)`".into());
+    }
+    let factor: u64 = match unit.trim() {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" | "min" => 60_000,
+        "h" => 3_600_000,
+        other => {
+            return Err(format!(
+                "未知的 `@timeout` 单位 `{other}`，支持 `ms`、`s`、`m`、`h` 或 `none`"
+            ))
+        }
+    };
+    let ms = n
+        .checked_mul(factor)
+        .ok_or_else(|| format!("`@timeout({s})` 毫秒数溢出"))?;
+    if ms == u64::MAX {
+        return Err(format!("`@timeout({s})` 超出最大可表示毫秒数"));
+    }
+    Ok(ms)
 }

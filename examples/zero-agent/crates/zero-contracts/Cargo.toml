@@ -1,0 +1,12 @@
+[package]
+name = "zero-contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zpf-codec.workspace = true
+zpf-sdk.workspace = true
+
+[build-dependencies]
+zpf-bindgen.workspace = true

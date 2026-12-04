@@ -1,0 +1,32 @@
+schema = 1
+
+[plugin]
+name = "zero.agent"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contract]
+wit_package = "zero:agent"
+
+[contracts]
+"zero.llm" = "^1.2"
+"zero.tool" = "^1.0"
+
+[[provides]]
+interface = "zero.agent/session@1.0.0"
+
+[[requires]]
+interface = "zero.llm/chat@^1.2"
+
+[[requires]]
+interface = "zero.tool/tool@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "zero.agent/hook@^1.0"
+cardinality = "many"
+when = "lazy"

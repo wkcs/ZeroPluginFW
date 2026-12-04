@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 zpf_export = []
 
 [dependencies]
+blake3.workspace = true
 humantime-serde.workspace = true
 serde.workspace = true
 zpf-sdk.workspace = true

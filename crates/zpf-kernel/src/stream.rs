@@ -8,8 +8,9 @@
 //! - 任一方离开（两半端点都被丢弃且没有发送过 `End`/`Error`）、或内核取消，另一方立即得知。
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, Semaphore};
@@ -52,12 +53,25 @@ impl Default for StreamLimits {
 struct Shared {
     cancel: CancellationToken,
     reason: Mutex<Option<ZpfError>>,
+    /// 流建立时刻与最近一次帧活动相对纳秒偏移，用于无锁计算空闲超时滑动窗口。
+    created_at: Instant,
+    last_activity_ns: AtomicU64,
     /// 没有显式原因就被取消时（例如上级令牌被取消）使用的错误，由创建方决定
     fallback: Arc<dyn Fn() -> ZpfError + Send + Sync>,
     _keepalive: Box<dyn Any + Send + Sync>,
 }
 
 impl Shared {
+    /// 记录一次双向帧活动，无锁刷新空闲计时窗口。
+    #[inline]
+    fn touch(&self) {
+        let elapsed_ns = Instant::now()
+            .saturating_duration_since(self.created_at)
+            .as_nanos();
+        let clamped = u64::try_from(elapsed_ns).unwrap_or(u64::MAX);
+        self.last_activity_ns.store(clamped, Ordering::Relaxed);
+    }
+
     /// 以 `err` 终止整条流。只有第一次调用的原因会被记录。
     fn abort(&self, err: ZpfError) {
         {
@@ -147,6 +161,7 @@ impl FrameSender {
                 self.guard.tx_ended.store(true, Ordering::SeqCst);
             }
         }
+        shared.touch();
         self.tx
             .send(frame)
             .map_err(|_| ZpfError::new(ErrorCode::Cancelled, "对端已离开"))
@@ -249,7 +264,7 @@ pub struct StreamEnd {
     pub rx: FrameReceiver,
 }
 
-/// 路由用来从外部终止流（例如 deadline 到期）的句柄。不延长流的生命周期。
+/// 路由用来从外部终止流（例如空闲超时或级联取消）的句柄。不延长流的生命周期。
 #[derive(Clone)]
 pub struct StreamControl {
     shared: Weak<Shared>,
@@ -263,16 +278,68 @@ impl StreamControl {
         }
     }
 
-    /// 到达 `deadline` 时以 `DeadlineExceeded` 终止流；流先结束则定时任务自动退出。
+    /// 按相邻两帧之间的最大空闲时长 `idle_timeout` 监控流：
+    /// 任一方向只要持续发送帧就会自动顺延窗口；连续静默达到 `idle_timeout` 时以 `DeadlineExceeded` 终止流。
+    pub fn abort_on_idle(&self, idle_timeout: Duration) {
+        let control = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let next_check = {
+                    let Some(shared) = control.shared.upgrade() else {
+                        return;
+                    };
+                    let last_ns = shared.last_activity_ns.load(Ordering::Relaxed);
+                    let last_at = shared
+                        .created_at
+                        .checked_add(Duration::from_nanos(last_ns))
+                        .unwrap_or(shared.created_at);
+                    match last_at.checked_add(idle_timeout) {
+                        Some(target) => target,
+                        None => return,
+                    }
+                };
+                if Instant::now() >= next_check {
+                    let still_expired = control.shared.upgrade().is_some_and(|shared| {
+                        let last_ns = shared.last_activity_ns.load(Ordering::Relaxed);
+                        shared
+                            .created_at
+                            .checked_add(Duration::from_nanos(last_ns))
+                            .and_then(|t| t.checked_add(idle_timeout))
+                            .is_some_and(|target| Instant::now() >= target)
+                    });
+                    if still_expired {
+                        control.abort(ZpfError::new(
+                            ErrorCode::DeadlineExceeded,
+                            "流空闲超时（超过 deadline）",
+                        ));
+                        return;
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_check) => {}
+                    _ = control.cancel.cancelled() => return,
+                }
+            }
+        });
+    }
+
+    /// 将当前到 `deadline` 的剩余预算设为空闲超时阈值（流无帧活动时在 `deadline` 触发；有帧活动时按同样预算续期）。
     pub fn abort_at(&self, deadline: Instant) {
+        let budget = deadline.saturating_duration_since(Instant::now());
+        self.abort_on_idle(budget);
+    }
+
+    /// 当外部取消令牌 `token` 触发时，以 `err` 级联中止整条流；若流先结束则监控任务自动退出。
+    pub fn abort_on_cancel(&self, token: CancellationToken, err: ZpfError) {
         let control = self.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => control.abort(ZpfError::new(
-                    ErrorCode::DeadlineExceeded,
-                    "流超过 deadline",
-                )),
+                biased;
                 _ = control.cancel.cancelled() => {}
+                _ = token.cancelled() => {
+                    control.abort(err);
+                }
             }
         });
     }
@@ -305,6 +372,8 @@ pub fn pair_with_fallback(
     let shared = Arc::new(Shared {
         cancel: parent.child_token(),
         reason: Mutex::new(None),
+        created_at: Instant::now(),
+        last_activity_ns: AtomicU64::new(0),
         fallback,
         _keepalive: Box::new(keepalive),
     });
@@ -630,5 +699,25 @@ mod tests {
             1,
             "定时任务不应持有流的所有权"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_resets_when_frames_flow_and_aborts_after_silence() {
+        let (mut a, mut b, control) = pair(limits(16, 1024), &CancellationToken::new(), ());
+        control.abort_on_idle(Duration::from_millis(100));
+
+        // 每隔 60ms 发一帧，共 5 帧（累计 300ms > 100ms 空闲阈值），流始终保持存活
+        for i in 0..5u8 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            a.tx.send(Frame::Data(Bytes::from(vec![i]))).await.unwrap();
+            assert_eq!(b.rx.recv().await, Some(Frame::Data(Bytes::from(vec![i]))));
+        }
+
+        // 停止发帧后静默超过 100ms，触发空闲超时 DeadlineExceeded
+        let frame = b.rx.recv().await.unwrap();
+        match frame {
+            Frame::Error(e) => assert_eq!(e.code, ErrorCode::DeadlineExceeded),
+            other => panic!("期望 DeadlineExceeded，实际 {other:?}"),
+        }
     }
 }

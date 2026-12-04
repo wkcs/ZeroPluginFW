@@ -360,12 +360,16 @@ impl RawCall {
             .map(|kv| (kv[0].to_string(), kv[1].to_string()))
             .collect();
 
-        let deadline = match call.deadline_ms {
-            0 => None,
-            ms => Some(
-                Instant::now()
-                    .checked_add(Duration::from_millis(ms))
-                    .ok_or_else(|| invalid("deadline_ms 过大"))?,
+        let (deadline, no_deadline) = match call.deadline_ms {
+            0 => (None, false),
+            zpf_abi::DEADLINE_NONE => (None, true),
+            ms => (
+                Some(
+                    Instant::now()
+                        .checked_add(Duration::from_millis(ms))
+                        .ok_or_else(|| invalid("deadline_ms 过大"))?,
+                ),
+                false,
             ),
         };
 
@@ -376,6 +380,7 @@ impl RawCall {
             codec,
             opts: InvokeOpts {
                 deadline,
+                no_deadline,
                 headers,
                 traceparent,
                 origin: parse_origin(origin)?,
@@ -437,10 +442,12 @@ pub(crate) fn build_zcall(call_id: u64, call: Call) -> ZCall {
             .iter()
             .flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]),
     );
-    // 0 表示没有 deadline，所以已经到期或不足 1ms 的剩余时间向上取 1，不能变成“没有 deadline”
+    // 0 表示没有 deadline，DEADLINE_NONE 保留给显式无超时，因此有效毫秒数限制在 [1, DEADLINE_NONE - 1]
     let deadline_ms = meta.deadline.map_or(0, |d| {
         let remaining = d.saturating_duration_since(Instant::now()).as_millis();
-        u64::try_from(remaining).unwrap_or(u64::MAX).max(1)
+        u64::try_from(remaining)
+            .unwrap_or(zpf_abi::DEADLINE_NONE - 1)
+            .clamp(1, zpf_abi::DEADLINE_NONE - 1)
     });
     ZCall {
         call_id,

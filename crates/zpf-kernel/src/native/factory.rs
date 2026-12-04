@@ -2,7 +2,6 @@
 
 use std::any::Any;
 use std::ffi::c_void;
-use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
@@ -78,25 +77,27 @@ pub(crate) fn adopt_instance(
             format!("{what} 没有返回函数表"),
         ));
     }
-    // SAFETY: `vtable` 非空且由插件保证在实例存活期间有效；这里只读 `size` 字段。
-    let vtable_size = unsafe { (*instance.vtable).size };
-    if vtable_size < size_of::<ZInstanceVTable>() {
-        // 函数表缺字段，连 `destroy` 都不一定有，无法安全地销毁实例；宁可泄漏也不冒险调用
-        reclaim_guest(slot);
-        return Err(ZpfError::new(
-            ErrorCode::Incompatible,
-            format!(
-                "插件的函数表过小（{vtable_size} 字节，至少需要 {} 字节）",
-                size_of::<ZInstanceVTable>()
-            ),
-        ));
-    }
+    // SAFETY: `vtable` 非空且由插件保证按 `size` 字段提供有效初始化的 `repr(C)` 函数表。
+    let vtable = match unsafe { ZInstanceVTable::read_compat(instance.vtable) } {
+        Ok(vt) => vt,
+        Err(vtable_size) => {
+            // 函数表缺必填字段，连 `destroy` 都不一定有，无法安全地销毁实例；宁可泄漏也不冒险调用
+            reclaim_guest(slot);
+            return Err(ZpfError::new(
+                ErrorCode::Incompatible,
+                format!(
+                    "插件的函数表过小（{vtable_size} 字节，至少需要 {} 字节）",
+                    ZInstanceVTable::MIN_SIZE
+                ),
+            ));
+        }
+    };
     let GuestSlot {
         state,
         host_raw,
         api,
     } = slot;
-    state.plugin.set(instance);
+    state.plugin.set(instance.this, vtable);
     Ok(NativeInstance::new(state, host_raw, api, keepalive))
 }
 

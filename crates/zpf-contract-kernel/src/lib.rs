@@ -30,6 +30,9 @@ use zpf_kernel::{ContractRegistry, ContractVerdict, ProviderContract};
 /// 差异摘要里最多列出的条目数，避免原因过长。
 const MAX_DIFF_ITEMS: usize = 5;
 
+/// 内置内核元契约 `zpf:kernel@1.0.0` 的 WIT 源文本（含 `registry`、`lifecycle`、`loader`、`source`，ADR-016）。
+pub const KERNEL_CONTRACT_WIT: &str = include_str!("../contracts/kernel.wit");
+
 /// 目录里某个包的某个版本。
 struct PackageEntry {
     /// WIT 形式的包名，`ns:name`（不含版本）。
@@ -89,6 +92,25 @@ impl DirContractRegistry {
             registry.load_file(file);
         }
         registry
+    }
+
+    /// 预载内置内核元契约 `zpf:kernel@1.0.0`（若目录中已提供同版本则保留目录文件）。
+    pub fn with_builtin_kernel(mut self) -> Self {
+        let contract = zpf_contract::parse_str("builtin:kernel.wit", KERNEL_CONTRACT_WIT)
+            .expect("内置 kernel.wit 必须合法");
+        for package in &contract.packages {
+            let key = kernel_package_name(&package.name);
+            let versions = self.packages.entry(key).or_default();
+            if versions.iter().all(|p| p.version != package.version) {
+                versions.push(PackageEntry {
+                    wit_name: package.name.clone(),
+                    version: package.version.clone(),
+                    file: PathBuf::from("<builtin:zpf:kernel@1.0.0>"),
+                    contract: contract.clone(),
+                });
+            }
+        }
+        self
     }
 
     /// 解析失败（或被忽略）的文件及原因。目录本身有问题时，路径是目录。
@@ -569,6 +591,41 @@ mod tests {
         assert_eq!(
             registry.check(&id("my-ns.my-pkg/the-api@0.3.0"), &provider(WIT)),
             ContractVerdict::Identical
+        );
+    }
+
+    #[test]
+    fn builtin_kernel_contract_parses_and_defines_update_grants() {
+        let (_dir, base) = registry_with(&[]);
+        let registry = base.with_builtin_kernel();
+        let contract = zpf_contract::parse_str("kernel.wit", KERNEL_CONTRACT_WIT).unwrap();
+
+        for iface in ["registry", "lifecycle", "loader", "source"] {
+            let expanded = contract.expand_interface("zpf:kernel", iface).unwrap();
+            let json = expanded.to_canonical_json();
+            let prov = ProviderContract {
+                fingerprint: expanded.fingerprint(),
+                tree_json: Some(json),
+            };
+            assert_eq!(
+                registry.check(&id(&format!("zpf.kernel/{iface}@1.0.0")), &prov),
+                ContractVerdict::Identical,
+                "内置接口 zpf.kernel/{iface}@1.0.0 校验应一致"
+            );
+        }
+
+        let lifecycle_json = contract
+            .expand_interface("zpf:kernel", "lifecycle")
+            .unwrap()
+            .to_canonical_json();
+        assert!(
+            lifecycle_json.contains("\"name\":\"update-grants\""),
+            "lifecycle 契约必须包含 update-grants: {lifecycle_json}"
+        );
+        assert!(
+            lifecycle_json.contains("\"applied\"")
+                && lifecycle_json.contains("\"restart-required\""),
+            "grant-outcome 必须包含 applied 与 restart-required: {lifecycle_json}"
         );
     }
 }

@@ -26,6 +26,7 @@ members = [
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
     "crates/zpf-zpp",
 ]
+exclude = ["examples/zero-agent"]
 
 [workspace.package]
 version = "0.1.0"

@@ -81,12 +81,20 @@ unsafe extern "C" fn inbound_complete_entry(ctx: *mut c_void, raw: ZResult) {
 // 受读写锁保护的插件实例闸门（保证 destroy 期间无并发 vtable/callback 访问）
 // ---------------------------------------------------------------------------
 
+struct LoadedPlugin {
+    this: *mut c_void,
+    vtable: ZInstanceVTable,
+}
+
+unsafe impl Send for LoadedPlugin {}
+unsafe impl Sync for LoadedPlugin {}
+
 struct PluginGate {
-    inner: RwLock<Option<ZInstance>>,
+    inner: RwLock<Option<LoadedPlugin>>,
 }
 
 struct PluginAccess<'a> {
-    guard: RwLockReadGuard<'a, Option<ZInstance>>,
+    guard: RwLockReadGuard<'a, Option<LoadedPlugin>>,
 }
 
 impl PluginGate {
@@ -97,7 +105,12 @@ impl PluginGate {
     }
 
     fn set(&self, instance: ZInstance) {
-        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(instance);
+        let vtable = unsafe { ZInstanceVTable::read_compat(instance.vtable) }
+            .expect("library::load_and_create 已校验 ZInstanceVTable::read_compat");
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(LoadedPlugin {
+            this: instance.this,
+            vtable,
+        });
     }
 
     fn acquire(&self) -> Option<PluginAccess<'_>> {
@@ -111,7 +124,7 @@ impl PluginGate {
             return;
         };
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            ((*inst.vtable).destroy)(inst.this)
+            (inst.vtable.destroy)(inst.this)
         }));
     }
 }
@@ -122,8 +135,7 @@ impl PluginAccess<'_> {
     }
 
     fn vtable(&self) -> &ZInstanceVTable {
-        let inst = self.guard.as_ref().expect("acquire 已确认实例存在");
-        unsafe { &*inst.vtable }
+        &self.guard.as_ref().expect("acquire 已确认实例存在").vtable
     }
 }
 

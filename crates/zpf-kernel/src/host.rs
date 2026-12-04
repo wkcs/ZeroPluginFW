@@ -107,7 +107,7 @@ impl HostCtx {
             .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
-    /// 在 `init` 阶段注册一项能力。
+    /// 注册一项能力：在 `init`/`start` 阶段进入待发布队列，在 `Active` 阶段立即发布可见。
     ///
     /// 接口必须在清单 `[[provides]]` 中声明过（精确到版本），否则 `PermissionDenied`。
     /// 清单中该接口的 `attributes` 作为默认属性，`attrs` 中的同名键覆盖它们。

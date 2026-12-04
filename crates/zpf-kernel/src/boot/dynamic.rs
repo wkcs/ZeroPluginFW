@@ -175,12 +175,37 @@ impl DynamicFactory {
     pub fn into_factory(self) -> Arc<dyn PluginFactory> {
         Arc::new(self)
     }
+
+    /// 懒激活模式下的动态库工厂：引导期不执行 `dlopen`，首次调用 `create` 时才按需装入。
+    pub fn deferred(path: PathBuf) -> Arc<dyn PluginFactory> {
+        Arc::new(DeferredDynamicFactory {
+            path,
+            loaded: std::sync::OnceLock::new(),
+        })
+    }
 }
 
 #[async_trait]
 impl PluginFactory for DynamicFactory {
     async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
         self.inner.create(host).await
+    }
+}
+
+struct DeferredDynamicFactory {
+    path: PathBuf,
+    loaded: std::sync::OnceLock<Result<DynamicFactory>>,
+}
+
+#[async_trait]
+impl PluginFactory for DeferredDynamicFactory {
+    async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+        let factory = self
+            .loaded
+            .get_or_init(|| DynamicFactory::load(&self.path))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        factory.create(host).await
     }
 }
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use zpf_abi::{
     frame_kind, handle, status, HandleList, StrList, ZBytes, ZCall, ZCompletion, ZFrame,
     ZInstanceVTable, ZResult, ZStreamParams,
@@ -575,9 +575,15 @@ impl RpcHandler for ProcSession {
 // ProcAdapter 本体与 ZInstanceVTable
 // ---------------------------------------------------------------------------
 
+enum OutboundNotify {
+    StreamFrame(StreamFrameParams),
+    StreamGrant(StreamGrantParams),
+}
+
 pub struct ProcAdapter {
     host: HostSlot,
     conn: Connection,
+    notify_tx: mpsc::UnboundedSender<OutboundNotify>,
     child: Arc<ManagedChild>,
     session: Arc<ProcSession>,
     options: ProcOptions,
@@ -698,9 +704,28 @@ impl ProcAdapter {
             );
         }
 
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<OutboundNotify>();
+        let notify_conn = conn.clone();
+        tokio::spawn(async move {
+            while let Some(item) = notify_rx.recv().await {
+                let res = match item {
+                    OutboundNotify::StreamFrame(frame) => {
+                        notify_conn.notify(method::STREAM_FRAME, &frame).await
+                    }
+                    OutboundNotify::StreamGrant(grant) => {
+                        notify_conn.notify(method::STREAM_GRANT, &grant).await
+                    }
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+
         Ok(Self {
             host,
             conn,
+            notify_tx,
             child,
             session,
             options,
@@ -967,6 +992,7 @@ pub(crate) static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: vt_stream_frame,
     stream_grant: vt_stream_grant,
     destroy: vt_destroy,
+    update_grants: None,
 };
 
 unsafe fn clone_adapter(this: *mut c_void) -> Arc<ProcAdapter> {
@@ -1255,11 +1281,10 @@ unsafe extern "C" fn vt_stream_open(
 
         match res {
             Ok(_) => {
-                // 内核侧 ZInstanceVTable.stream_open 的 done 成功载荷为空，随后立即转正流状态并刷出缓存帧
+                // 先在唤醒内核消费者前转正流状态并刷出缓存帧，防止消费者立即发帧与转正竞态
+                task_adapter.session.promote_inbound_stream(sid);
                 let delivered = cell.finish(ok_empty_zresult);
-                if delivered {
-                    task_adapter.session.promote_inbound_stream(sid);
-                } else {
+                if !delivered {
                     lock(&task_adapter.session.streams).remove(&sid);
                 }
             }
@@ -1315,10 +1340,9 @@ unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFr
         _ => return,
     };
 
-    let conn = adapter.conn.clone();
-    adapter.spawn_tracked(async move {
-        let _ = conn.notify(method::STREAM_FRAME, &zpp_frame).await;
-    });
+    let _ = adapter
+        .notify_tx
+        .send(OutboundNotify::StreamFrame(zpp_frame));
 }
 
 unsafe extern "C" fn vt_stream_grant(this: *mut c_void, sid: u64, credit: u32) {
@@ -1326,12 +1350,12 @@ unsafe extern "C" fn vt_stream_grant(this: *mut c_void, sid: u64, credit: u32) {
         return;
     }
     let adapter = unsafe { clone_adapter(this) };
-    let conn = adapter.conn.clone();
-    adapter.spawn_tracked(async move {
-        let _ = conn
-            .notify(method::STREAM_GRANT, &StreamGrantParams { sid, credit })
-            .await;
-    });
+    let _ = adapter
+        .notify_tx
+        .send(OutboundNotify::StreamGrant(StreamGrantParams {
+            sid,
+            credit,
+        }));
 }
 
 unsafe extern "C" fn vt_destroy(this: *mut c_void) {

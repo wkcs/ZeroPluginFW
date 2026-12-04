@@ -3850,6 +3850,7 @@ dependencies = [
 name = "zpf-loader-wasm"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "humantime-serde",
  "serde",
  "tempfile",

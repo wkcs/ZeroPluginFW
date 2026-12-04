@@ -76,12 +76,18 @@ impl OutMeta {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        // 0 表示“没有 deadline”，所以已经到期或不足 1ms 的剩余时间向上取 1，
-        // 不能因此变成“没有 deadline”
-        let deadline_ms = deadline.map_or(0, |d| {
-            let remaining = d.saturating_duration_since(Instant::now()).as_millis();
-            u64::try_from(remaining).unwrap_or(u64::MAX).max(1)
-        });
+        // 0 表示“未显式指定 deadline”，DEADLINE_NONE 表示“显式豁免默认 deadline”；
+        // 已经到期或不足 1ms 的剩余时间向上取 1，且避开 DEADLINE_NONE 哨兵值。
+        let deadline_ms = match deadline {
+            Some(d) => {
+                let remaining = d.saturating_duration_since(Instant::now()).as_millis();
+                u64::try_from(remaining)
+                    .unwrap_or(zpf_abi::DEADLINE_NONE - 1)
+                    .clamp(1, zpf_abi::DEADLINE_NONE - 1)
+            }
+            None if opts.no_deadline => zpf_abi::DEADLINE_NONE,
+            None => 0,
+        };
         let headers = encode_list(
             opts.headers
                 .iter()

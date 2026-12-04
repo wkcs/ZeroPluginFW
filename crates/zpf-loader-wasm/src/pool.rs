@@ -63,7 +63,6 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) async fn open(
-        engine: &Engine,
         path: &Path,
         permissions: &[u8],
         options: &[u8],
@@ -73,13 +72,15 @@ impl Pool {
     ) -> Result<Self, OpenError> {
         let restart_mode = lifecycle.restart_mode()?;
         let wasm_options = WasmOptions::parse(options, lifecycle.upgrade)?;
-        let component = Component::from_file(engine, path).map_err(|err| {
-            OpenError::new(
-                status::INVALID_ARGUMENT,
-                format!("读取组件 {} 失败: {err}", path.display()),
-            )
-        })?;
+        let fuel_enabled = wasm_options.fuel.is_some();
+        let engine = crate::load::engine_for(fuel_enabled);
         let policy = WasiPolicy::from_permissions(permissions, path)?;
+        let component = crate::cache::load_or_compile_component(
+            engine,
+            fuel_enabled,
+            path,
+            policy.plugin_data_dir(),
+        )?;
         let mut linker = Linker::new(engine);
         policy
             .add_to_linker(&mut linker)
@@ -111,9 +112,16 @@ impl Pool {
 
         let mut slots = Vec::with_capacity(wasm_options.pool_size);
         for index in 0..wasm_options.pool_size {
-            let inner =
-                instantiate_slot_inner(index, engine, &component, &linker, &policy, &shared_deps)
-                    .await?;
+            let inner = instantiate_slot_inner(
+                index,
+                engine,
+                fuel_enabled,
+                &component,
+                &linker,
+                &policy,
+                &shared_deps,
+            )
+            .await?;
             slots.push(Arc::new(PoolSlot {
                 index,
                 inner: Mutex::new(Some(inner)),
@@ -192,7 +200,7 @@ impl Pool {
             let Some(SlotInner { store, guest }) = inner.as_mut() else {
                 continue;
             };
-            prepare_lifecycle_entry(store);
+            prepare_lifecycle_entry(store, self.options.fuel.is_some());
             let raw = guest
                 .zpf_guest_plugin()
                 .call_init(&mut *store, &config)
@@ -221,7 +229,7 @@ impl Pool {
             let Some(SlotInner { store, guest }) = inner.as_mut() else {
                 continue;
             };
-            prepare_lifecycle_entry(store);
+            prepare_lifecycle_entry(store, self.options.fuel.is_some());
             let raw = guest.zpf_guest_plugin().call_start(&mut *store).await;
             reset_after_entry(store);
             if raw.is_err() {
@@ -249,7 +257,7 @@ impl Pool {
             let Some(SlotInner { store, guest }) = inner.as_mut() else {
                 continue;
             };
-            prepare_lifecycle_entry(store);
+            prepare_lifecycle_entry(store, self.options.fuel.is_some());
             let raw = guest.zpf_guest_plugin().call_stop(&mut *store).await;
             reset_after_entry(store);
             if raw.is_err() {
@@ -280,7 +288,7 @@ impl Pool {
             drop(lease);
             return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
         };
-        prepare_lifecycle_entry(store);
+        prepare_lifecycle_entry(store, self.options.fuel.is_some());
         let raw = guest
             .zpf_guest_plugin()
             .call_export_state(&mut *store)
@@ -304,7 +312,7 @@ impl Pool {
             drop(lease);
             return Err(GuestFail::new(status::PLUGIN_FAULT, false, CORRUPTED_MSG));
         };
-        prepare_lifecycle_entry(store);
+        prepare_lifecycle_entry(store, self.options.fuel.is_some());
         let raw = guest
             .zpf_guest_plugin()
             .call_import_state(&mut *store, &state)
@@ -583,9 +591,11 @@ impl Pool {
         // 先丢弃报废的旧 Store，确保后续任何步骤失败时都不会残留损坏实例。
         let _ = inner.take();
 
+        let fuel_enabled = self.options.fuel.is_some();
         let mut fresh = instantiate_slot_inner(
             slot_index,
             &self.engine,
+            fuel_enabled,
             &self.component,
             &self.linker,
             &self.policy,
@@ -606,7 +616,7 @@ impl Pool {
             .unwrap_or_else(|err| err.into_inner())
             .clone();
         if let Some(config) = saved_config {
-            prepare_lifecycle_entry(&mut fresh.store);
+            prepare_lifecycle_entry(&mut fresh.store, fuel_enabled);
             let init_res = fresh
                 .guest
                 .zpf_guest_plugin()
@@ -619,7 +629,7 @@ impl Pool {
         }
 
         if self.started.load(Ordering::SeqCst) {
-            prepare_lifecycle_entry(&mut fresh.store);
+            prepare_lifecycle_entry(&mut fresh.store, fuel_enabled);
             let start_res = fresh
                 .guest
                 .zpf_guest_plugin()
@@ -685,11 +695,13 @@ fn broken_slot_fault() -> GuestFail {
     GuestFail::new(status::PLUGIN_FAULT, true, "组件实例重建失败，槽位已不可用")
 }
 
-fn configure_new_store(store: &mut Store<State>) {
+fn configure_new_store(store: &mut Store<State>, fuel_enabled: bool) {
     store.limiter(|state| state.limiter_mut());
-    store
-        .set_fuel(u64::MAX)
-        .expect("全局 Engine 已开启 consume_fuel");
+    if fuel_enabled {
+        store
+            .set_fuel(u64::MAX)
+            .expect("fuel 引擎已开启 consume_fuel");
+    }
     store.set_epoch_deadline(UNARMED_EPOCH_STEP);
     store.epoch_deadline_callback(|ctx| {
         if ctx.data().should_trap_epoch() {
@@ -702,10 +714,12 @@ fn configure_new_store(store: &mut Store<State>) {
     });
 }
 
-fn prepare_lifecycle_entry(store: &mut Store<State>) {
-    store
-        .set_fuel(u64::MAX)
-        .expect("全局 Engine 已开启 consume_fuel");
+fn prepare_lifecycle_entry(store: &mut Store<State>, fuel_enabled: bool) {
+    if fuel_enabled {
+        store
+            .set_fuel(u64::MAX)
+            .expect("fuel 引擎已开启 consume_fuel");
+    }
     store.set_epoch_deadline(UNARMED_EPOCH_STEP);
     store.data_mut().disarm_epoch();
     bind_entry(store, fresh_stop(), InboundScope::default(), &[]);
@@ -725,10 +739,11 @@ fn prepare_call_entry(
     scope.deadline = effective_deadline_instant;
     let effective_deadline = effective_deadline_instant.map(|dl| dl.saturating_duration_since(now));
 
-    let call_fuel = options.fuel.unwrap_or(u64::MAX);
-    store
-        .set_fuel(call_fuel)
-        .expect("全局 Engine 已开启 consume_fuel");
+    if let Some(call_fuel) = options.fuel {
+        store
+            .set_fuel(call_fuel)
+            .expect("fuel 引擎已开启 consume_fuel");
+    }
     bind_entry(store, stop, scope, inbound_handles);
 
     let tracker = match effective_deadline {
@@ -757,6 +772,7 @@ fn reset_after_entry(store: &mut Store<State>) {
 async fn instantiate_slot_inner(
     slot_index: usize,
     engine: &Engine,
+    fuel_enabled: bool,
     component: &Component,
     linker: &Linker<State>,
     policy: &WasiPolicy,
@@ -766,7 +782,7 @@ async fn instantiate_slot_inner(
     let wasi = policy.build_wasi_ctx()?;
     let state = State::new(slot_index, wasi, shared_deps.clone());
     let mut store = Store::new(engine, state);
-    configure_new_store(&mut store);
+    configure_new_store(&mut store, fuel_enabled);
     let guest = ZpfPlugin::instantiate_async(&mut store, component, linker)
         .await
         .map_err(|err| OpenError::new(status::INTERNAL, format!("实例化组件失败: {err}")))?;
