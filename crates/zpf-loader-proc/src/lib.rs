@@ -9,6 +9,7 @@ pub mod host_bridge;
 pub mod load;
 pub mod options;
 pub mod process;
+pub mod sandbox;
 
 use std::ffi::c_void;
 
@@ -18,6 +19,7 @@ use zpf_sdk::prelude::*;
 use crate::adapter::ProcAdapter;
 use crate::load::{LoaderState, LOADER_VTABLE};
 use crate::options::LoaderConfig;
+use crate::sandbox::{probe_host_sandbox, SandboxFallbackPolicy};
 
 /// `zpf.loader.proc` 插件实例。
 pub struct ProcLoader;
@@ -27,7 +29,26 @@ pub struct ProcLoader;
 impl Plugin for ProcLoader {
     async fn init(ctx: &HostContext) -> Result<Self> {
         let cfg = LoaderConfig::parse(ctx.config()).map_err(Error::invalid_argument)?;
-        // `LoaderState` 仅包含一条可选路径，常驻进程地址空间保证 `ZLoaderVTable.this` 永不悬垂。
+        let caps = probe_host_sandbox();
+        if !caps.fs_enforced || !caps.process_spawn_enforced {
+            if cfg.sandbox_fallback == SandboxFallbackPolicy::Deny {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "当前平台 `{}` 的 OS 沙箱能力不完整（fs={}, process.spawn={}），已按 sandbox_fallback = \"deny\" 拒绝初始化 zpf.loader.proc",
+                        caps.platform, caps.fs_enforced, caps.process_spawn_enforced
+                    ),
+                ));
+            }
+            ctx.log(
+                LogLevel::Warn,
+                &format!(
+                    "[audit:dangerous-option] proc-loader-init-sandbox-degraded platform={} fs_enforced={} process_spawn_enforced={} net_port_enforced={}",
+                    caps.platform, caps.fs_enforced, caps.process_spawn_enforced, caps.net_port_enforced
+                ),
+            );
+        }
+        // `LoaderState` 常驻进程地址空间保证 `ZLoaderVTable.this` 永不悬垂。
         let leaked: &'static LoaderState = Box::leak(Box::new(LoaderState { config: cfg }));
         let this_ptr = std::ptr::from_ref(leaked).cast_mut().cast::<c_void>();
         ctx.register_loader("proc", this_ptr, &LOADER_VTABLE)?;

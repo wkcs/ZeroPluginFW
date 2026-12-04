@@ -19,7 +19,7 @@ pub(crate) struct Paths {
     pub config_dir: PathBuf,
 }
 
-const PERMISSION_KEYS: [&str; 4] = ["net", "fs.read", "fs.write", "env"];
+const PERMISSION_KEYS: [&str; 5] = ["net", "fs.read", "fs.write", "env", "process.spawn"];
 
 /// 按应用配置算出传给加载器的路径。
 ///
@@ -121,8 +121,8 @@ pub fn grant_for(
 
 /// 计算生效权限 TOML，以及授予超出声明的警告。
 ///
-/// 只输出 `net`、`fs.read`、`fs.write`、`env`。列表按展开后的字符串精确求交。
-/// `net` 和 `env` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后将 `$PLUGIN_DATA`
+/// 只输出 `net`、`fs.read`、`fs.write`、`env`、`process.spawn`。列表按展开后的字符串精确求交。
+/// `net`、`env`、`process.spawn` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后将 `$PLUGIN_DATA`
 /// 去重并固定放在最后一项，供加载器按该不变式识别并自动创建插件数据目录。
 /// 授予了但没有声明的条目只出现在警告里，不让函数失败。
 pub(crate) fn effective_permissions_toml(
@@ -490,19 +490,27 @@ mod tests {
     }
 
     #[test]
-    fn keys_other_than_the_four_are_omitted() {
+    fn keys_other_than_the_five_are_omitted_and_process_spawn_intersected() {
         let declared = toml_table(
             r#"
+        "process.spawn" = ["git", "sh"]
+        "kernel.manage" = true
+        net = ["a:1"]
+    "#,
+        );
+        let granted = toml_table(
+            r#"
         "process.spawn" = ["git"]
+        "kernel.manage" = true
         net = ["a:1"]
     "#,
         );
         let (text, warnings) =
-            effective_permissions_toml(&declared, &declared, &demo_paths()).unwrap();
+            effective_permissions_toml(&declared, &granted, &demo_paths()).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(strings(&value, "net"), vec!["a:1"]);
-        assert!(!text.contains("process.spawn"));
-        assert!(!text.contains("git"));
+        assert_eq!(strings(&value, "process.spawn"), vec!["git"]);
+        assert!(!text.contains("kernel.manage"));
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 

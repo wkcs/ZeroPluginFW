@@ -16,6 +16,7 @@ use zpf_zpp::{Connection, RpcHandler, ZppCodec, HANDSHAKE_MAX_FRAME_SIZE};
 use crate::env_policy::EnvPolicy;
 use crate::host_bridge::{lock, HostSlot};
 use crate::options::{ProcLoadError, ProcOptions, ProcTransport};
+use crate::sandbox::SandboxSpec;
 
 /// 单行 stderr / stdout 日志最大保留字节数（16 KiB），防恶意无换行输出膨胀内存。
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
@@ -33,6 +34,7 @@ pub struct CustomCommandSpec {
     pub extra_env: Vec<(String, OsString)>,
     pub uds_flag: &'static str,
     pub log_prefix: &'static str,
+    pub pre_exec_sandbox: Option<Box<SandboxSpec>>,
 }
 
 /// 托管的子进程句柄（或共享进程会话守卫）与 UDS 套接字清理守卫。
@@ -169,8 +171,9 @@ pub(crate) fn plugin_host_command_spec(
     worker_threads: u32,
     options: &ProcOptions,
     wire_codec: ZppCodec,
-) -> CustomCommandSpec {
-    let args = vec![
+    sandbox_spec: Option<&SandboxSpec>,
+) -> Result<CustomCommandSpec, ProcLoadError> {
+    let mut args = vec![
         OsString::from("--library"),
         library_path.as_os_str().to_owned(),
         OsString::from("--transport"),
@@ -189,13 +192,39 @@ pub(crate) fn plugin_host_command_spec(
                 .to_string(),
         ),
     ];
-    CustomCommandSpec {
+    #[cfg(target_os = "linux")]
+    if let Some(sb) = sandbox_spec {
+        args.push(OsString::from("--sandbox-spec"));
+        args.push(OsString::from(sb.to_json_arg()?));
+    }
+    Ok(CustomCommandSpec {
         program: host_bin.to_path_buf(),
         args,
         extra_env: Vec::new(),
         uds_flag: "--uds",
         log_prefix: "proc",
+        pre_exec_sandbox: sandbox_spec.cloned().map(Box::new),
+    })
+}
+
+fn prepare_effective_spec(
+    spec: &CustomCommandSpec,
+    uds_path: Option<&Path>,
+) -> Result<CustomCommandSpec, ProcLoadError> {
+    let mut effective = spec.clone();
+    if let Some(sock) = uds_path {
+        effective.args.push(OsString::from(effective.uds_flag));
+        effective.args.push(sock.as_os_str().to_owned());
+        if let Some(sb) = &mut effective.pre_exec_sandbox {
+            sb.uds_path = Some(sock.to_path_buf());
+        }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(sb) = &effective.pre_exec_sandbox {
+        use crate::sandbox::{DefaultMacOsSandboxDriver, MacOsSandboxDriver};
+        effective = DefaultMacOsSandboxDriver.wrap_command(sb, &effective)?;
+    }
+    Ok(effective)
 }
 
 /// 按通用命令行描述启动独立子进程并建立底层 ZPP `Connection`（尚未完成 `zpp/hello` 协商）。
@@ -211,7 +240,8 @@ pub async fn spawn_custom_process<H: RpcHandler>(
 
     match options.transport {
         ProcTransport::Stdio => {
-            let mut cmd = build_command_from_spec(spec, env_policy);
+            let effective = prepare_effective_spec(spec, None)?;
+            let mut cmd = build_command_from_spec(&effective, env_policy);
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -219,14 +249,14 @@ pub async fn spawn_custom_process<H: RpcHandler>(
             let mut child = cmd.spawn().map_err(|e| {
                 ProcLoadError::new(
                     status::INTERNAL,
-                    format!("启动子进程 `{}` 失败: {e}", spec.program.display()),
+                    format!("启动子进程 `{}` 失败: {e}", effective.program.display()),
                 )
             })?;
             let pid = child.id();
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
             if let Some(stderr) = child.stderr.take() {
-                spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");
+                spawn_stream_logger(stderr, host_slot, effective.log_prefix, "stderr");
             }
 
             let conn = Connection::spawn(stdout, stdin, wire_codec, handshake_limit, handler);
@@ -251,17 +281,19 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                 })?;
                 let sock_path = server.path().to_path_buf();
 
-                let mut cmd = build_command_from_spec(spec, env_policy);
-                cmd.arg(spec.uds_flag)
-                    .arg(&sock_path)
-                    .stdin(Stdio::null())
+                let effective = prepare_effective_spec(spec, Some(&sock_path))?;
+                let mut cmd = build_command_from_spec(&effective, env_policy);
+                cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
 
                 let mut child = cmd.spawn().map_err(|e| {
                     ProcLoadError::new(
                         status::INTERNAL,
-                        format!("启动 UDS 子进程 `{}` 失败: {e}", spec.program.display()),
+                        format!(
+                            "启动 UDS 子进程 `{}` 失败: {e}",
+                            effective.program.display()
+                        ),
                     )
                 })?;
                 let pid = child.id();

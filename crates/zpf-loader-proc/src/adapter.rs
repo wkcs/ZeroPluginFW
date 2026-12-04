@@ -618,6 +618,22 @@ impl ProcAdapter {
             ProcLoadError::new(status::INVALID_ARGUMENT, format!("ZPF_ZPP_CODEC 无效: {e}"))
         })?;
         let (plugin_id, worker_threads) = host.plugin_identity_and_threads();
+        let sandbox_spec = crate::sandbox::SandboxSpec::from_env_policy(
+            &env_policy,
+            library_path,
+            Some(&host_bin),
+            None,
+        )?;
+        let decision = crate::sandbox::evaluate_sandbox_plan(
+            crate::sandbox::probe_host_sandbox(),
+            &sandbox_spec,
+            options.sandbox,
+            loader_cfg.sandbox_fallback,
+            &plugin_id,
+        )?;
+        if let Some(audit_msg) = &decision.fallback_audit {
+            host.log(3, &format!("[audit:dangerous-option] {audit_msg}"));
+        }
         let spec = plugin_host_command_spec(
             &host_bin,
             library_path,
@@ -625,7 +641,8 @@ impl ProcAdapter {
             worker_threads,
             &options,
             wire_codec,
-        );
+            decision.apply_os_sandbox.then_some(&sandbox_spec),
+        )?;
         Self::open_custom(
             env_policy,
             options,

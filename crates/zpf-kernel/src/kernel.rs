@@ -316,6 +316,7 @@ impl KernelBuilder {
         );
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (audit_events, _) = broadcast::channel(EVENT_CAPACITY);
+        router.set_audit_sender(audit_events.clone());
         let inner = Arc::new(Inner {
             cfg: self.config,
             registry,

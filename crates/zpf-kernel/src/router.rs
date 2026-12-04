@@ -310,6 +310,7 @@ pub struct Router {
     bindings: Arc<Mutex<Bindings>>,
     active_inbound: Arc<Mutex<InboundCancelMap>>,
     upgrade_gates: Arc<Mutex<HashMap<UpgradeGateKey, Arc<UpgradeGate>>>>,
+    audit_tx: Mutex<Option<tokio::sync::broadcast::Sender<crate::kernel::AuditEvent>>>,
     next_handle: AtomicU64,
     /// 提供者返回 fatal 的 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
@@ -348,9 +349,28 @@ impl Router {
             bindings: Arc::new(Mutex::new(Bindings::default())),
             active_inbound: Arc::new(Mutex::new(HashMap::new())),
             upgrade_gates: Arc::new(Mutex::new(HashMap::new())),
+            audit_tx: Mutex::new(None),
             next_handle: AtomicU64::new(1),
             faults,
             runtime: Handle::try_current().ok(),
+        }
+    }
+
+    pub(crate) fn set_audit_sender(
+        &self,
+        tx: tokio::sync::broadcast::Sender<crate::kernel::AuditEvent>,
+    ) {
+        *self.audit_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    }
+
+    pub(crate) fn emit_audit(&self, ev: crate::kernel::AuditEvent) {
+        let sender = self
+            .audit_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(tx) = sender {
+            let _ = tx.send(ev);
         }
     }
 
@@ -1009,6 +1029,15 @@ impl Router {
         };
         // 拿到在途数之后才传递句柄：提供者排空结束之前，转给它的句柄不会无人回收
         let (handles, lease) = self.pass_handles(caller, slot.id(), &opts.handles)?;
+        if !handles.is_empty() {
+            self.emit_audit(crate::kernel::AuditEvent::HandleTransferred(format!(
+                "from={} to={} method={} count={}",
+                caller.plugin.name,
+                slot.plugin().name,
+                method,
+                handles.len()
+            )));
+        }
         let mut origin = opts.origin;
         origin.push(caller.plugin.clone());
         let call = Call {
@@ -1125,13 +1154,16 @@ impl Router {
             }
         };
         let target_iface = target.pkg_iface();
-        acl::check_target_invocation(
+        if let Err(err) = acl::check_target_invocation(
             &caller.plugin.name,
             caller_perms,
             is_kernel_internal,
             target_iface.as_ref(),
             method,
-        )?;
+        ) {
+            self.emit_audit(crate::kernel::AuditEvent::AclDenied(err.message.clone()));
+            return Err(err);
+        }
         match target {
             Target::Sticky(slot, _) => {
                 let guard = enter_slot(&slot)?;

@@ -314,17 +314,30 @@ impl HostCtx {
         pub_res.is_ok_and(|p| p == entry.key.publisher)
     }
 
+    pub(crate) fn emit_audit(&self, ev: crate::kernel::AuditEvent) {
+        self.router.emit_audit(ev);
+    }
+
     /// 解析查询文本并做查找 ACL：包必须是本插件（或 `[host].requires`）声明过的，且 `loader`/`source` 仅内核自身可查。
     fn query(&self, req: &str, selector: Option<&str>) -> Result<Query> {
         let req = InterfaceReq::parse(req).map_err(invalid_argument)?;
         let selector = Selector::parse(selector.unwrap_or("")).map_err(invalid_argument)?;
-        let publisher = match &self.host_requires {
-            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req)?,
+        let pub_res = match &self.host_requires {
+            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req),
             None => acl::resolve_lookup_publisher_with_privilege(
                 &self.manifest,
                 &req,
                 self.is_kernel_internal,
-            )?,
+            ),
+        };
+        let publisher = match pub_res {
+            Ok(p) => p,
+            Err(err) => {
+                if err.code == ErrorCode::PermissionDenied {
+                    self.emit_audit(crate::kernel::AuditEvent::AclDenied(err.message.clone()));
+                }
+                return Err(err);
+            }
         };
         Ok(Query {
             publisher,

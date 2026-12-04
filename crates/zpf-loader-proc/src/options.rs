@@ -51,12 +51,16 @@ impl ProcTransport {
     }
 }
 
+use crate::sandbox::{SandboxFallbackPolicy, SandboxMode};
+
 /// `zpf.loader.proc` 加载器插件自身的全局配置（来自 `init` 的 `config`）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoaderConfig {
     #[serde(default)]
     pub host_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub sandbox_fallback: SandboxFallbackPolicy,
 }
 
 impl LoaderConfig {
@@ -92,6 +96,8 @@ struct RawProcOptions {
     #[serde(default)]
     transport: ProcTransport,
     #[serde(default)]
+    sandbox: SandboxMode,
+    #[serde(default)]
     host_bin: Option<PathBuf>,
     #[serde(default = "default_five_secs", with = "humantime_serde")]
     ping_interval: Duration,
@@ -114,6 +120,7 @@ struct RawProcOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcOptions {
     pub transport: ProcTransport,
+    pub sandbox: SandboxMode,
     pub host_bin: Option<PathBuf>,
     pub ping_interval: Duration,
     pub ping_timeout: Duration,
@@ -127,6 +134,7 @@ impl Default for ProcOptions {
     fn default() -> Self {
         Self {
             transport: ProcTransport::Stdio,
+            sandbox: SandboxMode::Auto,
             host_bin: None,
             ping_interval: default_five_secs(),
             ping_timeout: default_five_secs(),
@@ -203,6 +211,7 @@ impl ProcOptions {
 
         Ok(Self {
             transport: parsed.transport,
+            sandbox: parsed.sandbox,
             host_bin: parsed.host_bin,
             ping_interval: parsed.ping_interval,
             ping_timeout: parsed.ping_timeout,

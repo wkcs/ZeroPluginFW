@@ -625,6 +625,13 @@ unsafe extern "C" fn host_log(host: *mut c_void, level: u32, message: ZBytes) {
         // SAFETY: 同 `host_register`；`message` 是借用的，在返回前有效。
         let state = unsafe { state_ref(host) };
         let message = String::from_utf8_lossy(unsafe { message.as_slice() });
+        if let Some(detail) = message.strip_prefix("[audit:dangerous-option] ") {
+            state
+                .host
+                .emit_audit(crate::kernel::AuditEvent::DangerousOption(
+                    detail.to_string(),
+                ));
+        }
         let plugin = state.plugin_id.as_str();
         match level {
             0 => tracing::trace!(target: "zpf::plugin", plugin, "{message}"),

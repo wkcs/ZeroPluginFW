@@ -18,6 +18,7 @@ serde.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 zpf-abi.workspace = true
+zpf-loader-proc.workspace = true
 zpf-zpp.workspace = true
 
 [dev-dependencies]

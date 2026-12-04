@@ -333,7 +333,7 @@ fn parse_simple_args() -> (String, Option<PathBuf>, ZppCodec, String, u32) {
             "--max-frame-size" => {
                 max_frame = args.next().unwrap_or_default().parse().unwrap_or(max_frame)
             }
-            "--library" | "--worker-threads" => {
+            "--library" | "--worker-threads" | "--sandbox-spec" => {
                 let _ = args.next();
             }
             _ => {}

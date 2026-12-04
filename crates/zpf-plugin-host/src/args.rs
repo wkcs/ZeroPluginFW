@@ -47,6 +47,10 @@ struct RawArgs {
     /// 握手前的初始最大单帧字节数。
     #[arg(long, default_value_t = HANDSHAKE_MAX_FRAME_SIZE)]
     max_frame_size: u32,
+
+    /// 可选的 OS 级沙箱策略 JSON（由 `zpf.loader.proc` 生成并传入）。
+    #[arg(long)]
+    sandbox_spec: Option<String>,
 }
 
 /// 校验通过后的宿主启动参数。
@@ -59,6 +63,7 @@ pub struct HostArgs {
     pub plugin_id: String,
     pub worker_threads: u32,
     pub max_frame_size: u32,
+    pub sandbox_spec: Option<zpf_loader_proc::sandbox::SandboxSpec>,
 }
 
 impl HostArgs {
@@ -93,6 +98,10 @@ impl HostArgs {
                 }
             }
         }
+        let sandbox_spec = match raw.sandbox_spec {
+            Some(s) => Some(zpf_loader_proc::sandbox::SandboxSpec::from_json_arg(&s)?),
+            None => None,
+        };
 
         Ok(Self {
             library: raw.library,
@@ -102,6 +111,7 @@ impl HostArgs {
             plugin_id: raw.plugin_id,
             worker_threads: raw.worker_threads,
             max_frame_size: raw.max_frame_size,
+            sandbox_spec,
         })
     }
 }

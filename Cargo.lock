@@ -2198,6 +2198,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-probe"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "libc",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4206,11 +4215,13 @@ dependencies = [
  "humantime-serde",
  "libc",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml 0.8.23",
  "tracing",
  "zpf-abi",
+ "zpf-kernel",
  "zpf-sdk",
  "zpf-zpp",
 ]
@@ -4299,6 +4310,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zpf-abi",
+ "zpf-loader-proc",
  "zpf-zpp",
 ]
 
