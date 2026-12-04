@@ -22,6 +22,7 @@ members = [
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
+    "crates/zpf-zpp",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ libloading = "0.8"
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"
+rmp-serde = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
@@ -68,3 +70,4 @@ zpf-contract = { path = "crates/zpf-contract" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
+zpf-zpp = { path = "crates/zpf-zpp" }
