@@ -26,9 +26,13 @@ members = [
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
+    "crates/zpf-sdk-wasm",
     "crates/zpf-zpp",
 ]
-exclude = ["examples/zero-agent"]
+exclude = [
+    "examples/zero-agent",
+    "crates/zpf-sdk-wasm/tests/fixtures/calc-wasm",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -78,4 +82,5 @@ zpf-loader-proc = { path = "crates/zpf-loader-proc" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
+zpf-sdk-wasm = { path = "crates/zpf-sdk-wasm" }
 zpf-zpp = { path = "crates/zpf-zpp" }

@@ -1,0 +1,28 @@
+package demo:calc@1.0.0;
+
+interface peer {
+  double-val: func(x: s64) -> s64;
+}
+
+interface api {
+  /// @open
+  variant op {
+    add(tuple<s64, s64>),
+    mul(tuple<s64, s64>),
+  }
+
+  resource counter {
+    constructor(initial: s64);
+    add: func(delta: s64) -> s64;
+    read: func() -> s64;
+  }
+
+  eval: func(expr: op) -> op;
+  relay-double: func(x: s64) -> s64;
+  released-counters: func() -> u32;
+  consume-counter: func(c: counter) -> s64;
+
+  range-stream: func(start: s64, count: u32) -> stream<s64>;
+  checked-countdown: func(start-from: s64) -> result<stream<s64>, string>;
+  running-sum: func(seed: s64, input: stream<s64>) -> stream<s64>;
+}
