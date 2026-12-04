@@ -105,7 +105,7 @@ fn write_named_type(out: &mut String, name: &str, ty: Option<&XType>) {
 }
 
 fn write_function(out: &mut String, f: &ExpandedFunction) {
-    // 键按字典序：idempotent、kind、name、params、result。
+    // 键按字典序：idempotent、kind、name、params、result，以及可选的 timeout。
     out.push_str("{\"idempotent\":");
     out.push_str(if f.idempotent { "true" } else { "false" });
     out.push_str(",\"kind\":");
@@ -121,6 +121,13 @@ fn write_function(out: &mut String, f: &ExpandedFunction) {
     write_array(out, &f.params, |o, (n, t)| write_named_type(o, n, Some(t)));
     out.push_str(",\"result\":");
     write_opt_type(out, f.result.as_ref());
+    if let Some(timeout) = f.timeout {
+        out.push_str(",\"timeout\":");
+        match timeout {
+            crate::model::MethodTimeout::None => out.push_str("\"none\""),
+            crate::model::MethodTimeout::DurationMs(ms) => out.push_str(&ms.to_string()),
+        }
+    }
     out.push('}');
 }
 
@@ -292,11 +299,19 @@ fn read_type_def(v: &Value, path: &str) -> Result<ExpandedTypeDef> {
 
 fn read_function(v: &Value, path: &str) -> Result<ExpandedFunction> {
     let obj = as_object(v, path)?;
-    check_keys(
-        obj,
-        &["idempotent", "kind", "name", "params", "result"],
-        path,
-    )?;
+    if obj.contains_key("timeout") {
+        check_keys(
+            obj,
+            &["idempotent", "kind", "name", "params", "result", "timeout"],
+            path,
+        )?;
+    } else {
+        check_keys(
+            obj,
+            &["idempotent", "kind", "name", "params", "result"],
+            path,
+        )?;
+    }
     let name = get_string(obj, "name", path)?;
     let idempotent = get(obj, "idempotent", path)?
         .as_bool()
@@ -314,12 +329,29 @@ fn read_function(v: &Value, path: &str) -> Result<ExpandedFunction> {
         })
         .collect::<Result<Vec<_>>>()?;
     let result = read_opt_type(get(obj, "result", path)?, &join(path, "result"))?;
+    let timeout = match obj.get("timeout") {
+        None => None,
+        Some(val) => {
+            let tpath = join(path, "timeout");
+            if val.as_str() == Some("none") {
+                Some(crate::model::MethodTimeout::None)
+            } else if let Some(ms) = val.as_u64().filter(|&ms| ms > 0) {
+                Some(crate::model::MethodTimeout::DurationMs(ms))
+            } else {
+                return Err(ContractError::new(
+                    tpath,
+                    "应为 \"none\" 或大于 0 的整数毫秒数",
+                ));
+            }
+        }
+    };
     Ok(ExpandedFunction {
         name,
         kind,
         params,
         result,
         idempotent,
+        timeout,
     })
 }
 

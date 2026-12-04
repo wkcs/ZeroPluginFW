@@ -19,7 +19,7 @@ pub use error::{ContractError, Result};
 pub use evolve::{classify, is_minor_compatible_subset, Change};
 pub use expand::{ExpandedFunction, ExpandedInterface, ExpandedTypeDef, XDef, XType};
 pub use model::{
-    Case, Contract, Field, FuncKind, Function, Interface, Package, Param, Type, TypeDef,
-    TypeDefKind, TypeRef,
+    Case, Contract, Field, FuncKind, Function, Interface, MethodTimeout, Package, Param, Type,
+    TypeDef, TypeDefKind, TypeRef,
 };
 pub use parse::{parse_dir, parse_str};

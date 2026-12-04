@@ -244,6 +244,9 @@ impl BindMode {
 pub struct InvokeOpts {
     /// 本次调用自己的 deadline。实际发出的 deadline 是它与入站剩余时间中较早的一个。
     pub deadline: Option<Instant>,
+    /// 显式豁免内核默认 deadline（对应 `@timeout(none)` 或 [`InvokeOpts::no_deadline`]）。
+    /// 注意：若当前处于带有剩余期限的入站调用链中，入站期限仍然生效。
+    pub no_deadline: bool,
     /// 请求头
     pub headers: BTreeMap<String, String>,
     /// 显式指定 traceparent；缺省时沿用入站调用的，入站也没有则由内核生成
@@ -254,12 +257,38 @@ impl InvokeOpts {
     /// 以“从现在起的超时”设置 deadline。
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.deadline = Instant::now().checked_add(timeout);
+        self.no_deadline = false;
         self
     }
 
     /// 设置绝对 deadline。
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self.no_deadline = false;
+        self
+    }
+
+    /// 显式声明无 deadline，豁免内核默认超时。
+    pub fn no_deadline(mut self) -> Self {
+        self.deadline = None;
+        self.no_deadline = true;
+        self
+    }
+
+    /// 由 `zpf-bindgen` 生成代码调用：仅当调用方既未设置 `deadline` 也未声明 `no_deadline` 时，
+    /// 应用契约方法标注的默认超时（毫秒）。
+    pub fn with_default_timeout_ms(mut self, ms: u64) -> Self {
+        if self.deadline.is_none() && !self.no_deadline {
+            self.deadline = Instant::now().checked_add(Duration::from_millis(ms));
+        }
+        self
+    }
+
+    /// 由 `zpf-bindgen` 生成代码调用：仅当调用方未显式设置 `deadline` 时，应用契约标注的 `@timeout(none)`。
+    pub fn with_no_default_timeout(mut self) -> Self {
+        if self.deadline.is_none() {
+            self.no_deadline = true;
+        }
         self
     }
 

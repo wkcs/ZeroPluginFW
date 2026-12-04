@@ -132,6 +132,8 @@ pub struct ExpandedFunction {
     pub result: Option<XType>,
     /// 是否标注了 `@idempotent`。
     pub idempotent: bool,
+    /// 可选的方法级 `@timeout(...)` 注解。
+    pub timeout: Option<crate::model::MethodTimeout>,
 }
 
 impl Contract {
@@ -189,6 +191,7 @@ impl Contract {
                 params,
                 result,
                 idempotent: f.idempotent,
+                timeout: f.timeout,
             });
         }
 

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use zpf_contract::{FuncKind, Function, Type, TypeDefKind, TypeRef};
+use zpf_contract::{FuncKind, Function, MethodTimeout, Type, TypeDefKind, TypeRef};
 
 use crate::emit::{func_path, Cx, Gen};
 use crate::naming::{escape, pascal, snake, snake_raw, Names};
@@ -67,6 +67,7 @@ pub(crate) struct PreparedFn {
     params: Vec<PreparedParam>,
     pub(crate) shape: CallShape,
     lifetime: bool,
+    timeout: Option<MethodTimeout>,
 }
 
 impl Gen<'_> {
@@ -636,6 +637,7 @@ impl Gen<'_> {
             params,
             shape,
             lifetime,
+            timeout: f.timeout,
         })
     }
 
@@ -801,7 +803,7 @@ impl Gen<'_> {
         match target {
             FnTarget::Client => {
                 self.emit_args_init(out, f);
-                out.line(self.call_expr(&f.shape, "&self.ctx", "self.svc", &f.kernel));
+                out.line(self.call_expr(f, "&self.ctx", "self.svc"));
             }
             FnTarget::Resource => {
                 out.open("if let ::std::option::Option::Some(remote) = self.inner.as_remote() {");
@@ -809,7 +811,7 @@ impl Gen<'_> {
                 self.emit_args_init(out, f);
                 out.line(format!(
                     "return {};",
-                    self.call_expr(&f.shape, "remote.ctx()", "svc", &f.kernel)
+                    self.call_expr(f, "remote.ctx()", "svc")
                 ));
                 out.close("}");
                 out.line(
@@ -992,9 +994,16 @@ impl Gen<'_> {
         out.close("};");
     }
 
-    fn call_expr(&self, shape: &CallShape, ctx: &str, svc: &str, kernel: &str) -> String {
-        let target = format!("{ctx}, {svc}, \"{kernel}\", &args, opts");
-        match shape {
+    fn call_expr(&self, f: &PreparedFn, ctx: &str, svc: &str) -> String {
+        let opts_expr = match f.timeout {
+            None => "opts".to_string(),
+            Some(MethodTimeout::None) => "opts.with_no_default_timeout()".to_string(),
+            Some(MethodTimeout::DurationMs(ms)) => {
+                format!("opts.with_default_timeout_ms({ms})")
+            }
+        };
+        let target = format!("{ctx}, {svc}, \"{}\", &args, {opts_expr}", f.kernel);
+        match &f.shape {
             CallShape::Unary { ret } => {
                 format!("::zpf_sdk::contract::call::<_, {ret}>({target}).await")
             }

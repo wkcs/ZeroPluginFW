@@ -251,12 +251,16 @@ pub struct ZCall {
     /// 最高位（[`handle::BORROW_FLAG`]）置位表示 `borrow`，否则为 `own`。
     /// 载荷里标签 40101 包裹的整数是本数组的下标。
     pub handles: ZBytes,
-    /// 剩余毫秒数；0 表示没有 deadline。
+    /// 剩余毫秒数：`0` 表示调用方未显式指定（由内核按配置应用默认 deadline）；
+    /// [`DEADLINE_NONE`]（`u64::MAX`）表示显式无 deadline（如契约标注 `@timeout(none)`）。
     pub deadline_ms: u64,
     /// 调用目标对象：0 表示调用接口本身；非 0 表示调用匿名服务，
     /// 值是提供者 `register_anonymous` 时传入的 token（提供者自己的编号空间，内核不解释）。
     pub object_id: u64,
 }
+
+/// 出站 `ZCall.deadline_ms` 的特殊值：显式声明无 deadline，豁免内核默认超时。
+pub const DEADLINE_NONE: u64 = u64::MAX;
 
 /// 流帧，两个方向相同。按值传递并转移 `data` 的所有权。
 #[repr(C)]
