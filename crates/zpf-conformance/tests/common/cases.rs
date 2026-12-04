@@ -523,7 +523,7 @@ pub async fn case_panic_isolation_with(mode: Mode, options: Options) {
     let err = env.call(env.echo, "panic", b"").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::PluginFault, "{err}");
     assert!(err.retryable, "{err}");
-    if env.options.provider == Runtime::Native {
+    if matches!(env.options.provider, Runtime::Native | Runtime::Proc) {
         assert!(
             err.message.contains("test.echo 的 panic 方法被调用"),
             "错误消息应当带 panic 文本: {err}"

@@ -52,6 +52,9 @@ fn 普通依赖闭包不含_wasmtime() {
         "wasmtime-wasi",
         "wasmtime-wasi-http",
         "zpf-loader-wasm",
+        "zpf-zpp",
+        "zpf-loader-proc",
+        "zpf-plugin-host",
     ] {
         assert!(
             !names.contains(forbidden),
