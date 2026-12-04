@@ -1,0 +1,28 @@
+[package]
+name = "zpf-event"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "官方去中心化事件总线与发布/订阅插件（zpf.event，实现 zpf.event/bus@1.0.0）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+bytes.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+toml.workspace = true
+zpf-codec = { workspace = true, default-features = false }
+zpf-sdk.workspace = true
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+zpf-kernel = { path = "../../crates/zpf-kernel" }
+
+[build-dependencies]
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }

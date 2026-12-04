@@ -822,6 +822,17 @@ impl HostContext {
     pub fn log(&self, level: LogLevel, message: &str) {
         self.inner.log(level, message);
     }
+
+    /// ADR-011 结构化日志输出：优先发往 `zpf.log/sink@^1`；未安装或不可达时自动经 `ZHostApi.log` 回退。
+    pub async fn emit_log(
+        &self,
+        level: LogLevel,
+        target: &str,
+        message: &str,
+        fields: &[(&str, &str)],
+    ) {
+        crate::live::emit_structured_log(self, level, target, message, fields).await;
+    }
 }
 
 impl std::fmt::Debug for HostContext {

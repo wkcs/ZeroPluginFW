@@ -1,0 +1,16 @@
+schema = 1
+
+[plugin]
+name = "zpf.event"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方基于主题通配与属性过滤的去中心化发布/订阅事件总线插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_event"
+
+[[provides]]
+interface = "zpf.event/bus@1.0.0"

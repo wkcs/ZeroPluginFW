@@ -1,0 +1,45 @@
+/// zpf 官方结构化日志能力契约（ADR-011）。
+package zpf:log@1.0.0;
+
+interface sink {
+  /// 日志级别（从小到大：trace < debug < info < warn < error）。
+  enum log-level {
+    trace,
+    debug,
+    info,
+    warn,
+    error,
+  }
+
+  record field {
+    key: string,
+    value: string,
+  }
+
+  record log-record {
+    timestamp-ms: u64,
+    plugin: string,
+    level: log-level,
+    target: string,
+    message: string,
+    fields: list<field>,
+  }
+
+  record log-filter {
+    plugin: option<string>,
+    min-level: option<log-level>,
+  }
+
+  /// 汇聚一条结构化日志；插件身份由 `zpf.log` 根据不可伪造的内核调用方身份自动盖章。
+  emit: func(entry: log-record);
+
+  /// 动态调整某个插件（或 `"*"` 默认）的最低采集级别。
+  set-level: func(plugin: string, min-level: log-level);
+
+  /// 查询环形缓冲区中最近匹配的日志快照（按时间升序返回最近 `limit` 条）。
+  recent: func(filter: log-filter, limit: u32) -> list<log-record>;
+
+  /// @timeout(none)
+  /// 实时订阅匹配过滤条件的新增结构化日志流。
+  tail: func(filter: log-filter) -> stream<log-record>;
+}

@@ -1,0 +1,34 @@
+/// zpf 官方运行期动态配置能力契约。
+package zpf:config@1.0.0;
+
+interface store {
+  record config-entry {
+    plugin: string,
+    key: string,
+    value-toml: string,
+    revision: u64,
+  }
+
+  record config-change {
+    plugin: string,
+    key: string,
+    value-toml: option<string>,
+    revision: u64,
+  }
+
+  /// 读取目标插件命名空间下的配置键（普通插件只能读取自身命名空间；授权管理端可跨命名空间读取）。
+  get: func(plugin: string, key: string) -> option<config-entry>;
+
+  /// 列出目标插件命名空间下的全部动态配置项。
+  list-entries: func(plugin: string) -> list<config-entry>;
+
+  /// 运行期写入或覆盖配置项（`value-toml` 为合法 TOML 值文本），递增全局 revision 并推送变更。
+  set: func(plugin: string, key: string, value-toml: string) -> result<u64, string>;
+
+  /// 删除动态覆盖配置项。
+  remove: func(plugin: string, key: string) -> result<u64, string>;
+
+  /// @timeout(none)
+  /// 实时订阅指定插件命名空间（或 `"*"` 授权全局）的配置热变更流。
+  watch: func(plugin: string) -> stream<config-change>;
+}

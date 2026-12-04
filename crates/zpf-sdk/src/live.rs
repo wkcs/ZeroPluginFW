@@ -187,6 +187,90 @@ pub(crate) async fn wait_handle_invalidated(ctx: &HostContext, target: ServiceRe
     }
 }
 
+/// ADR-011 结构化日志发送：优先路由到 `zpf.log/sink@^1`；当未安装或未声明 `zpf.log` 时自动通过 `ZHostApi.log` 回退。
+pub(crate) async fn emit_structured_log(
+    ctx: &HostContext,
+    level: crate::types::LogLevel,
+    target: &str,
+    message: &str,
+    fields: &[(&str, &str)],
+) {
+    if let Ok(sink) = ctx.lookup_one("zpf.log/sink@^1", "", crate::types::BindMode::Rebindable) {
+        let payload = encode_log_emit_args(level, target, message, fields);
+        let res = ctx
+            .invoke(sink, "emit", payload, Codec::Cbor, InvokeOpts::default())
+            .await;
+        let _ = ctx.release(sink);
+        if res.is_ok() {
+            return;
+        }
+    }
+    if fields.is_empty() {
+        ctx.log(level, &format!("[{target}] {message}"));
+    } else {
+        let kvs: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        ctx.log(level, &format!("[{target}] {message} ({})", kvs.join(", ")));
+    }
+}
+
+fn encode_log_emit_args(
+    level: crate::types::LogLevel,
+    target: &str,
+    message: &str,
+    fields: &[(&str, &str)],
+) -> Bytes {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let level_str = match level {
+        crate::types::LogLevel::Trace => "trace",
+        crate::types::LogLevel::Debug => "debug",
+        crate::types::LogLevel::Info => "info",
+        crate::types::LogLevel::Warn => "warn",
+        crate::types::LogLevel::Error => "error",
+    };
+    let mut ts_bytes = Vec::with_capacity(9);
+    write_head(&mut ts_bytes, 0, ts_ms);
+
+    let mut fields_arr = Vec::new();
+    write_head(&mut fields_arr, 4, fields.len() as u64);
+    for (k, v) in fields {
+        let mut kv = vec![
+            (cbor_text("key"), cbor_text(k)),
+            (cbor_text("value"), cbor_text(v)),
+        ];
+        kv.sort_by(|a, b| a.0.cmp(&b.0));
+        write_head(&mut fields_arr, 5, 2);
+        for (ek, ev) in kv {
+            fields_arr.extend_from_slice(&ek);
+            fields_arr.extend_from_slice(&ev);
+        }
+    }
+
+    let mut rec_entries = vec![
+        (cbor_text("timestamp-ms"), ts_bytes),
+        (cbor_text("plugin"), cbor_text("")),
+        (cbor_text("level"), cbor_text(level_str)),
+        (cbor_text("target"), cbor_text(target)),
+        (cbor_text("message"), cbor_text(message)),
+        (cbor_text("fields"), fields_arr),
+    ];
+    rec_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rec = Vec::new();
+    write_head(&mut rec, 5, rec_entries.len() as u64);
+    for (k, v) in rec_entries {
+        rec.extend_from_slice(&k);
+        rec.extend_from_slice(&v);
+    }
+
+    let mut outer = Vec::new();
+    write_head(&mut outer, 5, 1);
+    outer.extend_from_slice(&cbor_text("entry"));
+    outer.extend_from_slice(&rec);
+    Bytes::from(outer)
+}
+
 // ---------------------------------------------------------------------------
 // 零依赖最小确定性 CBOR 编解码（RFC 8949）
 // ---------------------------------------------------------------------------

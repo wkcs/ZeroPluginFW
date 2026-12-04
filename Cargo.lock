@@ -4051,6 +4051,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-config"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-kernel",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "zpf-conformance"
 version = "0.1.0"
 dependencies = [
@@ -4110,6 +4124,20 @@ dependencies = [
  "zpf-contract",
  "zpf-contract-kernel",
  "zpf-kernel",
+]
+
+[[package]]
+name = "zpf-event"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-kernel",
+ "zpf-sdk",
 ]
 
 [[package]]
@@ -4201,6 +4229,21 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-http",
  "zpf-abi",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zpf-log"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-kernel",
  "zpf-sdk",
 ]
 

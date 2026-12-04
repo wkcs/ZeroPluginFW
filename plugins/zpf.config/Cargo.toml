@@ -1,0 +1,28 @@
+[package]
+name = "zpf-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "官方运行期动态配置存储与热刷新插件（zpf.config，实现 zpf.config/store@1.0.0）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+bytes.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["sync", "time"] }
+toml.workspace = true
+zpf-codec = { workspace = true, default-features = false }
+zpf-sdk.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+zpf-kernel = { path = "../../crates/zpf-kernel" }
+
+[build-dependencies]
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }

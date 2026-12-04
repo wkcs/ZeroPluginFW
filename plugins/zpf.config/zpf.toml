@@ -1,0 +1,19 @@
+schema = 1
+
+[plugin]
+name = "zpf.config"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方运行期动态配置存储、命名空间隔离与热刷新订阅插件"
+
+[runtime]
+loader = "native"
+
+[runtime.lifecycle]
+upgrade = "stateful"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_config"
+
+[[provides]]
+interface = "zpf.config/store@1.0.0"
