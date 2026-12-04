@@ -6,7 +6,7 @@ zpf 是一个基于 Rust 的通用插件框架，代码仓库目录为 ZeroPlugi
 
 > **命名约定**：
 > - **zpf** 是框架的品牌名。框架自身的 crate、命令行、文件格式、官方框架插件都使用 `zpf` 前缀，例如 `zpf-kernel`、`zpf run`、`zpf.toml`、`zpf.loader.wasm`。
-> - **zero** 是保留给后续基于 zpf 开发的 Agent 产品的名字。文档中出现的 `zero.llm`、`zero.agent`、`zero.acp` 等插件都属于这个 Agent 场景，只是用来演示框架能力的示例，不属于框架本身。
+> - **zero** 是保留给后续基于 zpf 开发的 Agent 产品的名字。文档中出现的 `zero.llm`、`zero.agent`、`zero.acp` 等插件都属于这个 Agent 场景，只是用来演示框架能力的示例，不属于框架本身，代码放在 `examples/zero-agent/`（ADR-017）。
 
 ## 1. 设计原则
 
