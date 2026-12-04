@@ -19,6 +19,7 @@ members = [
     "crates/zpf-contract-kernel",
     "crates/zpf-kernel",
     "crates/zpf-loader-wasm",
+    "crates/zpf-plugin-host",
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",

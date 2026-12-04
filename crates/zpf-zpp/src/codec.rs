@@ -217,6 +217,21 @@ impl RpcError {
         }
     }
 
+    /// 附加 `retryable`、`details` 与 `fatal` 元数据。
+    pub fn with_data(
+        mut self,
+        retryable: bool,
+        details: Option<ZppBytes>,
+        fatal: Option<bool>,
+    ) -> Self {
+        self.data = Some(RpcErrorData {
+            retryable,
+            details,
+            fatal,
+        });
+        self
+    }
+
     /// 收敛后的合法状态码（未知值归为 `status::INTERNAL`）。
     pub fn normalized_code(&self) -> u32 {
         status::normalize(self.code)

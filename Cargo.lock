@@ -3844,6 +3844,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "libloading",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zpf-abi",
+ "zpf-zpp",
+]
+
+[[package]]
 name = "zpf-sdk"
 version = "0.1.0"
 dependencies = [
