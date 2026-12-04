@@ -180,6 +180,7 @@ fn sanitize_attrs(mut attrs: BTreeMap<String, String>) -> Result<(BTreeMap<Strin
 pub struct Registry {
     inner: Mutex<Inner>,
     snapshot: ArcSwap<Vec<Arc<Entry>>>,
+    builtins: ArcSwap<Vec<Arc<Entry>>>,
     events: broadcast::Sender<RegistryEvent>,
 }
 
@@ -195,8 +196,34 @@ impl Registry {
         Self {
             inner: Mutex::new(Inner::default()),
             snapshot: ArcSwap::from_pointee(Vec::new()),
+            builtins: ArcSwap::from_pointee(Vec::new()),
             events,
         }
+    }
+
+    /// 登记一项内核内置元契约能力（如 `zpf.kernel/lifecycle@1.0.0`、`zpf.kernel/registry@1.0.0`）。
+    /// 内置能力可被 `lookup_one` / `lookup_all` 查找，但不进入普通插件发布的 [`Registry::list`] 快照。
+    pub(crate) fn register_builtin(&self, slot: &Arc<InstanceSlot>, interface: InterfaceId) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_reg += 1;
+        let reg_id = inner.next_reg;
+        drop(inner);
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+        let entry = Arc::new(Entry {
+            reg_id,
+            key: InterfaceKey::new("", &interface),
+            interface,
+            plugin: slot.plugin().clone(),
+            slot: slot.clone(),
+            attrs,
+            priority: 0,
+            activated: 0,
+        });
+        let mut current = self.builtins.load().as_ref().clone();
+        current.push(entry);
+        self.builtins.store(Arc::new(current));
     }
 
     /// 注册一项能力：
@@ -510,12 +537,38 @@ impl Registry {
         removed
     }
 
+    /// 有状态升级回滚（`Stopping -> Active`）：在同一临界区内恢复此前 [`Registry::withdraw`] 撤回的全部能力条目。
+    pub(crate) fn restore_withdrawn(&self, slot: &Arc<InstanceSlot>, entries: Vec<Arc<Entry>>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.withdrawn_instances.remove(&slot.id());
+        let activated = entries.first().map(|e| e.activated).unwrap_or_else(|| {
+            inner.next_activation += 1;
+            inner.next_activation
+        });
+        inner.published_instances.insert(
+            slot.id(),
+            InstancePubState::Active {
+                slot: Arc::downgrade(slot),
+                activated,
+            },
+        );
+        if !entries.is_empty() {
+            inner.published.extend(entries.iter().cloned());
+            self.snapshot.store(Arc::new(inner.published.clone()));
+            for entry in &entries {
+                let _ = self.events.send(RegistryEvent::Added(entry.clone()));
+            }
+        }
+    }
+
     /// 全部匹配的提供者，按 `zpf.priority` 降序、进入 `Active` 的先后升序排列。
     /// 规则是确定性的：相同输入总是得到相同顺序。
     pub fn lookup_all(&self, query: &Query) -> Vec<Arc<Entry>> {
         let snapshot = self.snapshot.load();
+        let builtins = self.builtins.load();
         let mut found: Vec<Arc<Entry>> = snapshot
             .iter()
+            .chain(builtins.iter())
             .filter(|e| query.matches(e))
             .cloned()
             .collect();

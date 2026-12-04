@@ -375,7 +375,21 @@ impl<P: Plugin> Shared<P> {
             TaskKey::Call(call_id),
             guard,
             async move {
-                let result = run_guarded(CALL_SCOPE.scope(scope, plugin.invoke(call))).await;
+                let result = run_guarded(CALL_SCOPE.scope(scope, async move {
+                    if call.method == "$export_state" && call.object_id == 0 {
+                        let bytes = plugin.export_state().await?;
+                        Ok(crate::types::Reply::new(bytes, crate::types::Codec::Raw))
+                    } else if call.method == "$import_state" && call.object_id == 0 {
+                        plugin.import_state(call.payload).await?;
+                        Ok(crate::types::Reply::new(
+                            bytes::Bytes::new(),
+                            crate::types::Codec::Raw,
+                        ))
+                    } else {
+                        plugin.invoke(call).await
+                    }
+                }))
+                .await;
                 cell.complete_reply(result);
             },
         );

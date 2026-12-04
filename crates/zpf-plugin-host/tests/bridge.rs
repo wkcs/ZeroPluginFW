@@ -578,14 +578,20 @@ async fn run_provider_suite(wire_codec: ZppCodec) {
         .unwrap();
     assert_eq!(pong.seq, 42);
 
-    let export_err = conn
+    let exported = conn
         .request::<_, ExportStateResult>(method::PLUGIN_EXPORT_STATE, &EmptyObject {})
         .await
-        .unwrap_err();
-    match export_err {
-        ConnectionError::Rpc(rpc) => assert_eq!(rpc.code, status::UNAVAILABLE),
-        other => panic!("预期 UNAVAILABLE，实际: {other}"),
-    }
+        .expect("exportState 应成功返回");
+    assert!(exported.state.0.is_empty());
+    let _: EmptyObject = conn
+        .request(
+            method::PLUGIN_IMPORT_STATE,
+            &zpf_zpp::messages::ImportStateParams {
+                state: zpf_zpp::ZppBytes(bytes::Bytes::from_static(b"state-v1")),
+            },
+        )
+        .await
+        .expect("importState 应成功完成");
 
     // 7. stop 与 zpp/shutdown 优雅退出
     let _: EmptyObject = conn

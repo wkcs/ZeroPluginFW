@@ -62,6 +62,11 @@ pub struct Reply {
     pub handles: Vec<u64>,
 }
 
+/// 内核保留方法：有状态蓝绿升级导出状态。
+pub const EXPORT_STATE_METHOD: &str = "$export_state";
+/// 内核保留方法：有状态蓝绿升级导入状态。
+pub const IMPORT_STATE_METHOD: &str = "$import_state";
+
 /// 一个已装入的插件实例。
 ///
 /// - 生命周期函数（`init`、`start`、`stop`）由内核串行调用。
@@ -76,6 +81,29 @@ pub trait Instance: Send + Sync {
     async fn invoke(&self, call: Call) -> Result<Reply>;
     /// 打开一条双向流。`end` 是提供者一侧的流端点，实现方通常把它交给一个后台任务。
     async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()>;
+
+    /// 有状态蓝绿热升级：导出当前实例内存状态（04 章第 6.2 节）。
+    async fn export_state(&self) -> Result<Bytes> {
+        Ok(Bytes::new())
+    }
+
+    /// 有状态蓝绿热升级：在 `init` 之后、`start` 之前恢复状态（04 章第 6.2 节）。
+    async fn import_state(&self, _state: Bytes) -> Result<()> {
+        Ok(())
+    }
+
+    /// 是否仍存在尚未完成的 C ABI `ZCompletion`（用于 04 章第 7 节 `unload_safe` 物理卸载安全检查）。
+    fn has_pending_completions(&self) -> bool {
+        false
+    }
+
+    /// 否决物理 `dlclose` 卸载，令底层动态库在实例销毁时退回逻辑卸载。
+    fn veto_physical_unload(&self) {}
+
+    /// 运行期在线更新生效权限（ADR-016）。返回 `None` 表示当前运行时未实现在线更新（需 `restart-required`）。
+    fn update_grants(&self, _grants: Bytes) -> Option<Result<()>> {
+        None
+    }
 }
 
 /// 校验请求头：总大小不超过 4 KiB，键名不得以保留前缀 `zpf-` 开头。

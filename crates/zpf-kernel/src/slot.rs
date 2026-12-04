@@ -271,9 +271,18 @@ impl InstanceSlot {
         }
     }
 
-    /// 不再接受新调用。这个状态不可逆。
+    /// 不再接受新调用。
     pub fn close(&self) {
         self.load.send_modify(|load| load.accepting = false);
+    }
+
+    /// 有状态升级失败回滚（`Stopping -> Active`）：若槽位尚未触发强制取消令牌，原地重新开放接受新调用并返回 `true`。
+    pub fn reopen(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        self.load.send_modify(|load| load.accepting = true);
+        true
     }
 
     /// 等待在途数归零，最多等 `timeout`。归零返回 `true`。

@@ -55,4 +55,15 @@ pub trait Plugin: Send + Sync + Sized + 'static {
             call.method
         )))
     }
+
+    /// 有状态蓝绿热升级时导出插件内存状态字节（04 章第 2、6.2 节）。默认返回空字节。
+    async fn export_state(&self) -> Result<bytes::Bytes> {
+        Ok(bytes::Bytes::new())
+    }
+
+    /// 有状态蓝绿热升级时在 `init` 之后、`start` 之前导入旧实例状态字节。默认忽略并返回成功。
+    async fn import_state(&self, state: bytes::Bytes) -> Result<()> {
+        let _ = state;
+        Ok(())
+    }
 }

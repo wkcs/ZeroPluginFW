@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 mod deferred;
 pub mod dynamic;
-mod launch;
+pub(crate) mod launch;
 
 pub use dynamic::{artifact_path, DynamicFactory};
 pub use launch::{Boot, BootError};

@@ -1168,6 +1168,57 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, call: ZCall, done: ZCompletion
         }
     };
 
+    if parsed.object_id == 0
+        && (parsed.method == "$export_state" || parsed.method == "$import_state")
+    {
+        adapter.host.release_handles_quiet(&parsed.handles);
+        let is_export = parsed.method == "$export_state";
+        let state_payload = parsed.payload;
+        let task_adapter = Arc::clone(&adapter);
+        adapter.spawn_tracked(async move {
+            if is_export {
+                let res = task_adapter
+                    .conn
+                    .request::<_, zpf_zpp::messages::ExportStateResult>(
+                        method::PLUGIN_EXPORT_STATE,
+                        &EmptyObject {},
+                    )
+                    .await;
+                task_adapter.session.remove_done(done_key);
+                match res {
+                    Ok(out) => {
+                        cell.finish(|| ZResult::ok(owned_bytes(out.state.0), zpf_abi::codec::RAW));
+                    }
+                    Err(err) => {
+                        let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                        cell.finish(|| zres);
+                    }
+                }
+            } else {
+                let res = task_adapter
+                    .conn
+                    .request::<_, EmptyObject>(
+                        method::PLUGIN_IMPORT_STATE,
+                        &zpf_zpp::messages::ImportStateParams {
+                            state: ZppBytes(state_payload),
+                        },
+                    )
+                    .await;
+                task_adapter.session.remove_done(done_key);
+                match res {
+                    Ok(_) => {
+                        cell.finish(ok_empty_zresult);
+                    }
+                    Err(err) => {
+                        let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                        cell.finish(|| zres);
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     let call_id = parsed.call_id;
     let rpc_id = adapter.conn.allocate_id();
     lock(&adapter.session.inbound_calls).insert(call_id, rpc_id);

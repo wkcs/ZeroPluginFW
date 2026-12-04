@@ -10,7 +10,9 @@ build = "build.rs"
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
+ciborium.workspace = true
 humantime-serde.workspace = true
 serde_path_to_error.workspace = true
 libloading.workspace = true

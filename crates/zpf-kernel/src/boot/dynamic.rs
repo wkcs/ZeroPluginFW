@@ -81,60 +81,199 @@ unsafe extern "C" fn unfilled_create(_host: *const ZHostApi, _out: *mut ZInstanc
     status::INTERNAL
 }
 
+/// 残留逻辑卸载动态库数量的告警阈值（04 章第 7 节：默认 8）。
+pub const RETAINED_LIBRARY_WARN_THRESHOLD: usize = 8;
+
+static PHYSICAL_UNLOAD_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn retained_libraries(
+) -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 32], &'static Library>> {
+    static RETAINED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<[u8; 32], &'static Library>>,
+    > = std::sync::OnceLock::new();
+    RETAINED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn retain_leaked_library(hash: [u8; 32], library: Library, path: &Path) -> &'static Library {
+    let mut map = retained_libraries()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&existing) = map.get(&hash) {
+        // 已有完全相同内容哈希的常驻库，丢弃新打开的重复句柄并直接复用旧库
+        drop(library);
+        return existing;
+    }
+    let leaked: &'static Library = Box::leak(Box::new(library));
+    map.insert(hash, leaked);
+    let total = map.len();
+    drop(map);
+    if total > RETAINED_LIBRARY_WARN_THRESHOLD {
+        tracing::warn!(
+            retained = total,
+            threshold = RETAINED_LIBRARY_WARN_THRESHOLD,
+            path = %path.display(),
+            "残留的已加载原生动态库数量已超过阈值（{} > {}），建议重启宿主或改用 `zpf.loader.proc` 加载器",
+            total,
+            RETAINED_LIBRARY_WARN_THRESHOLD
+        );
+    }
+    leaked
+}
+
+/// 累计已完成物理 `dlclose` 释放的原生动态库次数（供监控与回归测试验证）。
+pub fn physical_unload_count() -> usize {
+    PHYSICAL_UNLOAD_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 当前进程内常驻未 `dlclose` 的原生动态库数量。
+pub fn retained_library_count() -> usize {
+    retained_libraries()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
+/// `unload_safe = true` 动态库的保活守卫：
+/// 当实例销毁且未被否决（匿名能力对象持有数为 0 且无未完成 `ZCompletion`）时执行真实 `dlclose`；
+/// 一旦被否决则自动退回逻辑卸载（转入 `retained_libraries`）。
+pub struct UnloadableLibrary {
+    lib: std::sync::Mutex<Option<Library>>,
+    vetoed: std::sync::atomic::AtomicBool,
+    hash: [u8; 32],
+    path: PathBuf,
+}
+
+impl UnloadableLibrary {
+    pub fn veto(&self) {
+        self.vetoed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for UnloadableLibrary {
+    fn drop(&mut self) {
+        let Some(lib) = self
+            .lib
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if self.vetoed.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::warn!(
+                path = %self.path.display(),
+                "插件声明了 `unload_safe = true`，但卸载时仍存在外部持有的匿名对象或未完成的 ZCompletion，已安全退回逻辑卸载"
+            );
+            let _ = retain_leaked_library(self.hash, lib, &self.path);
+        } else {
+            drop(lib);
+            PHYSICAL_UNLOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+enum DynamicBacking {
+    Retained(NativeFactory),
+    UnloadSafe {
+        staged: std::sync::Mutex<Option<NativeFactory>>,
+    },
+}
+
 /// 通过 `dlopen` 装入的 native 插件的工厂。
 ///
 /// 构造 [`DynamicFactory::load`] 时就会 `dlopen` 并调用入口函数、做 ABI 版本协商，
 /// 所以库缺失、符号缺失、版本不兼容都在引导阶段暴露，不会拖到插件启动时。
 pub struct DynamicFactory {
     path: PathBuf,
-    inner: NativeFactory,
+    backing: DynamicBacking,
 }
 
 impl DynamicFactory {
-    /// 装入 `path` 指向的动态库。
-    ///
-    /// 错误映射（消息里都带路径和原因）：
-    ///
-    /// - 文件不存在：`NotFound`；
-    /// - 不是文件、`dlopen` 失败、缺少 [`ENTRY_SYMBOL`]、入口函数返回非零、`check_entry` 拒绝、`abi_minor` 低于 1（旧构建，需要重新构建插件）：`Incompatible`
-    ///   （入口函数返回的状态码能映射成 `ErrorCode` 时用它自己的码）。
-    ///
-    /// **库句柄永不 `dlclose`**：成功 `dlopen` 之后库就被泄漏（包括之后的各个失败分支）。
-    /// 插件内部的异步任务、线程可能在 `destroy` 返回后仍在执行库里的代码，
-    /// 此时 `dlclose` 会让这些线程跳进已卸载的代码，造成野指针；M1 只做逻辑卸载（见计划 C 第 2.3 节）。
+    /// 默认按逻辑卸载策略装入 `path` 指向的动态库（`unload_safe = false`）。
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_with_policy(path, false)
+    }
+
+    /// 按指定的 `unload_safe` 策略装入 `path` 指向的动态库（04 章第 7 节）。
+    pub fn load_with_policy(path: impl AsRef<Path>, unload_safe: bool) -> Result<Self> {
         let path = path.as_ref();
-        // 相对路径必须先变成绝对路径：不含 `/` 的相对路径会被 dlopen 当作库名去系统搜索路径里找
         let abs = std::path::absolute(path).map_err(|e| {
             ZpfError::new(
                 ErrorCode::Incompatible,
                 format!("无法确定动态库 {} 的绝对路径: {e}", path.display()),
             )
         })?;
+        let native_factory = Self::open_native_factory(&abs, unload_safe)?;
+        let backing = if unload_safe {
+            DynamicBacking::UnloadSafe {
+                staged: std::sync::Mutex::new(Some(native_factory)),
+            }
+        } else {
+            DynamicBacking::Retained(native_factory)
+        };
+        Ok(Self { path: abs, backing })
+    }
+
+    fn open_native_factory(abs: &Path, unload_safe: bool) -> Result<NativeFactory> {
         let fail = |code: ErrorCode, why: String| {
             ZpfError::new(code, format!("动态库 {}: {why}", abs.display()))
         };
 
-        match fs::metadata(&abs) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err(fail(ErrorCode::Incompatible, "不是普通文件".into())),
+        let file_bytes = match fs::read(abs) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(fail(ErrorCode::NotFound, "文件不存在".into()))
+                return Err(fail(ErrorCode::NotFound, "文件不存在".into()));
             }
-            Err(e) => {
-                return Err(fail(ErrorCode::Incompatible, format!("无法访问: {e}")));
+            Err(_) => match fs::metadata(abs) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(fail(ErrorCode::Incompatible, "不是普通文件".into()));
+                }
+                Ok(_) => return Err(fail(ErrorCode::Incompatible, "无法读取动态库文件".into())),
+                Err(e) => return Err(fail(ErrorCode::Incompatible, format!("无法访问: {e}"))),
+            },
+        };
+        let content_hash = *blake3::hash(&file_bytes).as_bytes();
+
+        if !unload_safe {
+            if let Some(&cached) = retained_libraries()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&content_hash)
+            {
+                let entry = Self::resolve_entry(cached, &fail)?;
+                return Ok(NativeFactory::new(entry, None));
             }
         }
 
-        // SAFETY: `Library::new` 会执行库里的初始化代码（构造函数），这是加载任何动态插件的固有风险。
-        // 内核只装入应用配置明确引用的插件包里、清单声明的产物，不做沙箱（M4 的签名校验才提供信任保证）。
-        let library = unsafe { Library::new(&abs) }
+        let library = unsafe { Library::new(abs) }
             .map_err(|e| fail(ErrorCode::Incompatible, format!("dlopen 失败: {e}")))?;
-        // 永不 dlclose：见函数文档。泄漏得到 `&'static`，之后取出的符号天然不会悬空
-        let library: &'static Library = Box::leak(Box::new(library));
 
-        // SAFETY: 约定该符号的签名是 `EntryFn`（`zpf-abi` 的 `ENTRY_SYMBOL` 与 `EntryFn` 成对定义），
-        // 取出函数指针后库不会被卸载，所以指针永远有效。
+        if unload_safe {
+            // 先校验入口符号和 ABI 协商；若失败，局部变量 `library` 直接在此处析构关闭，不泄漏
+            let entry = Self::resolve_entry(&library, &fail)?;
+            let keepalive = Arc::new(UnloadableLibrary {
+                lib: std::sync::Mutex::new(Some(library)),
+                vetoed: std::sync::atomic::AtomicBool::new(false),
+                hash: content_hash,
+                path: abs.to_path_buf(),
+            });
+            Ok(NativeFactory::new(
+                entry,
+                Some(keepalive as Arc<dyn std::any::Any + Send + Sync>),
+            ))
+        } else {
+            let leaked = retain_leaked_library(content_hash, library, abs);
+            let entry = Self::resolve_entry(leaked, &fail)?;
+            Ok(NativeFactory::new(entry, None))
+        }
+    }
+
+    fn resolve_entry(
+        library: &Library,
+        fail: &dyn Fn(ErrorCode, String) -> ZpfError,
+    ) -> Result<ZPluginEntry> {
         let entry_fn: EntryFn = unsafe { library.get::<EntryFn>(ENTRY_SYMBOL) }
             .map(|symbol| *symbol)
             .map_err(|e| {
@@ -151,19 +290,13 @@ impl DynamicFactory {
             _pad: 0,
             create: unfilled_create,
         };
-        // SAFETY: `entry` 是有效的可写位置；入口函数只应当填写它并返回状态码。
         let code = unsafe { entry_fn(&mut entry) };
         if code != status::OK {
             let mapped = ErrorCode::from_u32(code).unwrap_or(ErrorCode::Internal);
             return Err(fail(mapped, format!("入口函数返回状态码 {code}")));
         }
         check_dynamic_entry(&entry).map_err(|reason| fail(ErrorCode::Incompatible, reason))?;
-
-        Ok(Self {
-            path: abs,
-            // 库已经被泄漏，不需要 keepalive
-            inner: NativeFactory::new(entry, None),
-        })
+        Ok(entry)
     }
 
     /// 动态库的绝对路径。
@@ -176,10 +309,16 @@ impl DynamicFactory {
         Arc::new(self)
     }
 
-    /// 懒激活模式下的动态库工厂：引导期不执行 `dlopen`，首次调用 `create` 时才按需装入。
+    /// 懒激活模式下的动态库工厂（默认逻辑卸载）。
     pub fn deferred(path: PathBuf) -> Arc<dyn PluginFactory> {
+        Self::deferred_with_policy(path, false)
+    }
+
+    /// 懒激活模式下的动态库工厂（支持指定 `unload_safe`）。
+    pub fn deferred_with_policy(path: PathBuf, unload_safe: bool) -> Arc<dyn PluginFactory> {
         Arc::new(DeferredDynamicFactory {
             path,
+            unload_safe,
             loaded: std::sync::OnceLock::new(),
         })
     }
@@ -188,12 +327,26 @@ impl DynamicFactory {
 #[async_trait]
 impl PluginFactory for DynamicFactory {
     async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
-        self.inner.create(host).await
+        match &self.backing {
+            DynamicBacking::Retained(inner) => inner.create(host).await,
+            DynamicBacking::UnloadSafe { staged } => {
+                let maybe_staged = staged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let nf = match maybe_staged {
+                    Some(nf) => nf,
+                    None => Self::open_native_factory(&self.path, true)?,
+                };
+                nf.create(host).await
+            }
+        }
     }
 }
 
 struct DeferredDynamicFactory {
     path: PathBuf,
+    unload_safe: bool,
     loaded: std::sync::OnceLock<Result<DynamicFactory>>,
 }
 
@@ -202,7 +355,7 @@ impl PluginFactory for DeferredDynamicFactory {
     async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
         let factory = self
             .loaded
-            .get_or_init(|| DynamicFactory::load(&self.path))
+            .get_or_init(|| DynamicFactory::load_with_policy(&self.path, self.unload_safe))
             .as_ref()
             .map_err(Clone::clone)?;
         factory.create(host).await

@@ -407,6 +407,27 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
     spawn_tracked(&adapter, async move {
         let guard = DoneGuard::new(done);
         let host = task.pool.host();
+        if owned.object_id == 0
+            && (owned.method == "$export_state" || owned.method == "$import_state")
+        {
+            crate::host_impl::release_handles_via_slot(host, &owned.handles);
+            if owned.method == "$export_state" {
+                let outcome = task.export_state().await;
+                unregister_call(&task, call_id);
+                match outcome {
+                    Ok(bytes) => guard.finish(ZResult::ok(ZBytes::borrowed(&bytes), codec::RAW)),
+                    Err(err) => guard.finish(err.to_zresult()),
+                }
+            } else {
+                let outcome = task.import_state(owned.payload).await;
+                unregister_call(&task, call_id);
+                match outcome {
+                    Ok(()) => guard.finish(ZResult::ok(ZBytes::EMPTY, codec::RAW)),
+                    Err(err) => guard.finish(err.to_zresult()),
+                }
+            }
+            return;
+        }
         let lease = match task
             .pool
             .acquire_slot(&owned.origin, &stop, owned.deadline)

@@ -108,6 +108,8 @@ pub struct NativeInstance {
     api: *mut zpf_abi::ZHostApi,
     next_call_id: AtomicU64,
     next_sid: AtomicU64,
+    /// 尚未收到插件回调的 `ZCompletion` 数量（用于 `unload_safe` 物理卸载安全检查）。
+    pending_completions: Arc<std::sync::atomic::AtomicUsize>,
     /// 动态库句柄之类必须活得比实例久的东西。放在最后：字段按声明顺序析构，晚于 `Drop::drop` 的全部工作。
     _keepalive: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -132,6 +134,7 @@ impl NativeInstance {
             next_call_id: AtomicU64::new(1),
             // 内核分配偶数 sid，插件分配奇数 sid，两边互不冲突
             next_sid: AtomicU64::new(2),
+            pending_completions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             _keepalive: keepalive,
         }
     }
@@ -145,7 +148,7 @@ impl NativeInstance {
     /// 向插件发起一次异步操作：登记完成处理器、调用 `start`，返回等待句柄。
     ///
     /// 这是同步函数，读锁在返回前释放，所以不会被带过 `.await`。
-    /// `call_id` 不为空时，等待被放弃会通知插件取消。
+    /// `call_id` 不为空时，等待被放弃会通知插件取消；若提供者在取消后迟到完成并附带应答句柄，自动回收这些孤儿句柄（收口 M2-1）。
     fn dispatch(
         &self,
         call_id: Option<u64>,
@@ -160,10 +163,23 @@ impl NativeInstance {
             .acquire()
             .ok_or_else(|| unavailable("插件实例已经销毁"))?;
         let (tx, rx) = oneshot::channel();
-        let (key, done) = completion::register(Box::new(move |result| {
-            // 等待方已经离开时发送失败，丢弃结果即可
-            let _ = tx.send(result);
-        }));
+        let cleanup_state = self.state.clone();
+        let state_for_late = self.state.clone();
+        let (key, done) = completion::register_tracked(
+            Some(self.pending_completions.clone()),
+            Box::new(move |result| {
+                if let Err(unclaimed) = tx.send(result) {
+                    for h in lenient_reply_handles(&unclaimed.handles) {
+                        let _ = cleanup_state.host.release(ServiceRef(h));
+                    }
+                }
+            }),
+            Some(Box::new(move |late_result| {
+                for h in lenient_reply_handles(&late_result.handles) {
+                    let _ = state_for_late.host.release(ServiceRef(h));
+                }
+            })),
+        );
         start(plugin.vtable(), plugin.this(), done);
         Ok(Pending {
             rx,
@@ -231,7 +247,7 @@ impl Pending {
     }
 }
 
-/// 放弃等待时的善后：注销完成处理器（之后插件的 `done` 被当作重复完成忽略），
+/// 放弃等待时的善后：将完成表项转为已取消等待清理态（之后插件迟到的 `done` 会自动回收应答句柄并扣减计数），
 /// 如果操作确实还没完成，通知插件取消。
 struct PendingGuard {
     key: usize,
@@ -245,8 +261,8 @@ impl Drop for PendingGuard {
         if !self.armed {
             return;
         }
-        // `unregister` 返回 `false` 说明插件恰好刚刚完成，不用取消
-        if completion::unregister(self.key) {
+        // `cancel_entry` 返回 `false` 说明插件恰好刚刚完成，不用取消
+        if completion::cancel_entry(self.key) {
             if let Some(call_id) = self.call_id {
                 if let Some(plugin) = self.state.plugin.acquire() {
                     // SAFETY: 持有读锁，实例存活；`cancel` 可以在任意线程调用（ABI 约定）。
@@ -380,6 +396,77 @@ impl Instance for NativeInstance {
         stream_bridge::spawn(self.state.clone(), sid, end, entry, from_plugin, slot);
         Ok(())
     }
+
+    async fn export_state(&self) -> Result<Bytes> {
+        let rep = self
+            .invoke(Call {
+                method: crate::instance::EXPORT_STATE_METHOD.to_string(),
+                payload: Bytes::new(),
+                codec: crate::instance::Codec::Raw,
+                meta: crate::instance::Metadata::default(),
+                handles: Vec::new(),
+                object_id: 0,
+            })
+            .await?;
+        for h in rep.handles {
+            let _ = self.state.host.release(ServiceRef(h));
+        }
+        Ok(rep.payload)
+    }
+
+    async fn import_state(&self, state: Bytes) -> Result<()> {
+        let rep = self
+            .invoke(Call {
+                method: crate::instance::IMPORT_STATE_METHOD.to_string(),
+                payload: state,
+                codec: crate::instance::Codec::Raw,
+                meta: crate::instance::Metadata::default(),
+                handles: Vec::new(),
+                object_id: 0,
+            })
+            .await?;
+        for h in rep.handles {
+            let _ = self.state.host.release(ServiceRef(h));
+        }
+        Ok(())
+    }
+
+    fn has_pending_completions(&self) -> bool {
+        self.pending_completions.load(Ordering::Acquire) > 0
+    }
+
+    fn veto_physical_unload(&self) {
+        if let Some(lib) = self
+            ._keepalive
+            .as_ref()
+            .and_then(|k| k.downcast_ref::<crate::boot::dynamic::UnloadableLibrary>())
+        {
+            lib.veto();
+        }
+    }
+
+    fn update_grants(&self, grants: Bytes) -> Option<Result<()>> {
+        let plugin = self.state.plugin.acquire()?;
+        let func = plugin.vtable().update_grants?;
+        let raw_grants = owned_bytes(grants);
+        let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
+            func(plugin.this(), raw_grants)
+        }));
+        match outcome {
+            Err(_) => Some(Err(ZpfError::new(
+                ErrorCode::PluginFault,
+                "插件 update_grants panic",
+            ))),
+            Ok(0) => Some(Ok(())),
+            Ok(code) => {
+                let err_code = ErrorCode::from_u32(code).unwrap_or(ErrorCode::Internal);
+                Some(Err(ZpfError::new(
+                    err_code,
+                    format!("update_grants 返回错误状态码 {code}"),
+                )))
+            }
+        }
+    }
 }
 
 impl Drop for NativeInstance {
@@ -389,10 +476,15 @@ impl Drop for NativeInstance {
     /// 2. 取消全部出站调用与流，并**同步**以 `CANCELLED` 完成插件还在等待的 `done`：
     ///    `destroy` 之后插件可能已经释放了 `done.ctx`，那之后再调用它就是释放后使用；
     /// 3. `vtable.destroy`（持有写锁，等进行中的 `vtable` 调用返回）；
-    /// 4. 回收 `Arc<HostState>` 和 `Box<ZHostApi>`。
+    /// 4. 若仍有未完成的 `ZCompletion`，自动否决物理 `dlclose` 退回逻辑卸载，随后清理完成表残余条目；
+    /// 5. 回收 `Arc<HostState>` 和 `Box<ZHostApi>`。
     fn drop(&mut self) {
         self.state.close_and_cancel_all();
         self.state.plugin.destroy();
+        if self.has_pending_completions() {
+            self.veto_physical_unload();
+        }
+        completion::purge_for_counter(&self.pending_completions);
         // SAFETY: `host_raw` 来自 `Arc::into_raw(state.clone())`，`api` 来自 `Box::into_raw`，
         // 各只回收这一次。`destroy` 已经返回，按 ABI 约定插件不会再使用这两个指针。
         unsafe {

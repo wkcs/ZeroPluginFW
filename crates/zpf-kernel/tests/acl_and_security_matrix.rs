@@ -191,8 +191,6 @@ publisher = "{PUB_A}"
 [runtime]
 loader = "native"
 [[provides]]
-interface = "zpf.kernel/lifecycle@1.0.0"
-[[provides]]
 interface = "demo.lifecycle.mock/public@1.0.0"
 [[provides]]
 interface = "demo.lifecycle.mock/secret@1.0.0"
@@ -200,7 +198,6 @@ interface = "demo.lifecycle.mock/secret@1.0.0"
     ));
     let (lc_factory, _) = EchoProviderFactory::new(
         &[
-            "zpf.kernel/lifecycle@1.0.0",
             "demo.lifecycle.mock/public@1.0.0",
             "demo.lifecycle.mock/secret@1.0.0",
         ],
@@ -254,23 +251,46 @@ interface = "demo.lifecycle.mock/secret@1.0.0"
             let sref = ctx
                 .lookup_one("zpf.kernel/lifecycle@^1.0", None, mode)
                 .unwrap();
-            // 只读操作对所有插件均放行
-            for ro in ["status", "watch", "audit"] {
-                let rep = ctx
-                    .invoke(sref, ro, Bytes::new(), Codec::Raw, InvokeOpts::default())
+            // 只读操作（一元 status 与流式 watch / audit）对所有插件均放行
+            let rep = ctx
+                .invoke(
+                    sref,
+                    "status",
+                    Bytes::new(),
+                    Codec::Cbor,
+                    InvokeOpts::default(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name} 调用只读 status 应成功: {e}"));
+            assert!(!rep.payload.is_empty());
+            for stream_ro in ["watch", "audit"] {
+                let end = ctx
+                    .open_stream(
+                        sref,
+                        stream_ro,
+                        Bytes::new(),
+                        Codec::Cbor,
+                        InvokeOpts {
+                            no_deadline: true,
+                            ..Default::default()
+                        },
+                    )
                     .await
-                    .unwrap_or_else(|e| panic!("{name} 调用只读 {ro} 应成功: {e}"));
-                assert_eq!(rep.payload, Bytes::from(format!("lc:{ro}")));
+                    .unwrap_or_else(|e| panic!("{name} 打开只读流 {stream_ro} 应成功: {e}"));
+                drop(end);
             }
-            // 管理操作仅对 declared && granted == true 放行
+            // 管理操作仅对 declared && granted == true 放行（缺少权限必须在路由层拦截为 PermissionDenied；
+            // 拥有权限则放行进入内置服务，对空参数返回 InvalidArgument 而绝非 PermissionDenied）
             for mgmt in ["install", "unload", "upgrade", "restart", "update-grants"] {
                 let res = ctx
-                    .invoke(sref, mgmt, Bytes::new(), Codec::Raw, InvokeOpts::default())
+                    .invoke(sref, mgmt, Bytes::new(), Codec::Cbor, InvokeOpts::default())
                     .await;
                 if *expect_mgmt_ok {
                     assert!(
-                        res.is_ok(),
-                        "{name} 拥有生效 kernel.manage，调用 {mgmt} 应放行"
+                        res.as_ref()
+                            .err()
+                            .is_none_or(|e| e.code != ErrorCode::PermissionDenied),
+                        "{name} 拥有生效 kernel.manage，调用 {mgmt} 不应被 ACL 拒绝: {res:?}"
                     );
                 } else {
                     let err = res.expect_err(&format!(
