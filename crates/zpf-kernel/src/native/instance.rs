@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::oneshot;
-use zpf_abi::{ZCompletion, ZInstance, ZInstanceVTable, ZStreamParams};
+use zpf_abi::{ZCompletion, ZInstanceVTable, ZStreamParams};
 
 use super::completion;
 use super::host_api::HostState;
@@ -28,13 +28,22 @@ use crate::stream::StreamEnd;
 ///
 /// 桥接任务、取消回调等是异步的，可能在实例销毁之后才运行；有了这道闸，
 /// 它们要么在销毁之前完整地调用完，要么拿不到实例（直接跳过），不会碰到已经销毁的 `this`。
+pub(crate) struct LoadedPlugin {
+    this: *mut c_void,
+    vtable: ZInstanceVTable,
+}
+
+// SAFETY: ABI 约定 `ZInstance`（`this` + `vtable`）可跨线程并发访问。
+unsafe impl Send for LoadedPlugin {}
+unsafe impl Sync for LoadedPlugin {}
+
 pub(crate) struct PluginGate {
-    inner: RwLock<Option<ZInstance>>,
+    inner: RwLock<Option<LoadedPlugin>>,
 }
 
 /// 一次受保护的访问，持有读锁。不要把它带过 `.await`。
 pub(crate) struct PluginRef<'a> {
-    guard: RwLockReadGuard<'a, Option<ZInstance>>,
+    guard: RwLockReadGuard<'a, Option<LoadedPlugin>>,
 }
 
 impl PluginGate {
@@ -44,8 +53,9 @@ impl PluginGate {
         }
     }
 
-    pub(crate) fn set(&self, instance: ZInstance) {
-        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(instance);
+    pub(crate) fn set(&self, this: *mut c_void, vtable: ZInstanceVTable) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) =
+            Some(LoadedPlugin { this, vtable });
     }
 
     /// 取得访问权。实例尚未创建、正在销毁或已销毁时返回 `None`。
@@ -64,10 +74,10 @@ impl PluginGate {
         let Some(instance) = guard.take() else {
             return;
         };
-        // SAFETY: `instance` 是 `create` 交出的实例，函数表在实例存活期间有效（ABI 约定）；
+        // SAFETY: `instance` 是 `create` 交出的实例，函数表已在装入时通过 `read_compat` 拷贝；
         // 持有写锁，没有别的线程在调用它；`take` 之后不会再有第二次 `destroy`。
         let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
-            ((*instance.vtable).destroy)(instance.this)
+            (instance.vtable.destroy)(instance.this)
         }));
         if outcome.is_err() {
             tracing::error!("插件的 destroy panic，已拦截");
@@ -81,9 +91,11 @@ impl PluginRef<'_> {
     }
 
     pub(crate) fn vtable(&self) -> &ZInstanceVTable {
-        let instance = self.guard.as_ref().expect("acquire 已经确认实例存在");
-        // SAFETY: 函数表在实例存活期间有效（ABI 约定），而我们持有读锁，实例不会在此期间被销毁。
-        unsafe { &*instance.vtable }
+        &self
+            .guard
+            .as_ref()
+            .expect("acquire 已经确认实例存在")
+            .vtable
     }
 }
 

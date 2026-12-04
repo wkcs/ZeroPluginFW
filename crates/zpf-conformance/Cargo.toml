@@ -27,3 +27,7 @@ zpf-loader-wasm = { path = "../zpf-loader-wasm" }
 [[bench]]
 name = "wasm_unary"
 harness = false
+
+[[bench]]
+name = "cold_start_20"
+harness = false

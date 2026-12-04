@@ -137,11 +137,14 @@ pub fn load_and_create(path: &Path, host_api: *const ZHostApi) -> Result<ZInstan
             "插件 create 返回的 vtable 为空指针".to_string(),
         ));
     }
-    let vt_size = unsafe { (*instance.vtable).size };
-    if vt_size < std::mem::size_of::<ZInstanceVTable>() {
+    if unsafe { ZInstanceVTable::read_compat(instance.vtable) }.is_err() {
+        let vt_size = unsafe { core::ptr::addr_of!((*instance.vtable).size).read() };
         return Err(fail(
             status::INCOMPATIBLE,
-            format!("插件 ZInstanceVTable.size ({vt_size}) 过小"),
+            format!(
+                "插件 ZInstanceVTable.size ({vt_size}) 过小，至少需要 {}",
+                ZInstanceVTable::MIN_SIZE
+            ),
         ));
     }
 

@@ -22,22 +22,23 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::contract::{ContractRegistry, NoContracts};
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
-use crate::instance::Instance;
+use crate::instance::{Call, Instance, Reply};
 use crate::loader::LoaderTable;
-use crate::manifest::{LoaderKind, Manifest};
+use crate::manifest::{ActivationMode, LoaderKind, Manifest};
 use crate::registry::Registry;
 use crate::router::{Caller, Router};
-use crate::slot::{DrainOutcome, InstanceId, InstanceSlot};
+use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
 use crate::state::{LifecycleEvent, PluginState, StateMachine};
-use crate::stream::StreamLimits;
+use crate::stream::{StreamEnd, StreamLimits};
 
 const EVENT_CAPACITY: usize = 1024;
 const FAULT_REASON: &str = "运行期故障: 提供者返回了 PluginFault";
@@ -48,6 +49,8 @@ pub struct PluginSpec {
     pub config: Bytes,
     /// `loader = "none"` 的只有契约的包没有代码，不需要工厂
     pub factory: Option<Arc<dyn PluginFactory>>,
+    /// 单插件并发/载荷/默认超时限额覆盖；`None` 时采用 [`KernelConfig::plugin_limits`]
+    pub limits: Option<PluginLimits>,
 }
 
 impl PluginSpec {
@@ -56,6 +59,7 @@ impl PluginSpec {
             manifest,
             config: Bytes::new(),
             factory: Some(factory),
+            limits: None,
         }
     }
 
@@ -65,11 +69,17 @@ impl PluginSpec {
             manifest,
             config: Bytes::new(),
             factory: None,
+            limits: None,
         }
     }
 
     pub fn with_config(mut self, config: Bytes) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: PluginLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 }
@@ -83,6 +93,8 @@ pub struct KernelConfig {
     /// `init`、`start`、`stop` 以及装入的超时
     pub callback_timeout: Duration,
     pub limits: StreamLimits,
+    /// 插件实例默认并发、一元载荷与默认 deadline 限额（可被 `PluginSpec::limits` 按插件覆盖）
+    pub plugin_limits: PluginLimits,
 }
 
 impl Default for KernelConfig {
@@ -92,6 +104,7 @@ impl Default for KernelConfig {
             drain_grace: Duration::from_secs(2),
             callback_timeout: Duration::from_secs(30),
             limits: StreamLimits::default(),
+            plugin_limits: PluginLimits::default(),
         }
     }
 }
@@ -175,6 +188,7 @@ impl KernelBuilder {
         let loaders = Arc::new(LoaderTable::new());
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
+        let default_plugin_limits = self.config.plugin_limits;
         let nodes: Vec<Node> = self
             .plugins
             .into_iter()
@@ -184,11 +198,13 @@ impl KernelBuilder {
                     manifest: Arc::new(spec.manifest),
                     config: spec.config,
                     factory: spec.factory,
+                    limits: spec.limits.unwrap_or(default_plugin_limits),
                     instance_id: InstanceId::next(),
                     runtime: Mutex::new(NodeRuntime {
                         machine: StateMachine::new(name),
                         reason: None,
                         slot: None,
+                        lazy: None,
                         fault_pending: false,
                     }),
                 }
@@ -235,6 +251,7 @@ struct NodeRuntime {
     machine: StateMachine,
     reason: Option<String>,
     slot: Option<Arc<InstanceSlot>>,
+    lazy: Option<Arc<LazyInstance>>,
     /// 在 `Loaded`/`Initialized` 期间收到的 `PluginFault`，进入 `Active` 后立刻处理
     fault_pending: bool,
 }
@@ -243,6 +260,7 @@ struct Node {
     manifest: Arc<Manifest>,
     config: Bytes,
     factory: Option<Arc<dyn PluginFactory>>,
+    limits: PluginLimits,
     instance_id: InstanceId,
     runtime: Mutex<NodeRuntime>,
 }
@@ -377,6 +395,7 @@ impl Inner {
         for layer in &inner.layers {
             let mut set: JoinSet<(usize, std::result::Result<(), String>)> = JoinSet::new();
             let mut task_nodes: HashMap<tokio::task::Id, usize> = HashMap::new();
+            let mut lazy_nodes: Vec<usize> = Vec::new();
             for &node in layer {
                 if unavailable.contains(&node) || inner.state_of(node) != PluginState::Resolved {
                     continue;
@@ -386,14 +405,22 @@ impl Inner {
                     unavailable.insert(node);
                     continue;
                 }
+                let is_lazy = inner.nodes[node].manifest.runtime.lifecycle.activation
+                    == ActivationMode::Lazy
+                    && !inner.graph.has_live_hard_dependents(node, &unavailable);
+                if is_lazy {
+                    lazy_nodes.push(node);
+                    continue;
+                }
                 let inner = inner.clone();
                 let handle = set.spawn(async move { (node, inner.start_node(node).await) });
                 task_nodes.insert(handle.id(), node);
             }
-            let mut started: Vec<usize> = Vec::new();
+            let mut ready: Vec<(usize, bool)> =
+                lazy_nodes.into_iter().map(|node| (node, true)).collect();
             while let Some(joined) = set.join_next().await {
                 match joined {
-                    Ok((node, Ok(()))) => started.push(node),
+                    Ok((node, Ok(()))) => ready.push((node, false)),
                     Ok((node, Err(_))) => {
                         unavailable.insert(node);
                     }
@@ -406,10 +433,15 @@ impl Inner {
                     }
                 }
             }
-            // 任务完成的先后顺序不确定，按节点序发布才能让“先激活者优先”可复现
-            started.sort_unstable();
-            for node in started {
-                if !inner.activate(node) {
+            // 任务完成的先后顺序不确定，按节点序统一发布/预发布，让“先激活者优先”可复现
+            ready.sort_unstable_by_key(|&(node, _)| node);
+            for (node, is_lazy) in ready {
+                let ok = if is_lazy {
+                    inner.prepare_lazy_node(node)
+                } else {
+                    inner.activate(node)
+                };
+                if !ok {
                     unavailable.insert(node);
                 }
             }
@@ -428,12 +460,19 @@ impl Inner {
         for layer in inner.layers.iter().rev() {
             let mut set = JoinSet::new();
             for &node in layer {
+                let lazy = inner.nodes[node].runtime.lock().unwrap().lazy.take();
+                if let Some(lazy) = lazy {
+                    if let Some(mut rx) = lazy.seal_for_shutdown() {
+                        let _ = rx.wait_for(Option::is_some).await;
+                    }
+                }
                 match inner.state_of(node) {
                     PluginState::Active => {
                         let inner = inner.clone();
                         set.spawn(async move { inner.stop_node(node).await });
                     }
                     PluginState::Failed => inner.unload_failed(node),
+                    PluginState::Resolved => inner.unload_resolved(node),
                     _ => {}
                 }
             }
@@ -639,9 +678,9 @@ impl Inner {
                 return Err(self.fail(node, reason));
             }
         }
-        let slot = instance
-            .clone()
-            .map(|instance| InstanceSlot::new(n.instance_id, n.manifest.identity(), instance));
+        let slot = instance.clone().map(|instance| {
+            InstanceSlot::with_limits(n.instance_id, n.manifest.identity(), instance, n.limits)
+        });
         if let Some(slot) = &slot {
             self.router.attach_slot(slot);
         }
@@ -738,12 +777,140 @@ impl Inner {
         self.release_slot(node);
     }
 
+    fn unload_resolved(&self, node: usize) {
+        let n = &self.nodes[node];
+        let reason = n.runtime.lock().unwrap().reason.clone();
+        self.registry.withdraw(n.instance_id);
+        if let Some(slot) = n.runtime.lock().unwrap().slot.clone() {
+            slot.close();
+        }
+        self.transition(node, PluginState::Unloaded, reason);
+        self.router.release_owner(n.instance_id);
+        self.loaders.remove_owner(n.instance_id);
+        self.release_slot(node);
+    }
+
     /// 卸载收尾：让槽位放掉实例（槽位可能还被 sticky 句柄、注册表条目引用），并清掉节点上的引用。
     fn release_slot(&self, node: usize) {
-        let slot = self.nodes[node].runtime.lock().unwrap().slot.take();
+        let slot = {
+            let mut rt = self.nodes[node].runtime.lock().unwrap();
+            rt.lazy = None;
+            rt.slot.take()
+        };
         if let Some(slot) = slot {
             slot.release_instance();
         }
+    }
+
+    /// 为懒激活节点创建占位槽位并预发布静态 `[[provides]]`，节点保持在 `Resolved` 状态。
+    fn prepare_lazy_node(self: &Arc<Self>, node: usize) -> bool {
+        if self.state_of(node) != PluginState::Resolved {
+            return false;
+        }
+        let n = &self.nodes[node];
+        let lazy = Arc::new(LazyInstance::new(Arc::downgrade(self), node));
+        let slot = InstanceSlot::with_limits(
+            n.instance_id,
+            n.manifest.identity(),
+            lazy.clone() as Arc<dyn Instance>,
+            n.limits,
+        );
+        self.router.attach_slot(&slot);
+        {
+            let mut rt = n.runtime.lock().unwrap();
+            rt.slot = Some(slot.clone());
+            rt.lazy = Some(lazy);
+        }
+        if let Err(e) = self.registry.prepublish(&slot, &n.manifest.provides) {
+            self.fail(node, format!("预发布静态能力失败: {e}"));
+            return false;
+        }
+        true
+    }
+
+    /// 首次调用触发的单飞激活：`Resolved -> Loaded -> Initialized -> Active`。
+    async fn activate_lazy_node(self: &Arc<Self>, node: usize) -> Result<Arc<dyn Instance>> {
+        let n = &self.nodes[node];
+        let name = self.name_of(node).to_string();
+        if self.state_of(node) != PluginState::Resolved {
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("插件 {name} 当前不处于可懒激活状态"),
+            ));
+        }
+        let Some(slot) = n.runtime.lock().unwrap().slot.clone() else {
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("插件 {name} 的槽位不存在"),
+            ));
+        };
+        let Some(factory) = &n.factory else {
+            let reason = self.fail(node, format!("懒激活插件 {name} 缺少装入工厂"));
+            return Err(ZpfError::new(ErrorCode::Unavailable, reason));
+        };
+
+        let host = HostCtx::new(
+            Caller {
+                plugin: n.manifest.identity(),
+                instance: n.instance_id,
+            },
+            n.manifest.clone(),
+            self.registry.clone(),
+            self.router.clone(),
+        )
+        .with_contracts(self.contracts.clone())
+        .with_loaders(self.loaders.clone());
+
+        let mut real_opt: Option<Arc<dyn Instance>> = None;
+        if let Err(reason) = self
+            .run_callback("装入", async {
+                real_opt = Some(factory.create(host).await?);
+                Ok(())
+            })
+            .await
+        {
+            let msg = self.fail(node, reason);
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("懒激活插件 {name} 失败: {msg}"),
+            ));
+        }
+        let real = real_opt.expect("装入成功后必有实例");
+        self.transition(node, PluginState::Loaded, None);
+
+        if let Err(reason) = self.run_callback("init", real.init(n.config.clone())).await {
+            let msg = self.fail(node, reason);
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("懒激活插件 {name} 失败: {msg}"),
+            ));
+        }
+        self.transition(node, PluginState::Initialized, None);
+
+        if let Err(reason) = self.run_callback("start", real.start()).await {
+            let msg = self.fail(node, reason);
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("懒激活插件 {name} 失败: {msg}"),
+            ));
+        }
+
+        // 在 `init` 与 `start` 全部完成后才替换槽位实例并转正注册表，
+        // 保证不会有任何并发调用在 `start` 返回之前进入真实实例。
+        slot.replace_instance(real.clone());
+        self.registry.promote_prepublished(&slot);
+        {
+            let mut rt = n.runtime.lock().unwrap();
+            rt.lazy = None;
+        }
+        self.transition(node, PluginState::Active, None);
+
+        let faulted = std::mem::take(&mut n.runtime.lock().unwrap().fault_pending);
+        if faulted {
+            self.fail_active(node, FAULT_REASON.to_string());
+            return Err(ZpfError::new(ErrorCode::PluginFault, FAULT_REASON));
+        }
+        Ok(real)
     }
 
     /// 路由报告某个实例返回了 `PluginFault`。
@@ -792,6 +959,114 @@ impl Inner {
             }
         });
         *self.fault_task.lock().unwrap() = Some(task);
+    }
+}
+
+type LazyOutcomeRx = watch::Receiver<Option<Result<Arc<dyn Instance>>>>;
+
+/// 懒激活插件在首次调用前的占位实例：单飞触发后台激活任务并将调用转发给真实实例。
+struct LazyInstance {
+    kernel: std::sync::Weak<Inner>,
+    node: usize,
+    activation: Mutex<Option<LazyOutcomeRx>>,
+}
+
+impl LazyInstance {
+    fn new(kernel: std::sync::Weak<Inner>, node: usize) -> Self {
+        Self {
+            kernel,
+            node,
+            activation: Mutex::new(None),
+        }
+    }
+
+    /// 关闭阶段封存：若尚未触发激活，直接填入关闭错误阻止新激活并返回 `None`；
+    /// 若已经触发激活，返回完成通知接收端供 `run_shutdown` 等待激活落地。
+    fn seal_for_shutdown(&self) -> Option<LazyOutcomeRx> {
+        let mut guard = self.activation.lock().unwrap();
+        if let Some(rx) = guard.as_ref() {
+            return Some(rx.clone());
+        }
+        let (tx, rx) = watch::channel(Some(Err(ZpfError::new(
+            ErrorCode::Unavailable,
+            "内核正在关闭，取消懒激活",
+        ))));
+        drop(tx);
+        *guard = Some(rx);
+        None
+    }
+
+    async fn ensure_active(&self) -> Result<Arc<dyn Instance>> {
+        let mut rx = {
+            let mut guard = self.activation.lock().unwrap();
+            if let Some(rx) = guard.as_ref() {
+                rx.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                *guard = Some(rx.clone());
+                let weak = self.kernel.clone();
+                let node = self.node;
+                tokio::spawn(async move {
+                    let outcome = match weak.upgrade() {
+                        None => Err(ZpfError::new(ErrorCode::Unavailable, "内核已关闭")),
+                        Some(inner) => {
+                            let name = inner.name_of(node).to_string();
+                            let task_inner = inner.clone();
+                            match tokio::spawn(
+                                async move { task_inner.activate_lazy_node(node).await },
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(e) => {
+                                    let reason = format!("懒激活期间 panic: {e}");
+                                    inner.fail(node, reason.clone());
+                                    Err(ZpfError::new(
+                                        ErrorCode::Unavailable,
+                                        format!("懒激活插件 {name} 失败: {reason}"),
+                                    ))
+                                }
+                            }
+                        }
+                    };
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        let _ = rx.wait_for(Option::is_some).await;
+        let cloned = rx.borrow().clone();
+        cloned.unwrap_or_else(|| {
+            Err(ZpfError::new(
+                ErrorCode::Internal,
+                "懒激活任务异常退出而未产生结果",
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl Instance for LazyInstance {
+    async fn init(&self, _config: Bytes) -> Result<()> {
+        Ok(())
+    }
+
+    async fn start(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        let real = self.ensure_active().await?;
+        real.invoke(call).await
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        let real = self.ensure_active().await?;
+        real.open_stream(call, end).await
     }
 }
 
@@ -1793,5 +2068,527 @@ mod tests {
         assert_eq!(kernel.state("test.echo"), Some(Failed));
         assert!(kernel.registry().list().is_empty());
         assert_eq!(kernel.registry().pending_count(), 0, "待发布的注册也被清掉");
+    }
+
+    #[tokio::test]
+    async fn active_plugin_dynamically_registers_and_unregisters_within_provides_whitelist() {
+        struct DynamicBridge {
+            host: HostCtx,
+        }
+
+        #[async_trait::async_trait]
+        impl Instance for DynamicBridge {
+            async fn init(&self, _config: Bytes) -> Result<()> {
+                // init 阶段不注册任何子能力，等进入 Active 后按请求动态挂载
+                Ok(())
+            }
+
+            async fn start(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn stop(&self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn open_stream(
+                &self,
+                _call: crate::instance::Call,
+                _end: crate::stream::StreamEnd,
+            ) -> Result<()> {
+                Err(ZpfError::new(ErrorCode::NotFound, "no stream"))
+            }
+
+            async fn invoke(&self, call: crate::instance::Call) -> Result<crate::instance::Reply> {
+                let text = std::str::from_utf8(&call.payload).unwrap_or_default();
+                match call.method.as_str() {
+                    "mount" => {
+                        let id = self
+                            .host
+                            .register("demo.bridge/tool@1.0.0", &[("tool", text)])?;
+                        Ok(crate::instance::Reply {
+                            payload: Bytes::from(id.to_string()),
+                            codec: crate::instance::Codec::Raw,
+                            handles: vec![],
+                        })
+                    }
+                    "unmount" => {
+                        let id: u64 = text.parse().unwrap();
+                        self.host.unregister(id)?;
+                        Ok(crate::instance::Reply {
+                            payload: Bytes::from_static(b"unmounted"),
+                            codec: crate::instance::Codec::Raw,
+                            handles: vec![],
+                        })
+                    }
+                    "mount-undeclared" => {
+                        self.host.register("demo.bridge/undeclared@1.0.0", &[])?;
+                        Ok(crate::instance::Reply {
+                            payload: Bytes::from_static(b"unexpected"),
+                            codec: crate::instance::Codec::Raw,
+                            handles: vec![],
+                        })
+                    }
+                    "run" => Ok(crate::instance::Reply {
+                        payload: Bytes::from(format!("ran:{text}")),
+                        codec: crate::instance::Codec::Raw,
+                        handles: vec![],
+                    }),
+                    other => Err(ZpfError::new(ErrorCode::NotFound, other)),
+                }
+            }
+        }
+
+        struct BridgeFactory {
+            captured_host: Mutex<Option<HostCtx>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PluginFactory for BridgeFactory {
+            async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+                // 只在 init 注册控制面接口 ctrl，tool 接口留到 Active 动态注册
+                host.register("demo.bridge/ctrl@1.0.0", &[])?;
+                *self.captured_host.lock().unwrap() = Some(host.clone());
+                Ok(Arc::new(DynamicBridge { host }))
+            }
+        }
+
+        struct CallerCapture {
+            host: Mutex<Option<HostCtx>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PluginFactory for CallerCapture {
+            async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+                *self.host.lock().unwrap() = Some(host);
+                Ok(Arc::new(MockInstance::new("demo.caller")))
+            }
+        }
+
+        let bridge_extra = "\
+            [[provides]]\ninterface = \"demo.bridge/ctrl@1.0.0\"\n\
+            [[provides]]\ninterface = \"demo.bridge/tool@1.0.0\"\n";
+        let caller_extra = "\
+            [contracts]\n\"demo.bridge\" = \"^1\"\n";
+
+        let bf = Arc::new(BridgeFactory {
+            captured_host: Mutex::new(None),
+        });
+        let cf = Arc::new(CallerCapture {
+            host: Mutex::new(None),
+        });
+
+        let bridge_spec = PluginSpec::new(
+            Manifest::parse(
+                &manifest_toml("demo.bridge", "1.0.0", bridge_extra),
+                "b.toml",
+            )
+            .unwrap(),
+            bf,
+        );
+        let caller_spec = PluginSpec::new(
+            Manifest::parse(
+                &manifest_toml("demo.caller", "1.0.0", caller_extra),
+                "c.toml",
+            )
+            .unwrap(),
+            cf.clone(),
+        );
+
+        let kernel = Kernel::builder()
+            .plugin(bridge_spec)
+            .plugin(caller_spec)
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("demo.bridge"), Some(Active));
+        assert_eq!(kernel.state("demo.caller"), Some(Active));
+
+        let caller_host = cf.host.lock().unwrap().clone().unwrap();
+        let ctrl = caller_host
+            .lookup_one(
+                "demo.bridge/ctrl@^1",
+                None,
+                crate::router::BindMode::Rebindable,
+            )
+            .unwrap();
+
+        // 挂载前查找 tool=alpha 返回 NotFound
+        assert_eq!(
+            caller_host
+                .lookup_one(
+                    "demo.bridge/tool@^1",
+                    Some("tool=alpha"),
+                    crate::router::BindMode::Rebindable
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Active 期间通过 invoke("mount") 动态注册 tool=alpha，立即可被 lookup_one 查到并调用
+        let mount_reply = caller_host
+            .invoke(
+                ctrl,
+                "mount",
+                Bytes::from_static(b"alpha"),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let reg_id_str = std::str::from_utf8(&mount_reply.payload)
+            .unwrap()
+            .to_owned();
+
+        let alpha = caller_host
+            .lookup_one(
+                "demo.bridge/tool@^1",
+                Some("tool=alpha"),
+                crate::router::BindMode::Rebindable,
+            )
+            .expect("动态注册的能力应立即可见");
+        let run_reply = caller_host
+            .invoke(
+                alpha,
+                "run",
+                Bytes::from_static(b"job1"),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_reply.payload.as_ref(), b"ran:job1");
+
+        // 尝试在 Active 阶段注册未在 [[provides]] 声明的接口：严格被 ACL 拦截为 PermissionDenied
+        let undeclared_err = caller_host
+            .invoke(
+                ctrl,
+                "mount-undeclared",
+                Bytes::new(),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(undeclared_err.code, ErrorCode::PermissionDenied);
+
+        // 动态注销后，新查找返回 NotFound，原 rebindable 句柄调用返回 Unavailable
+        caller_host
+            .invoke(
+                ctrl,
+                "unmount",
+                Bytes::from(reg_id_str),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            caller_host
+                .lookup_one(
+                    "demo.bridge/tool@^1",
+                    Some("tool=alpha"),
+                    crate::router::BindMode::Rebindable
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let after_unmount = caller_host
+            .invoke(
+                alpha,
+                "run",
+                Bytes::from_static(b"job2"),
+                crate::instance::Codec::Raw,
+                crate::router::InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(after_unmount.code, ErrorCode::Unavailable);
+
+        kernel.shutdown().await;
+    }
+
+    const LAZY_TOOL_EXTRA: &str = r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[provides]]
+interface = "demo.lazy-tool/run@1.0.0"
+attributes = { kind = "formatter", "zpf.priority" = "5" }
+"#;
+
+    const CALLER_REQUIRES_LAZY_TOOL: &str = r#"
+[contracts]
+"demo.lazy-tool" = "^1"
+
+[[requires]]
+interface = "demo.lazy-tool/run@^1"
+"#;
+
+    #[tokio::test]
+    async fn lazy_plugin_is_discoverable_before_load_and_activated_on_first_call() {
+        let log = new_log();
+        let tool_factory = Arc::new(
+            MockFactory::new(MockInstance::new("demo.lazy-tool").with_log(&log))
+                .with_init(registers("demo.lazy-tool/run@1.0.0")),
+        );
+        let caller_factory = mock_factory("demo.caller", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec(
+                "demo.caller",
+                CALLER_REQUIRES_LAZY_TOOL,
+                &caller_factory,
+            ))
+            .plugin(spec("demo.lazy-tool", LAZY_TOOL_EXTRA, &tool_factory))
+            .build()
+            .unwrap();
+        let mut events_rx = kernel.subscribe();
+        kernel.start().await.unwrap();
+
+        // 启动完成后：调用方已 Active，但懒激活插件保持在 Resolved，未执行 init/start
+        assert_eq!(kernel.state("demo.caller"), Some(Active));
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Resolved));
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.ends_with(":demo.lazy-tool")),
+            "懒激活插件在首次调用前不应运行任何回调"
+        );
+
+        // 在加载前即可通过 lookup_all 与 lookup_one（含 Sticky）查找到静态声明的属性
+        let caller_host = caller_factory.host();
+        let set = caller_host
+            .lookup_all("demo.lazy-tool/run@^1", Some("kind=formatter"))
+            .unwrap();
+        let members = set.members();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].attrs["kind"], "formatter");
+        assert_eq!(members[0].priority, 5);
+
+        let sticky = caller_host
+            .lookup_one(
+                "demo.lazy-tool/run@^1",
+                Some("kind=formatter"),
+                BindMode::Sticky,
+            )
+            .unwrap();
+        // 仅做查找与句柄绑定不会触发加载
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Resolved));
+
+        // 首次调用触发 Resolved -> Loaded -> Initialized -> Active，并返回正确应答
+        let reply1 = caller_host
+            .invoke(
+                sticky,
+                "echo",
+                Bytes::from_static(b"hello"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&reply1.payload[..], b"demo.lazy-tool:hello");
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Active));
+        // init 阶段显式 register 替换了预发布条目，不会留下重复条目
+        assert_eq!(kernel.registry().list().len(), 1);
+
+        // 第二次调用直接命中已替换进槽位的真实实例，不会重复初始化
+        let reply2 = caller_host
+            .invoke(
+                sticky,
+                "echo",
+                Bytes::from_static(b"again"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&reply2.payload[..], b"demo.lazy-tool:again");
+        let init_count = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "init:demo.lazy-tool")
+            .count();
+        assert_eq!(init_count, 1);
+
+        kernel.shutdown().await;
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Unloaded));
+
+        let lazy_transitions: Vec<(PluginState, PluginState)> = drain_events(&mut events_rx)
+            .into_iter()
+            .filter(|e| e.plugin == "demo.lazy-tool")
+            .map(|e| (e.from, e.to))
+            .collect();
+        assert_eq!(
+            lazy_transitions,
+            [
+                (Discovered, Resolved),
+                (Resolved, Loaded),
+                (Loaded, Initialized),
+                (Initialized, Active),
+                (Active, Stopping),
+                (Stopping, Stopped),
+                (Stopped, Unloaded),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_calls_trigger_single_activation() {
+        let log = new_log();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut slow_start = MockInstance::new("demo.lazy-tool").with_log(&log);
+        slow_start.start_gate = Some(gate.clone());
+        let tool_factory = Arc::new(MockFactory::new(slow_start));
+        let caller_factory = mock_factory("demo.caller", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec(
+                "demo.caller",
+                CALLER_REQUIRES_LAZY_TOOL,
+                &caller_factory,
+            ))
+            .plugin(spec("demo.lazy-tool", LAZY_TOOL_EXTRA, &tool_factory))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let caller_host = caller_factory.host();
+        let target = caller_host
+            .lookup_one("demo.lazy-tool/run@^1", None, BindMode::Rebindable)
+            .unwrap();
+
+        let mut tasks = JoinSet::new();
+        for i in 0..10u8 {
+            let host = caller_host.clone();
+            tasks.spawn(async move {
+                host.invoke(
+                    target,
+                    "echo",
+                    Bytes::from(vec![b'0' + i]),
+                    Codec::Raw,
+                    InvokeOpts::default(),
+                )
+                .await
+            });
+        }
+        // 给并发任务机会全部进入单飞等待，然后放行 start_gate
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_waiters();
+
+        while let Some(res) = tasks.join_next().await {
+            let reply = res.unwrap().unwrap();
+            assert!(reply.payload.starts_with(b"demo.lazy-tool:"));
+        }
+
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| *e == "init:demo.lazy-tool")
+                .count(),
+            1,
+            "10 次并发首调只应触发一次 init"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| *e == "start:demo.lazy-tool")
+                .count(),
+            1,
+            "10 次并发首调只应触发一次 start"
+        );
+        assert_eq!(tool_factory.mock.invoked.load(SeqCst), 10);
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unused_lazy_plugin_shuts_down_cleanly_without_loading() {
+        let log = new_log();
+        let tool_factory = mock_factory("demo.lazy-tool", &log);
+        let caller_factory = mock_factory("demo.caller", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec(
+                "demo.caller",
+                CALLER_REQUIRES_LAZY_TOOL,
+                &caller_factory,
+            ))
+            .plugin(spec("demo.lazy-tool", LAZY_TOOL_EXTRA, &tool_factory))
+            .build()
+            .unwrap();
+        let mut events_rx = kernel.subscribe();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Resolved));
+        assert_eq!(kernel.registry().list().len(), 1);
+
+        kernel.shutdown().await;
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Unloaded));
+        assert!(kernel.registry().list().is_empty());
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.ends_with(":demo.lazy-tool")),
+            "从未调用过的懒激活插件在关闭时也不应被加载"
+        );
+
+        let lazy_transitions: Vec<(PluginState, PluginState)> = drain_events(&mut events_rx)
+            .into_iter()
+            .filter(|e| e.plugin == "demo.lazy-tool")
+            .map(|e| (e.from, e.to))
+            .collect();
+        assert_eq!(
+            lazy_transitions,
+            [(Discovered, Resolved), (Resolved, Unloaded)]
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_activation_failure_withdraws_capability_and_marks_failed() {
+        let log = new_log();
+        let mut failing = MockInstance::new("demo.lazy-tool").with_log(&log);
+        failing.fail_init = true;
+        let tool_factory = Arc::new(MockFactory::new(failing));
+        let caller_factory = mock_factory("demo.caller", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec(
+                "demo.caller",
+                CALLER_REQUIRES_LAZY_TOOL,
+                &caller_factory,
+            ))
+            .plugin(spec("demo.lazy-tool", LAZY_TOOL_EXTRA, &tool_factory))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        let caller_host = caller_factory.host();
+        let target = caller_host
+            .lookup_one("demo.lazy-tool/run@^1", None, BindMode::Rebindable)
+            .unwrap();
+        let err = caller_host
+            .invoke(
+                target,
+                "echo",
+                Bytes::from_static(b"boom"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(err.retryable);
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Failed));
+        assert!(
+            kernel.registry().list().is_empty(),
+            "失败后预发布能力必须被撤回"
+        );
+
+        kernel.shutdown().await;
+        assert_eq!(kernel.state("demo.lazy-tool"), Some(Unloaded));
     }
 }

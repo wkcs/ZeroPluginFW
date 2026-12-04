@@ -23,7 +23,7 @@ pub async fn load_for_test(
     host: Option<&ZHostApi>,
 ) -> Result<LoadedComponent, String> {
     let host = HostSlot::new(host.map(std::ptr::from_ref).unwrap_or(std::ptr::null()));
-    let adapter = Adapter::open(engine(), path, permissions, host)
+    let adapter = Adapter::open(path, permissions, host)
         .await
         .map_err(|err| err.message)?;
     Ok(LoadedComponent { adapter })
@@ -71,16 +71,32 @@ pub(crate) static LOADER_VTABLE: ZLoaderVTable = ZLoaderVTable {
     load: load_entry,
 };
 
+/// 按插件是否启用 `fuel` 选择对应的全局 `Engine`：
+/// - `fuel_enabled == false`（默认）：`consume_fuel(false)`，零指令计步开销；
+/// - `fuel_enabled == true`：`consume_fuel(true)`，仅对配置了非零 `fuel` 的插件开启。
+pub(crate) fn engine_for(fuel_enabled: bool) -> &'static wasmtime::Engine {
+    static ENGINE_NO_FUEL: OnceLock<wasmtime::Engine> = OnceLock::new();
+    static ENGINE_WITH_FUEL: OnceLock<wasmtime::Engine> = OnceLock::new();
+
+    if fuel_enabled {
+        ENGINE_WITH_FUEL.get_or_init(|| build_engine(true))
+    } else {
+        ENGINE_NO_FUEL.get_or_init(|| build_engine(false))
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn engine() -> &'static wasmtime::Engine {
-    static ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        // wasmtime 46 里 `async_support` 已无效果。异步由 bindgen 的
-        // `imports` / `exports` async 和 `async` feature 决定。
-        let mut config = wasmtime::Config::new();
-        config.epoch_interruption(true);
-        config.consume_fuel(true);
-        wasmtime::Engine::new(&config).expect("创建 wasm 引擎失败")
-    })
+    engine_for(false)
+}
+
+fn build_engine(consume_fuel: bool) -> wasmtime::Engine {
+    // wasmtime 46 里 `async_support` 已无效果。异步由 bindgen 的
+    // `imports` / `exports` async 和 `async` feature 决定。
+    let mut config = wasmtime::Config::new();
+    config.epoch_interruption(true);
+    config.consume_fuel(consume_fuel);
+    wasmtime::Engine::new(&config).expect("创建 wasm 引擎失败")
 }
 
 /// 虚表上的 guest 调用跑在这里，不占用内核或测试自己的运行时。
@@ -188,7 +204,6 @@ unsafe extern "C" fn load_entry(
     let opened = catch_unwind(AssertUnwindSafe(move || {
         block_off_runtime(async move {
             Adapter::open_request(
-                engine(),
                 Path::new(&path),
                 &permissions,
                 &options,

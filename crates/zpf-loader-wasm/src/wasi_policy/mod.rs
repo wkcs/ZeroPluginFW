@@ -154,6 +154,15 @@ impl WasiPolicy {
         !self.allowed_net.is_empty()
     }
 
+    /// 返回 `$PLUGIN_DATA` 对应的宿主目录（固定位于 `preopens` 最后一项）。
+    pub(crate) fn plugin_data_dir(&self) -> &Path {
+        &self
+            .preopens
+            .last()
+            .expect("preopens 至少包含 $PLUGIN_DATA")
+            .host_path
+    }
+
     /// 构造受当前策略约束的 [`WasiCtx`]（生产路径从 `std::env::var` 读取白名单变量）。
     pub(crate) fn build_wasi_ctx(&self) -> Result<WasiCtx, OpenError> {
         self.build_wasi_ctx_with_env(|key| std::env::var(key).ok())

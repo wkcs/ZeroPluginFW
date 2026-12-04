@@ -16,6 +16,10 @@ use crate::ids::{
     short_fingerprint, validate_plugin_name, validate_publisher, validate_short_fingerprint,
 };
 use crate::manifest::SUPPORTED_SCHEMA;
+use crate::slot::{
+    PluginLimits, DEFAULT_CALL_DEADLINE, DEFAULT_MAX_INFLIGHT, DEFAULT_MAX_OPEN_STREAMS,
+    DEFAULT_MAX_PAYLOAD_SIZE,
+};
 
 // 顶层有意不加 `deny_unknown_fields`：02 章第 3 节描述了应用配置的 `[host]` 段（宿主自身要查找的接口），
 // 但 M1 尚未解析它。整体拒绝会让按文档书写的配置无法加载；等 `[host]` 落地后再开启。
@@ -31,6 +35,8 @@ pub struct AppProfile {
     pub plugins: BTreeMap<String, PluginEntry>,
     #[serde(default)]
     pub grants: BTreeMap<String, toml::Table>,
+    #[serde(default)]
+    pub limits: BTreeMap<String, PluginLimitsSection>,
     #[serde(default)]
     pub kernel: KernelSection,
 }
@@ -75,6 +81,12 @@ pub struct KernelSection {
     pub stream_initial_credit: u32,
     #[serde(deserialize_with = "deserialize_size")]
     pub max_frame_size: u64,
+    #[serde(deserialize_with = "deserialize_size")]
+    pub max_payload_size: u64,
+    pub max_inflight: usize,
+    pub max_open_streams: usize,
+    #[serde(deserialize_with = "deserialize_deadline_setting")]
+    pub default_deadline: Option<Duration>,
     pub lockfile: Option<String>,
 }
 
@@ -84,9 +96,29 @@ impl Default for KernelSection {
             drain_timeout: Duration::from_secs(30),
             stream_initial_credit: 16,
             max_frame_size: 1024 * 1024,
+            max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE as u64,
+            max_inflight: DEFAULT_MAX_INFLIGHT,
+            max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
+            default_deadline: Some(DEFAULT_CALL_DEADLINE),
             lockfile: None,
         }
     }
+}
+
+/// `[limits."<plugin>"]` 单插件资源限额覆盖项（07 章第 5 节）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginLimitsSection {
+    pub max_inflight: Option<usize>,
+    pub max_open_streams: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_opt_size")]
+    pub max_payload_size: Option<u64>,
+    /// `None` = 未覆盖（继承 `[kernel]`）；`Some(None)` = `"none"`（无默认超时）；`Some(Some(d))` = 指定默认超时。
+    #[serde(default, deserialize_with = "deserialize_opt_deadline_setting")]
+    pub default_deadline: Option<Option<Duration>>,
+    /// 进程外插件内存上限（如 `"512MiB"`），供进程沙箱读取。
+    #[serde(default, deserialize_with = "deserialize_opt_size")]
+    pub memory_limit: Option<u64>,
 }
 
 /// 解析 `1MiB`、`64B`、`1024` 这类大小写法，返回字节数。
@@ -106,7 +138,7 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("大小 `{s}` 溢出"))
 }
 
-/// `max_frame_size`：非负整数（字节数）或形如 `1MiB` 的字符串。
+/// `max_frame_size` / `max_payload_size`：非负整数（字节数）或形如 `1MiB` 的字符串。
 ///
 /// 手写 `Visitor`（而不是 untagged 枚举），错误才能带上真实原因。
 fn deserialize_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -151,6 +183,57 @@ fn deserialize_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     }
 
     d.deserialize_any(SizeVisitor)
+}
+
+fn deserialize_opt_size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    struct OptSizeVisitor;
+
+    impl<'de> Visitor<'de> for OptSizeVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("非负整数或形如 `1MiB` 的大小字符串")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            deserialize_size(d).map(Some)
+        }
+    }
+
+    d.deserialize_option(OptSizeVisitor)
+}
+
+fn parse_deadline_setting(raw: &str) -> Result<Option<Duration>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "none" {
+        return Ok(None);
+    }
+    humantime_serde::re::humantime::parse_duration(trimmed)
+        .map(Some)
+        .map_err(|e| format!("无效的时长 `{raw}`（可填 `\"60s\"` 或 `\"none\"`）: {e}"))
+}
+
+fn deserialize_deadline_setting<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Duration>, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_deadline_setting(&s).map_err(de::Error::custom)
+}
+
+fn deserialize_opt_deadline_setting<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<Duration>>, D::Error> {
+    let opt = Option::<String>::deserialize(d)?;
+    match opt {
+        None => Ok(None),
+        Some(s) => parse_deadline_setting(&s)
+            .map(Some)
+            .map_err(de::Error::custom),
+    }
 }
 
 /// `[plugins]` 中的键：`名称` 或 `名称#短指纹`。
@@ -234,11 +317,107 @@ impl AppProfile {
                 "必须大于 0，否则流无法发送任何帧".into(),
             ));
         }
+        if self.kernel.max_payload_size == 0 {
+            return Err(err(
+                "kernel.max_payload_size",
+                "必须大于 0，否则无法发起任何一元调用".into(),
+            ));
+        }
+        if self.kernel.max_inflight == 0 {
+            return Err(err("kernel.max_inflight", "必须大于 0".into()));
+        }
+        if self.kernel.max_open_streams == 0 {
+            return Err(err("kernel.max_open_streams", "必须大于 0".into()));
+        }
+        if self.kernel.default_deadline.is_some_and(|d| d.is_zero()) {
+            return Err(err(
+                "kernel.default_deadline",
+                "必须大于 0（若无需默认超时请写 `\"none\"`）".into(),
+            ));
+        }
         for key in self.grants.keys() {
             parse_plugin_key(key).map_err(|m| err(&format!("grants.{key}"), m))?;
         }
+        for (key, lim) in &self.limits {
+            parse_plugin_key(key).map_err(|m| err(&format!("limits.{key}"), m))?;
+            if lim.max_inflight == Some(0) {
+                return Err(err(
+                    &format!("limits.{key}.max_inflight"),
+                    "必须大于 0".into(),
+                ));
+            }
+            if lim.max_open_streams == Some(0) {
+                return Err(err(
+                    &format!("limits.{key}.max_open_streams"),
+                    "必须大于 0".into(),
+                ));
+            }
+            if lim.max_payload_size == Some(0) {
+                return Err(err(
+                    &format!("limits.{key}.max_payload_size"),
+                    "必须大于 0".into(),
+                ));
+            }
+            if lim.memory_limit == Some(0) {
+                return Err(err(
+                    &format!("limits.{key}.memory_limit"),
+                    "必须大于 0".into(),
+                ));
+            }
+            if matches!(lim.default_deadline, Some(Some(d)) if d.is_zero()) {
+                return Err(err(
+                    &format!("limits.{key}.default_deadline"),
+                    "必须大于 0（若无需默认超时请写 `\"none\"`）".into(),
+                ));
+            }
+        }
         self.plugin_requests(file)?;
         Ok(())
+    }
+
+    /// 查找指定插件在 `[limits]` 中匹配的覆盖配置（短指纹精确匹配优先于仅名称匹配，规则与 `[grants]` 一致）。
+    pub fn limits_section_for(&self, name: &str, publisher: &str) -> Option<&PluginLimitsSection> {
+        let short = short_fingerprint(publisher);
+        let mut by_name = None;
+        let mut by_fingerprint = None;
+        for (key, section) in &self.limits {
+            let Ok(parsed) = parse_plugin_key(key) else {
+                continue;
+            };
+            if parsed.name != name {
+                continue;
+            }
+            match parsed.short_fp.as_deref() {
+                Some(fp) if fp == short => by_fingerprint = Some(section),
+                Some(_) => {}
+                None => by_name = Some(section),
+            }
+        }
+        by_fingerprint.or(by_name)
+    }
+
+    /// 计算指定插件生效的 [`PluginLimits`]。
+    pub fn effective_limits_for(
+        &self,
+        name: &str,
+        publisher: &str,
+        base: PluginLimits,
+    ) -> Result<PluginLimits, String> {
+        let Some(ov) = self.limits_section_for(name, publisher) else {
+            return Ok(base);
+        };
+        let max_payload_size = match ov.max_payload_size {
+            Some(bytes) => usize::try_from(bytes).map_err(|_| {
+                format!("`limits.{name}.max_payload_size` ({bytes}) 超出平台地址范围")
+            })?,
+            None => base.max_payload_size,
+        };
+        Ok(PluginLimits {
+            max_inflight: ov.max_inflight.unwrap_or(base.max_inflight),
+            max_open_streams: ov.max_open_streams.unwrap_or(base.max_open_streams),
+            max_payload_size,
+            default_deadline: ov.default_deadline.unwrap_or(base.default_deadline),
+        })
     }
 
     /// 把 `[plugins]` 展开成请求列表，同时校验键与发布者。
@@ -653,5 +832,67 @@ max_frame_size = "2MiB"
         let text = profile_text(&one_publisher(), "\"Bad.Name\" = { version = \"^1\" }", "");
         let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
         assert_eq!(err.field, "plugins.Bad.Name");
+    }
+
+    #[test]
+    fn parses_kernel_and_per_plugin_limits_with_fingerprint_precedence() {
+        let full_fp = fp();
+        let short = crate::ids::short_fingerprint(&full_fp);
+        let extra = format!(
+            "[kernel]\nmax_inflight = 512\nmax_open_streams = 64\nmax_payload_size = \"8MiB\"\ndefault_deadline = \"45s\"\n\n\
+             [limits.\"demo.tool\"]\nmax_inflight = 16\ndefault_deadline = \"120s\"\n\n\
+             [limits.\"demo.tool#{short}\"]\nmax_inflight = 4\ndefault_deadline = \"none\"\nmax_payload_size = \"2MiB\"\n"
+        );
+        let text = profile_text(
+            &one_publisher(),
+            "\"demo.tool\" = { version = \"^1\" }",
+            &extra,
+        );
+        let p = AppProfile::parse(&text, "zpf.app.toml").unwrap();
+        assert_eq!(p.kernel.max_inflight, 512);
+        assert_eq!(p.kernel.max_open_streams, 64);
+        assert_eq!(p.kernel.max_payload_size, 8 * 1024 * 1024);
+        assert_eq!(p.kernel.default_deadline, Some(Duration::from_secs(45)));
+
+        let base = PluginLimits {
+            max_inflight: p.kernel.max_inflight,
+            max_open_streams: p.kernel.max_open_streams,
+            max_payload_size: p.kernel.max_payload_size as usize,
+            default_deadline: p.kernel.default_deadline,
+        };
+        let matched = p.effective_limits_for("demo.tool", &fp(), base).unwrap();
+        assert_eq!(matched.max_inflight, 4, "短指纹匹配优先于仅插件名条目");
+        assert_eq!(matched.max_open_streams, 64, "未覆盖项继承 [kernel]");
+        assert_eq!(matched.max_payload_size, 2 * 1024 * 1024);
+        assert_eq!(matched.default_deadline, None, "\"none\" 豁免默认超时");
+
+        let other_pub = p.effective_limits_for("demo.tool", &fp2(), base).unwrap();
+        assert_eq!(other_pub.max_inflight, 16);
+        assert_eq!(other_pub.default_deadline, Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn rejects_zero_or_invalid_limits() {
+        for (extra, expected_field) in [
+            ("[kernel]\nmax_inflight = 0", "kernel.max_inflight"),
+            ("[kernel]\nmax_open_streams = 0", "kernel.max_open_streams"),
+            ("[kernel]\nmax_payload_size = 0", "kernel.max_payload_size"),
+            (
+                "[kernel]\ndefault_deadline = \"0s\"",
+                "kernel.default_deadline",
+            ),
+            (
+                "[limits.\"demo.tool\"]\nmax_inflight = 0",
+                "limits.demo.tool.max_inflight",
+            ),
+            (
+                "[limits.\"demo.tool\"]\ndefault_deadline = \"0ms\"",
+                "limits.demo.tool.default_deadline",
+            ),
+        ] {
+            let text = profile_text(&one_publisher(), "", extra);
+            let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+            assert_eq!(err.field, expected_field, "{err}");
+        }
     }
 }

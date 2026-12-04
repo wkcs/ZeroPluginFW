@@ -121,7 +121,11 @@ fn classify_function(old: &ExpandedFunction, new: &ExpandedFunction) -> Change {
     if new.params.len() < old.params.len() {
         return Change::Major;
     }
-    let mut result = Change::Identical;
+    let mut result = if old.timeout != new.timeout {
+        Change::Minor
+    } else {
+        Change::Identical
+    };
     for ((old_name, old_ty), (new_name, new_ty)) in old.params.iter().zip(&new.params) {
         if old_name != new_name {
             return Change::Major;

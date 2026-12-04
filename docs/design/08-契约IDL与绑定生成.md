@@ -99,7 +99,7 @@ interface chat {
 | 版本号 | `package` 必须带版本，这个版本就是契约版本（见 01 章和 05 章） |
 | 共享类型 | 放在名为 `types` 的 interface 中。`types` 不是可调用的接口，不能出现在 `[[provides]]` 中 |
 | 跨包引用 | 一个契约引用另一个契约的类型时，使用 WIT 的 `use other:pkg/types@1.x.{t}` 语法，并且必须在清单 `[contracts]` 中声明对方 |
-| 方法语义标注 | 写在文档注释中，例如 `/// @idempotent`。生成的绑定只把这条标注写成文档注释（「本绑定不会自动重试」）。遇到 `Unavailable` 时不会自动重试 |
+| 方法语义标注 | 写在文档注释中，例如 `/// @idempotent`（生成的绑定将其写为文档注释，遇到 `Unavailable` 不自动重试）与 `/// @timeout(30s)` / `/// @timeout(none)`（生成的客户端在调用方未显式设置 deadline 时自动填充对应默认超时或豁免内核默认超时） |
 | 开放类型标注 | variant、enum、flags 的文档注释中以 `@open` 开头的一行，把该类型标为开放：未知分支不报错，新增分支属于 minor（ADR-015）。事件、输出块、业务错误这类开放集合应当标注；决策、权限这类安全敏感的类型应当保持封闭 |
 | 禁止嵌套 option | `option<option<T>>` 无法用 CBOR 无歧义地表达，bindgen 遇到它会报错 |
 
@@ -204,10 +204,11 @@ interface session {
 | **封闭**的 variant、enum、flags 新增分支 | **major** |
 | 封闭类型改为开放（同时不新增分支） | minor |
 | 开放类型改为封闭 | major |
+| 函数增删或修改 `@timeout(...)` 默认超时标注 | minor |
 | 删除或重命名任何函数、字段、分支、类型 | major |
 | 修改字段类型、参数类型、返回类型 | major |
 | 把 `option<T>` 改成 `T`，或者把 `T` 改成 `option<T>` | major |
-| 只修改文档注释（不增删 `@idempotent`、`@open` 这类语义标注） | patch |
+| 只修改文档注释（不增删 `@idempotent`、`@timeout`、`@open` 这类语义标注） | patch |
 
 `zpf-pack` 打包契约包时，会拿当前 WIT 与上一个已发布版本做对比。如果发现变更类型与版本号的升级幅度不匹配（例如给封闭的 variant 新增了分支，却只升了 minor），打包直接失败。
 
@@ -220,7 +221,7 @@ fingerprint(interface) = BLAKE3(规范化 JSON(interface 的类型树))
 规范化的要求：
 
 - 把所有 `use` 展开为完整的类型定义；
-- 去掉文档注释，但保留其中的语义标注：函数的 `@idempotent` 记为 `idempotent` 字段；开放类型记为 `"open": true`，**封闭类型不输出这个字段**，因此未标注 `@open` 的已发布契约指纹保持不变（ADR-015）；
+- 去掉文档注释，但保留其中的语义标注：函数的 `@idempotent` 记为 `idempotent` 字段；函数的 `@timeout` 记为 `"timeout": <ms>` 或 `"timeout": "none"`（未标注时不输出该字段）；开放类型记为 `"open": true`，**封闭类型不输出这个字段**，因此未标注 `@open` / `@timeout` 的已发布契约指纹保持不变（ADR-015）；
 - 字段、参数、分支保持声明顺序；
 - 使用名称而不是 WIT 解析器的内部 id。
 

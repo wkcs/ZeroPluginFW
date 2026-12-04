@@ -298,6 +298,14 @@ impl Graph {
         None
     }
 
+    /// 判断是否存在尚未失败的下游节点对 `node` 声明了必须的硬依赖（或加载器依赖）。
+    /// 硬依赖要求上游在下游启动前已进入 `Active`，不能延迟激活。
+    pub fn has_live_hard_dependents(&self, node: usize, unavailable: &BTreeSet<usize>) -> bool {
+        self.succs[node]
+            .iter()
+            .any(|&s| !unavailable.contains(&s) && self.hard_preds[s].contains(&node))
+    }
+
     /// Kahn 算法结束后，`indegree > 0` 的节点都至少有一个同样未处理的前驱。
     /// 沿前驱一直走，必然会回到走过的节点，这一段就是环。
     fn find_cycle(&self, indegree: &[usize]) -> Vec<String> {

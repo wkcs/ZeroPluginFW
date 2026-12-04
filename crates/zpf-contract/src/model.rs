@@ -179,6 +179,17 @@ pub struct Function {
     pub result: Option<Type>,
     /// 文档里是否标注了 `@idempotent`。
     pub idempotent: bool,
+    /// 文档里可选标注的方法级 `@timeout(...)`。
+    pub timeout: Option<MethodTimeout>,
+}
+
+/// 方法级超时注解取值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodTimeout {
+    /// `@timeout(none)`：显式豁免内核默认 deadline。
+    None,
+    /// `@timeout(<duration>)`：方法默认超时毫秒数（`> 0`）。
+    DurationMs(u64),
 }
 
 impl Contract {
