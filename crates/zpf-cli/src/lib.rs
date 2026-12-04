@@ -1,11 +1,11 @@
-//! `zpf` 命令行（库部分）：`zpf run <app.toml>`、`zpf dev <app.toml>` 与 `zpf bindgen`。
+//! `zpf` 命令行（库部分）：`zpf run`、`zpf dev`、`zpf bindgen` 与 `zpf call`。
 //!
 //! 流程：`Boot` 读取应用配置并构建内核 -> 订阅生命周期事件并逐行打印到 stdout -> `start`
 //! -> 等待 Ctrl-C（SIGINT）或 SIGTERM -> `shutdown` -> 打印每个插件的最终状态。
 //!
 //! 日志（`tracing`）输出到 stderr，stdout 只有格式固定的事件行与状态行（见 [`format`]）。
 //!
-//! 退出码：0 正常；1 停止之后有插件处于 `Failed`；2 引导失败、`bindgen` 失败或命令行用法错误。
+//! 退出码：0 正常；1 停止之后有插件处于 `Failed` 或动态调用失败；2 引导失败、`bindgen` 失败、参数校验失败或命令行用法错误。
 //!
 //! `main` 只是调用 [`run`]；事件格式化与退出码计算在 [`format`] 里，是不做 I/O 的纯函数。
 
@@ -23,6 +23,7 @@ use zpf_bindgen::{generate_for_lang, BindgenError, Lang, Options as BindgenOptio
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::{Boot, BootError};
 
+pub mod call;
 pub mod dev;
 pub mod format;
 
@@ -46,6 +47,8 @@ pub enum Command {
     Dev(DevArgs),
     /// 由 WIT 契约生成绑定，写到 `<目录>/bindings.rs`（rust）或 `<目录>/bindings.ts`（ts）
     Bindgen(BindgenArgs),
+    /// 运行期加载 WIT 契约，校验 JSON 入参并动态发起一元调用或流调用
+    Call(call::CallArgs),
 }
 
 #[derive(Debug, Args)]
@@ -127,6 +130,7 @@ where
         Command::Run(args) => run_app(args),
         Command::Dev(args) => dev_app(args),
         Command::Bindgen(args) => bindgen(args),
+        Command::Call(args) => call_app(args),
     }
 }
 
@@ -250,6 +254,23 @@ fn dev_app(args: DevArgs) -> ExitCode {
             }
         }
     });
+    ExitCode::from(code)
+}
+
+fn call_app(args: call::CallArgs) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("错误: 无法创建 tokio 运行时: {e}");
+            return ExitCode::from(format::EXIT_PLUGIN_FAILED);
+        }
+    };
+    let out: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
+    let err_out: SharedWriter = Arc::new(Mutex::new(std::io::stderr()));
+    let code = runtime.block_on(call::execute_call(&args, out, err_out));
     ExitCode::from(code)
 }
 

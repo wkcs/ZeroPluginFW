@@ -1,0 +1,22 @@
+[package]
+name = "zpf-dynamic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "运行期加载 WIT 契约，执行 JSON 入参校验、JSON ↔ CBOR 互转与动态调用/流输出"
+
+[dependencies]
+bytes.workspace = true
+semver.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zpf-codec = { workspace = true, features = ["dynamic"] }
+zpf-contract.workspace = true
+zpf-contract-kernel = { path = "../zpf-contract-kernel" }
+zpf-kernel = { path = "../zpf-kernel" }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -3843,6 +3843,7 @@ dependencies = [
 name = "zpf-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "clap",
  "libc",
@@ -3854,6 +3855,7 @@ dependencies = [
  "zpf-conformance",
  "zpf-contract",
  "zpf-contract-kernel",
+ "zpf-dynamic",
  "zpf-kernel",
  "zpf-loader-exec",
  "zpf-loader-js",
@@ -3920,6 +3922,22 @@ dependencies = [
  "tempfile",
  "tracing",
  "zpf-contract",
+ "zpf-kernel",
+]
+
+[[package]]
+name = "zpf-dynamic"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "semver",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zpf-codec",
+ "zpf-contract",
+ "zpf-contract-kernel",
  "zpf-kernel",
 ]
 
