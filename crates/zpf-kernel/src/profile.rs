@@ -38,7 +38,26 @@ pub struct AppProfile {
     #[serde(default)]
     pub limits: BTreeMap<String, PluginLimitsSection>,
     #[serde(default)]
+    pub debug: DebugSection,
+    #[serde(default)]
     pub kernel: KernelSection,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    #[default]
+    Development,
+    Production,
+}
+
+impl AppMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Production => "production",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,6 +66,29 @@ pub struct AppSection {
     pub name: String,
     pub data_dir: Option<String>,
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub mode: AppMode,
+}
+
+/// `[debug]` 调试配置段（03 章第 5.4 节 & ADR-010）。
+///
+/// 支持全局 `[debug] inspect = true` 或按插件 `[debug."<plugin>"] inspect = true`；
+/// 只允许绑定 `127.0.0.1`，且生产环境（`app.mode = "production"`）直接拒绝。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DebugSection {
+    #[serde(default)]
+    pub inspect: bool,
+    pub host: Option<String>,
+    #[serde(flatten)]
+    pub plugins: BTreeMap<String, PluginDebugSection>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginDebugSection {
+    #[serde(default)]
+    pub inspect: bool,
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -371,8 +413,60 @@ impl AppProfile {
                 ));
             }
         }
+        if let Some(host) = &self.debug.host {
+            if host != "127.0.0.1" {
+                return Err(err(
+                    "debug.host",
+                    format!("[debug] inspect 只允许绑定 127.0.0.1，拒绝 `{host}`（ADR-010）"),
+                ));
+            }
+        }
+        if self.debug.inspect && self.app.mode == AppMode::Production {
+            return Err(err(
+                "debug.inspect",
+                "生产环境（app.mode = \"production\"）禁止开启 [debug] inspect".into(),
+            ));
+        }
+        for (key, dbg) in &self.debug.plugins {
+            parse_plugin_key(key).map_err(|m| err(&format!("debug.{key}"), m))?;
+            if let Some(host) = &dbg.host {
+                if host != "127.0.0.1" {
+                    return Err(err(
+                        &format!("debug.{key}.host"),
+                        format!("[debug] inspect 只允许绑定 127.0.0.1，拒绝 `{host}`（ADR-010）"),
+                    ));
+                }
+            }
+            if dbg.inspect && self.app.mode == AppMode::Production {
+                return Err(err(
+                    &format!("debug.{key}.inspect"),
+                    "生产环境（app.mode = \"production\"）禁止开启 [debug] inspect".into(),
+                ));
+            }
+        }
         self.plugin_requests(file)?;
         Ok(())
+    }
+
+    /// 判断指定插件是否启用了 `[debug] inspect = true`（短指纹精确匹配优先于仅名称匹配，最后回退全局 `debug.inspect`）。
+    pub fn inspect_enabled_for(&self, name: &str, publisher: &str) -> bool {
+        let short = short_fingerprint(publisher);
+        let mut by_name = None;
+        let mut by_fingerprint = None;
+        for (key, section) in &self.debug.plugins {
+            let Ok(parsed) = parse_plugin_key(key) else {
+                continue;
+            };
+            if parsed.name != name {
+                continue;
+            }
+            match parsed.short_fp.as_deref() {
+                Some(fp) if fp == short => by_fingerprint = Some(section.inspect),
+                Some(_) => {}
+                None => by_name = Some(section.inspect),
+            }
+        }
+        by_fingerprint.or(by_name).unwrap_or(self.debug.inspect)
     }
 
     /// 查找指定插件在 `[limits]` 中匹配的覆盖配置（短指纹精确匹配优先于仅名称匹配，规则与 `[grants]` 一致）。

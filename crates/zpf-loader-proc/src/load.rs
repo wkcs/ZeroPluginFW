@@ -4,14 +4,14 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use zpf_abi::{status, ZBytes, ZInstance, ZLoadRequest, ZLoaderVTable};
 
 use crate::adapter::{ProcAdapter, INSTANCE_VTABLE};
 use crate::host_bridge::HostSlot;
-use crate::options::LoaderConfig;
+use crate::options::{LoaderConfig, ProcLoadError};
 
 /// 加载器插件注册时绑定的不可变配置上下文。
 pub(crate) struct LoaderState {
@@ -23,10 +23,10 @@ pub(crate) static LOADER_VTABLE: ZLoaderVTable = ZLoaderVTable {
     load: load_entry,
 };
 
-/// 独立的多线程 Tokio 运行时，专门承载 `zpf-loader-proc` 的 ZPP 连接、心跳与子进程管理。
+/// 独立的多线程 Tokio 运行时，专门承载进程外加载器（`proc`/`js`/`exec`）的 ZPP 连接、心跳与子进程管理。
 ///
 /// 与内核运行时隔离，确保 `vt_destroy` 在任意内核线程上同步等待任务排空绝不死锁。
-pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
+pub fn loader_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -47,7 +47,9 @@ pub(crate) fn loader_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// 在加载器独立运行时上派发异步任务并同步等待结果（避免在调用方 Tokio 上下文内 `block_on`）。
-fn run_on_loader_runtime<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static) -> T {
+pub fn run_on_loader_runtime<T: Send + 'static>(
+    fut: impl Future<Output = T> + Send + 'static,
+) -> T {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     loader_runtime().spawn(async move {
         let out = fut.await;
@@ -56,11 +58,19 @@ fn run_on_loader_runtime<T: Send + 'static>(fut: impl Future<Output = T> + Send 
     rx.recv().expect("加载器装入任务异常中断")
 }
 
-unsafe extern "C" fn load_entry(
-    this: *mut c_void,
+/// 通用 `ZLoaderVTable.load` 辅助入口：校验并拷贝 `ZLoadRequest`，在独立加载器运行时执行 `open_fn` 并输出 `ZInstance`。
+///
+/// # Safety
+/// 调用方必须保证 `req` 与 `out` 符合 `ZLoaderVTable.load` 的 C ABI 指针约定。
+pub unsafe fn custom_load_entry<F, Fut>(
     req: *const ZLoadRequest,
     out: *mut ZInstance,
-) -> u32 {
+    open_fn: F,
+) -> u32
+where
+    F: FnOnce(PathBuf, Vec<u8>, Vec<u8>, HostSlot) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<ProcAdapter, ProcLoadError>> + Send + 'static,
+{
     if req.is_null() || out.is_null() {
         return status::INVALID_ARGUMENT;
     }
@@ -87,23 +97,9 @@ unsafe extern "C" fn load_entry(
     drop(perm_zb);
     drop(opt_zb);
 
-    let loader_cfg = if this.is_null() {
-        LoaderConfig::default()
-    } else {
-        unsafe { (&*this.cast::<LoaderState>()).config.clone() }
-    };
-
+    let path_buf = PathBuf::from(path_str);
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        run_on_loader_runtime(async move {
-            ProcAdapter::open(
-                Path::new(&path_str),
-                &permissions,
-                &options,
-                &loader_cfg,
-                host,
-            )
-            .await
-        })
+        run_on_loader_runtime(async move { open_fn(path_buf, permissions, options, host).await })
     }));
 
     match outcome {
@@ -120,6 +116,27 @@ unsafe extern "C" fn load_entry(
             err.status
         }
         Err(_) => status::PLUGIN_FAULT,
+    }
+}
+
+unsafe extern "C" fn load_entry(
+    this: *mut c_void,
+    req: *const ZLoadRequest,
+    out: *mut ZInstance,
+) -> u32 {
+    let loader_cfg = if this.is_null() {
+        LoaderConfig::default()
+    } else {
+        unsafe { (&*this.cast::<LoaderState>()).config.clone() }
+    };
+    unsafe {
+        custom_load_entry(
+            req,
+            out,
+            move |path, permissions, options, host| async move {
+                ProcAdapter::open(Path::new(&path), &permissions, &options, &loader_cfg, host).await
+            },
+        )
     }
 }
 

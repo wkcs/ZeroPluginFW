@@ -1,0 +1,24 @@
+{
+  "name": "@zpf/plugin-sdk",
+  "version": "0.1.0",
+  "description": "ZeroPluginFW TypeScript/JavaScript 插件 SDK 与 ZPP 托管运行时（零外部依赖，兼容 Deno >= 2 与 Node >= 20）",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./host": "./bin/zpf-js-host.mjs"
+  },
+  "bin": {
+    "zpf-js-host": "./bin/zpf-js-host.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
+  }
+}

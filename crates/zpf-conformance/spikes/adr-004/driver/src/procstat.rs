@@ -7,6 +7,7 @@
 //! 测量总是由**另一个进程**对目标进程读取（目标进程在测量时处于空闲等待状态），避免读取动作本身扰动被测进程。
 
 use std::io;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// 一次读取的结果。

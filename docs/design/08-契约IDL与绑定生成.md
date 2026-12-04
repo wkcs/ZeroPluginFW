@@ -234,13 +234,13 @@ fingerprint(interface) = BLAKE3(规范化 JSON(interface 的类型树))
 
 ## 8. `zpf-bindgen`
 
-M2 只生成 Rust。生成代码依赖 `zpf-sdk` 与 `zpf-codec`（`default-features = false`）。命令行：
+支持生成 Rust（`--lang rust`，默认）与 TypeScript（`--lang ts`）强类型绑定。Rust 生成代码依赖 `zpf-sdk` 与 `zpf-codec`（`default-features = false`）；TypeScript 生成代码依赖 `@zpf/plugin-sdk`。命令行：
 
 ```
-zpf bindgen --contract <目录或 .wit 文件> [--package ns:name] --side client|server|both --out <目录> [--lang rust]
+zpf bindgen --contract <目录或 .wit 文件> [--package ns:name] --side client|server|both --out <目录> [--lang rust|ts]
 ```
 
-输出是 `<目录>/bindings.rs` 一个文件。`--package` 形如 `ns:name`，不含版本；省略时生成该路径下的全部包，仍写进同一个文件。`--lang ts` 向 stderr 打印「TypeScript 绑定在 M3 提供」，退出码 2。构建脚本里调用 `zpf_bindgen::generate`，把结果写到 `OUT_DIR` 再 `include!`。
+输出是 `<目录>/bindings.rs`（Rust）或 `<目录>/bindings.ts`（TypeScript）单个文件。`--package` 形如 `ns:name`，不含版本；省略时生成该路径下的全部包，仍写进同一个文件。Rust 构建脚本里调用 `zpf_bindgen::generate`，把结果写到 `OUT_DIR` 再 `include!`；TypeScript 也可在 Rust 侧调用 `zpf_bindgen::generate_ts`。
 
 每个包一个模块（`zero:llm` → `zero_llm`），其下每个接口一个模块（`chat`）。名为 `types` 的接口只生成类型，不生成下面的常量、客户端与服务端。可调用接口还生成 `INTERFACE`、`REQUIREMENT`、`FINGERPRINT`、`CONTRACT_TREE` 与 `register_attributes()`。`Side::Client` 生成客户端、资源代理与资源 trait；`Side::Server` 生成资源代理、接口 trait、资源 trait 与 `serve_xxx` / `dispatch`；`Side::Both` 两侧都生成。
 

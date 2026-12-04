@@ -21,7 +21,7 @@ use crate::selector::Selector;
 
 pub const SUPPORTED_SCHEMA: u32 = 1;
 /// 允许写成 `[runtime.<loader>]` 透传段的加载器名（`native` 有固定字段，另行解析）。
-pub const PASSTHROUGH_LOADERS: [&str; 3] = ["wasm", "js", "proc"];
+pub const PASSTHROUGH_LOADERS: [&str; 4] = ["wasm", "js", "proc", "exec"];
 /// 内核伪插件的包名，元契约 `zpf.kernel/*` 总是可以被声明使用。
 pub const KERNEL_PACKAGE: &str = "zpf.kernel";
 
@@ -42,7 +42,7 @@ pub struct Manifest {
     pub provides: Vec<Provide>,
     #[serde(default)]
     pub requires: Vec<Require>,
-    /// 声明的权限。装入 wasm / js / proc 时与应用配置的 `[grants]` 取交集；native 仍只是声明。
+    /// 声明的权限。装入 wasm / js / proc / exec 时与应用配置的 `[grants]` 取交集；native 仍只是声明。
     #[serde(default)]
     pub permissions: toml::Table,
     pub config: Option<ConfigSection>,
@@ -73,6 +73,8 @@ pub enum LoaderKind {
     Js,
     #[serde(rename = "proc")]
     Proc,
+    #[serde(rename = "exec")]
+    Exec,
     /// 只有契约、没有代码的包
     #[serde(rename = "none")]
     ContractOnly,
@@ -85,6 +87,7 @@ impl LoaderKind {
             Self::Wasm => "wasm",
             Self::Js => "js",
             Self::Proc => "proc",
+            Self::Exec => "exec",
             Self::ContractOnly => "none",
         }
     }
@@ -100,7 +103,7 @@ pub struct RuntimeSection {
     pub native: NativeRuntime,
     #[serde(default)]
     pub lifecycle: LifecycleOptions,
-    /// `[runtime.<loader>]` 透传段（`wasm`、`js`、`proc`）：内核不解释，原样交给对应加载器。
+    /// `[runtime.<loader>]` 透传段（`wasm`、`js`、`proc`、`exec`）：内核不解释，原样交给对应加载器。
     ///
     /// serde 的 `flatten` 与 `deny_unknown_fields` 不能同时使用，所以 `RuntimeSection` 本身不开
     /// `deny_unknown_fields`，由 [`Manifest::validate`] 手工检查：只允许 [`PASSTHROUGH_LOADERS`]

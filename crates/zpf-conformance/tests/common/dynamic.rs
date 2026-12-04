@@ -20,6 +20,10 @@ use super::{Options, Runtime};
 
 const ECHO_PROVIDER_WASM_MANIFEST: &str = include_str!("../../plugins/echo-provider-wasm/zpf.toml");
 const ECHO_CONSUMER_WASM_MANIFEST: &str = include_str!("../../plugins/echo-consumer-wasm/zpf.toml");
+const ECHO_PROVIDER_JS_MANIFEST: &str = include_str!("../../plugins/js-echo-provider/zpf.toml");
+const ECHO_PROVIDER_JS_ENTRY: &str = include_str!("../../plugins/js-echo-provider/index.mjs");
+const ECHO_CONSUMER_JS_MANIFEST: &str = include_str!("../../plugins/js-echo-consumer/zpf.toml");
+const ECHO_CONSUMER_JS_ENTRY: &str = include_str!("../../plugins/js-echo-consumer/index.mjs");
 
 /// 需要构建成动态库的测试插件（包名）。
 const PLUGIN_CRATES: [&str; 4] = ["echo-provider", "echo-consumer", "bad-abi", "no-entry"];
@@ -340,6 +344,16 @@ impl App {
         self.dir.path().join("plugins")
     }
 
+    /// 把 JS 插件清单与入口脚本写入 `plugins/<folder>/artifacts/index.mjs`。
+    pub fn install_js(&self, folder: &str, manifest: &str, entry_source: &str) -> PathBuf {
+        let root = self.plugins_dir().join(folder);
+        let artifacts = root.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::write(artifacts.join("index.mjs"), entry_source).unwrap();
+        fs::write(root.join("zpf.toml"), manifest).unwrap();
+        root
+    }
+
     /// 把 `wasm` 组件复制到 `plugins/<folder>/artifacts/`，并写入 `manifest` 作为 `zpf.toml`。
     pub fn install_wasm(&self, folder: &str, manifest: &str, wasm: &Path) -> PathBuf {
         let root = self.plugins_dir().join(folder);
@@ -418,18 +432,56 @@ impl App {
     }
 }
 
+/// 按需构建开启 `zpf_export` 特性的 `zpf-loader-js` cdylib 动态库（整个进程只构建一次）。
+pub fn loader_js_library_path() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let root = workspace_root();
+            let target_dir = root.join("target").join("zpf-conformance-loader-js");
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .arg("build")
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .arg("--offline")
+                .arg("-p")
+                .arg("zpf-loader-js")
+                .arg("--features")
+                .arg("zpf-loader-js/zpf_export")
+                .output()
+                .unwrap_or_else(|e| panic!("无法运行 cargo build 构建 zpf-loader-js: {e}"));
+            assert!(
+                output.status.success(),
+                "构建 zpf-loader-js cdylib 失败（{}）:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let file = format!(
+                "{}zpf_loader_js{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            );
+            let path = target_dir.join("debug").join(file);
+            assert!(
+                path.is_file(),
+                "构建之后找不到 zpf-loader-js 产物 {}",
+                path.display()
+            );
+            path
+        })
+        .clone()
+}
+
 /// 动态模式下 `Mode::Dynamic` 的内核构建器：把 echo-provider（可选再来一份 `test.echo2`）与
-/// echo-consumer 的 cdylib 摆进临时应用目录，写好应用配置，用 `Boot` 得到构建器。
-///
-/// 与静态模式的差别只有“怎样得到插件”：流初始额度走应用配置的 `[kernel]`，
-/// 其余（驱动插件、启动、断言）都由 `build_env` 共用。
-///
-/// 第二份 provider 与第一份是同一个动态库产物的另一份拷贝，清单由 `echo2_manifest` 派生，
-/// 两个实例的计数器各自独立。
+/// echo-consumer 的产物摆进临时应用目录，写好应用配置，用 `Boot` 得到构建器。
 pub fn builder(options: &Options) -> (KernelBuilder, App) {
     let app = App::new();
     let needs_wasm_loader = options.provider == Runtime::Wasm || options.consumer == Runtime::Wasm;
     let needs_proc_loader = options.provider == Runtime::Proc || options.consumer == Runtime::Proc;
+    let needs_js_loader = options.provider == Runtime::Js || options.consumer == Runtime::Js;
 
     let mut entries: Vec<(&str, String)> = Vec::new();
     if needs_wasm_loader {
@@ -442,10 +494,13 @@ pub fn builder(options: &Options) -> (KernelBuilder, App) {
             format!("{{ version = \"^1\", config = {{ host_bin = {host_bin:?} }} }}"),
         ));
     }
+    if needs_js_loader {
+        entries.push(("zpf.loader.js", "{ version = \"^1\" }".to_string()));
+    }
 
     let entry_spec = |rt: Runtime| match rt {
         Runtime::Proc => "{ version = \"^1\", loader_override = \"proc\" }".to_string(),
-        Runtime::Native | Runtime::Wasm => "{ version = \"^1\" }".to_string(),
+        Runtime::Native | Runtime::Wasm | Runtime::Js => "{ version = \"^1\" }".to_string(),
     };
 
     match options.provider {
@@ -475,6 +530,18 @@ pub fn builder(options: &Options) -> (KernelBuilder, App) {
                 entries.push(("test.echo2", entry_spec(Runtime::Wasm)));
             }
         }
+        Runtime::Js => {
+            app.install_js("echo", ECHO_PROVIDER_JS_MANIFEST, ECHO_PROVIDER_JS_ENTRY);
+            entries.push(("test.echo", entry_spec(Runtime::Js)));
+            if options.second_provider {
+                app.install_js(
+                    "echo2",
+                    &echo2_manifest(ECHO_PROVIDER_JS_MANIFEST),
+                    ECHO_PROVIDER_JS_ENTRY,
+                );
+                entries.push(("test.echo2", entry_spec(Runtime::Js)));
+            }
+        }
     }
 
     match options.consumer {
@@ -486,6 +553,13 @@ pub fn builder(options: &Options) -> (KernelBuilder, App) {
             let consumer_wasm = consumer_wasm_path();
             app.install_wasm("consumer", ECHO_CONSUMER_WASM_MANIFEST, consumer_wasm);
         }
+        Runtime::Js => {
+            app.install_js(
+                "consumer",
+                ECHO_CONSUMER_JS_MANIFEST,
+                ECHO_CONSUMER_JS_ENTRY,
+            );
+        }
     }
     entries.push(("test.consumer", entry_spec(options.consumer)));
 
@@ -496,6 +570,9 @@ pub fn builder(options: &Options) -> (KernelBuilder, App) {
     }
     if needs_proc_loader {
         boot = boot.static_plugin(&zpf_loader_proc::PLUGIN);
+    }
+    if needs_js_loader {
+        boot = boot.static_plugin(&zpf_loader_js::PLUGIN);
     }
     let builder = boot
         .into_builder()

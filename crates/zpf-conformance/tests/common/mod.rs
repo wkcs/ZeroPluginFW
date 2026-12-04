@@ -53,6 +53,8 @@ pub enum Runtime {
     Wasm,
     /// 原生插件在独立子进程运行（`loader_override = "proc"`，由 `zpf.loader.proc` + `zpf-plugin-host` 装入）
     Proc,
+    /// JS/TS 进程外插件（`loader = "js"`，由 `zpf.loader.js` + `zpf-js-host` 装入）
+    Js,
 }
 
 /// 构造环境时的可选项。

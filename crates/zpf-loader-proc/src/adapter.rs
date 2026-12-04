@@ -35,7 +35,9 @@ use crate::host_bridge::{
 };
 use crate::load::loader_runtime;
 use crate::options::{resolve_host_bin, LoaderConfig, ProcLoadError, ProcOptions};
-use crate::process::{spawn_plugin_process, ManagedChild};
+use crate::process::{
+    plugin_host_command_spec, spawn_custom_process, CustomCommandSpec, ManagedChild,
+};
 
 const DEFAULT_HOST_STREAM_CREDIT: u32 = 64;
 
@@ -580,6 +582,16 @@ enum OutboundNotify {
     StreamGrant(StreamGrantParams),
 }
 
+/// 子进程会话建立策略：独立子进程启动或已建立流传输（如 JS `host_group` 共享守护进程）。
+pub enum SpawnStrategy {
+    Command(CustomCommandSpec),
+    Preconnected {
+        reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+        writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+        child: Arc<ManagedChild>,
+    },
+}
+
 pub struct ProcAdapter {
     host: HostSlot,
     conn: Connection,
@@ -606,7 +618,34 @@ impl ProcAdapter {
             ProcLoadError::new(status::INVALID_ARGUMENT, format!("ZPF_ZPP_CODEC 无效: {e}"))
         })?;
         let (plugin_id, worker_threads) = host.plugin_identity_and_threads();
+        let spec = plugin_host_command_spec(
+            &host_bin,
+            library_path,
+            &plugin_id,
+            worker_threads,
+            &options,
+            wire_codec,
+        );
+        Self::open_custom(
+            env_policy,
+            options,
+            wire_codec,
+            host,
+            plugin_id,
+            SpawnStrategy::Command(spec),
+        )
+        .await
+    }
 
+    /// 通用进程外 ZPP 实例构造器：供 `proc`、`js`、`exec` 加载器统一建立握手、心跳、origin 校验与回收。
+    pub async fn open_custom(
+        env_policy: EnvPolicy,
+        options: ProcOptions,
+        wire_codec: ZppCodec,
+        host: HostSlot,
+        plugin_id: String,
+        strategy: SpawnStrategy,
+    ) -> Result<Self, ProcLoadError> {
         let (hello_tx, hello_rx) = oneshot::channel();
         let session = Arc::new(ProcSession {
             host,
@@ -625,18 +664,36 @@ impl ProcAdapter {
             streams: Mutex::new(HashMap::new()),
         });
 
-        let (conn, child) = spawn_plugin_process(
-            &host_bin,
-            library_path,
-            &plugin_id,
-            worker_threads,
-            &options,
-            &env_policy,
-            wire_codec,
-            host,
-            Arc::clone(&session),
-        )
-        .await?;
+        let (conn, child) = match strategy {
+            SpawnStrategy::Command(spec) => {
+                spawn_custom_process(
+                    &spec,
+                    &options,
+                    &env_policy,
+                    wire_codec,
+                    host,
+                    Arc::clone(&session),
+                )
+                .await?
+            }
+            SpawnStrategy::Preconnected {
+                reader,
+                writer,
+                child,
+            } => {
+                let handshake_limit = options
+                    .max_frame_size
+                    .min(zpf_zpp::HANDSHAKE_MAX_FRAME_SIZE);
+                let conn = Connection::spawn(
+                    reader,
+                    writer,
+                    wire_codec,
+                    handshake_limit,
+                    Arc::clone(&session),
+                );
+                (conn, child)
+            }
+        };
 
         *lock(&session.conn_slot) = Some(conn.clone());
         *lock(&session.child_slot) = Some(Arc::clone(&child));

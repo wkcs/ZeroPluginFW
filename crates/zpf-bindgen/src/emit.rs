@@ -63,7 +63,7 @@ pub(crate) fn generate(options: &Options) -> Result<String, BindgenError> {
 }
 
 /// 读入契约：目录用 `parse_dir`（含 `deps/`），文件用 `parse_str`。
-fn load(path: &Path) -> Result<Contract, BindgenError> {
+pub(crate) fn load(path: &Path) -> Result<Contract, BindgenError> {
     if path.is_dir() {
         return zpf_contract::parse_dir(path).map_err(|e| from_contract(e, path));
     }
@@ -76,7 +76,7 @@ fn load(path: &Path) -> Result<Contract, BindgenError> {
 }
 
 /// `zpf-contract` 的错误原样透传；没有文件名时补上契约路径。
-fn from_contract(e: ContractError, file: &Path) -> BindgenError {
+pub(crate) fn from_contract(e: ContractError, file: &Path) -> BindgenError {
     BindgenError {
         file: Some(e.file.map_or_else(|| file.to_path_buf(), PathBuf::from)),
         path: e.path,
@@ -85,12 +85,12 @@ fn from_contract(e: ContractError, file: &Path) -> BindgenError {
 }
 
 /// 带版本的包名，与 [`TypeRef::package`] 的形式相同（`ns:name@1.2.0`）。
-fn full_name(pkg: &Package) -> String {
+pub(crate) fn full_name(pkg: &Package) -> String {
     format!("{}@{}", pkg.name, pkg.version)
 }
 
 /// 查找用的版本要求：主版本 ≥1 时 `^MAJOR.MINOR`，0.x 时 `^0.MINOR`；预发布版本写全。
-fn requirement(v: &semver::Version) -> String {
+pub(crate) fn requirement(v: &semver::Version) -> String {
     if !v.pre.is_empty() {
         format!("^{v}")
     } else {
