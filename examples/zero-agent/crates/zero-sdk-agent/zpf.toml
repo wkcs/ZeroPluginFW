@@ -1,0 +1,23 @@
+schema = 1
+
+[plugin]
+name = "zero.sdk-agent"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contract]
+wit_package = "zero:sdk-agent"
+
+[contracts]
+"zero.agent" = "^1.0"
+"zero.llm" = "^1.2"
+"zero.tool" = "^1.0"
+
+[[provides]]
+interface = "zero.sdk-agent/api@1.0.0"
+
+[[requires]]
+interface = "zero.agent/session@^1.0"

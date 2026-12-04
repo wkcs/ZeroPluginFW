@@ -1,0 +1,22 @@
+schema = 1
+
+[plugin]
+name = "zero.tool.shell"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zero.tool" = "^1.0"
+"zero.exec" = "^1.0"
+
+[[provides]]
+interface = "zero.tool/tool@1.0.0"
+attributes = { name = "shell.exec" }
+
+# 注意：zero.tool.shell 自身不声明任何 process.spawn 权限（ADR-016 第 3 小节）！
+# 它通过向 zero.exec/sandbox-api 申请受限 lease 能力句柄来执行命令。
+[[requires]]
+interface = "zero.exec/sandbox-api@^1.0"

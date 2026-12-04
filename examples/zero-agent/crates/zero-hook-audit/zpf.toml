@@ -1,0 +1,18 @@
+schema = 1
+
+[plugin]
+name = "zero.hook.audit"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zero.agent" = "^1.0"
+"zero.llm" = "^1.2"
+"zero.tool" = "^1.0"
+
+[[provides]]
+interface = "zero.agent/hook@1.0.0"
+attributes = { "zpf.priority" = "100", events = "before-llm,before-tool,after-tool,on-event" }

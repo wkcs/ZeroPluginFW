@@ -1,0 +1,32 @@
+schema = 1
+
+[plugin]
+name = "zero.tool.fs"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zero.tool" = "^1.0"
+
+[[provides]]
+interface = "zero.tool/tool@1.0.0"
+attributes = { name = "fs.read" }
+
+[[provides]]
+interface = "zero.tool/tool@1.0.0"
+attributes = { name = "fs.write" }
+
+[[provides]]
+interface = "zero.tool/tool@1.0.0"
+attributes = { name = "fs.edit" }
+
+[[provides]]
+interface = "zero.tool/tool@1.0.0"
+attributes = { name = "fs.grep" }
+
+[permissions]
+"fs.read" = ["$WORKSPACE"]
+"fs.write" = ["$WORKSPACE"]

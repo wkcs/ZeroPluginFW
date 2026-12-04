@@ -1,0 +1,16 @@
+[package]
+name = "zero-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+zpf_export = []
+
+[dependencies]
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+zero-contracts.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true
