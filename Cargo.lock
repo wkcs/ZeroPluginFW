@@ -3828,6 +3828,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-loader-proc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "humantime-serde",
+ "libc",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "zpf-abi",
+ "zpf-sdk",
+ "zpf-zpp",
+]
+
+[[package]]
 name = "zpf-loader-wasm"
 version = "0.1.0"
 dependencies = [

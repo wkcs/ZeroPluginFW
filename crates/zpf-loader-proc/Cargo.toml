@@ -1,0 +1,32 @@
+[package]
+name = "zpf-loader-proc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zpf 原生插件进程外（proc）加载器插件"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# 动态库入口符号导出特性，默认关闭以便静态链接时避免符号冲突。
+zpf_export = []
+
+[dependencies]
+bytes.workspace = true
+humantime-serde.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+zpf-abi.workspace = true
+zpf-sdk.workspace = true
+zpf-zpp.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
