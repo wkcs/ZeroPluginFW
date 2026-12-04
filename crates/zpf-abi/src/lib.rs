@@ -35,9 +35,19 @@ pub const ABI_MAJOR: u16 = 1;
 /// 因此内核拒绝 `abi_minor < 1` 的动态库。
 ///
 /// 次版本 2：在 [`ZHostApi`] 末尾追加 `register_loader` 与 `unregister`（仅追加，与次版本 1 兼容）。
-pub const ABI_MINOR: u16 = 2;
+///
+/// 次版本 3：在 [`ZInstanceVTable`] 末尾追加可选的 `update_grants`（ADR-016，仅追加，通过 [`ZInstanceVTable::read_compat`] 与次版本 1、2 兼容）。
+pub const ABI_MINOR: u16 = 3;
 /// 动态库必须导出的唯一符号（以 NUL 结尾，便于传给 `dlsym`）。
 pub const ENTRY_SYMBOL: &[u8] = b"zpf_plugin_entry_v1\0";
+
+/// 运行期授权调整（[`ZInstanceVTable::update_grants`]）的返回状态常量（ADR-016）。
+pub mod grant_outcome {
+    /// 新授权已对之后发起的操作在线生效。
+    pub const APPLIED: u32 = 0;
+    /// 当前运行时无法在线放宽授权，需要重启实例后才能生效。
+    pub const RESTART_REQUIRED: u32 = 1;
+}
 
 /// 状态码，与 `zpf-kernel` 的 `ErrorCode` 数值一致；0 表示成功。
 pub mod status {
@@ -315,6 +325,7 @@ impl ZStreamParams {
 ///
 /// 生命周期回调（`init`、`start`、`stop`）由内核串行调用，`invoke` 等可并发。
 #[repr(C)]
+#[derive(Copy, Clone)]
 pub struct ZInstanceVTable {
     /// 本结构的字节数；读取新增字段前先检查。
     pub size: usize,
@@ -342,6 +353,48 @@ pub struct ZInstanceVTable {
     pub stream_grant: unsafe extern "C" fn(this: *mut c_void, sid: u64, credit: u32),
     /// 销毁实例，之后 `this` 不再被使用。
     pub destroy: unsafe extern "C" fn(this: *mut c_void),
+    /// 运行期调整生效授权（ABI 1.3 新增，ADR-016）。
+    ///
+    /// `grants` 按值转移所有权（接收方须调用 [`ZBytes::release`]），返回 [`grant_outcome::APPLIED`] 或 [`grant_outcome::RESTART_REQUIRED`]。
+    /// `None` 表示实例未提供在线调整入口：进程内 native 视为 `APPLIED`，外部加载器实例视为 `RESTART_REQUIRED`。
+    pub update_grants: Option<unsafe extern "C" fn(this: *mut c_void, grants: ZBytes) -> u32>,
+}
+
+impl ZInstanceVTable {
+    /// 最小合法函数表大小（ABI 1.1 / 1.2：`size` 至 `destroy` 共 10 个槽位，64 位下为 80 字节）。
+    pub const MIN_SIZE: usize = core::mem::offset_of!(Self, update_grants);
+
+    /// 按 `size` 字段安全读取函数表，对 ABI 1.1 / 1.2 构建的旧函数表自动补齐 `update_grants: None`；
+    /// 当 `size < Self::MIN_SIZE` 时返回 `Err(size)`。
+    ///
+    /// # Safety
+    ///
+    /// 调用方须保证 `ptr` 非空、对齐合法，且至少可读首字段 `size: usize`；
+    /// 当 `size >= Self::MIN_SIZE` 时，`ptr` 指向的内存至少包含 `size.min(core::mem::size_of::<Self>())` 字节的有效初始化字段。
+    pub unsafe fn read_compat(ptr: *const Self) -> Result<Self, usize> {
+        let size = core::ptr::addr_of!((*ptr).size).read();
+        if size < Self::MIN_SIZE {
+            return Err(size);
+        }
+        let update_grants = if size >= core::mem::size_of::<Self>() {
+            core::ptr::addr_of!((*ptr).update_grants).read()
+        } else {
+            None
+        };
+        Ok(Self {
+            size,
+            init: core::ptr::addr_of!((*ptr).init).read(),
+            start: core::ptr::addr_of!((*ptr).start).read(),
+            stop: core::ptr::addr_of!((*ptr).stop).read(),
+            invoke: core::ptr::addr_of!((*ptr).invoke).read(),
+            cancel: core::ptr::addr_of!((*ptr).cancel).read(),
+            stream_open: core::ptr::addr_of!((*ptr).stream_open).read(),
+            stream_frame: core::ptr::addr_of!((*ptr).stream_frame).read(),
+            stream_grant: core::ptr::addr_of!((*ptr).stream_grant).read(),
+            destroy: core::ptr::addr_of!((*ptr).destroy).read(),
+            update_grants,
+        })
+    }
 }
 
 /// 插件实例：不透明的 `this` 指针加函数表。
@@ -845,10 +898,12 @@ mod tests {
         assert_eq!(ENTRY_SYMBOL, b"zpf_plugin_entry_v1\0");
         assert_eq!(status::OK, 0);
         assert_eq!(status::INTERNAL, 10);
+        assert_eq!(grant_outcome::APPLIED, 0);
+        assert_eq!(grant_outcome::RESTART_REQUIRED, 1);
         assert_eq!(codec::RAW, 2);
         assert_eq!(frame_kind::ERROR, 2);
         assert_eq!(ABI_MAJOR, 1);
-        assert_eq!(ABI_MINOR, 2);
+        assert_eq!(ABI_MINOR, 3);
         assert_eq!(handle::BORROW_FLAG, 1 << 63);
     }
 
@@ -943,12 +998,14 @@ mod tests {
         assert_eq!(size_of::<ZStreamParams>(), 8);
         assert_eq!(align_of::<ZStreamParams>(), 4);
 
-        // ZInstanceVTable: size + 9 个函数指针
-        assert_eq!(size_of::<ZInstanceVTable>(), 80);
+        // ZInstanceVTable: size + 9 个必填函数指针 + update_grants 可选函数指针（ABI 1.3）
+        assert_eq!(ZInstanceVTable::MIN_SIZE, 80);
+        assert_eq!(size_of::<ZInstanceVTable>(), 88);
         assert_eq!(align_of::<ZInstanceVTable>(), 8);
         assert_eq!(offset_of!(ZInstanceVTable, size), 0);
         assert_eq!(offset_of!(ZInstanceVTable, init), 8);
         assert_eq!(offset_of!(ZInstanceVTable, destroy), 72);
+        assert_eq!(offset_of!(ZInstanceVTable, update_grants), 80);
 
         // ZInstance: this + vtable
         assert_eq!(size_of::<ZInstance>(), 16);
@@ -983,7 +1040,7 @@ mod tests {
         assert_eq!(offset_of!(ZHostApi, register), 56);
         assert_eq!(offset_of!(ZHostApi, register_anonymous), 64);
         assert_eq!(offset_of!(ZHostApi, log), 136);
-        assert_eq!(ABI_MINOR, 2);
+        assert_eq!(ABI_MINOR, 3);
         assert_eq!(
             offset_of!(ZHostApi, register_loader),
             offset_of!(ZHostApi, log) + size_of::<usize>()
@@ -999,5 +1056,98 @@ mod tests {
         assert_eq!(offset_of!(ZPluginEntry, abi_major), 8);
         assert_eq!(offset_of!(ZPluginEntry, abi_minor), 10);
         assert_eq!(offset_of!(ZPluginEntry, create), 16);
+    }
+
+    #[test]
+    fn vtable_read_compat_兼容旧版_80字节与新版_88字节() {
+        unsafe extern "C" fn stub_init(_: *mut c_void, mut c: ZBytes, done: ZCompletion) {
+            c.release();
+            (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, codec::RAW));
+        }
+        unsafe extern "C" fn stub_step(_: *mut c_void, done: ZCompletion) {
+            (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, codec::RAW));
+        }
+        unsafe extern "C" fn stub_invoke(_: *mut c_void, _: ZCall, done: ZCompletion) {
+            (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, codec::RAW));
+        }
+        unsafe extern "C" fn stub_cancel(_: *mut c_void, _: u64) {}
+        unsafe extern "C" fn stub_open(
+            _: *mut c_void,
+            _: ZCall,
+            _: u64,
+            _: ZStreamParams,
+            done: ZCompletion,
+        ) {
+            (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, codec::RAW));
+        }
+        unsafe extern "C" fn stub_frame(_: *mut c_void, _: u64, mut f: ZFrame) {
+            f.data.release();
+        }
+        unsafe extern "C" fn stub_grant(_: *mut c_void, _: u64, _: u32) {}
+        unsafe extern "C" fn stub_destroy(_: *mut c_void) {}
+        unsafe extern "C" fn stub_update_grants(_: *mut c_void, mut g: ZBytes) -> u32 {
+            g.release();
+            grant_outcome::RESTART_REQUIRED
+        }
+
+        // 模拟 ABI 1.1 / 1.2 编译的仅 80 字节结构体（不含 update_grants 内存）
+        #[repr(C)]
+        struct LegacyVTableV1_2 {
+            size: usize,
+            init: unsafe extern "C" fn(*mut c_void, ZBytes, ZCompletion),
+            start: unsafe extern "C" fn(*mut c_void, ZCompletion),
+            stop: unsafe extern "C" fn(*mut c_void, ZCompletion),
+            invoke: unsafe extern "C" fn(*mut c_void, ZCall, ZCompletion),
+            cancel: unsafe extern "C" fn(*mut c_void, u64),
+            stream_open: unsafe extern "C" fn(*mut c_void, ZCall, u64, ZStreamParams, ZCompletion),
+            stream_frame: unsafe extern "C" fn(*mut c_void, u64, ZFrame),
+            stream_grant: unsafe extern "C" fn(*mut c_void, u64, u32),
+            destroy: unsafe extern "C" fn(*mut c_void),
+        }
+
+        let legacy = LegacyVTableV1_2 {
+            size: size_of::<LegacyVTableV1_2>(),
+            init: stub_init,
+            start: stub_step,
+            stop: stub_step,
+            invoke: stub_invoke,
+            cancel: stub_cancel,
+            stream_open: stub_open,
+            stream_frame: stub_frame,
+            stream_grant: stub_grant,
+            destroy: stub_destroy,
+        };
+        assert_eq!(size_of::<LegacyVTableV1_2>(), ZInstanceVTable::MIN_SIZE);
+        let compat =
+            unsafe { ZInstanceVTable::read_compat((&legacy as *const LegacyVTableV1_2).cast()) }
+                .expect("应兼容 ABI 1.2 的 80 字节函数表");
+        assert!(compat.update_grants.is_none());
+
+        let too_small = LegacyVTableV1_2 {
+            size: ZInstanceVTable::MIN_SIZE - 1,
+            ..legacy
+        };
+        assert_eq!(
+            unsafe {
+                ZInstanceVTable::read_compat((&too_small as *const LegacyVTableV1_2).cast()).err()
+            },
+            Some(ZInstanceVTable::MIN_SIZE - 1)
+        );
+
+        let full = ZInstanceVTable {
+            size: size_of::<ZInstanceVTable>(),
+            init: stub_init,
+            start: stub_step,
+            stop: stub_step,
+            invoke: stub_invoke,
+            cancel: stub_cancel,
+            stream_open: stub_open,
+            stream_frame: stub_frame,
+            stream_grant: stub_grant,
+            destroy: stub_destroy,
+            update_grants: Some(stub_update_grants),
+        };
+        let loaded = unsafe { ZInstanceVTable::read_compat(&full) }.unwrap();
+        assert!(loaded.update_grants.is_some());
     }
 }

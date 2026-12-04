@@ -1501,6 +1501,7 @@ mod tests {
         stream_frame: echo_stream_frame,
         stream_grant: echo_stream_grant,
         destroy: echo_destroy,
+        update_grants: None,
     };
 
     static ECHO_VTABLE: ZInstanceVTable = ZInstanceVTable {
@@ -1514,6 +1515,7 @@ mod tests {
         stream_frame: echo_stream_frame,
         stream_grant: echo_stream_grant,
         destroy: echo_destroy,
+        update_grants: None,
     };
 
     #[tokio::test]

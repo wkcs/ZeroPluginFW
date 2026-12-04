@@ -1,0 +1,157 @@
+/// zpf 内核内置元契约（01 章第 2 节、04 章、07 章、ADR-016）。
+package zpf:kernel@1.0.0;
+
+interface types {
+  /// 内核分配的句柄编号，全局唯一；每个句柄记录所有者，只有所有者能使用。
+  type handle = u64;
+
+  record attribute {
+    key: string,
+    value: string,
+  }
+
+  record capability-info {
+    interface-id: string,
+    provider: string,
+    attributes: list<attribute>,
+  }
+
+  variant capability-event {
+    added(capability-info),
+    removed(capability-info),
+  }
+
+  record kernel-error {
+    code: u32,
+    message: string,
+    details: option<list<u8>>,
+    retryable: bool,
+  }
+
+  enum plugin-state {
+    discovered,
+    resolved,
+    loaded,
+    initialized,
+    active,
+    stopping,
+    stopped,
+    unloaded,
+    failed,
+  }
+
+  record plugin-status {
+    name: string,
+    state: plugin-state,
+    reason: option<string>,
+  }
+
+  record lifecycle-event {
+    plugin: string,
+    from-state: plugin-state,
+    to-state: plugin-state,
+    reason: option<string>,
+    timestamp-ms: u64,
+  }
+
+  /// 安全与管理审计事件（07 章第 7 节），新增审计类别属于 minor 演进。
+  /// @open
+  variant audit-event {
+    trust-decision(string),
+    effective-permissions(string),
+    acl-denied(string),
+    management-op(string),
+    grants-updated(string),
+    handle-transferred(string),
+    dangerous-option(string),
+  }
+
+  enum unload-policy {
+    block,
+    cascade,
+    detach,
+  }
+
+  /// 运行期授权调整结果（ADR-016）：封闭枚举，关系到调用方是否需要触发重启。
+  enum grant-outcome {
+    applied,
+    restart-required,
+  }
+
+  record load-request {
+    plugin: string,
+    package-root: string,
+    entry: string,
+    options: list<u8>,
+    grants: list<u8>,
+  }
+
+  record candidate {
+    name: string,
+    version: string,
+    publisher: string,
+    locator: string,
+  }
+
+  record fetched {
+    path: string,
+    hash: string,
+  }
+}
+
+interface registry {
+  use types.{handle, attribute, capability-info, capability-event, kernel-error};
+
+  register: func(interface-id: string, attributes: list<attribute>) -> result<handle, kernel-error>;
+  unregister: func(registration: handle) -> result<_, kernel-error>;
+
+  lookup-one: func(interface-req: string, selector: option<string>) -> result<handle, kernel-error>;
+  lookup-all: func(interface-req: string, selector: option<string>) -> result<handle, kernel-error>;
+  %list: func(interface-req: string) -> list<capability-info>;
+
+  /// @timeout(none)
+  watch: func(interface-req: string) -> stream<capability-event>;
+}
+
+interface lifecycle {
+  use types.{
+    kernel-error,
+    plugin-status,
+    lifecycle-event,
+    audit-event,
+    unload-policy,
+    grant-outcome,
+  };
+
+  status: func() -> list<plugin-status>;
+
+  /// @timeout(none)
+  watch: func() -> stream<lifecycle-event>;
+
+  /// @timeout(none)
+  audit: func() -> stream<audit-event>;
+
+  install: func(spec: string) -> result<_, kernel-error>;
+  unload: func(plugin: string, policy: unload-policy) -> result<_, kernel-error>;
+  upgrade: func(plugin: string, spec: string) -> result<_, kernel-error>;
+  restart: func(plugin: string) -> result<_, kernel-error>;
+
+  /// 调整目标插件的生效授权（完整新授权 CBOR 字节，ADR-016）。
+  update-grants: func(plugin: string, grants: list<u8>) -> result<grant-outcome, kernel-error>;
+}
+
+interface loader {
+  use types.{handle, kernel-error, load-request};
+
+  kinds: func() -> list<string>;
+  load: func(req: load-request) -> result<handle, kernel-error>;
+  unload: func(instance: handle) -> result<_, kernel-error>;
+}
+
+interface source {
+  use types.{kernel-error, candidate, fetched};
+
+  schemes: func() -> list<string>;
+  resolve: func(spec: string) -> result<list<candidate>, kernel-error>;
+  fetch: func(c: candidate) -> result<fetched, kernel-error>;
+}

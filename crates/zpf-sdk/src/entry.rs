@@ -647,6 +647,7 @@ impl<P: Plugin> Vtable<P> {
         stream_frame: ext_stream_frame::<P>,
         stream_grant: ext_stream_grant::<P>,
         destroy: ext_destroy::<P>,
+        update_grants: None,
     };
 }
 

@@ -635,6 +635,7 @@ static FAKE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: fake_stream_frame,
     stream_grant: fake_stream_grant,
     destroy: fake_destroy,
+    update_grants: None,
 };
 
 /// 函数表过小的“坏”实例使用的函数表（只有 `size` 字段有意义）。
@@ -649,6 +650,7 @@ static SMALL_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: fake_stream_frame,
     stream_grant: fake_stream_grant,
     destroy: fake_destroy,
+    update_grants: None,
 };
 
 unsafe extern "C" fn fake_create(host: *const ZHostApi, out: *mut ZInstance) -> u32 {
