@@ -58,6 +58,7 @@ fn 普通依赖闭包不含_wasmtime() {
         "zpf-loader-exec",
         "zpf-sdk-wasm",
         "zpf-dynamic",
+        "zpf-pack",
         "zpf-plugin-host",
     ] {
         assert!(

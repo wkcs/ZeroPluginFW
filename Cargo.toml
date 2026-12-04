@@ -23,6 +23,7 @@ members = [
     "crates/zpf-loader-js",
     "crates/zpf-loader-proc",
     "crates/zpf-loader-wasm",
+    "crates/zpf-pack",
     "crates/zpf-plugin-host",
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
@@ -43,10 +44,12 @@ rust-version = "1.94"
 
 [workspace.dependencies]
 arc-swap = "1"
+argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1"
 bytes = "1"
+chacha20poly1305 = "0.10"
 ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -57,6 +60,7 @@ libloading = "0.8"
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"
+ring = "0.17"
 rmp-serde = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -64,6 +68,7 @@ serde_bytes = "0.11"
 serde_json = "1"
 serde_path_to_error = "0.1"
 syn = { version = "2", features = ["full"] }
+tar = "0.4"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
@@ -73,6 +78,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 trybuild = "1"
 wit-parser = "0.261"
+zeroize = "1"
 zpf-abi = { path = "crates/zpf-abi" }
 # 默认只开 serde 路径；需要动态路径的成员自己加 `features = ["dynamic"]`
 zpf-codec = { path = "crates/zpf-codec", default-features = false }
@@ -82,7 +88,9 @@ zpf-loader-exec = { path = "crates/zpf-loader-exec" }
 zpf-loader-js = { path = "crates/zpf-loader-js" }
 zpf-loader-proc = { path = "crates/zpf-loader-proc" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
+zpf-pack = { path = "crates/zpf-pack" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
 zpf-sdk-wasm = { path = "crates/zpf-sdk-wasm" }
 zpf-zpp = { path = "crates/zpf-zpp" }
+zstd = "0.13"
