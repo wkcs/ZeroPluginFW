@@ -89,6 +89,11 @@ impl ZpfError {
         self.details = Some(details);
         self
     }
+
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
 }
 
 impl fmt::Display for ZpfError {

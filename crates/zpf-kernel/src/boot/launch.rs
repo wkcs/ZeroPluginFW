@@ -36,6 +36,7 @@ use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec
 use crate::manifest::{LoaderKind, Manifest};
 use crate::profile::{AppProfile, KernelSection, PluginRequest};
 use crate::resolve::{resolve, ResolvedPlugin};
+use crate::slot::PluginLimits;
 use crate::source::{dir_from_spec, Candidate, DirSource, SourceError};
 use crate::stream::StreamLimits;
 
@@ -131,6 +132,7 @@ impl Boot {
             })?;
         let profile = AppProfile::parse(&text, &file)?;
         let config = kernel_config(&profile.kernel, &file)?;
+        let base_plugin_limits = config.plugin_limits;
         if let Some(lockfile) = &profile.kernel.lockfile {
             tracing::warn!("M1 忽略 [kernel] lockfile = `{lockfile}`（锁文件在 M4 实现）");
         }
@@ -177,7 +179,7 @@ impl Boot {
 
         for plugin in resolved {
             let name = plugin.manifest.plugin.name.clone();
-            match plugin_spec(&plugin, &static_plugins, &profile, base) {
+            match plugin_spec(&plugin, &static_plugins, &profile, base, base_plugin_limits) {
                 Ok(spec) => builder = builder.plugin(spec),
                 Err(reason) => builder = builder.reject(name, reason),
             }
@@ -215,11 +217,23 @@ pub(crate) fn kernel_config(
             format!("{} 字节超出本平台的地址范围", section.max_frame_size),
         )
     })?;
+    let max_payload_size = usize::try_from(section.max_payload_size).map_err(|_| {
+        invalid(
+            "kernel.max_payload_size",
+            format!("{} 字节超出本平台的地址范围", section.max_payload_size),
+        )
+    })?;
     Ok(KernelConfig {
         drain_timeout: section.drain_timeout,
         limits: StreamLimits {
             initial_credit: section.stream_initial_credit,
             max_frame_size,
+        },
+        plugin_limits: PluginLimits {
+            max_inflight: section.max_inflight,
+            max_open_streams: section.max_open_streams,
+            max_payload_size,
+            default_deadline: section.default_deadline,
         },
         ..KernelConfig::default()
     })
@@ -257,12 +271,25 @@ fn plugin_spec(
     static_plugins: &[&'static StaticPlugin],
     profile: &AppProfile,
     config_dir: &Path,
+    base_limits: PluginLimits,
 ) -> Result<PluginSpec, String> {
     let identity = plugin.manifest.identity();
     let context = |why: String| format!("装入插件 {identity} 失败: {why}");
 
     let loader = effective_loader(plugin).map_err(context)?;
     let config = config_bytes(plugin).map_err(context)?;
+    let custom_limits = if profile
+        .limits_section_for(&identity.name, &identity.publisher)
+        .is_some()
+    {
+        Some(
+            profile
+                .effective_limits_for(&identity.name, &identity.publisher, base_limits)
+                .map_err(context)?,
+        )
+    } else {
+        None
+    };
     // 依赖图和 `loader_problem` 读的是放进 `PluginSpec` 的清单，所以把生效加载器写回去。
     // 静态插件仍走 `PluginSpec::static_native`，它自己检查静态清单必须是 native。
     let mut manifest = plugin.manifest.clone();
@@ -272,7 +299,7 @@ fn plugin_spec(
         return Err(context(message.to_string()));
     }
 
-    let spec = match loader {
+    let mut spec = match loader {
         LoaderKind::Native => match &plugin.root {
             // 静态插件：入口就在可执行文件里，不读目录
             None => {
@@ -339,7 +366,11 @@ fn plugin_spec(
             PluginSpec::new(manifest, factory)
         }
     };
-    Ok(spec.with_config(config))
+    spec = spec.with_config(config);
+    if let Some(limits) = custom_limits {
+        spec = spec.with_limits(limits);
+    }
+    Ok(spec)
 }
 
 /// `proc` 加载器的产物路径：显式 `runtime.entry` 优先；缺失时回退按当前宿主 `HOST_TARGET`
@@ -630,6 +661,7 @@ mod tests {
             stream_initial_credit: 3,
             max_frame_size: 4096,
             lockfile: None,
+            ..KernelSection::default()
         };
         let config = kernel_config(&section, "zpf.app.toml").unwrap();
         assert_eq!(config.drain_timeout, std::time::Duration::from_secs(7));

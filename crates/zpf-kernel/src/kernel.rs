@@ -36,7 +36,7 @@ use crate::loader::LoaderTable;
 use crate::manifest::{ActivationMode, LoaderKind, Manifest};
 use crate::registry::Registry;
 use crate::router::{Caller, Router};
-use crate::slot::{DrainOutcome, InstanceId, InstanceSlot};
+use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
 use crate::state::{LifecycleEvent, PluginState, StateMachine};
 use crate::stream::{StreamEnd, StreamLimits};
 
@@ -49,6 +49,8 @@ pub struct PluginSpec {
     pub config: Bytes,
     /// `loader = "none"` 的只有契约的包没有代码，不需要工厂
     pub factory: Option<Arc<dyn PluginFactory>>,
+    /// 单插件并发/载荷/默认超时限额覆盖；`None` 时采用 [`KernelConfig::plugin_limits`]
+    pub limits: Option<PluginLimits>,
 }
 
 impl PluginSpec {
@@ -57,6 +59,7 @@ impl PluginSpec {
             manifest,
             config: Bytes::new(),
             factory: Some(factory),
+            limits: None,
         }
     }
 
@@ -66,11 +69,17 @@ impl PluginSpec {
             manifest,
             config: Bytes::new(),
             factory: None,
+            limits: None,
         }
     }
 
     pub fn with_config(mut self, config: Bytes) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: PluginLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 }
@@ -84,6 +93,8 @@ pub struct KernelConfig {
     /// `init`、`start`、`stop` 以及装入的超时
     pub callback_timeout: Duration,
     pub limits: StreamLimits,
+    /// 插件实例默认并发、一元载荷与默认 deadline 限额（可被 `PluginSpec::limits` 按插件覆盖）
+    pub plugin_limits: PluginLimits,
 }
 
 impl Default for KernelConfig {
@@ -93,6 +104,7 @@ impl Default for KernelConfig {
             drain_grace: Duration::from_secs(2),
             callback_timeout: Duration::from_secs(30),
             limits: StreamLimits::default(),
+            plugin_limits: PluginLimits::default(),
         }
     }
 }
@@ -176,6 +188,7 @@ impl KernelBuilder {
         let loaders = Arc::new(LoaderTable::new());
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
+        let default_plugin_limits = self.config.plugin_limits;
         let nodes: Vec<Node> = self
             .plugins
             .into_iter()
@@ -185,6 +198,7 @@ impl KernelBuilder {
                     manifest: Arc::new(spec.manifest),
                     config: spec.config,
                     factory: spec.factory,
+                    limits: spec.limits.unwrap_or(default_plugin_limits),
                     instance_id: InstanceId::next(),
                     runtime: Mutex::new(NodeRuntime {
                         machine: StateMachine::new(name),
@@ -246,6 +260,7 @@ struct Node {
     manifest: Arc<Manifest>,
     config: Bytes,
     factory: Option<Arc<dyn PluginFactory>>,
+    limits: PluginLimits,
     instance_id: InstanceId,
     runtime: Mutex<NodeRuntime>,
 }
@@ -663,9 +678,9 @@ impl Inner {
                 return Err(self.fail(node, reason));
             }
         }
-        let slot = instance
-            .clone()
-            .map(|instance| InstanceSlot::new(n.instance_id, n.manifest.identity(), instance));
+        let slot = instance.clone().map(|instance| {
+            InstanceSlot::with_limits(n.instance_id, n.manifest.identity(), instance, n.limits)
+        });
         if let Some(slot) = &slot {
             self.router.attach_slot(slot);
         }
@@ -794,10 +809,11 @@ impl Inner {
         }
         let n = &self.nodes[node];
         let lazy = Arc::new(LazyInstance::new(Arc::downgrade(self), node));
-        let slot = InstanceSlot::new(
+        let slot = InstanceSlot::with_limits(
             n.instance_id,
             n.manifest.identity(),
             lazy.clone() as Arc<dyn Instance>,
+            n.limits,
         );
         self.router.attach_slot(&slot);
         {

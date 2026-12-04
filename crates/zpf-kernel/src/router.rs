@@ -23,12 +23,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::acl;
 use crate::error::{ErrorCode, Result, ZpfError};
@@ -63,6 +64,8 @@ pub struct Caller {
 #[derive(Debug, Clone, Default)]
 pub struct InvokeOpts {
     pub deadline: Option<Instant>,
+    /// 显式豁免目标槽位的默认超时（如契约标注 `@timeout(none)`）
+    pub no_deadline: bool,
     pub headers: std::collections::BTreeMap<String, String>,
     /// 缺省时由内核生成
     pub traceparent: Option<String>,
@@ -200,10 +203,53 @@ impl Drop for BorrowLease {
     }
 }
 
+struct InboundCancelSlot {
+    token: CancellationToken,
+    active: usize,
+}
+
+type InboundCancelMap = HashMap<(InstanceId, String), InboundCancelSlot>;
+
+/// 活跃入站调用的取消树守卫：正常完成时 `disarm()`；若因上游丢弃 Future、超时或排空被析构，
+/// 在释放锁后立即调用 `token.cancel()` 向全部关联在途下游调用与流级联传播取消。
+struct InboundCancelGuard {
+    table: Arc<Mutex<InboundCancelMap>>,
+    key: (InstanceId, String),
+    token: CancellationToken,
+    cancel_on_drop: bool,
+}
+
+impl InboundCancelGuard {
+    fn disarm(&mut self) {
+        self.cancel_on_drop = false;
+    }
+}
+
+impl Drop for InboundCancelGuard {
+    fn drop(&mut self) {
+        let should_cancel = {
+            let mut map = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut last = false;
+            if let Some(entry) = map.get_mut(&self.key) {
+                entry.active = entry.active.saturating_sub(1);
+                if entry.active == 0 {
+                    map.remove(&self.key);
+                    last = true;
+                }
+            }
+            self.cancel_on_drop && last
+        };
+        if should_cancel {
+            self.token.cancel();
+        }
+    }
+}
+
 pub struct Router {
     registry: Arc<Registry>,
     limits: StreamLimits,
     bindings: Arc<Mutex<Bindings>>,
+    active_inbound: Arc<Mutex<InboundCancelMap>>,
     next_handle: AtomicU64,
     /// 提供者返回 fatal 的 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
@@ -216,6 +262,8 @@ struct Prepared {
     guard: InFlightGuard,
     call: Call,
     deadline: Option<Instant>,
+    explicit_idle_timeout: Option<Duration>,
+    parent_cancel: Option<CancellationToken>,
     lease: BorrowLease,
     /// 目标是匿名对象时持有它，调用（或流）进行期间对象不会被释放
     object: Option<Arc<AnonGuard>>,
@@ -238,6 +286,7 @@ impl Router {
             registry,
             limits,
             bindings: Arc::new(Mutex::new(Bindings::default())),
+            active_inbound: Arc::new(Mutex::new(HashMap::new())),
             next_handle: AtomicU64::new(1),
             faults,
             runtime: Handle::try_current().ok(),
@@ -543,24 +592,58 @@ impl Router {
             guard,
             call,
             deadline,
+            explicit_idle_timeout: _,
+            parent_cancel,
             lease,
             object,
-        } = self.prepare(caller, handle, method, payload, codec, opts)?;
+        } = self.prepare(caller, handle, method, payload, codec, opts, false)?;
+        let max_payload_size = slot.limits().max_payload_size;
         let Some(instance) = slot.instance() else {
             return Err(unavailable_released(&slot));
         };
+        let mut inbound_guard = call
+            .meta
+            .traceparent
+            .as_deref()
+            .map(|tp| self.register_inbound_scope(slot.id(), tp));
         let result = tokio::select! {
             // 同时就绪时优先采用提供者的结果，不要把已经完成的调用误报成超时或取消
             biased;
-            result = instance.invoke(call) => result,
+            result = instance.invoke(call) => {
+                if let Some(g) = &mut inbound_guard {
+                    g.disarm();
+                }
+                result
+            }
             _ = sleep_until_opt(deadline) => Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
                 format!("调用 `{method}` 超过 deadline"),
             )),
+            _ = cancelled_opt(parent_cancel.as_ref()) => Err(ZpfError::new(
+                ErrorCode::Cancelled,
+                format!("上游调用已取消，级联取消 `{method}`"),
+            )),
             _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
+        drop(inbound_guard);
         // 仍然持有在途数时转移应答里的句柄：提供者排空结束之前它名下的条目不会被回收
-        let result = result.and_then(|reply| self.adopt_reply(caller, &slot, reply));
+        let result = result.and_then(|reply| {
+            let adopted = self.adopt_reply(caller, &slot, reply)?;
+            if adopted.payload.len() > max_payload_size {
+                for h in &adopted.handles {
+                    let _ = self.release(caller.instance, *h);
+                }
+                return Err(ZpfError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!(
+                        "调用 `{method}` 的应答载荷 {} 字节超过上限 {} 字节",
+                        adopted.payload.len(),
+                        max_payload_size
+                    ),
+                ));
+            }
+            Ok(adopted)
+        });
         drop(lease);
         // 先让上面被丢弃的 Future 通知提供者取消，再释放在途数
         drop(guard);
@@ -571,7 +654,7 @@ impl Router {
 
     /// 打开一条双向流，返回消费者一侧的端点。
     ///
-    /// 在途数从流打开计到两个端点都被释放；`deadline` 作用于整条流。
+    /// 在途数与打开流计数从流打开计到两个端点都被释放；流建立后按相邻帧最大空闲间隔监控超时。
     pub(crate) async fn open_stream(
         &self,
         caller: &Caller,
@@ -586,9 +669,11 @@ impl Router {
             guard,
             call,
             deadline,
+            explicit_idle_timeout,
+            parent_cancel,
             lease,
             object,
-        } = self.prepare(caller, handle, method, payload, codec, opts)?;
+        } = self.prepare(caller, handle, method, payload, codec, opts, true)?;
         let Some(instance) = slot.instance() else {
             return Err(unavailable_released(&slot));
         };
@@ -606,8 +691,14 @@ impl Router {
             fallback,
             (lease, guard, object),
         );
-        if let Some(deadline) = deadline {
-            control.abort_at(deadline);
+        if let Some(idle_timeout) = explicit_idle_timeout {
+            control.abort_on_idle(idle_timeout);
+        }
+        if let Some(parent) = parent_cancel.clone() {
+            control.abort_on_cancel(
+                parent,
+                ZpfError::new(ErrorCode::Cancelled, "上游调用已取消，级联终止流"),
+            );
         }
         let opened = tokio::select! {
             biased;
@@ -615,6 +706,10 @@ impl Router {
             _ = sleep_until_opt(deadline) => Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
                 format!("打开流 `{method}` 超过 deadline"),
+            )),
+            _ = cancelled_opt(parent_cancel.as_ref()) => Err(ZpfError::new(
+                ErrorCode::Cancelled,
+                format!("上游调用已取消，级联取消打开流 `{method}`"),
             )),
             _ = slot.cancel_token().cancelled() => Err(slot.cancel_error()),
         };
@@ -627,6 +722,7 @@ impl Router {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
         caller: &Caller,
@@ -635,6 +731,7 @@ impl Router {
         payload: Bytes,
         codec: Codec,
         opts: InvokeOpts,
+        is_stream: bool,
     ) -> Result<Prepared> {
         if method.starts_with('$') {
             return Err(ZpfError::new(
@@ -647,17 +744,57 @@ impl Router {
             validate_traceparent(tp)?;
         }
         acl::check_depth(opts.origin.len())?;
-        if opts.deadline.is_some_and(|d| d <= Instant::now()) {
+        let now = Instant::now();
+        if opts.deadline.is_some_and(|d| d <= now) {
             return Err(ZpfError::new(
                 ErrorCode::DeadlineExceeded,
                 "发起调用时 deadline 已经过期",
+            ));
+        }
+        let parent_cancel = self.lookup_parent_cancel(caller.instance, &opts);
+        if parent_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ZpfError::new(
+                ErrorCode::Cancelled,
+                format!("上游调用已取消，级联取消 `{method}`"),
             ));
         }
         let Admitted {
             slot,
             guard,
             object,
-        } = self.admit(caller, handle)?;
+        } = self.admit(caller, handle, is_stream)?;
+        let limits = slot.limits();
+        if payload.len() > limits.max_payload_size {
+            return Err(ZpfError::new(
+                ErrorCode::ResourceExhausted,
+                format!(
+                    "调用 `{method}` 的请求载荷 {} 字节超过上限 {} 字节",
+                    payload.len(),
+                    limits.max_payload_size
+                ),
+            ));
+        }
+        let (deadline, explicit_idle_timeout, meta_deadline) = if is_stream {
+            match opts.deadline {
+                Some(dl) => (Some(dl), Some(dl.saturating_duration_since(now)), None),
+                None if opts.no_deadline => (None, None, None),
+                None => (
+                    limits.default_deadline.map(|d| now + d),
+                    limits.default_deadline,
+                    None,
+                ),
+            }
+        } else {
+            let effective = match opts.deadline {
+                Some(dl) => Some(dl),
+                None if opts.no_deadline => None,
+                None => limits.default_deadline.map(|d| now + d),
+            };
+            (effective, None, effective)
+        };
         // 拿到在途数之后才传递句柄：提供者排空结束之前，转给它的句柄不会无人回收
         let (handles, lease) = self.pass_handles(caller, slot.id(), &opts.handles)?;
         let mut origin = opts.origin;
@@ -670,7 +807,7 @@ impl Router {
                 caller: Some(caller.plugin.clone()),
                 origin,
                 traceparent: Some(opts.traceparent.unwrap_or_else(new_traceparent)),
-                deadline: opts.deadline,
+                deadline: meta_deadline,
                 headers: opts.headers,
             },
             handles,
@@ -680,14 +817,80 @@ impl Router {
             slot,
             guard,
             call,
-            deadline: opts.deadline,
+            deadline,
+            explicit_idle_timeout,
+            parent_cancel,
             lease,
             object,
         })
     }
 
-    /// 解析句柄并在目标槽位登记在途数。
-    fn admit(&self, caller: &Caller, handle: u64) -> Result<Admitted> {
+    fn register_inbound_scope(
+        &self,
+        instance: InstanceId,
+        traceparent: &str,
+    ) -> InboundCancelGuard {
+        let key = (instance, traceparent.to_string());
+        let token = {
+            let mut map = self
+                .active_inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = map.entry(key.clone()).or_insert_with(|| InboundCancelSlot {
+                token: CancellationToken::new(),
+                active: 0,
+            });
+            entry.active += 1;
+            entry.token.clone()
+        };
+        InboundCancelGuard {
+            table: self.active_inbound.clone(),
+            key,
+            token,
+            cancel_on_drop: true,
+        }
+    }
+
+    fn lookup_parent_cancel(
+        &self,
+        caller: InstanceId,
+        opts: &InvokeOpts,
+    ) -> Option<CancellationToken> {
+        let map = self
+            .active_inbound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tp) = &opts.traceparent {
+            if let Some(slot) = map.get(&(caller, tp.clone())) {
+                return Some(slot.token.clone());
+            }
+        }
+        if !opts.origin.is_empty() {
+            let mut matched: Option<&CancellationToken> = None;
+            for ((inst, _), slot) in map.iter() {
+                if *inst == caller {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(&slot.token);
+                }
+            }
+            if let Some(token) = matched {
+                return Some(token.clone());
+            }
+        }
+        None
+    }
+
+    /// 解析句柄并在目标槽位登记在途数（以及流的 `open_streams` 计数）。
+    fn admit(&self, caller: &Caller, handle: u64, is_stream: bool) -> Result<Admitted> {
+        let enter_slot = |slot: &Arc<InstanceSlot>| {
+            if is_stream {
+                slot.enter_stream()
+            } else {
+                slot.enter()
+            }
+        };
         let target = {
             let bindings = self.lock_bindings();
             match bindings.map.get(&handle) {
@@ -697,7 +900,7 @@ impl Router {
         };
         match target {
             Target::Sticky(slot) => {
-                let guard = slot.enter()?;
+                let guard = enter_slot(&slot)?;
                 Ok(Admitted {
                     slot,
                     guard,
@@ -705,7 +908,7 @@ impl Router {
                 })
             }
             Target::Anonymous(object) => {
-                let guard = object.slot.enter()?;
+                let guard = enter_slot(&object.slot)?;
                 Ok(Admitted {
                     slot: object.slot.clone(),
                     guard,
@@ -718,7 +921,7 @@ impl Router {
                     let Some(entry) = self.registry.lookup_one(&query) else {
                         break;
                     };
-                    match entry.slot.enter() {
+                    match enter_slot(&entry.slot) {
                         Ok(guard) => {
                             return Ok(Admitted {
                                 slot: entry.slot.clone(),
@@ -726,6 +929,8 @@ impl Router {
                                 object: None,
                             })
                         }
+                        // 只在槽位正在离开（Unavailable）时重新挑选提供者；若该提供者仅达到并发上限（ResourceExhausted），直接返回错误而不盲目重绑
+                        Err(e) if e.code != ErrorCode::Unavailable => return Err(e),
                         Err(e) => last = Some(e),
                     }
                 }
@@ -791,6 +996,13 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
+async fn cancelled_opt(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// 生成 W3C Trace Context 格式的 `traceparent`。M1 只保证格式合法、同一进程内不重复。
 fn new_traceparent() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -812,9 +1024,10 @@ mod tests {
 
     use super::*;
     use crate::ids::InterfaceReq;
+    use crate::instance::Instance;
     use crate::registry::Registry;
     use crate::selector::Selector;
-    use crate::slot::DrainOutcome;
+    use crate::slot::{DrainOutcome, PluginLimits};
     use crate::stream::Frame;
     use crate::testutil::{fp, mock_slot_from, plugin_id, MockInstance};
 
@@ -2355,5 +2568,317 @@ mod tests {
             );
             assert!(tp.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_deadline_applies_unless_no_deadline_is_set() {
+        let h = harness();
+        let mock = Arc::new(MockInstance::new("demo.slow").with_delay(Duration::from_secs(10)));
+        let slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            plugin_id("demo.slow"),
+            mock.clone() as Arc<dyn Instance>,
+            PluginLimits {
+                default_deadline: Some(Duration::from_secs(3)),
+                ..PluginLimits::default()
+            },
+        );
+        h.registry
+            .register(
+                slot.id(),
+                crate::ids::InterfaceId::parse("test.echo/echo@1.0.0").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        h.registry.publish(&slot);
+        h.router.attach_slot(&slot);
+
+        let c = caller("demo.caller");
+        let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
+
+        // 未指定 deadline 时自动套用槽位 3s 默认超时
+        let err = h
+            .router
+            .invoke(
+                &c,
+                target,
+                "sleep",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect_err("应触发默认 deadline");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+
+        // `no_deadline = true`（对应 @timeout(none)）豁免默认超时，10s 后正常返回
+        let ok = h
+            .router
+            .invoke(
+                &c,
+                target,
+                "sleep",
+                Bytes::from_static(b"approved"),
+                Codec::Raw,
+                InvokeOpts {
+                    no_deadline: true,
+                    ..InvokeOpts::default()
+                },
+            )
+            .await
+            .expect("no_deadline 应豁免默认超时");
+        assert_eq!(ok.payload, Bytes::from_static(b"demo.slow:approved"));
+    }
+
+    #[tokio::test]
+    async fn max_payload_size_rejects_oversized_request_and_reply_without_leaking_handles() {
+        let h = harness();
+        let mock = Arc::new(MockInstance::new("demo.tiny"));
+        let slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            plugin_id("demo.tiny"),
+            mock.clone() as Arc<dyn Instance>,
+            PluginLimits {
+                max_payload_size: 16,
+                default_deadline: None,
+                ..PluginLimits::default()
+            },
+        );
+        h.registry
+            .register(
+                slot.id(),
+                crate::ids::InterfaceId::parse("test.echo/echo@1.0.0").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        h.registry.publish(&slot);
+        h.router.attach_slot(&slot);
+
+        let c = caller("demo.caller");
+        let target = h.router.bind(&c, query(), BindMode::Rebindable).unwrap();
+
+        // 1. 请求载荷超过 16 字节：在进入实例之前拒绝
+        let req_err = h
+            .router
+            .invoke(
+                &c,
+                target,
+                "echo",
+                Bytes::from(vec![b'x'; 17]),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect_err("超大请求载荷应返回 ResourceExhausted");
+        assert_eq!(req_err.code, ErrorCode::ResourceExhausted);
+        assert!(mock.last_call.lock().unwrap().is_none());
+
+        // 2. 请求载荷合法（12 字节），但应答拼上 `"demo.tiny:"` 后为 22 字节超过 16 字节，
+        //    且提供者在应答里附带了匿名能力句柄：拒绝应答的同时必须把该句柄释放干净（触发 $release）
+        let anon = h.router.register_anonymous(&as_caller(&slot), 42).unwrap();
+        mock.reply_handles.lock().unwrap().push(anon);
+        let reply_err = h
+            .router
+            .invoke(
+                &c,
+                target,
+                "echo",
+                Bytes::from_static(b"twelve-bytes"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect_err("超大应答载荷应返回 ResourceExhausted");
+        assert_eq!(reply_err.code, ErrorCode::ResourceExhausted);
+        assert_eq!(wait_releases(&mock, 1).await, vec![42]);
+        assert_eq!(h.router.handle_count(), 1, "只剩 target 自身一个绑定");
+    }
+
+    #[tokio::test]
+    async fn cancelling_upstream_call_cascades_to_downstream_invoke_and_stream() {
+        struct RelayInstance {
+            router: Arc<Router>,
+            self_id: Mutex<Option<Caller>>,
+            leaf_handle: u64,
+            downstream_entered: tokio::sync::Notify,
+            downstream_invoke_result: Mutex<Option<ErrorCode>>,
+            downstream_stream_error: Mutex<Option<ErrorCode>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::instance::Instance for RelayInstance {
+            async fn init(&self, _: Bytes) -> Result<()> {
+                Ok(())
+            }
+            async fn start(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn stop(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn invoke(&self, call: Call) -> Result<Reply> {
+                let me = self.self_id.lock().unwrap().clone().unwrap();
+                let tp = call.meta.traceparent.clone();
+                let origin = call.meta.origin.clone();
+                let mut stream = self
+                    .router
+                    .open_stream(
+                        &me,
+                        self.leaf_handle,
+                        "echo",
+                        Bytes::new(),
+                        Codec::Raw,
+                        InvokeOpts {
+                            traceparent: tp.clone(),
+                            origin: origin.clone(),
+                            ..InvokeOpts::default()
+                        },
+                    )
+                    .await?;
+                let router = self.router.clone();
+                let leaf = self.leaf_handle;
+                let entered = &self.downstream_entered;
+                // 在独立任务里持有下游调用与流（模拟尚未在中间层代码里手动转发取消的情形），
+                // 验证内核路由层直接沿 traceparent 取消树级联终止下游调用与流！
+                let (done_tx, done_rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let invoke_fut = router.invoke(
+                        &me,
+                        leaf,
+                        "sleep",
+                        Bytes::new(),
+                        Codec::Raw,
+                        InvokeOpts {
+                            traceparent: tp,
+                            origin,
+                            ..InvokeOpts::default()
+                        },
+                    );
+                    let stream_fut = async {
+                        match stream.rx.recv().await {
+                            Some(Frame::Error(e)) => e.code,
+                            other => panic!("期望流收到级联取消错误帧，实际: {other:?}"),
+                        }
+                    };
+                    let (inv_res, stream_code) = tokio::join!(invoke_fut, stream_fut);
+                    let _ = done_tx.send((inv_res.unwrap_err().code, stream_code));
+                });
+                // 稍等让下游任务进入 router.invoke
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                entered.notify_one();
+                let (inv_code, stream_code) = done_rx.await.unwrap();
+                *self.downstream_invoke_result.lock().unwrap() = Some(inv_code);
+                *self.downstream_stream_error.lock().unwrap() = Some(stream_code);
+                Err(ZpfError::new(inv_code, "downstream cancelled"))
+            }
+            async fn open_stream(&self, _: Call, _: StreamEnd) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        let registry = Arc::new(Registry::new());
+        let (tx, _faults) = mpsc::unbounded_channel();
+        let router = Arc::new(Router::new(registry.clone(), StreamLimits::default(), tx));
+
+        // 下游提供者 demo.c：一元调用挂起 60s，流打开后保持静默挂起
+        let leaf_mock = Arc::new(MockInstance::new("demo.c").with_delay(Duration::from_secs(60)));
+        let leaf_slot = InstanceSlot::new(
+            InstanceId::next(),
+            plugin_id("demo.c"),
+            leaf_mock.clone() as Arc<dyn Instance>,
+        );
+        registry
+            .register(
+                leaf_slot.id(),
+                crate::ids::InterfaceId::parse("test.leaf/svc@1.0.0").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        registry.publish(&leaf_slot);
+        router.attach_slot(&leaf_slot);
+
+        let relay_id = InstanceId::next();
+        let relay_caller = Caller {
+            plugin: plugin_id("demo.b"),
+            instance: relay_id,
+        };
+        let leaf_query = Query {
+            publisher: fp(),
+            req: InterfaceReq::parse("test.leaf/svc@^1").unwrap(),
+            selector: Selector::default(),
+        };
+        let leaf_handle = router
+            .bind(&relay_caller, leaf_query, BindMode::Rebindable)
+            .unwrap();
+
+        let relay = Arc::new(RelayInstance {
+            router: router.clone(),
+            self_id: Mutex::new(Some(relay_caller.clone())),
+            leaf_handle,
+            downstream_entered: tokio::sync::Notify::new(),
+            downstream_invoke_result: Mutex::new(None),
+            downstream_stream_error: Mutex::new(None),
+        });
+        let relay_slot = InstanceSlot::new(
+            relay_id,
+            relay_caller.plugin.clone(),
+            relay.clone() as Arc<dyn Instance>,
+        );
+        registry
+            .register(
+                relay_slot.id(),
+                crate::ids::InterfaceId::parse("test.mid/svc@1.0.0").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        registry.publish(&relay_slot);
+        router.attach_slot(&relay_slot);
+
+        let entry_caller = caller("demo.a");
+        let mid_query = Query {
+            publisher: fp(),
+            req: InterfaceReq::parse("test.mid/svc@^1").unwrap(),
+            selector: Selector::default(),
+        };
+        let mid_handle = router
+            .bind(&entry_caller, mid_query, BindMode::Rebindable)
+            .unwrap();
+
+        // demo.a 发起对 demo.b 的调用，待 demo.b 已派生对 demo.c 的调用和流后，直接丢弃上游 Future！
+        let router_for_a = router.clone();
+        let upstream_task = tokio::spawn(async move {
+            router_for_a
+                .invoke(
+                    &entry_caller,
+                    mid_handle,
+                    "work",
+                    Bytes::new(),
+                    Codec::Raw,
+                    InvokeOpts::default(),
+                )
+                .await
+        });
+        relay.downstream_entered.notified().await;
+        assert_eq!(leaf_slot.inflight(), 2, "demo.c 上同时有 1 个调用和 1 条流");
+        assert_eq!(leaf_slot.open_streams(), 1);
+
+        // 取消上游 demo.a -> demo.b 的 Future
+        upstream_task.abort();
+        let _ = upstream_task.await;
+
+        // 验证 demo.b 后台任务里的下游 invoke 与 stream 在百毫秒内收到内核级联 Cancelled！
+        for _ in 0..100 {
+            if leaf_slot.inflight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(leaf_slot.inflight(), 0, "下游在途调用与流应已被级联回收");
+        assert_eq!(leaf_slot.open_streams(), 0);
+        assert_eq!(
+            leaf_mock.cancelled.load(SeqCst),
+            1,
+            "最末端提供者收到取消信号"
+        );
     }
 }

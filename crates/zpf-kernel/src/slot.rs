@@ -34,10 +34,37 @@ impl fmt::Display for InstanceId {
     }
 }
 
+/// 07 章第 5 节默认资源限额常量。
+pub const DEFAULT_MAX_INFLIGHT: usize = 1024;
+pub const DEFAULT_MAX_OPEN_STREAMS: usize = 256;
+pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 16 * 1024 * 1024;
+pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(60);
+
+/// 单个插件实例生效的并发、载荷与默认超时限额。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginLimits {
+    pub max_inflight: usize,
+    pub max_open_streams: usize,
+    pub max_payload_size: usize,
+    pub default_deadline: Option<Duration>,
+}
+
+impl Default for PluginLimits {
+    fn default() -> Self {
+        Self {
+            max_inflight: DEFAULT_MAX_INFLIGHT,
+            max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
+            max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
+            default_deadline: Some(DEFAULT_CALL_DEADLINE),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Load {
     accepting: bool,
     inflight: usize,
+    streams: usize,
 }
 
 /// 排空结果。
@@ -57,6 +84,7 @@ pub struct InstanceSlot {
     /// 卸载时由内核取走（[`InstanceSlot::release_instance`]）。槽位本身会被注册表条目、
     /// sticky 句柄等继续持有，但实例不应该因此活得比 `Unloaded` 更久。
     instance: Mutex<Option<Arc<dyn Instance>>>,
+    limits: PluginLimits,
     load: watch::Sender<Load>,
     cancel: CancellationToken,
     cancel_reason: Mutex<Option<ZpfError>>,
@@ -68,6 +96,7 @@ impl fmt::Debug for InstanceSlot {
             .field("id", &self.id)
             .field("plugin", &self.plugin.to_string())
             .field("inflight", &self.inflight())
+            .field("open_streams", &self.open_streams())
             .field("accepting", &self.is_accepting())
             .finish()
     }
@@ -75,14 +104,33 @@ impl fmt::Debug for InstanceSlot {
 
 impl InstanceSlot {
     pub fn new(id: InstanceId, plugin: PluginId, instance: Arc<dyn Instance>) -> Arc<Self> {
+        Self::with_limits(
+            id,
+            plugin,
+            instance,
+            PluginLimits {
+                default_deadline: None,
+                ..PluginLimits::default()
+            },
+        )
+    }
+
+    pub fn with_limits(
+        id: InstanceId,
+        plugin: PluginId,
+        instance: Arc<dyn Instance>,
+        limits: PluginLimits,
+    ) -> Arc<Self> {
         let (load, _) = watch::channel(Load {
             accepting: true,
             inflight: 0,
+            streams: 0,
         });
         Arc::new(Self {
             id,
             plugin,
             instance: Mutex::new(Some(instance)),
+            limits,
             load,
             cancel: CancellationToken::new(),
             cancel_reason: Mutex::new(None),
@@ -95,6 +143,10 @@ impl InstanceSlot {
 
     pub fn plugin(&self) -> &PluginId {
         &self.plugin
+    }
+
+    pub fn limits(&self) -> PluginLimits {
+        self.limits
     }
 
     /// 取得实例。实例已经被 [`InstanceSlot::release_instance`] 释放后返回 `None`。
@@ -153,23 +205,69 @@ impl InstanceSlot {
         self.load.borrow().inflight
     }
 
-    /// 登记一次调用或一条流。槽位已停止接受时返回 `Unavailable`。
+    pub fn open_streams(&self) -> usize {
+        self.load.borrow().streams
+    }
+
+    /// 登记一次一元调用。槽位已停止接受返回 `Unavailable`；达到 `max_inflight` 返回 `ResourceExhausted`。
     pub fn enter(self: &Arc<Self>) -> Result<InFlightGuard> {
+        self.enter_inner(false)
+    }
+
+    /// 登记一条双向流（同时计入 `inflight` 与 `open_streams`）。
+    pub fn enter_stream(self: &Arc<Self>) -> Result<InFlightGuard> {
+        self.enter_inner(true)
+    }
+
+    fn enter_inner(self: &Arc<Self>, is_stream: bool) -> Result<InFlightGuard> {
+        let mut reject: Option<ZpfError> = None;
         let admitted = self.load.send_if_modified(|load| {
-            if load.accepting {
-                load.inflight += 1;
-                true
-            } else {
-                false
+            if !load.accepting {
+                reject = Some(ZpfError::new(
+                    ErrorCode::Unavailable,
+                    format!("插件 {} 正在停止或已离开", self.plugin),
+                ));
+                return false;
             }
+            if load.inflight >= self.limits.max_inflight {
+                reject = Some(
+                    ZpfError::new(
+                        ErrorCode::ResourceExhausted,
+                        format!(
+                            "插件 {} 的在途调用数已达上限 {}",
+                            self.plugin, self.limits.max_inflight
+                        ),
+                    )
+                    .with_retryable(true),
+                );
+                return false;
+            }
+            if is_stream && load.streams >= self.limits.max_open_streams {
+                reject = Some(
+                    ZpfError::new(
+                        ErrorCode::ResourceExhausted,
+                        format!(
+                            "插件 {} 同时打开的流数已达上限 {}",
+                            self.plugin, self.limits.max_open_streams
+                        ),
+                    )
+                    .with_retryable(true),
+                );
+                return false;
+            }
+            load.inflight += 1;
+            if is_stream {
+                load.streams += 1;
+            }
+            true
         });
         if admitted {
-            Ok(InFlightGuard { slot: self.clone() })
+            Ok(InFlightGuard {
+                slot: self.clone(),
+                is_stream,
+            })
         } else {
-            Err(ZpfError::new(
-                ErrorCode::Unavailable,
-                format!("插件 {} 正在停止或已离开", self.plugin),
-            ))
+            Err(reject.expect("未准入时必记录原因"))
         }
     }
 
@@ -207,9 +305,11 @@ impl InstanceSlot {
     }
 }
 
-/// 在途计数守卫。丢弃时在途数减 1。
+/// 在途计数守卫。丢弃时在途数（及流计数）减 1。
+#[derive(Debug)]
 pub struct InFlightGuard {
     slot: Arc<InstanceSlot>,
+    is_stream: bool,
 }
 
 impl InFlightGuard {
@@ -220,14 +320,20 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.slot.load.send_modify(|load| load.inflight -= 1);
+        let is_stream = self.is_stream;
+        self.slot.load.send_modify(|load| {
+            load.inflight -= 1;
+            if is_stream {
+                load.streams -= 1;
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::mock_slot;
+    use crate::testutil::{mock_slot, plugin_id, MockInstance};
 
     #[tokio::test]
     async fn enter_counts_and_guard_drop_releases() {
@@ -247,7 +353,7 @@ mod tests {
         let (_mock, slot) = mock_slot("a");
         slot.close();
         assert!(!slot.is_accepting());
-        let err = slot.enter().err().expect("应当被拒绝");
+        let err = slot.enter().expect_err("应当被拒绝");
         assert_eq!(err.code, ErrorCode::Unavailable);
         assert!(err.retryable);
     }
@@ -354,5 +460,43 @@ mod tests {
         let b = InstanceId::next();
         assert!(b > a);
         assert_eq!(a.to_string(), format!("#{}", a.0));
+    }
+
+    #[tokio::test]
+    async fn limits_enforce_max_inflight_and_max_open_streams() {
+        let mock = Arc::new(MockInstance::new("demo.limited"));
+        let slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            plugin_id("demo.limited"),
+            mock as Arc<dyn Instance>,
+            PluginLimits {
+                max_inflight: 3,
+                max_open_streams: 1,
+                max_payload_size: 4096,
+                default_deadline: Some(Duration::from_secs(60)),
+            },
+        );
+        let s1 = slot.enter_stream().expect("第 1 条流允许打开");
+        assert_eq!((slot.inflight(), slot.open_streams()), (1, 1));
+
+        let err_stream = slot
+            .enter_stream()
+            .expect_err("超出 max_open_streams 应被拒绝");
+        assert_eq!(err_stream.code, ErrorCode::ResourceExhausted);
+        assert!(err_stream.retryable);
+
+        let u1 = slot.enter().expect("一元调用共享剩余 inflight 配额");
+        let u2 = slot.enter().expect("达到 max_inflight = 3");
+        assert_eq!((slot.inflight(), slot.open_streams()), (3, 1));
+
+        let err_inflight = slot.enter().expect_err("超出 max_inflight 应被拒绝");
+        assert_eq!(err_inflight.code, ErrorCode::ResourceExhausted);
+        assert!(err_inflight.retryable);
+
+        drop(s1);
+        assert_eq!((slot.inflight(), slot.open_streams()), (2, 0));
+        let s2 = slot.enter_stream().expect("释放后可再次打开流");
+        drop((u1, u2, s2));
+        assert_eq!((slot.inflight(), slot.open_streams()), (0, 0));
     }
 }
