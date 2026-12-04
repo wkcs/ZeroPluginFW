@@ -31,7 +31,7 @@ use super::dynamic::{artifact_path, DynamicFactory};
 use super::HOST_TARGET;
 use crate::contract::ContractRegistry;
 use crate::error::{ConfigError, ErrorCode, ZpfError};
-use crate::grants::{effective_permissions_toml, grant_for, paths_for};
+use crate::grants::{compute_kernel_permissions, effective_permissions_toml, grant_for, paths_for};
 use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec};
 use crate::manifest::{LoaderKind, Manifest};
 use crate::profile::{AppProfile, KernelSection, PluginRequest};
@@ -164,8 +164,11 @@ impl Boot {
         }) = self.pre_resolved
         {
             let config = kernel_config(&profile.kernel, &file)?;
+            let host_requires = profile.resolve_host_requires(&file)?;
             let base_plugin_limits = config.plugin_limits;
-            let mut builder = Kernel::builder().config(config);
+            let mut builder = Kernel::builder()
+                .config(config)
+                .with_host_requires(host_requires);
             if let Some(contracts) = self.contracts {
                 builder = builder.contracts(contracts);
             }
@@ -196,13 +199,16 @@ impl Boot {
             })?;
         let profile = AppProfile::parse(&text, &file)?;
         let config = kernel_config(&profile.kernel, &file)?;
+        let host_requires = profile.resolve_host_requires(&file)?;
         let base_plugin_limits = config.plugin_limits;
         if let Some(lockfile) = &profile.kernel.lockfile {
             tracing::warn!("直接引导模式未挂载 zpf-plan，忽略 [kernel] lockfile = `{lockfile}`");
         }
         let requests = profile.plugin_requests(&file)?;
 
-        let mut builder = Kernel::builder().config(config);
+        let mut builder = Kernel::builder()
+            .config(config)
+            .with_host_requires(host_requires);
         if let Some(contracts) = self.contracts {
             builder = builder.contracts(contracts);
         }
@@ -425,7 +431,11 @@ fn plugin_spec(
             PluginSpec::new(manifest, factory)
         }
     };
-    spec = spec.with_config(config);
+    let granted = grant_for(&profile.grants, &identity.name, &identity.publisher);
+    let kernel_perms = compute_kernel_permissions(&plugin.manifest.permissions, &granted);
+    spec = spec
+        .with_config(config)
+        .with_kernel_permissions(kernel_perms);
     if let Some(limits) = custom_limits {
         spec = spec.with_limits(limits);
     }

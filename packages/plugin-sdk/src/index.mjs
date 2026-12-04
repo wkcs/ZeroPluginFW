@@ -130,6 +130,10 @@ export class HostContext {
     this.#config = bytes;
   }
 
+  _setPluginId(id) {
+    this.#pluginId = String(id);
+  }
+
   _boundServers() {
     return this.#boundServers;
   }
@@ -615,7 +619,9 @@ export async function runPluginSession({
     return;
   }
 
-  ctx = new HostContext(conn, helloRes.plugin_id ?? pluginId);
+  if (helloRes.plugin_id) {
+    ctx._setPluginId(helloRes.plugin_id);
+  }
   conn.setNegotiatedParams({
     codec: helloRes.codec,
     maxFrameSize: Number(helloRes.max_frame_size ?? conn.maxFrameSize),

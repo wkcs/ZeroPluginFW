@@ -41,8 +41,10 @@ zpf-source-git.workspace = true
 zpf-source-http.workspace = true
 
 [dev-dependencies]
+tar.workspace = true
 zpf-conformance = { path = "../zpf-conformance" }
 zpf-contract.workspace = true
+zstd.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

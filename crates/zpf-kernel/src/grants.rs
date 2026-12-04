@@ -50,12 +50,52 @@ pub(crate) fn paths_for(
     })
 }
 
+/// 内核自身在路由与生命周期层强制执行的权限开关（07 章第 3.2 & 4 节：无论 native 还是沙箱运行时均强制生效）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelPermissions {
+    /// `kernel.manage`：允许调用 `zpf.kernel/lifecycle` 的管理操作。
+    pub kernel_manage: bool,
+    /// `host.stdio`：允许独占宿主进程 stdio（全局最多一个活跃持有者）。
+    pub host_stdio: bool,
+    /// `host.tty`：允许访问宿主终端尺寸与信号转发。
+    pub host_tty: bool,
+}
+
+fn has_named_perm(table: &toml::Table, group: &str, item: &str) -> bool {
+    if let Some(arr) = table.get(group).and_then(toml::Value::as_array) {
+        if arr.iter().any(|v| v.as_str() == Some(item)) {
+            return true;
+        }
+    }
+    if let Some(sub) = table.get(group).and_then(toml::Value::as_table) {
+        if sub.get(item).and_then(toml::Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    let dotted = format!("{group}.{item}");
+    table.get(&dotted).and_then(toml::Value::as_bool) == Some(true)
+}
+
+/// 计算 `declared ∩ granted` 得到的内核级生效权限。
+pub fn compute_kernel_permissions(
+    declared: &toml::Table,
+    granted: &toml::Table,
+) -> KernelPermissions {
+    KernelPermissions {
+        kernel_manage: has_named_perm(declared, "kernel", "manage")
+            && has_named_perm(granted, "kernel", "manage"),
+        host_stdio: has_named_perm(declared, "host", "stdio")
+            && has_named_perm(granted, "host", "stdio"),
+        host_tty: has_named_perm(declared, "host", "tty") && has_named_perm(granted, "host", "tty"),
+    }
+}
+
 /// 找出这个插件的授予表。
 ///
 /// 键用 [`parse_plugin_key`] 解析。先按插件名匹配；键里有短指纹时，还得对上发布者指纹。
 /// 没有相符条目时返回空表（调用方仍然会补上 `$PLUGIN_DATA`）。
 /// 同名时，短指纹相符的条目优先于只写插件名的条目。
-pub(crate) fn grant_for(
+pub fn grant_for(
     grants: &BTreeMap<String, toml::Table>,
     name: &str,
     publisher: &str,

@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acl;
 use crate::error::{ErrorCode, Result, ZpfError};
+use crate::grants::KernelPermissions;
 use crate::ids::PluginId;
 use crate::instance::{validate_headers, Call, Codec, Metadata, Reply};
 use crate::registry::{Entry, Query, Registry};
@@ -96,9 +97,19 @@ impl HandleArg {
 #[derive(Clone)]
 enum Target {
     Rebindable(Query),
-    Sticky(Arc<InstanceSlot>),
+    Sticky(Arc<InstanceSlot>, Option<(String, String)>),
     /// 匿名服务。同一个对象的所有条目（含 borrow 临时条目）共享同一个守卫。
     Anonymous(Arc<AnonGuard>),
+}
+
+impl Target {
+    fn pkg_iface(&self) -> Option<(String, String)> {
+        match self {
+            Self::Rebindable(q) => Some((q.req.package.clone(), q.req.interface.clone())),
+            Self::Sticky(_, info) => info.clone(),
+            Self::Anonymous(_) => None,
+        }
+    }
 }
 
 struct Binding {
@@ -116,6 +127,8 @@ struct Bindings {
     closed_owners: HashSet<InstanceId>,
     /// 实例的槽位，`register_anonymous` 用它找到提供者自己
     slots: HashMap<InstanceId, Weak<InstanceSlot>>,
+    /// 每个调用方实例的生效内核权限 `(KernelPermissions, is_kernel_internal)`。
+    caller_acl: HashMap<InstanceId, (KernelPermissions, bool)>,
 }
 
 /// 匿名对象的生命周期守卫。
@@ -349,6 +362,21 @@ impl Router {
         Ok(handle)
     }
 
+    /// 登记或更新实例的内核级权限与是否属于内核内部上下文。
+    pub(crate) fn set_caller_acl(
+        &self,
+        instance: InstanceId,
+        perms: KernelPermissions,
+        is_kernel_internal: bool,
+    ) {
+        let mut bindings = self.lock_bindings();
+        if !bindings.closed_owners.contains(&instance) {
+            bindings
+                .caller_acl
+                .insert(instance, (perms, is_kernel_internal));
+        }
+    }
+
     /// 为 `caller` 创建一个 ServiceRef。当前没有任何匹配的提供者时返回 `NotFound`。
     pub(crate) fn bind(&self, caller: &Caller, query: Query, mode: BindMode) -> Result<u64> {
         let entry = self.registry.lookup_one(&query).ok_or_else(|| {
@@ -359,14 +387,29 @@ impl Router {
         })?;
         let target = match mode {
             BindMode::Rebindable => Target::Rebindable(query),
-            BindMode::Sticky => Target::Sticky(entry.slot.clone()),
+            BindMode::Sticky => Target::Sticky(
+                entry.slot.clone(),
+                Some((
+                    entry.interface.package.clone(),
+                    entry.interface.interface.clone(),
+                )),
+            ),
         };
         self.insert(caller.instance, target)
     }
 
     /// 绑定到某个具体的提供者（用于 ServiceSet 的成员），总是 `Sticky`。
     pub(crate) fn bind_entry(&self, caller: &Caller, entry: &Arc<Entry>) -> Result<u64> {
-        self.insert(caller.instance, Target::Sticky(entry.slot.clone()))
+        self.insert(
+            caller.instance,
+            Target::Sticky(
+                entry.slot.clone(),
+                Some((
+                    entry.interface.package.clone(),
+                    entry.interface.interface.clone(),
+                )),
+            ),
+        )
     }
 
     fn insert(&self, owner: InstanceId, target: Target) -> Result<u64> {
@@ -412,6 +455,7 @@ impl Router {
             let mut bindings = self.lock_bindings();
             bindings.closed_owners.insert(owner);
             bindings.slots.remove(&owner);
+            bindings.caller_acl.remove(&owner);
             let handles: Vec<u64> = bindings
                 .map
                 .iter()
@@ -765,7 +809,7 @@ impl Router {
             slot,
             guard,
             object,
-        } = self.admit(caller, handle, is_stream)?;
+        } = self.admit(caller, handle, method, is_stream)?;
         let limits = slot.limits();
         if payload.len() > limits.max_payload_size {
             return Err(ZpfError::new(
@@ -882,8 +926,14 @@ impl Router {
         None
     }
 
-    /// 解析句柄并在目标槽位登记在途数（以及流的 `open_streams` 计数）。
-    fn admit(&self, caller: &Caller, handle: u64, is_stream: bool) -> Result<Admitted> {
+    /// 解析句柄、执行方法级内核 ACL 检查，并在目标槽位登记在途数（以及流的 `open_streams` 计数）。
+    fn admit(
+        &self,
+        caller: &Caller,
+        handle: u64,
+        method: &str,
+        is_stream: bool,
+    ) -> Result<Admitted> {
         let enter_slot = |slot: &Arc<InstanceSlot>| {
             if is_stream {
                 slot.enter_stream()
@@ -891,15 +941,28 @@ impl Router {
                 slot.enter()
             }
         };
-        let target = {
+        let (target, caller_perms, is_kernel_internal) = {
             let bindings = self.lock_bindings();
+            let (perms, internal) = bindings
+                .caller_acl
+                .get(&caller.instance)
+                .copied()
+                .unwrap_or((KernelPermissions::default(), false));
             match bindings.map.get(&handle) {
-                Some(b) if b.owner == caller.instance => b.target.clone(),
+                Some(b) if b.owner == caller.instance => (b.target.clone(), perms, internal),
                 _ => return Err(invalid_handle(handle)),
             }
         };
+        let target_iface = target.pkg_iface();
+        acl::check_target_invocation(
+            &caller.plugin.name,
+            caller_perms,
+            is_kernel_internal,
+            target_iface.as_ref(),
+            method,
+        )?;
         match target {
-            Target::Sticky(slot) => {
+            Target::Sticky(slot, _) => {
                 let guard = enter_slot(&slot)?;
                 Ok(Admitted {
                     slot,

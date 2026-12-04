@@ -61,8 +61,13 @@ pub struct InterfaceKey {
 
 impl InterfaceKey {
     pub fn new(publisher: &str, id: &InterfaceId) -> Self {
+        let owner_pub = if id.package == crate::manifest::KERNEL_PACKAGE {
+            ""
+        } else {
+            publisher
+        };
         Self {
-            publisher: publisher.to_string(),
+            publisher: owner_pub.to_string(),
             package: id.package.clone(),
             interface: id.interface.clone(),
             major: id.major(),
@@ -116,6 +121,7 @@ pub enum RegistryEvent {
 
 struct Pending {
     id: RegistrationId,
+    owner_publisher: Option<String>,
     interface: InterfaceId,
     attrs: BTreeMap<String, String>,
     priority: i64,
@@ -202,9 +208,20 @@ impl Registry {
     /// `zpf.fingerprint`（64 位小写十六进制）与 `zpf.contract-tree`。后两者由 `HostCtx::register`
     /// 取走并交给 `ContractRegistry` 校验；这里即使收到也只做格式检查，**不保存**，
     /// 所以它们不会出现在注册表条目或查找结果里。
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         instance: InstanceId,
+        interface: InterfaceId,
+        attrs: BTreeMap<String, String>,
+    ) -> Result<RegistrationId> {
+        self.register_owned(instance, None, interface, attrs)
+    }
+
+    pub(crate) fn register_owned(
+        &self,
+        instance: InstanceId,
+        owner_publisher: Option<String>,
         interface: InterfaceId,
         attrs: BTreeMap<String, String>,
     ) -> Result<RegistrationId> {
@@ -235,9 +252,12 @@ impl Registry {
             inner.next_reg += 1;
             let id = inner.next_reg;
             attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+            let key_pub = owner_publisher
+                .as_deref()
+                .unwrap_or(&slot.plugin().publisher);
             let entry = Arc::new(Entry {
                 reg_id: id,
-                key: InterfaceKey::new(&slot.plugin().publisher, &interface),
+                key: InterfaceKey::new(key_pub, &interface),
                 interface,
                 plugin: slot.plugin().clone(),
                 slot,
@@ -254,6 +274,7 @@ impl Registry {
         let id = inner.next_reg;
         inner.pending.entry(instance).or_default().push(Pending {
             id,
+            owner_publisher,
             interface,
             attrs,
             priority,
@@ -263,18 +284,21 @@ impl Registry {
 
     /// 懒激活插件在启动期预发布清单中静态声明的 `[[provides]]`。
     /// 预发布条目立即可被查找；待首次调用触发激活完成后由 [`Registry::promote_prepublished`] 转正。
-    pub(crate) fn prepublish(
+    pub(crate) fn prepublish_with_owner(
         &self,
         slot: &Arc<InstanceSlot>,
         provides: &[crate::manifest::Provide],
+        manifest: Option<&crate::manifest::Manifest>,
     ) -> Result<usize> {
         let mut prepared = Vec::with_capacity(provides.len());
         for p in provides {
             let interface = p
                 .id()
                 .map_err(|m| ZpfError::new(ErrorCode::InvalidArgument, m))?;
+            let owner_pub = manifest
+                .and_then(|m| crate::acl::resolve_interface_owner_publisher(m, &interface).ok());
             let (attrs, priority) = sanitize_attrs(p.attributes.clone())?;
-            prepared.push((interface, attrs, priority));
+            prepared.push((owner_pub, interface, attrs, priority));
         }
         let mut inner = self.inner.lock().unwrap();
         if inner.published_instances.contains_key(&slot.id()) {
@@ -284,14 +308,15 @@ impl Registry {
         let activated = inner.next_activation;
         let mut reg_ids = HashSet::with_capacity(prepared.len());
         let mut added = Vec::with_capacity(prepared.len());
-        for (interface, mut attrs, priority) in prepared {
+        for (owner_pub, interface, mut attrs, priority) in prepared {
             inner.next_reg += 1;
             let id = inner.next_reg;
             reg_ids.insert(id);
             attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+            let key_pub = owner_pub.as_deref().unwrap_or(&slot.plugin().publisher);
             let entry = Arc::new(Entry {
                 reg_id: id,
-                key: InterfaceKey::new(&slot.plugin().publisher, &interface),
+                key: InterfaceKey::new(key_pub, &interface),
                 interface,
                 plugin: slot.plugin().clone(),
                 slot: slot.clone(),
@@ -344,9 +369,13 @@ impl Registry {
         for p in pending {
             let mut attrs = p.attrs;
             attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+            let key_pub = p
+                .owner_publisher
+                .as_deref()
+                .unwrap_or(&slot.plugin().publisher);
             let entry = Arc::new(Entry {
                 reg_id: p.id,
-                key: InterfaceKey::new(&slot.plugin().publisher, &p.interface),
+                key: InterfaceKey::new(key_pub, &p.interface),
                 interface: p.interface,
                 plugin: slot.plugin().clone(),
                 slot: slot.clone(),
@@ -391,9 +420,13 @@ impl Registry {
             for p in pending {
                 let mut attrs = p.attrs;
                 attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+                let key_pub = p
+                    .owner_publisher
+                    .as_deref()
+                    .unwrap_or(&slot.plugin().publisher);
                 let entry = Arc::new(Entry {
                     reg_id: p.id,
-                    key: InterfaceKey::new(&slot.plugin().publisher, &p.interface),
+                    key: InterfaceKey::new(key_pub, &p.interface),
                     interface: p.interface,
                     plugin: slot.plugin().clone(),
                     slot: slot.clone(),
