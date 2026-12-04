@@ -3738,6 +3738,7 @@ dependencies = [
 name = "zpf-cli"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "libc",
  "tempfile",
@@ -3745,9 +3746,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zpf-bindgen",
+ "zpf-conformance",
  "zpf-contract",
  "zpf-contract-kernel",
  "zpf-kernel",
+ "zpf-loader-exec",
+ "zpf-loader-js",
+ "zpf-loader-proc",
+ "zpf-loader-wasm",
 ]
 
 [[package]]
@@ -3832,6 +3838,20 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "zpf-abi",
+]
+
+[[package]]
+name = "zpf-loader-exec"
+version = "0.1.0"
+dependencies = [
+ "humantime-serde",
+ "serde",
+ "tempfile",
+ "toml 0.8.23",
+ "zpf-abi",
+ "zpf-loader-proc",
+ "zpf-sdk",
+ "zpf-zpp",
 ]
 
 [[package]]

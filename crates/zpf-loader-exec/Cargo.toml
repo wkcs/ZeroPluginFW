@@ -1,0 +1,26 @@
+[package]
+name = "zpf-loader-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zpf 通用进程外可执行文件加载器插件（启动任意实现 ZPP 协议的可执行程序）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# 动态库入口符号导出特性，默认关闭以便静态链接时避免符号冲突。
+zpf_export = []
+
+[dependencies]
+humantime-serde.workspace = true
+serde.workspace = true
+toml.workspace = true
+zpf-abi.workspace = true
+zpf-loader-proc.workspace = true
+zpf-sdk.workspace = true
+zpf-zpp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

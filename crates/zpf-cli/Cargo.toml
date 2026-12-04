@@ -1,6 +1,6 @@
 [package]
 name = "zpf-cli"
-description = "zpf 命令行：`zpf run` 启动应用，`zpf bindgen` 由 WIT 生成 Rust 绑定"
+description = "zpf 命令行：`zpf run` / `zpf dev` 启动应用，`zpf bindgen` 由 WIT 生成 Rust/TS 绑定"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,9 +23,15 @@ tracing-subscriber.workspace = true
 zpf-bindgen = { path = "../zpf-bindgen" }
 zpf-contract-kernel = { path = "../zpf-contract-kernel" }
 zpf-kernel = { path = "../zpf-kernel" }
+zpf-loader-exec.workspace = true
+zpf-loader-js.workspace = true
+zpf-loader-proc.workspace = true
+zpf-loader-wasm.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 tempfile.workspace = true
+zpf-conformance = { path = "../zpf-conformance" }
 zpf-contract.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

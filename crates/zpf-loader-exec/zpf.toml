@@ -1,0 +1,17 @@
+schema = 1
+
+[plugin]
+name = "zpf.loader.exec"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+# 静态链接时不读此路径；占位条目保持 loader = "native" 清单结构完整。
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_loader_exec"
+
+[[provides]]
+interface = "zpf.kernel/loader@1.0.0"
+attributes = { kind = "exec" }

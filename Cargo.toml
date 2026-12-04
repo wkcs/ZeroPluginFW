@@ -18,6 +18,7 @@ members = [
     "crates/zpf-contract",
     "crates/zpf-contract-kernel",
     "crates/zpf-kernel",
+    "crates/zpf-loader-exec",
     "crates/zpf-loader-js",
     "crates/zpf-loader-proc",
     "crates/zpf-loader-wasm",
@@ -71,6 +72,7 @@ zpf-abi = { path = "crates/zpf-abi" }
 # 默认只开 serde 路径；需要动态路径的成员自己加 `features = ["dynamic"]`
 zpf-codec = { path = "crates/zpf-codec", default-features = false }
 zpf-contract = { path = "crates/zpf-contract" }
+zpf-loader-exec = { path = "crates/zpf-loader-exec" }
 zpf-loader-js = { path = "crates/zpf-loader-js" }
 zpf-loader-proc = { path = "crates/zpf-loader-proc" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
