@@ -142,7 +142,8 @@ flowchart LR
 ```rust
 pub struct ZppMeta {
     pub caller: String,                 // 宿主 -> 子进程填写；子进程 -> 宿主留空由内核填
-    pub origin: Vec<String>,            // 展平的三元组 [name, version, full_publisher, ...]，与 ZCall.origin 一致
+    pub origin: Vec<String>,            // 展平的三元组 [name, version, full_publisher, ...]，与 ZCall.origin 一致；
+                                        // 子进程 -> 宿主方向受下文“origin 校验”约束
     pub traceparent: Option<String>,
     pub deadline_ms: Option<u64>,       // 剩余毫秒；None 表示无 deadline
     pub headers: Vec<(String, String)>,
@@ -150,6 +151,11 @@ pub struct ZppMeta {
 ```
 
 关键语义对齐：
+- **origin 校验（07 章第 4.1 节、ADR-017）**：子进程是不可信的边界，`zpf-loader-proc` 不能原样信任子进程填写的 `origin`。子进程 → 宿主方向的 `host/invoke` 与子进程发起的 `stream/open` 中，`meta.origin` 必须满足以下两者之一，否则 `zpf-loader-proc` 直接以 `PermissionDenied`（“origin 与在途入站调用不符”）拒绝，不转发给内核：
+  1. 为空：调用链从空开始，内核随后照常追加 caller；
+  2. 与该子进程**当前在途**的某个入站调用的 origin 完全相等。“在途入站调用”指已收到、尚未应答的 `plugin/invoke`，以及宿主发起、尚未结束（end、failed 或 cancel）的 `stream/open`。
+
+  校验只做集合查找（按 origin 链的哈希索引），不要求子进程声明“这次出站属于哪个入站”，所以现有的 native 插件经 `zpf-plugin-host` 代理时不需要改动；转调场景（consumer 把入站 origin 原样传给下游）天然满足规则 2。JS 运行时（M3-3）经 ZPP 接入时适用同一规则。
 - **句柄位约定**：与 `zpf-abi` 完全一致。请求 `handles` 中 bit 63 置位表示 `borrow`，否则为 `own`；应答 `handles` 一律为 `own`（出现 bit 63 置位视为 `PluginFault` 并回收同批合法 `own` 句柄）。
 - **取消与句柄防泄漏**：宿主侧发出的出站 `host/invoke` 或入站 `plugin/invoke` 若在应答抵达前发生取消或断连，宿主侧必须确保已转入本插件名下但无法交付给子进程的应答 `own` 句柄经 `ZHostApi.release_handle` 回收。
 - **`host/lookupOne` 的 `mode`**：保留 `mode: u8`（`0 = rebindable`, `1 = sticky`，默认 `0`），从而让子进程内的 native 插件与进程内 native 插件在 `BindMode::Sticky` 行为上 100% 一致（JS 插件后续可省略，缺省为 `0`）。
@@ -277,7 +283,7 @@ zpf-plugin-host \
 | --- | --- | --- |
 | `zpf-zpp` 单元与属性测试 | `crates/zpf-zpp/tests/` | MessagePack 与 JSON（含 base64 `ZppBytes`）`proptest` 随机往返；4 字节大端分帧边界（0 长度、精确上限、超上限拒绝且不 OOM、半包拼接、EOF）；stdio 内存双向流与真实 UDS（`0600` 权限校验）对称双向 RPC、流帧、背压、取消与并发多路复用 |
 | `zpf-kernel` 单元测试 | `crates/zpf-kernel/src/boot/launch.rs`、`tests/dependency_closure.rs` | `LoaderKind::Proc` 有 `entry` 优先、无 `entry` 回退 `[runtime.native.targets]`、越界与缺目标拒绝；依赖闭包不含 `wasmtime`、`zpf-zpp`、`zpf-loader-proc` |
-| `zpf-loader-proc` + `zpf-plugin-host` 集成测试 | `crates/zpf-loader-proc/tests/` | 环境变量 `env_clear` 白名单隔离（仅授权变量可见，其余不可见）；`stdio` 与 `uds` 双通道及 UDS `0600` 权限与退出后文件清理；`ZPF_ZPP_CODEC=json` 调试模式往返；stderr 日志采集；`kill -9` 崩溃后所有在途调用与流立即得 `PluginFault`；心跳连续超时故障；超大帧协议错误；`zpp/shutdown` 宽限退出与忽略 SIGTERM 的子进程强制 `SIGKILL` 回收；`bad-abi` / `no-entry` 装入期拒绝 |
+| `zpf-loader-proc` + `zpf-plugin-host` 集成测试 | `crates/zpf-loader-proc/tests/` | 环境变量 `env_clear` 白名单隔离（仅授权变量可见，其余不可见）；`stdio` 与 `uds` 双通道及 UDS `0600` 权限与退出后文件清理；`ZPF_ZPP_CODEC=json` 调试模式往返；stderr 日志采集；`kill -9` 崩溃后所有在途调用与流立即得 `PluginFault`；心跳连续超时故障；超大帧协议错误；`zpp/shutdown` 宽限退出与忽略 SIGTERM 的子进程强制 `SIGKILL` 回收；`bad-abi` / `no-entry` 装入期拒绝；**伪造 origin 被拒绝**（无在途入站调用时携带非空 origin、携带与在途入站调用都不相等的 origin 均得 `PermissionDenied` 且不到达内核；空 origin 与原样转发入站 origin 正常通过；入站调用应答或流结束后，再用它的 origin 出站被拒绝） |
 | `zpf-conformance` 双向一致性 | `crates/zpf-conformance/tests/proc_native.rs` | 复用未修改的 `echo-provider` 与 `echo-consumer` cdylib，经 `loader_override = "proc"` 在 `proc 提供者 + native 消费者` 与 `native 提供者 + proc 消费者` 两个方向跑通全部 17 项共用一致性用例（含 `echo2` 多实例、`obj-*` 能力对象）；`zpf.loader.proc` 静态链接与 `cdylib` 动态装入双验证；UDS 通道端到端往返；真实内核下对 `proc` 子进程发 `kill -9` 验证 `PluginFault` → `Failed` → 能力撤回且其他插件 `Active` |
 
 ---

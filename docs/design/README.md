@@ -2,11 +2,11 @@
 
 zpf 是一个基于 Rust 的通用插件框架，代码仓库目录为 ZeroPluginFW。它的内核只做一件事：**管理插件**。除此之外的所有能力——包括 wasm 运行时、JS 运行时、包来源、日志、配置、事件总线，以及 LLM、Agent 这类领域能力——全部以插件的形式存在。
 
-本目录是 zpf 的架构设计文档集，当前阶段只有设计，没有实现。
+本目录是 zpf 的架构设计文档集。实现进度见 [开发状态与待办清单](../开发状态与待办清单.md)，设计决策的来龙去脉见 [ADR](../adr/README.md)。
 
 > **命名约定**：
 > - **zpf** 是框架的品牌名。框架自身的 crate、命令行、文件格式、官方框架插件都使用 `zpf` 前缀，例如 `zpf-kernel`、`zpf run`、`zpf.toml`、`zpf.loader.wasm`。
-> - **zero** 是保留给后续基于 zpf 开发的 Agent 产品的名字。文档中出现的 `zero.llm`、`zero.agent`、`zero.acp` 等插件都属于这个 Agent 场景，只是用来演示框架能力的示例，不属于框架本身。
+> - **zero** 是保留给后续基于 zpf 开发的 Agent 产品的名字。文档中出现的 `zero.llm`、`zero.agent`、`zero.acp` 等插件都属于这个 Agent 场景，只是用来演示框架能力的示例，不属于框架本身，代码放在 `examples/zero-agent/`（ADR-017）。
 
 ## 1. 设计原则
 

@@ -23,6 +23,8 @@ package zero:llm@1.2.0;
 interface types {
   enum role { system, user, assistant, tool }
 
+  /// 消息内容片段，后续会新增图片以外的多模态类型
+  /// @open
   variant content-part {
     text(string),
     image(image-ref),
@@ -50,6 +52,8 @@ interface types {
 
   record usage { input-tokens: u32, output-tokens: u32 }
 
+  /// 流式输出块，供应商新增的输出类型（推理块、引用等）以 minor 版本加入
+  /// @open
   variant chat-chunk {
     text-delta(string),
     tool-call(tool-call),
@@ -58,6 +62,7 @@ interface types {
 
   record chat-response { message: message, usage: usage }
 
+  /// @open
   variant llm-error {
     rate-limited(u32),            // 建议的重试间隔，单位毫秒
     context-overflow,
@@ -95,6 +100,7 @@ interface chat {
 | 共享类型 | 放在名为 `types` 的 interface 中。`types` 不是可调用的接口，不能出现在 `[[provides]]` 中 |
 | 跨包引用 | 一个契约引用另一个契约的类型时，使用 WIT 的 `use other:pkg/types@1.x.{t}` 语法，并且必须在清单 `[contracts]` 中声明对方 |
 | 方法语义标注 | 写在文档注释中，例如 `/// @idempotent`。生成的绑定只把这条标注写成文档注释（「本绑定不会自动重试」）。遇到 `Unavailable` 时不会自动重试 |
+| 开放类型标注 | variant、enum、flags 的文档注释中以 `@open` 开头的一行，把该类型标为开放：未知分支不报错，新增分支属于 minor（ADR-015）。事件、输出块、业务错误这类开放集合应当标注；决策、权限这类安全敏感的类型应当保持封闭 |
 | 禁止嵌套 option | `option<option<T>>` 无法用 CBOR 无歧义地表达，bindgen 遇到它会报错 |
 
 ## 3. 方法到内核调用的映射
@@ -157,7 +163,8 @@ resource 的构造函数占用内核方法名 `<resource>.new`。resource 的方
 
 1. record 中**未知的键会被忽略**。
 2. record 中缺失的 `option` 字段视为 none。缺失非 option 字段时，返回 `InvalidArgument`。
-3. variant 或 enum 遇到未知分支时，返回 `InvalidArgument`。所以新增分支属于 major 变更（见第 6 节）。
+3. **封闭**的 variant、enum、flags 遇到未知分支时，返回 `InvalidArgument`，所以给它们新增分支属于 major 变更（见第 6 节）。
+4. **开放**（标注了 `@open`，ADR-015）的类型遇到未知分支时不报错：variant 解码为 `Unknown { case, payload }`，enum 解码为 `Unknown(case)`，flags 把未知标志名收集到 `unknown` 中。重新编码 `Unknown` 时原样写回分支名与原始载荷，转发者因此可以透传自己不认识的分支。已知分支的线上格式与上表完全相同。
 
 ## 5. resource 的映射：能力对象
 
@@ -192,13 +199,16 @@ interface session {
 | interface 中新增函数，或 resource 中新增方法 | minor |
 | record 新增 `option<T>` 字段，或函数末尾追加 `option<T>` 参数 | minor |
 | 新增 record、variant、enum 类型（但不改动已有类型） | minor |
-| variant、enum、flags 新增分支 | **major** |
+| **开放**的 variant、enum、flags 新增分支（ADR-015） | minor |
+| **封闭**的 variant、enum、flags 新增分支 | **major** |
+| 封闭类型改为开放（同时不新增分支） | minor |
+| 开放类型改为封闭 | major |
 | 删除或重命名任何函数、字段、分支、类型 | major |
 | 修改字段类型、参数类型、返回类型 | major |
 | 把 `option<T>` 改成 `T`，或者把 `T` 改成 `option<T>` | major |
-| 只修改文档注释 | patch |
+| 只修改文档注释（不增删 `@idempotent`、`@open` 这类语义标注） | patch |
 
-`zpf-pack` 打包契约包时，会拿当前 WIT 与上一个已发布版本做对比。如果发现变更类型与版本号的升级幅度不匹配（例如新增了 variant 分支，却只升了 minor），打包直接失败。
+`zpf-pack` 打包契约包时，会拿当前 WIT 与上一个已发布版本做对比。如果发现变更类型与版本号的升级幅度不匹配（例如给封闭的 variant 新增了分支，却只升了 minor），打包直接失败。
 
 ## 7. 结构指纹
 
@@ -209,7 +219,7 @@ fingerprint(interface) = BLAKE3(规范化 JSON(interface 的类型树))
 规范化的要求：
 
 - 把所有 `use` 展开为完整的类型定义；
-- 去掉文档注释；
+- 去掉文档注释，但保留其中的语义标注：函数的 `@idempotent` 记为 `idempotent` 字段；开放类型记为 `"open": true`，**封闭类型不输出这个字段**，因此未标注 `@open` 的已发布契约指纹保持不变（ADR-015）；
 - 字段、参数、分支保持声明顺序；
 - 使用名称而不是 WIT 解析器的内部 id。
 
