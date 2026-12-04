@@ -2,9 +2,11 @@
 
 pub mod archive;
 pub mod base32;
+pub mod catalog;
 pub mod error;
 pub mod keys;
 pub mod signature;
+pub mod store;
 pub mod trust;
 pub mod validate;
 
@@ -15,9 +17,14 @@ use zpf_kernel::manifest::Manifest;
 
 pub use archive::{
     build_deterministic_zpk_bytes, generate_checksums_and_pkg_hash, pack_dir_to_zpk,
-    unpack_zpk_bytes, verify_unpacked_checksums, UnpackLimits, CHECKSUMS_FILE, SIGNATURE_FILE,
+    peek_zpk_pkg_hash, unpack_zpk_bytes, verify_unpacked_checksums, UnpackLimits, CHECKSUMS_FILE,
+    SIGNATURE_FILE,
 };
 pub use base32::{decode_ed25519_pubkey, encode_ed25519_pubkey};
+pub use catalog::{
+    sign_catalog_bytes, verify_catalog_bytes, Catalog, CatalogEntry, CatalogProvide,
+    CatalogSigFile, SUPPORTED_CATALOG_VERSION,
+};
 pub use error::{PackError, Result};
 pub use keys::{
     catalog_signing_message, generate_keyfile, generate_keyfile_with_params, verify_ed25519,
@@ -26,6 +33,7 @@ pub use keys::{
 pub use signature::{
     sign_zpk_in_place, SignatureEntry, SignatureFile, ROLE_AUDITOR, ROLE_PUBLISHER,
 };
+pub use store::{force_remove_dir_all, CasStore, GcReport};
 pub use trust::{
     KeyStatement, RuntimeTrustContext, TrustLevel, TrustPolicy, TrustStore, TrustedAuditor,
     TrustedPublisher,
@@ -216,7 +224,7 @@ mod tests {
         // 验证 --signer-cmd 协议：外部脚本输出公钥与预签名
         #[cfg(unix)]
         {
-            let cmd = format!("printf '%s\\n%s\\n' {pk:?} {sig:?}");
+            let cmd = format!("cat >/dev/null && printf '%s\\n%s\\n' {pk:?} {sig:?}");
             let ext = ExternalCmdSigner::new(cmd);
             let (pk2, sig2) = ext.sign(b"hello-msg").unwrap();
             assert_eq!(pk2, pk);

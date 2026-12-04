@@ -4005,13 +4005,17 @@ name = "zpf-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "bytes",
  "clap",
  "libc",
+ "semver",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "zpf-abi",
  "zpf-bindgen",
  "zpf-conformance",
  "zpf-contract",
@@ -4022,6 +4026,10 @@ dependencies = [
  "zpf-loader-js",
  "zpf-loader-proc",
  "zpf-loader-wasm",
+ "zpf-pack",
+ "zpf-plan",
+ "zpf-source-git",
+ "zpf-source-http",
 ]
 
 [[package]]
@@ -4203,6 +4211,7 @@ dependencies = [
  "ring",
  "semver",
  "serde",
+ "serde_json",
  "tar",
  "tempfile",
  "thiserror 1.0.69",
@@ -4297,6 +4306,34 @@ dependencies = [
  "zpf-contract-kernel",
  "zpf-kernel",
  "zpf-loader-wasm",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zpf-source-git"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-pack",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zpf-source-http"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-pack",
  "zpf-sdk",
 ]
 

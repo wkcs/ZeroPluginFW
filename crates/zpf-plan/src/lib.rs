@@ -3,6 +3,7 @@
 //! 运行期 `zpf-kernel` 不依赖本 crate（由 `dependency_closure` 测试锁死）。
 
 pub mod capability;
+pub mod catalog_set;
 pub mod error;
 pub mod lockfile;
 pub mod overlay;
@@ -10,7 +11,11 @@ pub mod slot;
 pub mod solver;
 
 pub use capability::{check_capabilities_and_cycles, CapabilityCheckOptions};
-pub use error::{DepKind, PlanError, ProofStep, Result, SolveFailure};
+pub use catalog_set::{candidate_from_catalog_entry, merge_catalogs, MergedCatalogs};
+pub use error::{
+    CatalogHashConflictDetail, DepKind, HashMismatchDetail, PlanError, ProofStep, Result,
+    SolveFailure,
+};
 pub use lockfile::{compute_profile_hash, LockedPackage, Lockfile, SUPPORTED_LOCK_VERSION};
 pub use overlay::{apply_overlay, load_layered_profile, merge_profile_layers, LayeredProfile};
 pub use slot::{CompatMajor, Slot};

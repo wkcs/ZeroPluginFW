@@ -160,6 +160,31 @@ impl TrustStore {
         Self::parse(&text)
     }
 
+    /// 加载信任库文件；文件不存在时返回空默认信任库。
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::from_file(path)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| PackError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        let encoded = toml::to_string_pretty(self)
+            .map_err(|e| PackError::Validation(format!("序列化 trust.toml 失败: {e}")))?;
+        fs::write(path, encoded).map_err(|source| PackError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (alias, pub_entry) in &self.publishers {
             validate_publisher(&pub_entry.key)

@@ -31,6 +31,8 @@ members = [
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
     "crates/zpf-sdk-wasm",
     "crates/zpf-zpp",
+    "plugins/zpf.source.git",
+    "plugins/zpf.source.http",
 ]
 exclude = [
     "examples/zero-agent",
@@ -94,5 +96,7 @@ zpf-plan = { path = "crates/zpf-plan" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
 zpf-sdk-wasm = { path = "crates/zpf-sdk-wasm" }
+zpf-source-git = { path = "plugins/zpf.source.git" }
+zpf-source-http = { path = "plugins/zpf.source.http" }
 zpf-zpp = { path = "crates/zpf-zpp" }
 zstd = "0.13"

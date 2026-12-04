@@ -306,9 +306,13 @@ impl Signer for ExternalCmdSigner {
         })?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(message)
-                .map_err(|e| PackError::Signature(format!("写入外部签名程序 stdin 失败: {e}")))?;
+            if let Err(e) = stdin.write_all(message) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(PackError::Signature(format!(
+                        "写入外部签名程序 stdin 失败: {e}"
+                    )));
+                }
+            }
         }
         let out = child
             .wait_with_output()

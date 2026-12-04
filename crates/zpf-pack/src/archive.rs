@@ -477,3 +477,40 @@ pub fn verify_unpacked_checksums(unpacked_dir: &Path) -> Result<String> {
         blake3::hash(raw_checksums.as_bytes()).to_hex()
     ))
 }
+
+/// 在内存中读取 `.zpk` 归档中的 `CHECKSUMS.blake3` 并计算 06 章第 2.2 节定义的规范包哈希 `BLAKE3(CHECKSUMS.blake3)`。
+pub fn peek_zpk_pkg_hash(zpk_bytes: &[u8], limits: &UnpackLimits) -> Result<String> {
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(zpk_bytes))
+        .map_err(|e| PackError::InvalidArchive(format!("zstd 解压头无效: {e}")))?;
+    let budget_reader = TotalBudgetReader {
+        inner: decoder,
+        read_so_far: 0,
+        limit: limits.max_total_bytes,
+    };
+    let mut archive = tar::Archive::new(budget_reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| PackError::InvalidArchive(format!("读取 tar 条目列表失败: {e}")))?;
+    for entry_res in entries {
+        let mut entry =
+            entry_res.map_err(|e| PackError::InvalidArchive(format!("读取 tar 条目失败: {e}")))?;
+        let path = entry
+            .path()
+            .map_err(|e| PackError::InvalidArchive(format!("解析路径失败: {e}")))?;
+        if path.as_ref() == Path::new(CHECKSUMS_FILE) {
+            if entry.size() > limits.max_file_bytes {
+                return Err(PackError::InvalidArchive(
+                    "CHECKSUMS.blake3 大小超出上限".to_string(),
+                ));
+            }
+            let mut raw = Vec::new();
+            entry
+                .read_to_end(&mut raw)
+                .map_err(|e| PackError::InvalidArchive(format!("读取 CHECKSUMS 失败: {e}")))?;
+            return Ok(format!("blake3:{}", blake3::hash(&raw).to_hex()));
+        }
+    }
+    Err(PackError::ChecksumMismatch(format!(
+        "归档中缺少 `{CHECKSUMS_FILE}`"
+    )))
+}

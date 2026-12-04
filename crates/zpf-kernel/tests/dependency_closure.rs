@@ -61,6 +61,8 @@ fn 普通依赖闭包不含_wasmtime() {
         "zpf-pack",
         "zpf-plan",
         "zpf-plugin-host",
+        "zpf-source-git",
+        "zpf-source-http",
     ] {
         assert!(
             !names.contains(forbidden),

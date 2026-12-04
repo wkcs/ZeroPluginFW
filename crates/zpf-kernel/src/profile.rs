@@ -340,10 +340,22 @@ impl AppProfile {
                 .map_err(|m| err(&format!("publishers.{alias}.key"), m))?;
         }
         for (i, catalog) in self.sources.catalogs.iter().enumerate() {
-            if !catalog.starts_with("dir:") {
+            let valid_scheme = [
+                "dir:",
+                "file:",
+                "http://",
+                "https://",
+                "git+https://",
+                "git+ssh://",
+                "git+file://",
+                "oci://",
+            ]
+            .iter()
+            .any(|p| catalog.starts_with(p));
+            if !valid_scheme {
                 return Err(err(
                     &format!("sources.catalogs[{i}]"),
-                    format!("M1 仅支持 dir: 本地目录来源，收到 `{catalog}`"),
+                    format!("不支持的目录清单来源协议 `{catalog}`（允许 dir:、file:、http(s)://、git+、oci://）"),
                 ));
             }
         }
@@ -811,13 +823,33 @@ max_frame_size = "2MiB"
     }
 
     #[test]
-    fn m1_only_supports_dir_sources() {
-        let text = profile_text(
+    fn validates_supported_and_rejects_unknown_catalog_schemes() {
+        for ok_spec in [
+            "dir:./plugins",
+            "file:./bundle.zpk",
+            "http://127.0.0.1:8080/catalog.toml",
+            "https://example.intra/catalog.toml",
+            "git+https://git.example.intra/repo#v1.0.0",
+            "git+file:///tmp/repo#v1.0.0",
+            "oci://registry.intra/ns/pkg:1.0.0",
+        ] {
+            let text = profile_text(
+                &one_publisher(),
+                "",
+                &format!("[sources]\ncatalogs = [{ok_spec:?}]"),
+            );
+            assert!(
+                AppProfile::parse(&text, "zpf.app.toml").is_ok(),
+                "{ok_spec} should be accepted"
+            );
+        }
+
+        let bad = profile_text(
             &one_publisher(),
             "",
-            "[sources]\ncatalogs = [\"https://example.intra/catalog.toml\"]",
+            "[sources]\ncatalogs = [\"ftp://example.intra/catalog.toml\"]",
         );
-        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        let err = AppProfile::parse(&bad, "zpf.app.toml").unwrap_err();
         assert_eq!(err.field, "sources.catalogs[0]");
     }
 

@@ -54,12 +54,23 @@ pub struct DirContractRegistry {
 }
 
 impl DirContractRegistry {
-    /// 扫描 `dir` 下的契约文件与包级子目录。**不会失败**：无法解析的文件、子目录或不存在的目录都记入 [`invalid`](Self::invalid)。
-    pub fn open(dir: &Path) -> DirContractRegistry {
-        let mut registry = DirContractRegistry {
+    /// 构造一个空的契约注册表。
+    pub fn empty() -> DirContractRegistry {
+        DirContractRegistry {
             packages: BTreeMap::new(),
             invalid: Vec::new(),
-        };
+        }
+    }
+
+    /// 扫描 `dir` 下的契约文件与包级子目录。**不会失败**：无法解析的文件、子目录或不存在的目录都记入 [`invalid`](Self::invalid)。
+    pub fn open(dir: &Path) -> DirContractRegistry {
+        let mut registry = Self::empty();
+        registry.merge_dir(dir);
+        registry
+    }
+
+    /// 把另一个契约目录中的包合并进当前注册表（已存在的 `(包名, 版本)` 保持先入为主）。
+    pub fn merge_dir(&mut self, dir: &Path) {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -68,8 +79,8 @@ impl DirContractRegistry {
                 } else {
                     format!("无法读取契约目录，按空目录处理：{e}")
                 };
-                registry.invalid.push((dir.to_path_buf(), reason));
-                return registry;
+                self.invalid.push((dir.to_path_buf(), reason));
+                return;
             }
         };
 
@@ -91,7 +102,7 @@ impl DirContractRegistry {
                         }
                     }
                 }
-                Err(e) => registry
+                Err(e) => self
                     .invalid
                     .push((dir.to_path_buf(), format!("读取目录项失败：{e}"))),
             }
@@ -104,7 +115,7 @@ impl DirContractRegistry {
                 match zpf_contract::parse_dir(dir) {
                     Ok(contract) => {
                         let source = files.first().cloned().unwrap_or_else(|| dir.to_path_buf());
-                        registry.insert_parsed_dir_contract(source, contract);
+                        self.insert_parsed_dir_contract(source, contract);
                         true
                     }
                     Err(_) => false,
@@ -115,16 +126,14 @@ impl DirContractRegistry {
 
             if !loaded_as_dir {
                 for file in files {
-                    registry.load_file(file);
+                    self.load_file(file);
                 }
             }
         }
 
         for subdir in subdirs {
-            registry.load_pkg_dir(subdir);
+            self.load_pkg_dir(subdir);
         }
-
-        registry
     }
 
     /// 预载内置内核元契约 `zpf:kernel@1.0.0`（若目录中已提供同版本则保留目录文件）。
