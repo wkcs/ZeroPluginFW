@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod boot;
+pub(crate) mod cbor_wire;
 pub mod contract;
 pub mod error;
 pub mod grants;
@@ -13,11 +14,13 @@ pub mod host;
 pub mod ids;
 pub mod instance;
 pub mod kernel;
+pub(crate) mod lifecycle_svc;
 pub mod loader;
 pub mod manifest;
 pub mod native;
 pub mod profile;
 pub mod registry;
+pub(crate) mod registry_svc;
 pub mod resolve;
 pub mod router;
 pub mod selector;
@@ -25,6 +28,7 @@ pub mod slot;
 pub mod source;
 pub mod state;
 pub mod stream;
+pub mod tty_svc;
 
 pub use contract::{ContractRegistry, ContractVerdict, NoContracts, ProviderContract};
 

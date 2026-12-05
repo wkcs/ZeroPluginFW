@@ -175,6 +175,7 @@ pub(crate) fn spawn(
     entry: Arc<StreamEntry>,
     from_plugin: mpsc::UnboundedReceiver<FromPlugin>,
     mut slot: StreamSlot,
+    translate_downstream_fault: bool,
 ) {
     slot.disarm();
     let StreamEnd { tx, rx } = end;
@@ -194,6 +195,7 @@ pub(crate) fn spawn(
         sid,
         entry.clone(),
         rx,
+        translate_downstream_fault,
         guard_a,
     ));
     state.runtime.spawn(forward_to_kernel(
@@ -202,6 +204,7 @@ pub(crate) fn spawn(
         entry,
         tx,
         from_plugin,
+        translate_downstream_fault,
         guard_b,
     ));
 }
@@ -212,6 +215,7 @@ async fn forward_to_plugin(
     sid: u64,
     entry: Arc<StreamEntry>,
     mut rx: FrameReceiver,
+    translate_downstream_fault: bool,
     _guard: TaskGuard,
 ) {
     loop {
@@ -231,8 +235,8 @@ async fn forward_to_plugin(
                 }
                 return;
             }
-            Frame::Error(_) => {
-                notify_error(&state, sid, &entry, frame);
+            Frame::Error(err) => {
+                notify_error(&state, sid, &entry, err, translate_downstream_fault);
                 return;
             }
         }
@@ -246,6 +250,7 @@ async fn forward_to_kernel(
     entry: Arc<StreamEntry>,
     mut tx: FrameSender,
     mut from_plugin: mpsc::UnboundedReceiver<FromPlugin>,
+    translate_downstream_fault: bool,
     _guard: TaskGuard,
 ) {
     loop {
@@ -257,7 +262,7 @@ async fn forward_to_kernel(
             }
             // 流在没有数据要发的时候被终止（对端离开、deadline、内核取消），也要让插件知道
             err = tx.aborted() => {
-                notify_error(&state, sid, &entry, Frame::Error(err));
+                notify_error(&state, sid, &entry, err, translate_downstream_fault);
                 return;
             }
             item = from_plugin.recv() => item,
@@ -270,7 +275,7 @@ async fn forward_to_kernel(
             Some(FromPlugin::Violation(err)) => {
                 // 以错误帧终止这条流（对端按顺序先收到此前的帧），并告诉插件
                 let _ = tx.send(Frame::Error(err.clone())).await;
-                notify_error(&state, sid, &entry, Frame::Error(err));
+                notify_error(&state, sid, &entry, err, false);
                 return;
             }
             Some(FromPlugin::Frame(Frame::Data(data))) => {
@@ -287,7 +292,7 @@ async fn forward_to_kernel(
                 match sent {
                     Ok(()) => grant_back(&state, sid, 1),
                     Err(err) => {
-                        notify_error(&state, sid, &entry, Frame::Error(err));
+                        notify_error(&state, sid, &entry, err, translate_downstream_fault);
                         return;
                     }
                 }
@@ -322,8 +327,19 @@ fn grant_back(state: &HostState, sid: u64, n: u32) {
 
 /// 通知插件这条流出错了。错误帧只发一次：A、B 两个任务可能同时观察到同一个终止原因。
 /// 即使此前已经向插件转发过 `End`（对端半关闭），错误帧仍然要发，否则插件会一直等不到额度。
-fn notify_error(state: &HostState, sid: u64, entry: &StreamEntry, frame: Frame) {
+fn notify_error(
+    state: &HostState,
+    sid: u64,
+    entry: &StreamEntry,
+    err: ZpfError,
+    translate_downstream_fault: bool,
+) {
     if !entry.error_sent.swap(true, Ordering::SeqCst) {
-        deliver(state, sid, frame);
+        let err = if translate_downstream_fault {
+            super::host_api::translate_downstream(err)
+        } else {
+            err
+        };
+        deliver(state, sid, Frame::Error(err));
     }
 }

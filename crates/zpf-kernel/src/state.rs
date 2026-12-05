@@ -53,9 +53,11 @@ impl PluginState {
                 | (Initialized, Failed)
                 | (Active, Stopping)
                 | (Active, Failed)
+                | (Stopping, Active)
                 | (Stopping, Stopped)
                 | (Stopped, Initialized)
                 | (Stopped, Unloaded)
+                | (Failed, Loaded)
                 | (Failed, Unloaded)
         )
     }
@@ -147,8 +149,7 @@ mod tests {
     use super::*;
     use PluginState::*;
 
-    /// 04 章第 1 节状态图中，M1 实现的全部合法迁移。
-    /// 不含 `Stopping -> Active`（升级回滚）和 `Failed -> Loaded`（重启），二者在 M5 加入。
+    /// 04 章第 1 节状态图中的全部合法迁移（含 M5 升级回滚 `Stopping -> Active` 与故障重启 `Failed -> Loaded`）。
     const ALLOWED: &[(PluginState, PluginState)] = &[
         (Discovered, Resolved),
         (Discovered, Failed),
@@ -161,9 +162,11 @@ mod tests {
         (Initialized, Failed),
         (Active, Stopping),
         (Active, Failed),
+        (Stopping, Active),
         (Stopping, Stopped),
         (Stopped, Initialized),
         (Stopped, Unloaded),
+        (Failed, Loaded),
         (Failed, Unloaded),
     ];
 

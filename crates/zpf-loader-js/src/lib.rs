@@ -96,6 +96,10 @@ async fn open_js_instance(
     if js_opts.debug_inspect {
         host.log(
             3,
+            &format!("[audit:dangerous-option] js-inspector plugin={plugin_id} addr=127.0.0.1:0"),
+        );
+        host.log(
+            3,
             &format!(
                 "[js:security] 插件 {plugin_id} 已开启 --inspect=127.0.0.1:0 调试端口（仅绑定回环地址）"
             ),
@@ -131,6 +135,7 @@ async fn open_js_instance(
             extra_env,
             uds_flag: "--socket",
             log_prefix: "js",
+            pre_exec_sandbox: None,
         })
     };
 

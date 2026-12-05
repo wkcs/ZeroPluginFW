@@ -1,0 +1,124 @@
+//! 用于验证 `zpf.loader.proc` 操作系统级沙箱（Landlock + Seccomp / sandbox-exec）的原生探针插件。
+
+use std::fs;
+use std::io::ErrorKind;
+use std::net::TcpListener;
+use std::process::Command;
+
+use bytes::Bytes;
+use zpf_sdk::prelude::*;
+
+pub struct SandboxProbePlugin;
+
+#[zpf_plugin(manifest = "zpf.toml")]
+#[zpf_sdk::async_trait]
+impl Plugin for SandboxProbePlugin {
+    async fn init(ctx: &HostContext) -> Result<Self> {
+        ctx.register("test.sandbox-probe/probe@1.0.0", &[])?;
+        Ok(Self)
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        let arg = String::from_utf8_lossy(&call.payload).into_owned();
+        match call.method.as_str() {
+            "read-file" => match fs::read(&arg) {
+                Ok(bytes) => Ok(Reply::new(Bytes::from(bytes), Codec::Raw)),
+                Err(e) => Err(map_io_err("read-file", e)),
+            },
+            "write-file" => {
+                let (path, content) = arg
+                    .split_once('\n')
+                    .ok_or_else(|| Error::invalid_argument("write-file 期望 <path>\\n<content>"))?;
+                match fs::write(path, content.as_bytes()) {
+                    Ok(()) => Ok(Reply::new("written", Codec::Raw)),
+                    Err(e) => Err(map_io_err("write-file", e)),
+                }
+            }
+            "spawn-cmd" => {
+                let mut lines = arg.lines();
+                let prog = lines
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid_argument("spawn-cmd 缺少命令名"))?;
+                let rest: Vec<&str> = lines.collect();
+                match Command::new(prog).args(rest).output() {
+                    Ok(out) if out.status.success() => {
+                        Ok(Reply::new(Bytes::from(out.stdout), Codec::Raw))
+                    }
+                    Ok(out) => Err(Error::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "spawn-cmd 非零退出 ({:?}): {}",
+                            out.status.code(),
+                            String::from_utf8_lossy(&out.stderr)
+                        ),
+                    )),
+                    Err(e) => Err(map_io_err("spawn-cmd", e)),
+                }
+            }
+            "raw-fork" => {
+                #[cfg(unix)]
+                {
+                    let pid = unsafe { libc::fork() };
+                    if pid < 0 {
+                        return Err(map_io_err("raw-fork", std::io::Error::last_os_error()));
+                    }
+                    if pid == 0 {
+                        unsafe { libc::_exit(0) };
+                    }
+                    let mut status_code = 0;
+                    unsafe {
+                        libc::waitpid(pid, &mut status_code, 0);
+                    }
+                    Ok(Reply::new("forked", Codec::Raw))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(Error::new(ErrorCode::PermissionDenied, "unsupported"))
+                }
+            }
+            "inet-socket" => {
+                #[cfg(unix)]
+                {
+                    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+                    if fd < 0 {
+                        return Err(map_io_err("inet-socket", std::io::Error::last_os_error()));
+                    }
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    Ok(Reply::new("socket-ok", Codec::Raw))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(Error::new(ErrorCode::PermissionDenied, "unsupported"))
+                }
+            }
+            "tcp-bind" => match TcpListener::bind("127.0.0.1:0") {
+                Ok(_listener) => Ok(Reply::new("bound", Codec::Raw)),
+                Err(e) => Err(map_io_err("tcp-bind", e)),
+            },
+            "thread-spawn" => {
+                let val = std::thread::spawn(|| 40 + 2)
+                    .join()
+                    .map_err(|_| Error::new(ErrorCode::Internal, "thread panicked"))?;
+                Ok(Reply::new(val.to_string(), Codec::Raw))
+            }
+            other => Err(Error::invalid_argument(format!("未知探针方法 `{other}`"))),
+        }
+    }
+}
+
+fn map_io_err(op: &str, err: std::io::Error) -> Error {
+    if err.kind() == ErrorKind::PermissionDenied {
+        Error::new(
+            ErrorCode::PermissionDenied,
+            format!("{op} 被沙箱拦截: {err}"),
+        )
+    } else {
+        Error::new(
+            ErrorCode::Internal,
+            format!("{op} IO 错误 ({:?}): {err}", err.kind()),
+        )
+    }
+}

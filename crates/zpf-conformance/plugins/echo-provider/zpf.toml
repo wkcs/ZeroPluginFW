@@ -13,5 +13,8 @@ loader = "native"
 [runtime.native.targets]
 "placeholder-target" = "placeholder/libecho_provider"
 
+[runtime.lifecycle]
+restart = "never"
+
 [[provides]]
 interface = "test.echo/echo@1.0.0"

@@ -504,7 +504,7 @@ pub(crate) fn zframe_to_params(sid: u64, mut frame: ZFrame) -> Result<StreamFram
                 status::INTERNAL
             };
             let msg = String::from_utf8_lossy(&data).into_owned();
-            let fatal = (code == status::PLUGIN_FAULT).then_some(true);
+            let fatal = (code == status::PLUGIN_FAULT).then_some(frame._pad[0] != 1);
             let err = RpcError::new(code, msg).with_data(frame.retryable != 0, None, fatal);
             Ok(StreamFrameParams {
                 sid,
@@ -535,7 +535,7 @@ pub(crate) fn params_to_zframe(params: StreamFrameParams) -> ZFrame {
             data: ZBytes::EMPTY,
         },
         StreamFrameKind::Failed => {
-            let (code, retryable, msg) = match params.error {
+            let (code, retryable, non_fatal, msg) = match params.error {
                 Some(err) => {
                     let c = if (1..=10).contains(&err.code) {
                         err.code
@@ -543,15 +543,20 @@ pub(crate) fn params_to_zframe(params: StreamFrameParams) -> ZFrame {
                         status::INTERNAL
                     };
                     let r = err.data.as_ref().is_some_and(|d| d.retryable);
-                    (c, u8::from(r), err.message)
+                    let nf = c == status::PLUGIN_FAULT && !err.is_fatal();
+                    (c, u8::from(r), nf, err.message)
                 }
-                None => (status::INTERNAL, 0, "流对端错误终止".to_string()),
+                None => (status::INTERNAL, 0, false, "流对端错误终止".to_string()),
             };
+            let mut pad = [0u8; 7];
+            if non_fatal {
+                pad[0] = 1;
+            }
             ZFrame {
                 kind: frame_kind::ERROR,
                 code,
                 retryable,
-                _pad: [0; 7],
+                _pad: pad,
                 data: owned_string(&msg),
             }
         }

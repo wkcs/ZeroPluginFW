@@ -38,7 +38,7 @@ use self::tcp::{DeniedTcp, DeniedTcpView, FilteredTcp, FilteredTcpView};
 
 const ALLOWED_KEYS: [&str; 4] = ["net", "fs.read", "fs.write", "env"];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PreopenSpec {
     host_path: PathBuf,
     guest_path: String,
@@ -50,7 +50,9 @@ struct PreopenSpec {
 pub(crate) struct WasiPolicy {
     preopens: Vec<PreopenSpec>,
     allowed_env: Vec<String>,
-    allowed_net: Arc<BTreeSet<String>>,
+    allowed_net: Arc<std::sync::RwLock<BTreeSet<String>>>,
+    net_linker_enabled: bool,
+    component_path: PathBuf,
 }
 
 impl WasiPolicy {
@@ -137,21 +139,51 @@ impl WasiPolicy {
             .filter(|k| env_seen.insert(k.clone()))
             .collect();
 
-        let allowed_net = Arc::new(net.into_iter().collect::<BTreeSet<String>>());
+        let net_set: BTreeSet<String> = net.into_iter().collect();
+        let net_linker_enabled = !net_set.is_empty();
+        let allowed_net = Arc::new(std::sync::RwLock::new(net_set));
 
         Ok(Self {
             preopens,
             allowed_env,
             allowed_net,
+            net_linker_enabled,
+            component_path: component_path.to_path_buf(),
         })
     }
 
-    pub(crate) fn allowed_net(&self) -> Arc<BTreeSet<String>> {
+    pub(crate) fn allowed_net(&self) -> Arc<std::sync::RwLock<BTreeSet<String>>> {
         Arc::clone(&self.allowed_net)
     }
 
     pub(crate) fn has_net(&self) -> bool {
-        !self.allowed_net.is_empty()
+        self.net_linker_enabled
+    }
+
+    /// ADR-016 运行期在线更新生效权限：
+    /// - 若 `fs.*` 预打开目录或 `env` 发生改变，返回 `RESTART_REQUIRED`；
+    /// - 若启动时 `net` 为空（链接了 `DeniedTcp` 桩）而新权限开启了非空 `net`，返回 `RESTART_REQUIRED`；
+    /// - 其余情况（原地收窄/放宽已启用网络白名单，或权限未变化）立即原子替换 `allowed_net` 并返回 `APPLIED`。
+    pub(crate) fn update_grants(&self, new_permissions: &[u8]) -> u32 {
+        let Ok(next) = Self::from_permissions(new_permissions, &self.component_path) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if next.preopens != self.preopens || next.allowed_env != self.allowed_env {
+            return zpf_abi::grant_outcome::RESTART_REQUIRED;
+        }
+        let next_net = next
+            .allowed_net
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !self.net_linker_enabled && !next_net.is_empty() {
+            return zpf_abi::grant_outcome::RESTART_REQUIRED;
+        }
+        *self
+            .allowed_net
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_net;
+        zpf_abi::grant_outcome::APPLIED
     }
 
     /// 返回 `$PLUGIN_DATA` 对应的宿主目录（固定位于 `preopens` 最后一项）。
@@ -205,7 +237,10 @@ impl WasiPolicy {
             let allowed = Arc::clone(&self.allowed_net);
             builder.socket_addr_check(move |addr, reason| {
                 let ok = match reason {
-                    SocketAddrUse::TcpConnect => allowed.contains(&addr.to_string()),
+                    SocketAddrUse::TcpConnect => allowed
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&addr.to_string()),
                     SocketAddrUse::TcpBind
                     | SocketAddrUse::UdpBind
                     | SocketAddrUse::UdpConnect

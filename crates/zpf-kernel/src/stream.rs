@@ -115,14 +115,23 @@ impl Drop for EndGuard {
     }
 }
 
+type ErrorFrameHook = Arc<dyn Fn(&ZpfError) + Send + Sync>;
+
 pub struct FrameSender {
     tx: mpsc::UnboundedSender<Frame>,
     credit: Arc<Semaphore>,
     guard: Arc<EndGuard>,
     max_frame_size: usize,
+    on_error_frame: Option<ErrorFrameHook>,
 }
 
 impl FrameSender {
+    /// 挂载错误帧/主动中止观测回调（例如路由在提供者发送致命 `PluginFault` 时向生命周期编排报告故障）。
+    pub fn with_error_hook(mut self, hook: ErrorFrameHook) -> Self {
+        self.on_error_frame = Some(hook);
+        self
+    }
+
     /// 发送一帧。`Data` 帧会等待额度；流被取消、对端离开、帧过大、流已结束都会返回错误。
     pub async fn send(&mut self, frame: Frame) -> Result<()> {
         if self.guard.tx_ended.load(Ordering::SeqCst) {
@@ -157,8 +166,14 @@ impl FrameSender {
                     .map_err(|_| ZpfError::new(ErrorCode::Cancelled, "对端不再接收这条流"))?
                     .forget();
             }
-            Frame::End | Frame::Error(_) => {
+            Frame::End => {
                 self.guard.tx_ended.store(true, Ordering::SeqCst);
+            }
+            Frame::Error(err) => {
+                self.guard.tx_ended.store(true, Ordering::SeqCst);
+                if let Some(hook) = &self.on_error_frame {
+                    hook(err);
+                }
             }
         }
         shared.touch();
@@ -169,6 +184,9 @@ impl FrameSender {
 
     /// 以指定错误终止整条流，对端的下一次收发会得到这个错误。
     pub fn abort(&self, err: ZpfError) {
+        if let Some(hook) = &self.on_error_frame {
+            hook(&err);
+        }
         self.guard.shared.abort(err);
     }
 
@@ -403,6 +421,7 @@ pub fn pair_with_fallback(
             credit: credit_a_to_b.clone(),
             guard: guard_a.clone(),
             max_frame_size: limits.max_frame_size,
+            on_error_frame: None,
         },
         rx: FrameReceiver {
             rx: b_to_a_rx,
@@ -417,6 +436,7 @@ pub fn pair_with_fallback(
             credit: credit_b_to_a,
             guard: guard_b.clone(),
             max_frame_size: limits.max_frame_size,
+            on_error_frame: None,
         },
         rx: FrameReceiver {
             rx: a_to_b_rx,

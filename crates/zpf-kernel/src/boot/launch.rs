@@ -189,6 +189,11 @@ impl Boot {
                     Err(reason) => builder = builder.reject(name, reason),
                 }
             }
+            builder = builder.with_install_context(crate::kernel::RuntimeInstallContext {
+                profile,
+                config_dir: base.to_path_buf(),
+                static_plugins,
+            });
             return Ok(builder);
         }
 
@@ -249,6 +254,11 @@ impl Boot {
                 Err(reason) => builder = builder.reject(name, reason),
             }
         }
+        builder = builder.with_install_context(crate::kernel::RuntimeInstallContext {
+            profile,
+            config_dir: base.to_path_buf(),
+            static_plugins,
+        });
         Ok(builder)
     }
 }
@@ -331,7 +341,7 @@ fn resolve_each(
 }
 
 /// 为一个已解析的插件构造 [`PluginSpec`]；失败返回原因（由调用方记为拒绝）。
-fn plugin_spec(
+pub(crate) fn plugin_spec(
     plugin: &ResolvedPlugin,
     static_plugins: &[&'static StaticPlugin],
     profile: &AppProfile,
@@ -380,6 +390,7 @@ fn plugin_spec(
                     .native_artifact(HOST_TARGET)
                     .map_err(|e| context(e.to_string()))?;
                 let path = artifact_path(root, relative).map_err(|e| context(e.to_string()))?;
+                let unload_safe = manifest.runtime.unload_safe;
                 let factory = if manifest.runtime.lifecycle.activation
                     == crate::manifest::ActivationMode::Lazy
                 {
@@ -387,9 +398,9 @@ fn plugin_spec(
                     let absolute = std::path::absolute(&path).map_err(|e| {
                         context(format!("无法确定产物 {} 的绝对路径: {e}", path.display()))
                     })?;
-                    DynamicFactory::deferred(absolute)
+                    DynamicFactory::deferred_with_policy(absolute, unload_safe)
                 } else {
-                    DynamicFactory::load(&path)
+                    DynamicFactory::load_with_policy(&path, unload_safe)
                         .map_err(|e| context(e.to_string()))?
                         .into_factory()
                 };

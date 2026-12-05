@@ -87,6 +87,9 @@ pub struct InstanceSlot {
     limits: PluginLimits,
     load: watch::Sender<Load>,
     cancel: CancellationToken,
+    /// 提供者确定离开（停止、卸载、升级提交或故障崩溃）时触发的永久失效信号（M-13）。
+    /// 有状态升级过渡态若失败回滚（`reopen`），不会触发此信号，避免误报。
+    invalidated: CancellationToken,
     cancel_reason: Mutex<Option<ZpfError>>,
 }
 
@@ -133,6 +136,7 @@ impl InstanceSlot {
             limits,
             load,
             cancel: CancellationToken::new(),
+            invalidated: CancellationToken::new(),
             cancel_reason: Mutex::new(None),
         })
     }
@@ -162,9 +166,25 @@ impl InstanceSlot {
 
     /// 卸载：丢弃槽位持有的实例引用。仍在执行中的调用持有各自的引用，会自然结束。
     pub fn release_instance(&self) {
+        self.invalidated.cancel();
         let released = self.instance.lock().unwrap().take();
         // 在锁外丢弃，避免实例的 Drop 里重入槽位
         drop(released);
+    }
+
+    /// 显式标记此提供者实例已确定退役（通知所有绑定到此实例的 Sticky 句柄与匿名能力对象持有方，M-13）。
+    pub fn mark_invalidated(&self) {
+        self.invalidated.cancel();
+    }
+
+    /// 此实例的 Sticky 句柄与能力对象是否已永久失效。
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.is_cancelled()
+    }
+
+    /// 取得永久失效通知令牌。
+    pub fn invalidation_token(&self) -> &CancellationToken {
+        &self.invalidated
     }
 
     /// 取消全部在途调用和流用的令牌。
@@ -180,6 +200,7 @@ impl InstanceSlot {
                 *reason = Some(err);
             }
         }
+        self.invalidated.cancel();
         self.cancel.cancel();
     }
 
@@ -271,9 +292,18 @@ impl InstanceSlot {
         }
     }
 
-    /// 不再接受新调用。这个状态不可逆。
+    /// 不再接受新调用。
     pub fn close(&self) {
         self.load.send_modify(|load| load.accepting = false);
+    }
+
+    /// 有状态升级失败回滚（`Stopping -> Active`）：若槽位尚未触发强制取消令牌，原地重新开放接受新调用并返回 `true`。
+    pub fn reopen(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        self.load.send_modify(|load| load.accepting = true);
+        true
     }
 
     /// 等待在途数归零，最多等 `timeout`。归零返回 `true`。

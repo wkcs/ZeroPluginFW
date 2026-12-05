@@ -19,7 +19,7 @@ pub(crate) struct Paths {
     pub config_dir: PathBuf,
 }
 
-const PERMISSION_KEYS: [&str; 4] = ["net", "fs.read", "fs.write", "env"];
+const PERMISSION_KEYS: [&str; 5] = ["net", "fs.read", "fs.write", "env", "process.spawn"];
 
 /// 按应用配置算出传给加载器的路径。
 ///
@@ -121,8 +121,8 @@ pub fn grant_for(
 
 /// 计算生效权限 TOML，以及授予超出声明的警告。
 ///
-/// 只输出 `net`、`fs.read`、`fs.write`、`env`。列表按展开后的字符串精确求交。
-/// `net` 和 `env` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后将 `$PLUGIN_DATA`
+/// 只输出 `net`、`fs.read`、`fs.write`、`env`、`process.spawn`。列表按展开后的字符串精确求交。
+/// `net`、`env`、`process.spawn` 不做路径展开。`fs.read` 与 `fs.write` 在交集之后将 `$PLUGIN_DATA`
 /// 去重并固定放在最后一项，供加载器按该不变式识别并自动创建插件数据目录。
 /// 授予了但没有声明的条目只出现在警告里，不让函数失败。
 pub(crate) fn effective_permissions_toml(
@@ -137,7 +137,7 @@ pub(crate) fn effective_permissions_toml(
         let expand = key == "fs.read" || key == "fs.write";
         let declared_items = entries(declared, key, expand, &roots)?;
         let granted_items = entries(granted, key, expand, &roots)?;
-        let (mut kept, extra) = intersect(&declared_items, &granted_items);
+        let (mut kept, extra) = intersect(&declared_items, &granted_items, expand);
         if expand {
             push_last_unique(&mut kept, roots.plugin_data.clone());
         }
@@ -218,6 +218,11 @@ fn string_list(table: &toml::Table, key: &str) -> Result<Vec<String>, ZpfError> 
     Ok(out)
 }
 
+pub(crate) fn expand_permission_path(raw: &str, paths: &Paths) -> Result<String, ZpfError> {
+    let roots = RootText::from_paths(paths)?;
+    expand_path(raw, &roots)
+}
+
 /// 先替换 `$PLUGIN_DATA`，再替换 `$DATA`，避免较长的变量名被 `$DATA` 前缀改写。
 fn expand_path(raw: &str, roots: &RootText) -> Result<String, ZpfError> {
     let replaced = raw
@@ -233,10 +238,16 @@ fn expand_path(raw: &str, roots: &RootText) -> Result<String, ZpfError> {
     utf8_path(&lexical_normalize(&joined), "权限路径")
 }
 
-/// 交集保留声明顺序。返回值是展开后的字符串，以及授予超出声明的 `(原文, 展开后)`。
-fn intersect(declared: &[Entry], granted: &[Entry]) -> (Vec<String>, Vec<(String, String)>) {
+/// 交集：先保留精确命中的声明顺序条目，再补充落在声明目录子路径或 `*` 通配范围内的收窄授予项。
+fn intersect(
+    declared: &[Entry],
+    granted: &[Entry],
+    is_path: bool,
+) -> (Vec<String>, Vec<(String, String)>) {
     let declared_set: BTreeSet<&str> = declared.iter().map(|item| item.expanded.as_str()).collect();
     let granted_set: BTreeSet<&str> = granted.iter().map(|item| item.expanded.as_str()).collect();
+    let has_wildcard = !is_path && declared_set.contains("*");
+
     let mut kept = Vec::new();
     let mut seen_kept = BTreeSet::new();
     for item in declared {
@@ -247,9 +258,21 @@ fn intersect(declared: &[Entry], granted: &[Entry]) -> (Vec<String>, Vec<(String
     let mut extra = Vec::new();
     let mut seen_extra = BTreeSet::new();
     for item in granted {
-        if !declared_set.contains(item.expanded.as_str())
-            && seen_extra.insert(item.original.clone())
-        {
+        if declared_set.contains(item.expanded.as_str()) {
+            continue;
+        }
+        let narrowed_allowed = if is_path {
+            declared.iter().any(|d| {
+                Path::new(item.expanded.as_str()).starts_with(Path::new(d.expanded.as_str()))
+            })
+        } else {
+            has_wildcard
+        };
+        if narrowed_allowed {
+            if seen_kept.insert(item.expanded.clone()) {
+                kept.push(item.expanded.clone());
+            }
+        } else if seen_extra.insert(item.original.clone()) {
             extra.push((item.original.clone(), item.expanded.clone()));
         }
     }
@@ -490,19 +513,27 @@ mod tests {
     }
 
     #[test]
-    fn keys_other_than_the_four_are_omitted() {
+    fn keys_other_than_the_five_are_omitted_and_process_spawn_intersected() {
         let declared = toml_table(
             r#"
+        "process.spawn" = ["git", "sh"]
+        "kernel.manage" = true
+        net = ["a:1"]
+    "#,
+        );
+        let granted = toml_table(
+            r#"
         "process.spawn" = ["git"]
+        "kernel.manage" = true
         net = ["a:1"]
     "#,
         );
         let (text, warnings) =
-            effective_permissions_toml(&declared, &declared, &demo_paths()).unwrap();
+            effective_permissions_toml(&declared, &granted, &demo_paths()).unwrap();
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert_eq!(strings(&value, "net"), vec!["a:1"]);
-        assert!(!text.contains("process.spawn"));
-        assert!(!text.contains("git"));
+        assert_eq!(strings(&value, "process.spawn"), vec!["git"]);
+        assert!(!text.contains("kernel.manage"));
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 

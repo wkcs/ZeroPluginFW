@@ -634,10 +634,54 @@ impl RpcHandler for Bridge {
                     WireValue::from_typed(&res)
                         .map_err(|e| RpcError::new(status::INTERNAL, e.to_string()))
                 }
-                method::PLUGIN_EXPORT_STATE | method::PLUGIN_IMPORT_STATE => Err(RpcError::new(
-                    status::UNAVAILABLE,
-                    "v1 原生插件尚未实现有状态升级导出/导入槽位",
-                )),
+                method::PLUGIN_EXPORT_STATE => {
+                    let zcall = invoke_params_to_zcall(InvokeParams {
+                        call_id: id,
+                        object_id: 0,
+                        method: "$export_state".to_string(),
+                        payload: zpf_zpp::ZppBytes::default(),
+                        codec: zpf_abi::codec::RAW,
+                        handles: Vec::new(),
+                        meta: Default::default(),
+                    });
+                    let owned = self
+                        .dispatch_inbound(id, Some(id), move |vt, this, done| unsafe {
+                            (vt.invoke)(this, zcall, done);
+                        })
+                        .await?;
+                    let reply = owned.into_invoke_result()?;
+                    let out = zpf_zpp::messages::ExportStateResult {
+                        state: reply.payload,
+                    };
+                    WireValue::from_typed(&out)
+                        .map_err(|e| RpcError::new(status::INTERNAL, e.to_string()))
+                }
+                method::PLUGIN_IMPORT_STATE => {
+                    let p: zpf_zpp::messages::ImportStateParams =
+                        params.into_typed().map_err(|e| {
+                            RpcError::new(
+                                status::INVALID_ARGUMENT,
+                                format!("plugin/importState 参数错误: {e}"),
+                            )
+                        })?;
+                    let zcall = invoke_params_to_zcall(InvokeParams {
+                        call_id: id,
+                        object_id: 0,
+                        method: "$import_state".to_string(),
+                        payload: p.state,
+                        codec: zpf_abi::codec::RAW,
+                        handles: Vec::new(),
+                        meta: Default::default(),
+                    });
+                    let owned = self
+                        .dispatch_inbound(id, Some(id), move |vt, this, done| unsafe {
+                            (vt.invoke)(this, zcall, done);
+                        })
+                        .await?;
+                    let _ = owned.into_invoke_result()?;
+                    WireValue::from_typed(&EmptyObject {})
+                        .map_err(|e| RpcError::new(status::INTERNAL, e.to_string()))
+                }
                 other => Err(RpcError::new(
                     status::NOT_FOUND,
                     format!("未知的 ZPP 请求方法: {other}"),

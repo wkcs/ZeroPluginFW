@@ -180,7 +180,7 @@ impl StreamHub {
         }
         slot.push_cancel_marker();
         slot.fail_writers(status::CANCELLED, false, "流被取消".into());
-        self.send_error(sid, status::CANCELLED, false, "流被取消");
+        self.send_error(sid, status::CANCELLED, false, false, "流被取消");
     }
 
     /// 内核已经接受这条流，但 guest 不会再读。先还掉排队的数据帧，再摘掉。
@@ -191,7 +191,7 @@ impl StreamHub {
             return;
         };
         if slot.begin_terminal() {
-            self.send_error(sid, code, false, message);
+            self.send_error(sid, code, false, code == status::PLUGIN_FAULT, message);
         }
         let (grants, _) = slot.seal_receiver();
         self.grant_peer(sid, grants);
@@ -262,7 +262,18 @@ impl StreamHub {
         );
     }
 
-    pub(crate) fn send_error(&self, sid: u64, code: u32, retryable: bool, message: &str) {
+    pub(crate) fn send_error(
+        &self,
+        sid: u64,
+        code: u32,
+        retryable: bool,
+        fatal: bool,
+        message: &str,
+    ) {
+        let mut pad = [0u8; 7];
+        if code == status::PLUGIN_FAULT && !fatal {
+            pad[0] = 1;
+        }
         let _ = emit_frame(
             self.host,
             sid,
@@ -270,7 +281,7 @@ impl StreamHub {
                 kind: frame_kind::ERROR,
                 code,
                 retryable: u8::from(retryable),
-                _pad: [0; 7],
+                _pad: pad,
                 data: ZBytes::borrowed(message.as_bytes()),
             },
         );

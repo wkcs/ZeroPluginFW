@@ -11,6 +11,7 @@ members = [
     "crates/zpf-conformance/plugins/echo-consumer",
     "crates/zpf-conformance/plugins/echo-provider",
     "crates/zpf-conformance/plugins/no-entry",
+    "crates/zpf-conformance/plugins/sandbox-probe",
     "crates/zpf-conformance/spikes/adr-004/driver",
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-echo",
     "crates/zpf-conformance/spikes/adr-004/plugins/spike-fetch",
@@ -31,6 +32,9 @@ members = [
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
     "crates/zpf-sdk-wasm",
     "crates/zpf-zpp",
+    "plugins/zpf.config",
+    "plugins/zpf.event",
+    "plugins/zpf.log",
     "plugins/zpf.source.git",
     "plugins/zpf.source.http",
 ]

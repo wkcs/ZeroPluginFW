@@ -10,7 +10,9 @@ build = "build.rs"
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
+ciborium.workspace = true
 humantime-serde.workspace = true
 serde_path_to_error.workspace = true
 libloading.workspace = true
@@ -27,3 +29,4 @@ zpf-abi.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+zpf-sdk.workspace = true

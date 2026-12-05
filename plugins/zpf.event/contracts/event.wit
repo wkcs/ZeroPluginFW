@@ -1,0 +1,32 @@
+/// zpf 官方去中心化事件总线契约。
+package zpf:event@1.0.0;
+
+interface bus {
+  record header {
+    key: string,
+    value: string,
+  }
+
+  record event {
+    seq: u64,
+    topic: string,
+    publisher: string,
+    timestamp-ms: u64,
+    headers: list<header>,
+    payload: list<u8>,
+  }
+
+  record subscription {
+    /// 主题通配模式：用 `.` 分段，`*` 匹配任意单段，`>`（或 `#`）在末尾匹配零或多段后缀。
+    topic-pattern: string,
+    /// 需要同时满足的头部等值过滤条件。
+    header-filter: list<header>,
+  }
+
+  /// 发布一条事件，返回全局单调递增序号 `seq`。发布者身份由总线按真实调用方身份盖章。
+  publish: func(topic: string, headers: list<header>, payload: list<u8>) -> result<u64, string>;
+
+  /// @timeout(none)
+  /// 按主题通配与头部过滤条件订阅实时事件流。
+  subscribe: func(sub: subscription) -> stream<event>;
+}

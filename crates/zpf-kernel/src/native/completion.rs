@@ -20,26 +20,53 @@ use super::{lock, zresult_internal, NativeResult};
 
 /// 收到完成结果时调用一次的处理器。结果已经复制到内核内存里。
 pub(crate) type Handler = Box<dyn FnOnce(NativeResult) + Send>;
+/// 调用被取消后、提供者迟到完成时的孤儿资源清理回调（收口 M2-1）。
+pub(crate) type LateCleanup = Box<dyn FnOnce(NativeResult) + Send>;
 
-fn table() -> &'static Mutex<HashMap<usize, Handler>> {
-    static TABLE: OnceLock<Mutex<HashMap<usize, Handler>>> = OnceLock::new();
+enum TableEntry {
+    Active {
+        counter: Option<Arc<AtomicUsize>>,
+        handler: Handler,
+        late_cleanup: Option<LateCleanup>,
+    },
+    Cancelled {
+        counter: Option<Arc<AtomicUsize>>,
+        late_cleanup: Option<LateCleanup>,
+    },
+}
+
+fn table() -> &'static Mutex<HashMap<usize, TableEntry>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, TableEntry>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
 
-/// 登记一个处理器，返回（键，交给插件的完成回调）。
-pub(crate) fn register(handler: Handler) -> (usize, ZCompletion) {
-    let mut table = lock(table());
+/// 登记一个带未完成计数与迟到清理回调的处理器，返回（键，交给插件的完成回调）。
+pub(crate) fn register_tracked(
+    counter: Option<Arc<AtomicUsize>>,
+    handler: Handler,
+    late_cleanup: Option<LateCleanup>,
+) -> (usize, ZCompletion) {
+    if let Some(c) = &counter {
+        c.fetch_add(1, Ordering::AcqRel);
+    }
+    let mut tbl = lock(table());
     let key = loop {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-        // 0 留作“无效键”；回绕后还要避开仍在使用的键（实际上要 2^64 次才会发生）
-        if key != 0 && !table.contains_key(&key) {
+        if key != 0 && !tbl.contains_key(&key) {
             break key;
         }
     };
-    table.insert(key, handler);
-    drop(table);
+    tbl.insert(
+        key,
+        TableEntry::Active {
+            counter,
+            handler,
+            late_cleanup,
+        },
+    );
+    drop(tbl);
     (
         key,
         ZCompletion {
@@ -49,11 +76,79 @@ pub(crate) fn register(handler: Handler) -> (usize, ZCompletion) {
     )
 }
 
-/// 注销一个尚未完成的处理器。返回 `true` 表示这次调用把它取了出来（即操作确实还没有完成）。
+#[cfg(test)]
+pub(crate) fn register(handler: Handler) -> (usize, ZCompletion) {
+    register_tracked(None, handler, None)
+}
+
+/// 将尚未完成的活跃处理器转为已取消等待清理态（不递减未完成 `ZCompletion` 计数，等插件真正调用 `complete` 时递减并清理孤儿句柄）。
+/// 返回 `true` 表示本次调用确实截获了尚未完成的操作。
+pub(crate) fn cancel_entry(key: usize) -> bool {
+    let dropped_handler = {
+        let mut tbl = lock(table());
+        match tbl.remove(&key) {
+            Some(TableEntry::Active {
+                counter,
+                handler,
+                late_cleanup,
+            }) => {
+                if counter.is_some() || late_cleanup.is_some() {
+                    tbl.insert(
+                        key,
+                        TableEntry::Cancelled {
+                            counter,
+                            late_cleanup,
+                        },
+                    );
+                }
+                Some(handler)
+            }
+            Some(other) => {
+                tbl.insert(key, other);
+                None
+            }
+            None => None,
+        }
+    };
+    let was_active = dropped_handler.is_some();
+    drop(dropped_handler);
+    was_active
+}
+
+#[cfg(test)]
 pub(crate) fn unregister(key: usize) -> bool {
-    // 在锁外丢弃处理器：它可能持有发送端等对象，不应在持锁时析构
-    let removed = lock(table()).remove(&key);
-    removed.is_some()
+    cancel_entry(key)
+}
+
+/// 实例销毁后清理表内残留的已取消占位项，防止僵尸插件永不回调导致表项堆积。
+pub(crate) fn purge_for_counter(target: &Arc<AtomicUsize>) {
+    let mut leftovers = Vec::new();
+    {
+        let mut tbl = lock(table());
+        tbl.retain(|_, entry| {
+            let matches = match entry {
+                TableEntry::Active {
+                    counter: Some(c), ..
+                }
+                | TableEntry::Cancelled {
+                    counter: Some(c), ..
+                } => Arc::ptr_eq(c, target),
+                _ => false,
+            };
+            if matches {
+                // 抽出闭包在锁外 drop
+                let dummy = TableEntry::Cancelled {
+                    counter: None,
+                    late_cleanup: None,
+                };
+                leftovers.push(std::mem::replace(entry, dummy));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    drop(leftovers);
 }
 
 /// 交给插件的 `complete` 函数。
@@ -63,10 +158,28 @@ unsafe extern "C" fn complete_entry(ctx: *mut c_void, result: ZResult) {
     // panic 不能穿过 FFI 边界回到插件里
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         let key = ctx as usize;
-        let handler = lock(table()).remove(&key);
-        match handler {
-            Some(handler) => handler(result),
-            None => tracing::warn!("忽略一次多余的完成回调（重复完成，或调用已被取消）: ctx={key}"),
+        let entry = lock(table()).remove(&key);
+        match entry {
+            Some(TableEntry::Active {
+                counter, handler, ..
+            }) => {
+                if let Some(c) = counter {
+                    c.fetch_sub(1, Ordering::AcqRel);
+                }
+                handler(result);
+            }
+            Some(TableEntry::Cancelled {
+                counter,
+                late_cleanup,
+            }) => {
+                if let Some(c) = counter {
+                    c.fetch_sub(1, Ordering::AcqRel);
+                }
+                if let Some(cleanup) = late_cleanup {
+                    cleanup(result);
+                }
+            }
+            None => tracing::warn!("忽略一次多余的完成回调（重复完成，或实例已销毁）: ctx={key}"),
         }
     }));
     if outcome.is_err() {

@@ -108,6 +108,7 @@ async fn open_exec_instance(
         extra_env,
         uds_flag: "--socket",
         log_prefix: "exec",
+        pre_exec_sandbox: None,
     };
 
     ProcAdapter::open_custom(

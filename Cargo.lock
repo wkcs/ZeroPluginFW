@@ -2198,6 +2198,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-probe"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "libc",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4018,15 +4027,18 @@ dependencies = [
  "tracing-subscriber",
  "zpf-abi",
  "zpf-bindgen",
+ "zpf-config",
  "zpf-conformance",
  "zpf-contract",
  "zpf-contract-kernel",
  "zpf-dynamic",
+ "zpf-event",
  "zpf-kernel",
  "zpf-loader-exec",
  "zpf-loader-js",
  "zpf-loader-proc",
  "zpf-loader-wasm",
+ "zpf-log",
  "zpf-pack",
  "zpf-plan",
  "zpf-source-git",
@@ -4048,6 +4060,20 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 1.0.69",
  "zpf-contract",
+]
+
+[[package]]
+name = "zpf-config"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-kernel",
+ "zpf-sdk",
 ]
 
 [[package]]
@@ -4113,12 +4139,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-event"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-kernel",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "zpf-kernel"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "blake3",
  "bytes",
+ "ciborium",
  "humantime-serde",
  "libloading",
  "proptest",
@@ -4132,6 +4174,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "zpf-abi",
+ "zpf-sdk",
 ]
 
 [[package]]
@@ -4175,11 +4218,13 @@ dependencies = [
  "humantime-serde",
  "libc",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml 0.8.23",
  "tracing",
  "zpf-abi",
+ "zpf-kernel",
  "zpf-sdk",
  "zpf-zpp",
 ]
@@ -4198,6 +4243,21 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-http",
  "zpf-abi",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zpf-log"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-kernel",
  "zpf-sdk",
 ]
 
@@ -4253,6 +4313,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zpf-abi",
+ "zpf-loader-proc",
  "zpf-zpp",
 ]
 

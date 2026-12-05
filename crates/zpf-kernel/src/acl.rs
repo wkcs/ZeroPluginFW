@@ -174,8 +174,74 @@ pub fn check_target_invocation(
                 ),
             ));
         }
+        if iface == "tty" && !caller_perms.host_tty {
+            return Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "插件 `{caller_plugin_name}` 缺少生效权限 `host.tty`，禁止调用 `zpf.kernel/tty.{method}`"
+                ),
+            ));
+        }
     }
     Ok(())
+}
+
+/// 当前宿主平台对 `proc`/`exec` 各项权限的强制执行状态（供运行期 `update-grants` 判定 `isolated` 信任约束）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcPlatformEnforcement {
+    pub fs_enforced: bool,
+    pub process_spawn_enforced: bool,
+    pub net_enforced: bool,
+}
+
+/// 纯标准库探测当前宿主平台对 `proc` 插件的 OS 沙箱强制能力（零外部依赖，保持微内核闭包不变）。
+pub fn detect_host_proc_enforcement() -> ProcPlatformEnforcement {
+    #[cfg(target_os = "linux")]
+    {
+        let lsm = std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+        let has_landlock = lsm.split(',').any(|s| s.trim() == "landlock");
+        let seccomp = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .is_some_and(|s| s.contains("Seccomp:"));
+        let net_v4 = has_landlock && linux_kernel_at_least(6, 7);
+        ProcPlatformEnforcement {
+            fs_enforced: has_landlock,
+            process_spawn_enforced: seccomp,
+            net_enforced: net_v4,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ok = std::path::Path::new("/usr/bin/sandbox-exec").is_file();
+        ProcPlatformEnforcement {
+            fs_enforced: ok,
+            process_spawn_enforced: ok,
+            net_enforced: ok,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        ProcPlatformEnforcement {
+            fs_enforced: false,
+            process_spawn_enforced: false,
+            net_enforced: false,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_kernel_at_least(req_major: u32, req_minor: u32) -> bool {
+    let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
+        return false;
+    };
+    let mut parts = release.trim().split(['.', '-']);
+    let Some(maj) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(min) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    (maj, min) >= (req_major, req_minor)
 }
 
 /// 规则 5（07 章第 3.4 & 4 节，ADR-016）：校验 `lifecycle.update-grants` 的完整前置 ACL。
@@ -184,6 +250,26 @@ pub fn check_update_grants(
     caller_perms: KernelPermissions,
     target_manifest: &Manifest,
     new_grants: &toml::Table,
+) -> Result<()> {
+    check_update_grants_with_context(
+        caller_plugin_name,
+        caller_perms,
+        target_manifest,
+        new_grants,
+        None,
+        None,
+        detect_host_proc_enforcement(),
+    )
+}
+
+pub(crate) fn check_update_grants_with_context(
+    caller_plugin_name: &str,
+    caller_perms: KernelPermissions,
+    target_manifest: &Manifest,
+    new_grants: &toml::Table,
+    paths: Option<&crate::grants::Paths>,
+    publisher_trust: Option<&str>,
+    proc_enforcement: ProcPlatformEnforcement,
 ) -> Result<()> {
     if !caller_perms.kernel_manage {
         return Err(ZpfError::new(
@@ -211,9 +297,109 @@ pub fn check_update_grants(
             &target_manifest.permissions,
             k,
             v,
+            paths,
         )?;
     }
+    if let Some(trust) = publisher_trust {
+        check_trust_level_for_grants(trust, target_manifest, new_grants, proc_enforcement)?;
+    }
     Ok(())
+}
+
+fn check_trust_level_for_grants(
+    trust: &str,
+    target_manifest: &Manifest,
+    new_grants: &toml::Table,
+    proc_enforcement: ProcPlatformEnforcement,
+) -> Result<()> {
+    use crate::manifest::LoaderKind;
+
+    let loader = target_manifest.runtime.loader;
+    let name = &target_manifest.plugin.name;
+    match trust {
+        "full" => Ok(()),
+        "catalog" => Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!("目标插件 `{name}` 的发布者信任级别为 `catalog`，禁止授予运行期权限"),
+        )),
+        "sandboxed" => match loader {
+            LoaderKind::Wasm | LoaderKind::ContractOnly => Ok(()),
+            LoaderKind::Js => {
+                let deno_only = target_manifest
+                    .runtime
+                    .loader_options
+                    .get("js")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|t| t.get("engines"))
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|arr| {
+                        !arr.is_empty()
+                            && arr
+                                .iter()
+                                .all(|v| v.as_str().is_some_and(|s| s.starts_with("deno")))
+                    });
+                if deno_only {
+                    Ok(())
+                } else {
+                    Err(ZpfError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("目标插件 `{name}` 发布者信任级别为 `sandboxed`，JS 插件必须限定 Deno 引擎"),
+                    ))
+                }
+            }
+            _ => Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "目标插件 `{name}` 发布者信任级别为 `sandboxed`，不允许调整 `{}` 加载器的权限",
+                    loader.as_str()
+                ),
+            )),
+        },
+        "isolated" => match loader {
+            LoaderKind::Native => Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                format!("目标插件 `{name}` 发布者信任级别为 `isolated`，不允许运行或调整进程内 `native` 插件权限"),
+            )),
+            LoaderKind::Proc | LoaderKind::Exec => {
+                let non_empty_array = |key: &str| {
+                    new_grants
+                        .get(key)
+                        .and_then(toml::Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                };
+                if !proc_enforcement.fs_enforced {
+                    return Err(ZpfError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "当前平台未强制执行 `proc` 的 `fs.*` 权限（处于仅声明状态），目标插件 `{name}` 发布者信任级别为 `isolated`（要求 `full`）"
+                        ),
+                    ));
+                }
+                if !proc_enforcement.process_spawn_enforced {
+                    return Err(ZpfError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "当前平台未强制执行 `proc` 的 `process.spawn` 权限，目标插件 `{name}` 发布者信任级别为 `isolated`（要求 `full`）"
+                        ),
+                    ));
+                }
+                if non_empty_array("net") && !proc_enforcement.net_enforced {
+                    return Err(ZpfError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "当前平台未强制执行 `proc` 的 `net` 权限（处于仅声明状态），目标插件 `{name}` 发布者信任级别为 `isolated`（要求 `full`）"
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+        other => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("未知的发布者信任级别 `{other}`"),
+        )),
+    }
 }
 
 fn check_grant_entry_within_declared(
@@ -221,6 +407,7 @@ fn check_grant_entry_within_declared(
     declared: &toml::Table,
     key: &str,
     val: &toml::Value,
+    paths: Option<&crate::grants::Paths>,
 ) -> Result<()> {
     let Some(decl_val) = declared.get(key) else {
         return Err(ZpfError::new(
@@ -230,6 +417,7 @@ fn check_grant_entry_within_declared(
             ),
         ));
     };
+    let is_fs_path = key.starts_with("fs.") || key == "read" || key == "write";
     match (decl_val, val) {
         (toml::Value::Array(decl_arr), toml::Value::Array(new_arr)) => {
             for item in new_arr {
@@ -239,9 +427,25 @@ fn check_grant_entry_within_declared(
                         format!("授权项 `{key}` 数组元素必须是字符串"),
                     ));
                 };
+                let s_expanded = if is_fs_path {
+                    match paths {
+                        Some(p) => crate::grants::expand_permission_path(s, p)?,
+                        None => s.to_string(),
+                    }
+                } else {
+                    s.to_string()
+                };
                 let allowed = decl_arr.iter().filter_map(toml::Value::as_str).any(|d| {
-                    if key.starts_with("fs.") || key == "read" || key == "write" {
-                        s == d || std::path::Path::new(s).starts_with(std::path::Path::new(d))
+                    if is_fs_path {
+                        let d_expanded = match paths {
+                            Some(p) => crate::grants::expand_permission_path(d, p)
+                                .unwrap_or_else(|_| d.to_string()),
+                            None => d.to_string(),
+                        };
+                        s == d
+                            || s_expanded == d_expanded
+                            || std::path::Path::new(&s_expanded)
+                                .starts_with(std::path::Path::new(&d_expanded))
                     } else {
                         s == d || d == "*"
                     }
@@ -268,7 +472,7 @@ fn check_grant_entry_within_declared(
         }
         (toml::Value::Table(decl_sub), toml::Value::Table(new_sub)) => {
             for (sk, sv) in new_sub {
-                check_grant_entry_within_declared(target_plugin, decl_sub, sk, sv)?;
+                check_grant_entry_within_declared(target_plugin, decl_sub, sk, sv, paths)?;
             }
             Ok(())
         }

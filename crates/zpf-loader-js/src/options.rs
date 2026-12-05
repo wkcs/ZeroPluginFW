@@ -255,6 +255,7 @@ impl JsRuntimeOptions {
     pub fn to_proc_options(&self) -> ProcOptions {
         ProcOptions {
             transport: self.transport,
+            sandbox: zpf_loader_proc::sandbox::SandboxMode::Auto,
             host_bin: None,
             ping_interval: self.ping_interval,
             ping_timeout: self.ping_timeout,

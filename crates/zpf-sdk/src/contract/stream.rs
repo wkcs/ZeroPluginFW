@@ -141,6 +141,16 @@ impl<T> TypedSender<T> {
             _marker: PhantomData,
         }
     }
+
+    /// 显式接受入站流，使调用方 `open_stream` 无需等待首条数据即可返回（适用于 `watch` / `tail` / `subscribe` 订阅流）。
+    pub fn accept(&self) {
+        self.tx.accept();
+    }
+
+    /// 等待对端离开、流被取消或插件实例停止。
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
 }
 
 impl<T: Serialize> TypedSender<T> {

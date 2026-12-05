@@ -25,6 +25,38 @@ fn main() -> ExitCode {
         }
     };
 
+    // 在启用 Landlock / Seccomp 之前（此时进程仍是纯单线程），预先建立宿主的 ZPP UDS 连接，
+    // 使沙箱无需向插件暴露 `$DATA/run/` 目录下的任何其他套接字文件。
+    #[cfg(unix)]
+    let preconnected_uds = if args.transport == TransportKind::Uds {
+        let Some(uds_path) = args.uds_path.as_deref() else {
+            eprintln!("建立 ZPP 传输连接失败: 缺少 --uds 路径");
+            return ExitCode::from(3);
+        };
+        match std::os::unix::net::UnixStream::connect(uds_path)
+            .and_then(|s| s.set_nonblocking(true).map(|()| s))
+        {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("建立 ZPP UDS 传输连接失败: {e}");
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let preconnected_uds: Option<()> = None;
+
+    // 在创建任何工作线程及 `dlopen` 加载插件动态库之前安装 OS 级沙箱，
+    // 确保所有后续线程（宿主 IO 线程、插件工作线程）100% 继承 Landlock 与 Seccomp 约束。
+    if let Some(sb_spec) = &args.sandbox_spec {
+        if let Err(err) = zpf_loader_proc::sandbox::apply_current_process_sandbox(sb_spec) {
+            eprintln!("启用 zpf-plugin-host OS 级沙箱失败: {err}");
+            return ExitCode::from(7);
+        }
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("zpf-host-io")
@@ -56,20 +88,32 @@ fn main() -> ExitCode {
         Err(err) => Some(err),
     };
 
-    let code = rt.block_on(run_session(args, holder, load_error, shutdown_rx));
+    let code = rt.block_on(run_session(
+        args,
+        preconnected_uds,
+        holder,
+        load_error,
+        shutdown_rx,
+    ));
     // `tokio::io::stdin()` 内部使用阻塞线程读取标准输入；当宿主发送 `zpp/shutdown` 但尚未关闭管道写端时，
     // 默认析构 `Runtime` 会无限等待该阻塞读线程返回。此时插件 `destroy` 已完整执行，后台关闭运行时即可。
     rt.shutdown_background();
     code
 }
 
+#[cfg(unix)]
+type PreconnectedUds = Option<std::os::unix::net::UnixStream>;
+#[cfg(not(unix))]
+type PreconnectedUds = Option<()>;
+
 async fn run_session(
     args: HostArgs,
+    preconnected_uds: PreconnectedUds,
     holder: BridgeHolder,
     load_error: Option<zpf_zpp::RpcError>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> ExitCode {
-    let conn = match connect_transport(&args, Arc::clone(&holder.bridge)).await {
+    let conn = match connect_transport(&args, preconnected_uds, Arc::clone(&holder.bridge)).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("建立 ZPP 传输连接失败: {e}");
@@ -144,10 +188,12 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 
 async fn connect_transport(
     args: &HostArgs,
+    preconnected_uds: PreconnectedUds,
     bridge: Arc<crate::bridge::Bridge>,
 ) -> Result<Connection, String> {
     match args.transport {
         TransportKind::Stdio => {
+            let _ = preconnected_uds;
             let (stdin, stdout) = zpf_zpp::transport::stdio();
             Ok(Connection::spawn(
                 stdin,
@@ -160,10 +206,10 @@ async fn connect_transport(
         TransportKind::Uds => {
             #[cfg(unix)]
             {
-                let uds_path = args.uds_path.as_deref().ok_or("缺少 --uds 路径")?;
-                let (reader, writer) = zpf_zpp::transport::connect_uds(uds_path)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let std_stream = preconnected_uds.ok_or("UDS 未完成预连接")?;
+                let stream = tokio::net::UnixStream::from_std(std_stream)
+                    .map_err(|e| format!("转换异步 UnixStream 失败: {e}"))?;
+                let (reader, writer) = stream.into_split();
                 Ok(Connection::spawn(
                     reader,
                     writer,
@@ -174,7 +220,7 @@ async fn connect_transport(
             }
             #[cfg(not(unix))]
             {
-                let _ = bridge;
+                let _ = (preconnected_uds, bridge);
                 Err("当前平台不支持 UDS".to_string())
             }
         }

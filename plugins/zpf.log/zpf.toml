@@ -1,0 +1,19 @@
+schema = 1
+
+[plugin]
+name = "zpf.log"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方结构化日志汇聚、按插件级别过滤、内存环形缓冲与文件落盘插件（ADR-011）"
+
+[runtime]
+loader = "native"
+
+[runtime.lifecycle]
+upgrade = "stateful"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_log"
+
+[[provides]]
+interface = "zpf.log/sink@1.0.0"

@@ -17,6 +17,7 @@ zpf_export = []
 bytes.workspace = true
 humantime-serde.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
@@ -30,3 +31,4 @@ libc.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+zpf-kernel = { path = "../zpf-kernel" }

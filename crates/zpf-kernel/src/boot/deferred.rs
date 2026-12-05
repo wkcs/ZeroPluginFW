@@ -63,15 +63,19 @@ impl DeferredLoaderFactory {
             )
         })?;
         let restart = restart_flag(self.lifecycle.restart.as_deref())?;
+        let effective_perms = host
+            .permissions_override()
+            .cloned()
+            .unwrap_or_else(|| self.permissions.clone());
         let slot = prepare_guest(host)?;
         // `path`、`config`、`permissions`、`options` 的所有权交给 `load`，由它在返回前 `release`。
-        // `permissions` 是引导时算好的生效权限 TOML；`options` 是清单 `[runtime.<kind>]` 透传段 TOML（无则为空）。
+        // `permissions` 优先采用运行期 `update-grants` 更新后的生效权限，否则采用引导期生效权限 TOML。
         let request = ZLoadRequest {
             size: size_of::<ZLoadRequest>(),
             host: slot.api(),
             path: owned_bytes(Bytes::from(path.to_string())),
             config: owned_bytes(self.config.clone()),
-            permissions: owned_bytes(self.permissions.clone()),
+            permissions: owned_bytes(effective_perms),
             options: owned_bytes(self.options.clone()),
             upgrade: upgrade_flag(self.lifecycle.upgrade.as_deref()),
             restart,

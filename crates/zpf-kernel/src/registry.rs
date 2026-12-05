@@ -142,6 +142,12 @@ enum InstancePubState {
 }
 
 #[derive(Default)]
+struct Snapshot {
+    version: u64,
+    entries: Vec<Arc<Entry>>,
+}
+
+#[derive(Default)]
 struct Inner {
     pending: HashMap<InstanceId, Vec<Pending>>,
     published: Vec<Arc<Entry>>,
@@ -149,6 +155,7 @@ struct Inner {
     withdrawn_instances: HashSet<InstanceId>,
     next_reg: RegistrationId,
     next_activation: u64,
+    version: u64,
 }
 
 fn sanitize_attrs(mut attrs: BTreeMap<String, String>) -> Result<(BTreeMap<String, String>, i64)> {
@@ -179,7 +186,8 @@ fn sanitize_attrs(mut attrs: BTreeMap<String, String>) -> Result<(BTreeMap<Strin
 
 pub struct Registry {
     inner: Mutex<Inner>,
-    snapshot: ArcSwap<Vec<Arc<Entry>>>,
+    snapshot: ArcSwap<Snapshot>,
+    builtins: ArcSwap<Vec<Arc<Entry>>>,
     events: broadcast::Sender<RegistryEvent>,
 }
 
@@ -194,9 +202,43 @@ impl Registry {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
             inner: Mutex::new(Inner::default()),
-            snapshot: ArcSwap::from_pointee(Vec::new()),
+            snapshot: ArcSwap::from_pointee(Snapshot::default()),
+            builtins: ArcSwap::from_pointee(Vec::new()),
             events,
         }
+    }
+
+    fn store_snapshot(&self, inner: &mut Inner) {
+        inner.version += 1;
+        self.snapshot.store(Arc::new(Snapshot {
+            version: inner.version,
+            entries: inner.published.clone(),
+        }));
+    }
+
+    /// 登记一项内核内置元契约能力（如 `zpf.kernel/lifecycle@1.0.0`、`zpf.kernel/registry@1.0.0`）。
+    /// 内置能力可被 `lookup_one` / `lookup_all` 查找，但不进入普通插件发布的 [`Registry::list`] 快照。
+    pub(crate) fn register_builtin(&self, slot: &Arc<InstanceSlot>, interface: InterfaceId) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_reg += 1;
+        let reg_id = inner.next_reg;
+        drop(inner);
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(PROVIDER_KEY.to_string(), slot.plugin().name.clone());
+        let entry = Arc::new(Entry {
+            reg_id,
+            key: InterfaceKey::new("", &interface),
+            interface,
+            plugin: slot.plugin().clone(),
+            slot: slot.clone(),
+            attrs,
+            priority: 0,
+            activated: 0,
+        });
+        let mut current = self.builtins.load().as_ref().clone();
+        current.push(entry);
+        self.builtins.store(Arc::new(current));
     }
 
     /// 注册一项能力：
@@ -266,7 +308,7 @@ impl Registry {
                 activated,
             });
             inner.published.push(entry.clone());
-            self.snapshot.store(Arc::new(inner.published.clone()));
+            self.store_snapshot(&mut inner);
             let _ = self.events.send(RegistryEvent::Added(entry));
             return Ok(id);
         }
@@ -331,7 +373,9 @@ impl Registry {
             slot.id(),
             InstancePubState::Prepublished { activated, reg_ids },
         );
-        self.snapshot.store(Arc::new(inner.published.clone()));
+        if !added.is_empty() {
+            self.store_snapshot(&mut inner);
+        }
         for entry in &added {
             let _ = self.events.send(RegistryEvent::Added(entry.clone()));
         }
@@ -386,7 +430,7 @@ impl Registry {
             inner.published.push(entry.clone());
             added.push(entry);
         }
-        self.snapshot.store(Arc::new(inner.published.clone()));
+        self.store_snapshot(&mut inner);
         for entry in &removed {
             let _ = self.events.send(RegistryEvent::Removed(entry.clone()));
         }
@@ -437,7 +481,9 @@ impl Registry {
                 inner.published.push(entry.clone());
                 added.push(entry);
             }
-            self.snapshot.store(Arc::new(inner.published.clone()));
+            if !added.is_empty() {
+                self.store_snapshot(&mut inner);
+            }
             for entry in &added {
                 // 没有订阅者时发送失败是正常的
                 let _ = self.events.send(RegistryEvent::Added(entry.clone()));
@@ -481,7 +527,7 @@ impl Registry {
             ));
         };
         let removed = inner.published.remove(pos);
-        self.snapshot.store(Arc::new(inner.published.clone()));
+        self.store_snapshot(&mut inner);
         let _ = self.events.send(RegistryEvent::Removed(removed));
         Ok(())
     }
@@ -500,7 +546,7 @@ impl Registry {
                 .partition(|e| e.instance_id() == instance);
             inner.published = kept;
             if !removed.is_empty() {
-                self.snapshot.store(Arc::new(inner.published.clone()));
+                self.store_snapshot(&mut inner);
             }
             for entry in &removed {
                 let _ = self.events.send(RegistryEvent::Removed(entry.clone()));
@@ -510,17 +556,54 @@ impl Registry {
         removed
     }
 
-    /// 全部匹配的提供者，按 `zpf.priority` 降序、进入 `Active` 的先后升序排列。
-    /// 规则是确定性的：相同输入总是得到相同顺序。
-    pub fn lookup_all(&self, query: &Query) -> Vec<Arc<Entry>> {
+    /// 有状态升级回滚（`Stopping -> Active`）：在同一临界区内恢复此前 [`Registry::withdraw`] 撤回的全部能力条目。
+    pub(crate) fn restore_withdrawn(&self, slot: &Arc<InstanceSlot>, entries: Vec<Arc<Entry>>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.withdrawn_instances.remove(&slot.id());
+        let activated = entries.first().map(|e| e.activated).unwrap_or_else(|| {
+            inner.next_activation += 1;
+            inner.next_activation
+        });
+        inner.published_instances.insert(
+            slot.id(),
+            InstancePubState::Active {
+                slot: Arc::downgrade(slot),
+                activated,
+            },
+        );
+        if !entries.is_empty() {
+            inner.published.extend(entries.iter().cloned());
+            self.store_snapshot(&mut inner);
+            for entry in &entries {
+                let _ = self.events.send(RegistryEvent::Added(entry.clone()));
+            }
+        }
+    }
+
+    /// 当前已发布能力快照的单调递增版本号（初始为 0，每次快照变更递增 1）。
+    pub fn version(&self) -> u64 {
+        self.snapshot.load().version
+    }
+
+    /// 在同一次无锁快照读取中返回 `(version, 匹配提供者列表)`，不存在版本号与成员列表之间的撕裂。
+    pub fn lookup_all_with_version(&self, query: &Query) -> (u64, Vec<Arc<Entry>>) {
         let snapshot = self.snapshot.load();
+        let builtins = self.builtins.load();
         let mut found: Vec<Arc<Entry>> = snapshot
+            .entries
             .iter()
+            .chain(builtins.iter())
             .filter(|e| query.matches(e))
             .cloned()
             .collect();
         found.sort_by_key(|e| (Reverse(e.priority), e.activated, e.reg_id));
-        found
+        (snapshot.version, found)
+    }
+
+    /// 全部匹配的提供者，按 `zpf.priority` 降序、进入 `Active` 的先后升序排列。
+    /// 规则是确定性的：相同输入总是得到相同顺序。
+    pub fn lookup_all(&self, query: &Query) -> Vec<Arc<Entry>> {
+        self.lookup_all_with_version(query).1
     }
 
     /// 最匹配的一个提供者。
@@ -530,7 +613,7 @@ impl Registry {
 
     /// 全部已发布能力的只读快照，用于调试和管理界面。
     pub fn list(&self) -> Vec<Arc<Entry>> {
-        self.snapshot.load().as_ref().clone()
+        self.snapshot.load().entries.clone()
     }
 
     /// 还没有发布的注册条数。插件初始化失败后应当为 0，用于检查没有残留。
@@ -562,6 +645,20 @@ impl ServiceSet {
         Self { registry, query }
     }
 
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    /// 当前注册表快照的单调递增版本号。
+    pub fn version(&self) -> u64 {
+        self.registry.version()
+    }
+
+    /// 原子取得当前 `(version, members)` 快照。
+    pub fn snapshot(&self) -> (u64, Vec<Arc<Entry>>) {
+        self.registry.lookup_all_with_version(&self.query)
+    }
+
     pub fn members(&self) -> Vec<Arc<Entry>> {
         self.registry.lookup_all(&self.query)
     }
@@ -578,6 +675,13 @@ impl ServiceSet {
     pub fn watch_with_snapshot(&self) -> (Vec<Arc<Entry>>, ServiceSetWatch) {
         let watch = self.watch();
         (self.members(), watch)
+    }
+
+    /// 先订阅再原子取得 `(version, members)` 快照，兼具零漏事件与单调版本号保证。
+    pub fn watch_with_version(&self) -> (u64, Vec<Arc<Entry>>, ServiceSetWatch) {
+        let watch = self.watch();
+        let (version, members) = self.snapshot();
+        (version, members, watch)
     }
 }
 

@@ -232,3 +232,201 @@ test("definePlugin + ZppConnection 双端完整握手、一元调用与流式背
   await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
   await sessionTask;
 });
+
+test("HostContext.lookupLiveSet (version / snapshot / watch) 与 waitHandleInvalidated 闭环", async () => {
+  const c2s = new TransformStream();
+  const s2c = new TransformStream();
+
+  let capturedCtx = null;
+  const plugin = definePlugin({
+    async init(ctx) {
+      capturedCtx = ctx;
+      return {};
+    },
+  });
+
+  const hostConn = new ZppConnection(c2s.readable, s2c.writable, {
+    codec: "msgpack",
+    isChild: false,
+    initialCredit: 4,
+  });
+
+  const releasedHandles = [];
+  let watchSid = null;
+  let invalidationSid = null;
+
+  const capInfoDesc = {
+    k: "record",
+    fields: [
+      { wit: "interface-id", js: "interfaceId", ty: { k: "string" }, optional: false },
+      { wit: "provider", js: "provider", ty: { k: "string" }, optional: false },
+      {
+        wit: "attributes",
+        js: "attributes",
+        ty: {
+          k: "list",
+          elem: {
+            k: "record",
+            fields: [
+              { wit: "key", js: "key", ty: { k: "string" }, optional: false },
+              { wit: "value", js: "value", ty: { k: "string" }, optional: false },
+            ],
+          },
+        },
+        optional: false,
+      },
+    ],
+  };
+  const snapshotDesc = {
+    k: "record",
+    fields: [
+      { wit: "version", js: "version", ty: { k: "u64" }, optional: false },
+      { wit: "members", js: "members", ty: { k: "list", elem: capInfoDesc }, optional: false },
+    ],
+  };
+  const capEventDesc = {
+    k: "variant",
+    open: false,
+    cases: [
+      { wit: "added", js: "added", ty: capInfoDesc },
+      { wit: "removed", js: "removed", ty: capInfoDesc },
+    ],
+  };
+
+  hostConn.requestHandler = async (method, params) => {
+    if (method === ZppMethod.ZPP_HELLO) {
+      return {
+        protocol_version: 1,
+        codec: "msgpack",
+        max_frame_size: 1024 * 1024,
+        initial_credit: 4,
+        plugin_id: params.plugin_id,
+        worker_threads: 1,
+      };
+    }
+    if (method === ZppMethod.HOST_LOOKUP_ONE) {
+      assert.equal(params.interface_req, "zpf.kernel/registry@^1");
+      return { handle: 10n };
+    }
+    if (method === ZppMethod.HOST_RELEASE) {
+      releasedHandles.push(BigInt(params.handle));
+      return {};
+    }
+    if (method === ZppMethod.HOST_INVOKE) {
+      const target = BigInt(params.target);
+      if (target === 10n && params.method === "lookup-all") {
+        const resDesc = { k: "result", ok: { k: "u64" }, err: { k: "u32" } };
+        return {
+          payload: encodeCborValue(resDesc, { tag: "ok", val: 55n }),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if (target === 55n && params.method === "version") {
+        return {
+          payload: encodeCborValue({ k: "u64" }, 3n),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if (target === 55n && params.method === "snapshot") {
+        return {
+          payload: encodeCborValue(snapshotDesc, {
+            version: 3n,
+            members: [
+              {
+                interfaceId: "demo.tool/exec@1.0.0",
+                provider: "demo.tool.fs@1.0.0",
+                attributes: [{ key: "kind", value: "fs" }],
+              },
+            ],
+          }),
+          codec: Codec.CBOR,
+          handles: [88n],
+        };
+      }
+    }
+    if (method === ZppMethod.STREAM_OPEN) {
+      const target = BigInt(params.target);
+      const sid = BigInt(params.sid);
+      if (target === 55n && params.method === "watch") {
+        watchSid = sid;
+        setTimeout(() => {
+          void hostConn.notify(ZppMethod.STREAM_FRAME, {
+            sid,
+            kind: "data",
+            data: encodeCborValue(capEventDesc, {
+              tag: "added",
+              val: {
+                interfaceId: "demo.tool/exec@1.0.0",
+                provider: "demo.tool.git@1.0.0",
+                attributes: [{ key: "kind", value: "git" }],
+              },
+            }),
+          });
+          void hostConn.notify(ZppMethod.STREAM_FRAME, { sid, kind: "end" });
+        }, 10);
+        return { initial_credit: 4, max_frame_size: 65536 };
+      }
+      if (target === 10n && params.method === "watch-handle") {
+        invalidationSid = sid;
+        assert.equal(BigInt(params.handles[0]), BORROW_FLAG | 88n);
+        setTimeout(() => {
+          const invDesc = {
+            k: "record",
+            fields: [{ wit: "invalidated", js: "invalidated", ty: { k: "bool" }, optional: false }],
+          };
+          void hostConn.notify(ZppMethod.STREAM_FRAME, {
+            sid,
+            kind: "data",
+            data: encodeCborValue(invDesc, { invalidated: true }),
+          });
+          void hostConn.notify(ZppMethod.STREAM_FRAME, { sid, kind: "end" });
+        }, 10);
+        return { initial_credit: 4, max_frame_size: 65536 };
+      }
+    }
+    throw ZpfError.notFound(method);
+  };
+
+  const sessionTask = runPluginSession({
+    readable: s2c.readable,
+    writable: c2s.writable,
+    pluginId: "demo.consumer@0.1.0",
+    pluginDef: plugin,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  await hostConn.request(ZppMethod.PLUGIN_INIT, { config: new Uint8Array(0) });
+  await hostConn.request(ZppMethod.PLUGIN_START, {});
+
+  const liveSet = await capturedCtx.lookupLiveSet("demo.tool/exec@^1", "kind=fs");
+  assert.equal(await liveSet.version(), 3n);
+  const snap = await liveSet.snapshot();
+  assert.equal(snap.version, 3n);
+  assert.equal(snap.members.length, 1);
+  assert.equal(snap.members[0].info.provider, "demo.tool.fs@1.0.0");
+  assert.equal(snap.members[0].info.attributes.kind, "fs");
+  assert.equal(snap.members[0].handle.id, 88n);
+
+  const seenEvents = [];
+  for await (const ev of liveSet.watch()) {
+    seenEvents.push(ev);
+  }
+  assert.ok(watchSid !== null);
+  assert.equal(seenEvents.length, 1);
+  assert.equal(seenEvents[0].kind, "added");
+  assert.equal(seenEvents[0].info.provider, "demo.tool.git@1.0.0");
+
+  await capturedCtx.waitHandleInvalidated(snap.members[0].handle);
+  assert.ok(invalidationSid !== null);
+
+  await snap.members[0].handle.release();
+  await liveSet.release();
+  assert.ok(releasedHandles.includes(88n));
+  assert.ok(releasedHandles.includes(55n));
+
+  await hostConn.request(ZppMethod.PLUGIN_STOP, {});
+  await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+  await sessionTask;
+});

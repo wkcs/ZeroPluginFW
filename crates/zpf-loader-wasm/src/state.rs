@@ -361,7 +361,7 @@ impl OutboundCallIds {
 /// 构造单个实例槽位所需的池级共享依赖。
 #[derive(Clone)]
 pub(crate) struct SharedSlotDeps {
-    pub(crate) allowed_net: Arc<BTreeSet<String>>,
+    pub(crate) allowed_net: Arc<std::sync::RwLock<BTreeSet<String>>>,
     pub(crate) max_memory: usize,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) outbound_inflight: Arc<AtomicUsize>,
@@ -379,7 +379,7 @@ pub(crate) struct State {
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limiter: MemoryLimiter,
-    allowed_net: Arc<BTreeSet<String>>,
+    allowed_net: Arc<std::sync::RwLock<BTreeSet<String>>>,
     /// `destroy` 置位后，阻塞中的宿主导入应当返回。
     shutdown: Arc<AtomicBool>,
     /// 当前 guest 入口的取消标记。入口结束就换掉，不能留到下一次。

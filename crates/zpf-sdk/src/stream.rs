@@ -58,6 +58,7 @@ pub(crate) struct StreamShared {
     /// 消费者一侧（插件自己打开的流）：发送端被丢弃时自动补发 `End`。
     /// 提供者一侧由处理函数的返回值决定终止帧，不能在丢弃时抢先发 `End`。
     auto_end_on_drop: bool,
+    closed_notify: tokio::sync::Notify,
     state: Mutex<State>,
 }
 
@@ -80,6 +81,7 @@ impl StreamShared {
             accept,
             accepted: AtomicBool::new(false),
             auto_end_on_drop,
+            closed_notify: tokio::sync::Notify::new(),
             state: Mutex::new(State::default()),
         });
         shared.add_credit(initial_credit);
@@ -99,6 +101,7 @@ impl StreamShared {
             accept: None,
             accepted: AtomicBool::new(true),
             auto_end_on_drop,
+            closed_notify: tokio::sync::Notify::new(),
             state: Mutex::new(State::default()),
         });
         (
@@ -206,6 +209,7 @@ impl StreamShared {
                 }
                 drop(st);
                 self.credit.close();
+                self.closed_notify.notify_waiters();
                 self.remove_if_finished();
             }
         }
@@ -223,6 +227,7 @@ impl StreamShared {
         }
         drop(st);
         self.credit.close();
+        self.closed_notify.notify_waiters();
     }
 
     /// 放弃一条没有被接受的流（处理函数在使用它之前就返回了错误）：静默移除，不发帧。
@@ -234,6 +239,7 @@ impl StreamShared {
             st.receiver_gone = true;
         }
         self.credit.close();
+        self.closed_notify.notify_waiters();
         if let Some(host) = &self.host {
             host.remove_stream(self);
         }
@@ -397,6 +403,22 @@ impl StreamSender {
     /// 单帧数据的最大字节数。
     pub fn max_frame_size(&self) -> usize {
         self.shared.max_frame.load(Ordering::SeqCst)
+    }
+
+    /// 显式接受入站流（使消费者一侧的 `open_stream` 立即完成，适用于进入循环等待事件的长订阅流）。
+    pub fn accept(&self) {
+        self.shared.accept();
+    }
+
+    /// 等待发送方向被关闭（对端离开、取消或实例销毁），便于单向推送流在空闲期及时退出。
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.shared.closed_notify.notified();
+            if lock(&self.shared.state).send_done {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// 发送一个数据帧。额度用完时等待对端归还；超过 `max_frame_size` 返回 `InvalidArgument`。

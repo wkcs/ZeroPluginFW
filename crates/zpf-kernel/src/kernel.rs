@@ -19,32 +19,98 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
+use crate::acl;
 use crate::contract::{ContractRegistry, NoContracts};
 use crate::error::{ErrorCode, Result, ZpfError};
-use crate::grants::KernelPermissions;
+use crate::grants::{effective_permissions_toml, paths_for, KernelPermissions};
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
-use crate::ids::{InterfaceReq, PluginId};
+use crate::ids::{short_fingerprint, InterfaceId, InterfaceReq, PluginId};
 use crate::instance::{Call, Instance, Reply};
+use crate::lifecycle_svc::LifecycleSystemService;
 use crate::loader::LoaderTable;
-use crate::manifest::{ActivationMode, LoaderKind, Manifest};
+use crate::manifest::{ActivationMode, LoaderKind, Manifest, When};
+use crate::profile::{AppProfile, PluginRequest};
 use crate::registry::Registry;
+use crate::registry_svc::RegistrySystemService;
+use crate::resolve::{resolve, ResolvedPlugin};
 use crate::router::{Caller, Router};
+use crate::selector::Selector;
 use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
+use crate::source::{dir_from_spec, Candidate, DirSource};
 use crate::state::{LifecycleEvent, PluginState, StateMachine};
 use crate::stream::{StreamEnd, StreamLimits};
+use crate::tty_svc::{TtyEvent, TtyHub, TtySize, TtySystemService};
 
 const EVENT_CAPACITY: usize = 1024;
 const FAULT_REASON: &str = "运行期故障: 提供者返回了 PluginFault";
 const SYNTHETIC_HOST_MANIFEST: &str = "schema = 1\n[plugin]\nname = \"zpf.host\"\nversion = \"1.0.0\"\npublisher = \"ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n[runtime]\nloader = \"none\"\n";
+/// 有状态蓝绿热升级切换窗口排队上限（04 章第 6.2 节默认 5 秒）。
+const DEFAULT_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// 有状态升级 `export_state` / `import_state` 默认超时（04 章第 2 节默认 10 秒）。
+const STATE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
+/// 故障自动重启统计时间窗口（04 章第 8 节默认 5 分钟）。
+const RESTART_WINDOW: Duration = Duration::from_secs(300);
+/// 默认单窗口最大自动重启次数。
+const DEFAULT_MAX_RESTARTS: u32 = 5;
+
+pub(crate) type KernelInnerHandle = Inner;
+
+/// 运行期卸载策略（04 章第 4.2 节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnloadPolicy {
+    /// 存在活跃硬依赖方时拒绝卸载并返回依赖方列表（默认）。
+    Block,
+    /// 递归先停止并卸载全部活跃硬依赖下游，再卸载目标插件。
+    Cascade,
+    /// 存在活跃硬依赖方时拒绝卸载；能力依赖方自动分离。
+    Detach,
+}
+
+/// 运行期授权调整结果（ADR-016）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantOutcome {
+    /// 目标运行时支持在线生效，新授权已原地应用。
+    Applied,
+    /// 新授权已保存，需要重启目标插件后生效。
+    RestartRequired,
+}
+
+/// 安全与管理审计事件（07 章第 7 节，对应 `zpf:kernel/types.audit-event`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditEvent {
+    TrustDecision(String),
+    EffectivePermissions(String),
+    AclDenied(String),
+    ManagementOp(String),
+    GrantsUpdated(String),
+    HandleTransferred(String),
+    DangerousOption(String),
+}
+
+/// 运行期包获取与解包钩子：允许上层宿主（如 `zpf-cli` 或示例宿主）在不破坏微内核依赖闭包的前提下，
+/// 将 `.zpk` 验签解包、CAS 入库或签名目录索引接入 `lifecycle.install` / `lifecycle.upgrade`。
+pub trait RuntimePackageResolver: Send + Sync {
+    /// 将 `spec` 解析为本地已校验的插件根目录路径；返回 `Ok(None)` 时交由内核内置目录/`dir:` 来源逻辑处理。
+    fn resolve_package_dir(&self, spec: &str) -> Result<Option<PathBuf>>;
+}
+
+#[derive(Clone)]
+pub(crate) struct RuntimeInstallContext {
+    pub(crate) profile: AppProfile,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) static_plugins: Vec<&'static zpf_abi::StaticPlugin>,
+}
 
 fn compat_slot_key(v: &semver::Version) -> (u8, u64) {
     if v.major >= 1 {
@@ -57,6 +123,7 @@ fn compat_slot_key(v: &semver::Version) -> (u8, u64) {
 }
 
 /// 一个待启动的插件：清单、启动配置，以及装入后的构造入口。
+#[derive(Clone)]
 pub struct PluginSpec {
     pub manifest: Manifest,
     pub config: Bytes,
@@ -154,6 +221,8 @@ pub struct KernelBuilder {
     rejected: Vec<(String, String)>,
     contracts: Option<Arc<dyn ContractRegistry>>,
     host_requires: Vec<(String, InterfaceReq)>,
+    install_ctx: Option<RuntimeInstallContext>,
+    package_resolver: Option<Arc<dyn RuntimePackageResolver>>,
 }
 
 impl KernelBuilder {
@@ -176,6 +245,17 @@ impl KernelBuilder {
     /// 设置嵌入式宿主 `Kernel::host_context()` 允许查找的接口列表（对应应用配置 `[host].requires`）。
     pub fn with_host_requires(mut self, host_requires: Vec<(String, InterfaceReq)>) -> Self {
         self.host_requires = host_requires;
+        self
+    }
+
+    /// 注入运行期包获取与解包钩子（例如验证 `.zpk` 签名并解包到 CAS）。
+    pub fn with_package_resolver(mut self, resolver: Arc<dyn RuntimePackageResolver>) -> Self {
+        self.package_resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) fn with_install_context(mut self, ctx: RuntimeInstallContext) -> Self {
+        self.install_ctx = Some(ctx);
         self
     }
 
@@ -219,27 +299,10 @@ impl KernelBuilder {
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
         let default_plugin_limits = self.config.plugin_limits;
-        let nodes: Vec<Node> = self
+        let nodes: Vec<Arc<Node>> = self
             .plugins
             .into_iter()
-            .map(|spec| {
-                let name = spec.manifest.plugin.name.clone();
-                Node {
-                    manifest: Arc::new(spec.manifest),
-                    config: spec.config,
-                    factory: spec.factory,
-                    limits: spec.limits.unwrap_or(default_plugin_limits),
-                    kernel_perms: spec.kernel_perms,
-                    instance_id: InstanceId::next(),
-                    runtime: Mutex::new(NodeRuntime {
-                        machine: StateMachine::new(name),
-                        reason: None,
-                        slot: None,
-                        lazy: None,
-                        fault_pending: false,
-                    }),
-                }
-            })
+            .map(|spec| Arc::new(Node::from_spec(spec, default_plugin_limits)))
             .collect();
         let mut rejected = Vec::new();
         let mut rejected_events = Vec::new();
@@ -253,30 +316,98 @@ impl KernelBuilder {
                 .expect("内置合成宿主清单合法"),
         );
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        Ok(Kernel {
-            inner: Arc::new(Inner {
-                cfg: self.config,
-                registry,
-                router,
-                contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
-                loaders,
-                host_requires: Arc::new(self.host_requires),
-                synthetic_manifest,
-                host_instance_id: InstanceId::next(),
-                kernel_instance_id: InstanceId::next(),
-                stdio_owner: Mutex::new(None),
-                nodes,
-                graph,
-                layers,
-                unsatisfied,
-                events,
-                rejected,
-                rejected_events: Mutex::new(rejected_events),
-                fault_rx: Mutex::new(Some(fault_rx)),
-                fault_task: Mutex::new(None),
-                phase: tokio::sync::Mutex::new(Phase::NotStarted),
-            }),
-        })
+        let (audit_events, _) = broadcast::channel(EVENT_CAPACITY);
+        router.set_audit_sender(audit_events.clone());
+        let inner = Arc::new(Inner {
+            cfg: self.config,
+            registry,
+            router,
+            contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
+            loaders,
+            host_requires: Arc::new(self.host_requires),
+            synthetic_manifest,
+            host_instance_id: InstanceId::next(),
+            kernel_instance_id: InstanceId::next(),
+            stdio_owner: Mutex::new(None),
+            tty_owner: Mutex::new(None),
+            tty_hub: TtyHub::new(),
+            nodes: RwLock::new(nodes),
+            graph,
+            layers,
+            unsatisfied,
+            events,
+            audit_events,
+            rejected,
+            rejected_events: Mutex::new(rejected_events),
+            fault_rx: Mutex::new(Some(fault_rx)),
+            fault_task: Mutex::new(None),
+            phase: tokio::sync::Mutex::new(Phase::NotStarted),
+            mgmt_lock: tokio::sync::Mutex::new(()),
+            install_ctx: Mutex::new(self.install_ctx),
+            package_resolver: self.package_resolver,
+            staged_specs: Mutex::new(HashMap::new()),
+            builtin_lifecycle_slot: OnceLock::new(),
+            builtin_registry_slot: OnceLock::new(),
+            builtin_tty_slot: OnceLock::new(),
+        });
+
+        let kernel_plugin_id = PluginId {
+            name: "zpf.kernel".to_string(),
+            version: semver::Version::new(1, 0, 0),
+            publisher: String::new(),
+        };
+        let builtin_limits = PluginLimits {
+            default_deadline: None,
+            ..inner.cfg.plugin_limits
+        };
+
+        let lifecycle_svc = Arc::new(LifecycleSystemService {
+            inner: Arc::downgrade(&inner),
+        });
+        let lifecycle_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id.clone(),
+            lifecycle_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&lifecycle_slot);
+        inner.registry.register_builtin(
+            &lifecycle_slot,
+            InterfaceId::parse("zpf.kernel/lifecycle@1.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_lifecycle_slot.set(lifecycle_slot);
+
+        let registry_svc = Arc::new(RegistrySystemService::new(Arc::downgrade(&inner)));
+        let registry_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id.clone(),
+            registry_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&registry_slot);
+        inner.registry.register_builtin(
+            &registry_slot,
+            InterfaceId::parse("zpf.kernel/registry@1.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_registry_slot.set(registry_slot);
+
+        let tty_svc = Arc::new(TtySystemService {
+            inner: Arc::downgrade(&inner),
+        });
+        let tty_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id,
+            tty_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&tty_slot);
+        inner.registry.register_builtin(
+            &tty_slot,
+            InterfaceId::parse("zpf.kernel/tty@1.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_tty_slot.set(tty_slot);
+
+        Ok(Kernel { inner })
     }
 }
 
@@ -287,26 +418,69 @@ enum Phase {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartMode {
+    Never,
+    OnFailure,
+    Always,
+}
+
 struct NodeRuntime {
+    instance_id: InstanceId,
     machine: StateMachine,
     reason: Option<String>,
     slot: Option<Arc<InstanceSlot>>,
     lazy: Option<Arc<LazyInstance>>,
     /// 在 `Loaded`/`Initialized` 期间收到的 `PluginFault`，进入 `Active` 后立刻处理
     fault_pending: bool,
+    /// 已通过 `upgrade` 或重装退役的历史节点，不再出现在 `status()` 或活跃节点查找中
+    retired: bool,
+    /// 统计窗口内的自动重启时间戳
+    restart_timestamps: Vec<Instant>,
+    /// 递增代次：用于作废旧的后台退避重启定时任务
+    restart_generation: u64,
 }
 
-struct Node {
-    manifest: Arc<Manifest>,
+pub(crate) struct Node {
+    pub(crate) manifest: Arc<Manifest>,
     config: Bytes,
     factory: Option<Arc<dyn PluginFactory>>,
     limits: PluginLimits,
     kernel_perms: KernelPermissions,
-    instance_id: InstanceId,
+    pending_grants: Mutex<Option<Bytes>>,
     runtime: Mutex<NodeRuntime>,
 }
 
-struct Inner {
+impl Node {
+    fn from_spec(spec: PluginSpec, default_limits: PluginLimits) -> Self {
+        let name = spec.manifest.plugin.name.clone();
+        Self {
+            manifest: Arc::new(spec.manifest),
+            config: spec.config,
+            factory: spec.factory,
+            limits: spec.limits.unwrap_or(default_limits),
+            kernel_perms: spec.kernel_perms,
+            pending_grants: Mutex::new(None),
+            runtime: Mutex::new(NodeRuntime {
+                instance_id: InstanceId::next(),
+                machine: StateMachine::new(name),
+                reason: None,
+                slot: None,
+                lazy: None,
+                fault_pending: false,
+                retired: false,
+                restart_timestamps: Vec::new(),
+                restart_generation: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn instance_id(&self) -> InstanceId {
+        self.runtime.lock().unwrap().instance_id
+    }
+}
+
+pub(crate) struct Inner {
     cfg: KernelConfig,
     registry: Arc<Registry>,
     router: Arc<Router>,
@@ -317,17 +491,28 @@ struct Inner {
     host_instance_id: InstanceId,
     kernel_instance_id: InstanceId,
     stdio_owner: Mutex<Option<(InstanceId, String)>>,
-    nodes: Vec<Node>,
+    tty_owner: Mutex<Option<(InstanceId, String)>>,
+    tty_hub: TtyHub,
+    pub(crate) nodes: RwLock<Vec<Arc<Node>>>,
     graph: Graph,
     layers: Vec<Vec<usize>>,
     unsatisfied: BTreeMap<usize, String>,
     events: broadcast::Sender<LifecycleEvent>,
+    audit_events: broadcast::Sender<AuditEvent>,
     rejected: Vec<(StateMachine, String)>,
     rejected_events: Mutex<Vec<LifecycleEvent>>,
     fault_rx: Mutex<Option<mpsc::UnboundedReceiver<InstanceId>>>,
     fault_task: Mutex<Option<JoinHandle<()>>>,
     /// 同时充当串行化 `start` 与 `shutdown` 的锁
     phase: tokio::sync::Mutex<Phase>,
+    /// 串行化运行期动态管理操作（`install` / `unload` / `upgrade` / `restart` / `update-grants`）
+    mgmt_lock: tokio::sync::Mutex<()>,
+    install_ctx: Mutex<Option<RuntimeInstallContext>>,
+    package_resolver: Option<Arc<dyn RuntimePackageResolver>>,
+    staged_specs: Mutex<HashMap<String, PluginSpec>>,
+    builtin_lifecycle_slot: OnceLock<Arc<InstanceSlot>>,
+    builtin_registry_slot: OnceLock<Arc<InstanceSlot>>,
+    builtin_tty_slot: OnceLock<Arc<InstanceSlot>>,
 }
 
 #[derive(Clone)]
@@ -345,8 +530,52 @@ impl Kernel {
         self.inner.events.subscribe()
     }
 
+    /// 订阅安全与管理审计事件（对应 `zpf.kernel/lifecycle.audit`）。
+    pub fn subscribe_audit(&self) -> broadcast::Receiver<AuditEvent> {
+        self.inner.audit_events.subscribe()
+    }
+
     pub fn registry(&self) -> &Arc<Registry> {
         &self.inner.registry
+    }
+
+    /// 当前持有 `host.tty` 独占权限的活跃插件名称。
+    pub fn tty_owner(&self) -> Option<String> {
+        self.inner
+            .tty_owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, name)| name.clone())
+    }
+
+    /// 当前宿主记录的终端尺寸。
+    pub fn tty_size(&self) -> TtySize {
+        self.inner.tty_hub.size()
+    }
+
+    /// 通知终端窗口尺寸变化（例如宿主捕获到 `SIGWINCH`），向 `host.tty` 持有插件推送 `resize` 事件。
+    pub fn notify_tty_resize(&self, cols: u16, rows: u16) {
+        self.inner.tty_hub.notify_resize(cols, rows);
+    }
+
+    /// 向 `host.tty` 持有插件转发终端中断信号（例如 `SIGINT` / Ctrl-C）。
+    pub fn notify_tty_interrupt(&self) {
+        self.inner.tty_hub.notify_event(TtyEvent::Interrupt);
+    }
+
+    /// 向 `host.tty` 持有插件转发终端挂断信号（例如 `SIGHUP`）。
+    pub fn notify_tty_hangup(&self) {
+        self.inner.tty_hub.notify_event(TtyEvent::Hangup);
+    }
+
+    /// 预登记一个运行期可按 `locator` 动态安装或热升级的 [`PluginSpec`]（供嵌入式宿主与测试使用）。
+    pub fn stage_runtime_spec(&self, locator: impl Into<String>, spec: PluginSpec) {
+        self.inner
+            .staged_specs
+            .lock()
+            .unwrap()
+            .insert(locator.into(), spec);
     }
 
     /// 获取嵌入式宿主的受控调用上下文（受应用配置 `[host].requires` 约束，02 章第 3 节 & 07 章第 4 节）。
@@ -397,27 +626,48 @@ impl Kernel {
             .map(|s| s.state)
     }
 
-    /// 全部插件的状态，先是参与启动的插件（按传入顺序），然后是被拒绝的插件。
+    /// 全部未退役插件的状态，先是参与运行的插件（按节点序），然后是被拒绝的插件。
     pub fn status(&self) -> Vec<PluginStatus> {
-        let mut out: Vec<PluginStatus> = self
-            .inner
-            .nodes
-            .iter()
-            .map(|n| {
-                let rt = n.runtime.lock().unwrap();
-                PluginStatus {
-                    name: n.manifest.plugin.name.clone(),
-                    state: rt.machine.state(),
-                    reason: rt.reason.clone(),
-                }
-            })
-            .collect();
-        out.extend(self.inner.rejected.iter().map(|(m, reason)| PluginStatus {
-            name: m.plugin().to_string(),
-            state: m.state(),
-            reason: Some(reason.clone()),
-        }));
-        out
+        self.inner.status_snapshot()
+    }
+
+    /// 运行期动态安装插件（04 章第 5 节）。
+    pub async fn install(&self, spec: &str) -> Result<()> {
+        self.inner.runtime_install("host", spec).await
+    }
+
+    /// 直接以 [`PluginSpec`] 在运行期动态安装插件。
+    pub async fn install_spec(&self, spec: PluginSpec) -> Result<()> {
+        self.inner.runtime_install_specs("host", vec![spec]).await
+    }
+
+    /// 运行期卸载插件（04 章第 4.2 节）。
+    pub async fn unload(&self, plugin: &str, policy: UnloadPolicy) -> Result<()> {
+        self.inner.runtime_unload("host", plugin, policy).await
+    }
+
+    /// 运行期同兼容主版本蓝绿热升级（04 章第 6 节）。
+    pub async fn upgrade(&self, plugin: &str, spec: &str) -> Result<()> {
+        self.inner.runtime_upgrade("host", plugin, spec).await
+    }
+
+    /// 直接以 [`PluginSpec`] 执行蓝绿热升级。
+    pub async fn upgrade_with_spec(&self, plugin: &str, spec: PluginSpec) -> Result<()> {
+        self.inner
+            .runtime_upgrade_with_spec("host", plugin, spec)
+            .await
+    }
+
+    /// 手动重启插件（04 章第 8 节）。
+    pub async fn restart(&self, plugin: &str) -> Result<()> {
+        self.inner.runtime_restart("host", plugin).await
+    }
+
+    /// 运行期在线调整目标插件的权限授予（ADR-016）。
+    pub async fn update_grants(&self, plugin: &str, grants: Bytes) -> Result<GrantOutcome> {
+        self.inner
+            .runtime_update_grants_from_caller("host", plugin, grants)
+            .await
     }
 
     /// 启动全部插件。只能调用一次。单个插件失败不会让它返回错误，请用 [`Kernel::status`] 查看。
@@ -435,7 +685,7 @@ impl Kernel {
             })
     }
 
-    /// 按启动的逆序停止全部插件。内核没有启动，或已经停止时什么也不做。
+    /// 按依赖逆序停止全部插件。内核没有启动，或已经停止时什么也不做。
     ///
     /// 编排在独立任务里进行，丢弃这个 Future 不会中断停止。
     pub async fn shutdown(&self) {
@@ -447,6 +697,155 @@ impl Kernel {
 }
 
 impl Inner {
+    pub(crate) fn router(&self) -> &Arc<Router> {
+        &self.router
+    }
+
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    pub(crate) fn builtin_registry_slot(&self) -> Result<Arc<InstanceSlot>> {
+        self.builtin_registry_slot
+            .get()
+            .cloned()
+            .ok_or_else(|| ZpfError::new(ErrorCode::Internal, "内置 registry 服务槽位未初始化"))
+    }
+
+    /// 根据入站调用元数据中的 `caller` 身份还原其真实的 [`HostCtx`] 与是否具备全局只读可见性（`kernel.manage` 或内核内部上下文）。
+    pub(crate) fn caller_host_ctx(&self, caller: Option<&PluginId>) -> Result<(HostCtx, bool)> {
+        let Some(pid) = caller else {
+            return Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                "调用缺少可信的调用方身份标识",
+            ));
+        };
+        if pid.name == "host" && pid.publisher.is_empty() {
+            let ctx = HostCtx::new(
+                Caller {
+                    plugin: pid.clone(),
+                    instance: self.host_instance_id,
+                },
+                self.synthetic_manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .with_host_requires(self.host_requires.clone())
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            return Ok((ctx, false));
+        }
+        if pid.name == "zpf.kernel" && pid.publisher.is_empty() {
+            let ctx = HostCtx::new(
+                Caller {
+                    plugin: pid.clone(),
+                    instance: self.kernel_instance_id,
+                },
+                self.synthetic_manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .into_kernel_internal()
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            return Ok((ctx, true));
+        }
+        let nodes = self.nodes_snapshot();
+        for node in nodes {
+            if node.manifest.identity() != *pid {
+                continue;
+            }
+            let rt = node.runtime.lock().unwrap();
+            if rt.retired {
+                continue;
+            }
+            let inst_id = rt.instance_id;
+            drop(rt);
+            let ctx = HostCtx::new(
+                Caller {
+                    plugin: pid.clone(),
+                    instance: inst_id,
+                },
+                node.manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            return Ok((ctx, node.kernel_perms.kernel_manage));
+        }
+        Err(ZpfError::new(
+            ErrorCode::Unavailable,
+            format!("调用方插件 `{pid}` 当前不存在或已退役"),
+        ))
+    }
+
+    pub(crate) fn subscribe_lifecycle(&self) -> broadcast::Receiver<LifecycleEvent> {
+        self.events.subscribe()
+    }
+
+    pub(crate) fn subscribe_audit(&self) -> broadcast::Receiver<AuditEvent> {
+        self.audit_events.subscribe()
+    }
+
+    pub(crate) fn emit_audit(&self, event: AuditEvent) {
+        let _ = self.audit_events.send(event);
+    }
+
+    fn nodes_snapshot(&self) -> Vec<Arc<Node>> {
+        self.nodes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn node(&self, idx: usize) -> Arc<Node> {
+        self.nodes.read().unwrap_or_else(PoisonError::into_inner)[idx].clone()
+    }
+
+    fn push_node(&self, spec: PluginSpec) -> usize {
+        let node = Arc::new(Node::from_spec(spec, self.cfg.plugin_limits));
+        let mut guard = self.nodes.write().unwrap_or_else(PoisonError::into_inner);
+        let idx = guard.len();
+        guard.push(node);
+        idx
+    }
+
+    pub(crate) fn status_snapshot(&self) -> Vec<PluginStatus> {
+        let nodes = self.nodes_snapshot();
+        let mut out: Vec<PluginStatus> = nodes
+            .iter()
+            .filter_map(|n| {
+                let rt = n.runtime.lock().unwrap();
+                if rt.retired {
+                    return None;
+                }
+                Some(PluginStatus {
+                    name: n.manifest.plugin.name.clone(),
+                    state: rt.machine.state(),
+                    reason: rt.reason.clone(),
+                })
+            })
+            .collect();
+        out.extend(self.rejected.iter().map(|(m, reason)| PluginStatus {
+            name: m.plugin().to_string(),
+            state: m.state(),
+            reason: Some(reason.clone()),
+        }));
+        out
+    }
+
+    async fn ensure_running(&self) -> Result<()> {
+        let phase = *self.phase.lock().await;
+        if phase != Phase::Running {
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("内核当前处于 {phase:?} 阶段，无法执行运行期动态生命周期操作"),
+            ));
+        }
+        Ok(())
+    }
+
     async fn run_start(self: &Arc<Self>) -> Result<()> {
         let inner = self;
         let mut phase = inner.phase.lock().await;
@@ -460,10 +859,11 @@ impl Inner {
         inner.spawn_fault_watcher();
         inner.emit_rejected();
 
+        let initial_len = inner.nodes_snapshot().len();
         // 阶段一：Discovered -> Resolved，不满足的直接 Failed
         // `unavailable` 累计失败和被跳过的节点，用来判断后面的节点能否启动
         let mut unavailable: BTreeSet<usize> = BTreeSet::new();
-        for node in 0..inner.nodes.len() {
+        for node in 0..initial_len {
             let problem = inner
                 .unsatisfied
                 .get(&node)
@@ -492,7 +892,7 @@ impl Inner {
                     unavailable.insert(node);
                     continue;
                 }
-                let is_lazy = inner.nodes[node].manifest.runtime.lifecycle.activation
+                let is_lazy = inner.node(node).manifest.runtime.lifecycle.activation
                     == ActivationMode::Lazy
                     && !inner.graph.has_live_hard_dependents(node, &unavailable);
                 if is_lazy {
@@ -550,10 +950,38 @@ impl Inner {
         }
         *phase = Phase::Stopped;
 
-        for layer in inner.layers.iter().rev() {
+        let nodes = inner.nodes_snapshot();
+        let active_indices: Vec<usize> = (0..nodes.len())
+            .filter(|&i| {
+                let rt = nodes[i].runtime.lock().unwrap();
+                !rt.retired && rt.machine.state() != PluginState::Unloaded
+            })
+            .collect();
+        let shutdown_layers: Vec<Vec<usize>> = if active_indices.is_empty() {
+            Vec::new()
+        } else {
+            let manifests: Vec<&Manifest> = active_indices
+                .iter()
+                .map(|&i| nodes[i].manifest.as_ref())
+                .collect();
+            match Graph::build(&manifests).layers() {
+                Ok(local_layers) => local_layers
+                    .into_iter()
+                    .map(|l| l.into_iter().map(|pos| active_indices[pos]).collect())
+                    .collect(),
+                Err(_) => active_indices.into_iter().map(|i| vec![i]).collect(),
+            }
+        };
+
+        for layer in shutdown_layers.into_iter().rev() {
             let mut set = JoinSet::new();
-            for &node in layer {
-                let lazy = inner.nodes[node].runtime.lock().unwrap().lazy.take();
+            for node in layer {
+                let lazy = {
+                    let n = inner.node(node);
+                    let mut rt = n.runtime.lock().unwrap();
+                    rt.restart_generation += 1;
+                    rt.lazy.take()
+                };
                 if let Some(lazy) = lazy {
                     if let Some(mut rx) = lazy.seal_for_shutdown() {
                         let _ = rx.wait_for(Option::is_some).await;
@@ -575,6 +1003,11 @@ impl Inner {
                 }
             }
         }
+        if let Some(slot) = inner.builtin_lifecycle_slot.get() {
+            slot.close();
+            slot.cancel_with(ZpfError::new(ErrorCode::Cancelled, "内核已关闭"));
+            slot.release_instance();
+        }
         inner.router.release_owner(inner.host_instance_id);
         inner.router.release_owner(inner.kernel_instance_id);
         if let Some(task) = inner.fault_task.lock().unwrap().take() {
@@ -582,17 +1015,1494 @@ impl Inner {
         }
     }
 
-    fn state_of(&self, node: usize) -> PluginState {
-        self.nodes[node].runtime.lock().unwrap().machine.state()
+    // =========================================================================
+    // M5 运行期动态热插拔、蓝绿升级、退避重启与授权调整
+    // =========================================================================
+
+    fn parse_spec_name_version(spec: &str) -> Result<(String, semver::VersionReq)> {
+        if let Some((name, ver_str)) = spec.split_once('@') {
+            let req = semver::VersionReq::parse(ver_str).map_err(|e| {
+                ZpfError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("无效的版本约束 `{ver_str}`: {e}"),
+                )
+            })?;
+            Ok((name.to_string(), req))
+        } else {
+            Ok((spec.to_string(), semver::VersionReq::STAR))
+        }
     }
 
-    fn name_of(&self, node: usize) -> &str {
-        &self.nodes[node].manifest.plugin.name
+    fn build_spec_from_dir(&self, dir: &Path) -> Result<PluginSpec> {
+        let manifest_path = dir.join("zpf.toml");
+        let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            ZpfError::new(
+                ErrorCode::NotFound,
+                format!("无法读取插件清单 {}: {e}", manifest_path.display()),
+            )
+        })?;
+        let manifest = Manifest::parse(&text, &manifest_path.display().to_string())
+            .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, format!("插件清单无效: {e}")))?;
+        let ctx_opt = self.install_ctx.lock().unwrap().clone();
+        let (profile, config_dir, static_plugins) = match ctx_opt {
+            Some(ctx) => (ctx.profile, ctx.config_dir, ctx.static_plugins),
+            None => (
+                AppProfile::parse("schema = 1\n[app]\nname = \"runtime\"\n", "<runtime>")
+                    .expect("默认运行期 AppProfile 必须合法"),
+                PathBuf::from("."),
+                Vec::new(),
+            ),
+        };
+        let resolved = ResolvedPlugin {
+            root: Some(dir.to_path_buf()),
+            manifest,
+            loader_override: None,
+            config: None,
+            explicit: true,
+        };
+        crate::boot::launch::plugin_spec(
+            &resolved,
+            &static_plugins,
+            &profile,
+            &config_dir,
+            self.cfg.plugin_limits,
+        )
+        .map_err(|reason| ZpfError::new(ErrorCode::Incompatible, reason))
+    }
+
+    /// 将 `spec` 解析为一个或多个需要安装的 `PluginSpec`（`for_upgrade_of` 为 `Some` 时仅解析目标包本身）。
+    fn resolve_specs_for_locator(
+        &self,
+        spec: &str,
+        for_upgrade_of: Option<&str>,
+    ) -> Result<Vec<PluginSpec>> {
+        if let Some(staged) = self.staged_specs.lock().unwrap().get(spec).cloned() {
+            return Ok(vec![staged]);
+        }
+
+        if let Some(resolver) = &self.package_resolver {
+            if let Some(dir) = resolver.resolve_package_dir(spec)? {
+                return Ok(vec![self.build_spec_from_dir(&dir)?]);
+            }
+        }
+
+        let dir_candidate_raw = spec.strip_prefix("dir:").unwrap_or(spec);
+        let raw_path = Path::new(dir_candidate_raw);
+        if raw_path.join("zpf.toml").is_file() {
+            return Ok(vec![self.build_spec_from_dir(raw_path)?]);
+        }
+        if let Some(ctx) = self.install_ctx.lock().unwrap().clone() {
+            let rel_path = ctx.config_dir.join(dir_candidate_raw);
+            if rel_path.join("zpf.toml").is_file() {
+                return Ok(vec![self.build_spec_from_dir(&rel_path)?]);
+            }
+
+            // 从应用配置声明的 `dir:` 目录来源中扫描解析
+            let (req_name, req_ver) = Self::parse_spec_name_version(spec)?;
+            if let Some(expected_name) = for_upgrade_of {
+                if req_name != expected_name {
+                    return Err(ZpfError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("升级目标插件 `{expected_name}` 与请求包名 `{req_name}` 不一致"),
+                    ));
+                }
+            }
+            let mut sources = Vec::new();
+            for cat in &ctx.profile.sources.catalogs {
+                if let Ok(dir) = dir_from_spec(cat, &ctx.config_dir) {
+                    if let Ok(scanned) = DirSource::scan(&dir) {
+                        sources.push(scanned);
+                    }
+                }
+            }
+            if !sources.is_empty() {
+                if for_upgrade_of.is_some() {
+                    // 仅查找最高版本的目标插件候选
+                    let mut best: Option<Candidate> = None;
+                    for src in &sources {
+                        for cand in &src.candidates {
+                            if cand.manifest.plugin.name == req_name
+                                && req_ver.matches(&cand.manifest.plugin.version)
+                                && best.as_ref().is_none_or(|b| {
+                                    cand.manifest.plugin.version > b.manifest.plugin.version
+                                })
+                            {
+                                best = Some(cand.clone());
+                            }
+                        }
+                    }
+                    if let Some(cand) = best {
+                        let resolved = ResolvedPlugin {
+                            root: cand.root,
+                            manifest: cand.manifest,
+                            loader_override: None,
+                            config: None,
+                            explicit: true,
+                        };
+                        let built = crate::boot::launch::plugin_spec(
+                            &resolved,
+                            &ctx.static_plugins,
+                            &ctx.profile,
+                            &ctx.config_dir,
+                            self.cfg.plugin_limits,
+                        )
+                        .map_err(|r| ZpfError::new(ErrorCode::Incompatible, r))?;
+                        return Ok(vec![built]);
+                    }
+                } else {
+                    let Some(target_pub) = sources
+                        .iter()
+                        .flat_map(|s| s.candidates.iter())
+                        .find(|c| {
+                            c.manifest.plugin.name == req_name
+                                && req_ver.matches(&c.manifest.plugin.version)
+                        })
+                        .map(|c| c.manifest.plugin.publisher.clone())
+                    else {
+                        return Err(ZpfError::new(
+                            ErrorCode::NotFound,
+                            format!("来源中找不到满足 `{req_name}@{req_ver}` 的候选包"),
+                        ));
+                    };
+
+                    // 把当前已经 Active 的节点作为锁定候选放入最优先合成来源，再用 resolve 求解新增依赖
+                    let mut locked_source = DirSource::default();
+                    let active_nodes = self.active_nodes_snapshot(None);
+                    for (_, n) in &active_nodes {
+                        locked_source.candidates.push(Candidate {
+                            root: None,
+                            manifest: (*n.manifest).clone(),
+                        });
+                    }
+                    let mut all_sources = Vec::with_capacity(sources.len() + 1);
+                    all_sources.push(locked_source);
+                    all_sources.extend(sources);
+
+                    let mut requests: Vec<PluginRequest> = active_nodes
+                        .iter()
+                        .map(|(_, n)| PluginRequest {
+                            name: n.manifest.plugin.name.clone(),
+                            short_fp: None,
+                            publisher: n.manifest.plugin.publisher.clone(),
+                            req: semver::VersionReq::parse(&format!(
+                                "={}",
+                                n.manifest.plugin.version
+                            ))
+                            .expect("精确版本要求合法"),
+                            config: None,
+                            loader_override: None,
+                        })
+                        .collect();
+                    requests.push(PluginRequest {
+                        name: req_name.clone(),
+                        short_fp: None,
+                        publisher: target_pub,
+                        req: req_ver,
+                        config: None,
+                        loader_override: None,
+                    });
+                    match resolve(&requests, &all_sources) {
+                        Ok(resolved_list) => {
+                            let mut new_specs = Vec::new();
+                            for rp in resolved_list {
+                                let already_active = active_nodes.iter().any(|(_, n)| {
+                                    n.manifest.plugin.name == rp.manifest.plugin.name
+                                        && n.manifest.plugin.publisher
+                                            == rp.manifest.plugin.publisher
+                                        && compat_slot_key(&n.manifest.plugin.version)
+                                            == compat_slot_key(&rp.manifest.plugin.version)
+                                });
+                                if already_active {
+                                    continue;
+                                }
+                                let built = crate::boot::launch::plugin_spec(
+                                    &rp,
+                                    &ctx.static_plugins,
+                                    &ctx.profile,
+                                    &ctx.config_dir,
+                                    self.cfg.plugin_limits,
+                                )
+                                .map_err(|r| ZpfError::new(ErrorCode::Incompatible, r))?;
+                                new_specs.push(built);
+                            }
+                            if !new_specs.is_empty() {
+                                return Ok(new_specs);
+                            }
+                        }
+                        Err(e) => {
+                            // 检查是否是与某个锁定在 Active 的插件发生版本冲突
+                            for (_, active_n) in &active_nodes {
+                                let aname = &active_n.manifest.plugin.name;
+                                if e.to_string().contains(aname) && aname != &req_name {
+                                    return Err(ZpfError::new(
+                                        ErrorCode::Incompatible,
+                                        format!(
+                                            "增量解析冲突（{e}）：需要先升级插件 `{aname}`（当前锁定在运行中版本 {}）",
+                                            active_n.manifest.plugin.version
+                                        ),
+                                    ));
+                                }
+                            }
+                            return Err(ZpfError::new(
+                                ErrorCode::Incompatible,
+                                format!("无法解析 `{spec}`: {e}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(ZpfError::new(
+            ErrorCode::NotFound,
+            format!("找不到插件包 `{spec}`"),
+        ))
+    }
+
+    /// 返回全部处于 `Active`（或懒激活 `Resolved`）的未退役节点 `(node_idx, Arc<Node>)`。
+    fn active_nodes_snapshot(&self, exclude_node: Option<usize>) -> Vec<(usize, Arc<Node>)> {
+        let nodes = self.nodes_snapshot();
+        nodes
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, n)| {
+                if Some(*idx) == exclude_node {
+                    return false;
+                }
+                let rt = n.runtime.lock().unwrap();
+                !rt.retired
+                    && (rt.machine.state() == PluginState::Active
+                        || (rt.machine.state() == PluginState::Resolved && rt.lazy.is_some()))
+            })
+            .collect()
+    }
+
+    /// 校验一组待安装/待升级清单的硬依赖、启动期能力依赖与加载器是否被当前活跃节点（加同批新节点）满足。
+    /// 若与已锁定的活跃插件版本冲突，明确提示“需要先升级插件 X”（04 章第 5 节）。
+    fn validate_incremental_dependencies(
+        &self,
+        new_manifests: &[&Manifest],
+        exclude_old_node: Option<usize>,
+    ) -> Result<()> {
+        let active = self.active_nodes_snapshot(exclude_old_node);
+
+        for m in new_manifests {
+            // 1. 硬依赖检查（锁定当前 Active 版本）
+            for (dep_name, dep_spec) in &m.dependencies {
+                let dep_pub = m.dep_publisher(dep_spec);
+                let in_batch = new_manifests.iter().any(|cand| {
+                    cand.plugin.name == *dep_name
+                        && cand.plugin.publisher == dep_pub
+                        && dep_spec.req().matches(&cand.plugin.version)
+                });
+                if in_batch {
+                    continue;
+                }
+                let active_same_pkg: Vec<&Arc<Node>> = active
+                    .iter()
+                    .map(|(_, n)| n)
+                    .filter(|n| {
+                        n.manifest.plugin.name == *dep_name
+                            && n.manifest.plugin.publisher == dep_pub
+                    })
+                    .collect();
+                if active_same_pkg
+                    .iter()
+                    .any(|n| dep_spec.req().matches(&n.manifest.plugin.version))
+                {
+                    continue;
+                }
+                if let Some(conflict_node) = active_same_pkg.first() {
+                    return Err(ZpfError::new(
+                        ErrorCode::Incompatible,
+                        format!(
+                            "插件 `{}` 要求硬依赖 `{dep_name}` 满足 `{}`，与当前运行中锁定的版本 `{}` 冲突；需要先升级插件 `{dep_name}`",
+                            m.plugin.name,
+                            dep_spec.req(),
+                            conflict_node.manifest.plugin.version
+                        ),
+                    ));
+                }
+                if !dep_spec.optional() {
+                    return Err(ZpfError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "插件 `{}` 缺少必需的硬依赖 `{dep_name}`（要求 `{}`）",
+                            m.plugin.name,
+                            dep_spec.req()
+                        ),
+                    ));
+                }
+            }
+
+            // 2. 契约依赖若指向某个当前已 Active 的同名包但版本不满足，也提示冲突
+            for (c_name, c_spec) in &m.contracts {
+                let c_pub = m.dep_publisher(c_spec);
+                let active_same_pkg: Vec<&Arc<Node>> = active
+                    .iter()
+                    .map(|(_, n)| n)
+                    .filter(|n| {
+                        n.manifest.plugin.name == *c_name && n.manifest.plugin.publisher == c_pub
+                    })
+                    .collect();
+                if !active_same_pkg.is_empty()
+                    && !active_same_pkg
+                        .iter()
+                        .any(|n| c_spec.req().matches(&n.manifest.plugin.version))
+                {
+                    let conflict_ver = &active_same_pkg[0].manifest.plugin.version;
+                    return Err(ZpfError::new(
+                        ErrorCode::Incompatible,
+                        format!(
+                            "插件 `{}` 要求契约包 `{c_name}` 满足 `{}`，与当前运行中锁定的版本 `{conflict_ver}` 冲突；需要先升级插件 `{c_name}`",
+                            m.plugin.name,
+                            c_spec.req()
+                        ),
+                    ));
+                }
+            }
+
+            // 3. 启动期必需能力依赖（`when = "start"` 且 `!optional`）
+            for r in &m.requires {
+                if r.when != When::Start || r.optional {
+                    continue;
+                }
+                let need = r.effective_min() as usize;
+                if need == 0 {
+                    continue;
+                }
+                let req = r
+                    .req()
+                    .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e))?;
+                let selector = Selector::parse(r.selector.as_deref().unwrap_or(""))
+                    .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e))?;
+                let publisher = acl::resolve_lookup_publisher(m, &req)?;
+                let mut available = self
+                    .registry
+                    .lookup_all(&crate::registry::Query {
+                        publisher: publisher.clone(),
+                        req: req.clone(),
+                        selector: selector.clone(),
+                    })
+                    .into_iter()
+                    .filter(|e| {
+                        exclude_old_node.is_none_or(|old_idx| {
+                            e.instance_id() != self.node(old_idx).instance_id()
+                        })
+                    })
+                    .count();
+                for cand in new_manifests {
+                    if cand.plugin.name == m.plugin.name
+                        && cand.plugin.publisher == m.plugin.publisher
+                    {
+                        continue;
+                    }
+                    let matched_in_batch = cand.provides.iter().any(|p| {
+                        p.id().ok().is_some_and(|id| {
+                            req.matches(&id) && selector.matches(&cand.plugin.name, &p.attributes)
+                        })
+                    });
+                    if matched_in_batch {
+                        available += 1;
+                    }
+                }
+                if available < need {
+                    return Err(ZpfError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "插件 `{}` 的启动期能力依赖 `{req}` 提供者不足（需要 {need} 个，当前 {available} 个）",
+                            m.plugin.name
+                        ),
+                    ));
+                }
+            }
+
+            // 4. 非 native 加载器检查
+            if matches!(
+                m.runtime.loader,
+                LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc | LoaderKind::Exec
+            ) {
+                let kind = m.runtime.loader.as_str();
+                let loader_req =
+                    InterfaceReq::parse("zpf.kernel/loader@^1").expect("常量接口标识合法");
+                let has_active_loader = self.loaders.get(kind).is_some()
+                    || active.iter().any(|(_, n)| {
+                        n.manifest.provides.iter().any(|p| {
+                            p.id().ok().is_some_and(|id| loader_req.matches(&id))
+                                && p.attributes.get("kind").map(String::as_str) == Some(kind)
+                        })
+                    })
+                    || new_manifests.iter().any(|cand| {
+                        cand.provides.iter().any(|p| {
+                            p.id().ok().is_some_and(|id| loader_req.matches(&id))
+                                && p.attributes.get("kind").map(String::as_str) == Some(kind)
+                        })
+                    });
+                if !has_active_loader {
+                    return Err(ZpfError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "找不到 kind = `{kind}` 的运行中加载器（插件 `{}`）",
+                            m.plugin.name
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn runtime_install(self: &Arc<Self>, caller: &str, spec: &str) -> Result<()> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        let specs = self.resolve_specs_for_locator(spec, None)?;
+        self.runtime_install_specs_locked(caller, specs).await
+    }
+
+    async fn runtime_install_specs(
+        self: &Arc<Self>,
+        caller: &str,
+        specs: Vec<PluginSpec>,
+    ) -> Result<()> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        self.runtime_install_specs_locked(caller, specs).await
+    }
+
+    async fn runtime_install_specs_locked(
+        self: &Arc<Self>,
+        caller: &str,
+        specs: Vec<PluginSpec>,
+    ) -> Result<()> {
+        if specs.is_empty() {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "待安装插件列表为空",
+            ));
+        }
+
+        // 检查与当前未卸载节点是否存在同兼容主版本槽位冲突
+        let existing_nodes = self.nodes_snapshot();
+        for spec in &specs {
+            let id = spec.manifest.identity();
+            let compat = compat_slot_key(&id.version);
+            for existing in &existing_nodes {
+                let rt = existing.runtime.lock().unwrap();
+                if rt.retired || rt.machine.state() == PluginState::Unloaded {
+                    continue;
+                }
+                let ex_id = existing.manifest.identity();
+                if ex_id.publisher == id.publisher
+                    && ex_id.name == id.name
+                    && compat_slot_key(&ex_id.version) == compat
+                {
+                    if ex_id.version == id.version && rt.machine.state() == PluginState::Active {
+                        return Err(ZpfError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("插件 `{id}` 已经处于运行状态"),
+                        ));
+                    }
+                    return Err(ZpfError::new(
+                        ErrorCode::Incompatible,
+                        format!(
+                            "插件 `{}` 当前已有同兼容主版本实例 `{}`（状态 {:?}），需要先升级插件 `{}`（使用 lifecycle.upgrade）或先卸载旧实例",
+                            id.name,
+                            ex_id,
+                            rt.machine.state(),
+                            id.name
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let refs: Vec<&Manifest> = specs.iter().map(|s| &s.manifest).collect();
+        self.validate_incremental_dependencies(&refs, None)?;
+        let batch_graph = Graph::build(&refs);
+        let batch_layers = batch_graph.layers().map_err(|e| {
+            ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("新增插件存在依赖环: {e}"),
+            )
+        })?;
+
+        // 把此前已 Unloaded 的同名同兼容槽位历史节点标为 retired，使新节点成为唯一权威状态
+        for spec in &specs {
+            let id = spec.manifest.identity();
+            let compat = compat_slot_key(&id.version);
+            for existing in &existing_nodes {
+                let ex_id = existing.manifest.identity();
+                if ex_id.publisher == id.publisher
+                    && ex_id.name == id.name
+                    && compat_slot_key(&ex_id.version) == compat
+                {
+                    let mut rt = existing.runtime.lock().unwrap();
+                    if rt.machine.state() == PluginState::Unloaded {
+                        rt.retired = true;
+                    }
+                }
+            }
+        }
+
+        let mut global_indices = Vec::with_capacity(specs.len());
+        let mut installed_names = Vec::with_capacity(specs.len());
+        for spec in specs {
+            installed_names.push(spec.manifest.identity().to_string());
+            let idx = self.push_node(spec);
+            self.transition(idx, PluginState::Resolved, None);
+            if let Some(problem) = self.loader_problem(idx) {
+                self.fail(idx, problem.clone());
+                return Err(ZpfError::new(ErrorCode::Incompatible, problem));
+            }
+            global_indices.push(idx);
+        }
+
+        for layer in batch_layers {
+            for local_pos in layer {
+                let node = global_indices[local_pos];
+                let is_lazy = self.node(node).manifest.runtime.lifecycle.activation
+                    == ActivationMode::Lazy
+                    && !batch_graph.has_live_hard_dependents(local_pos, &BTreeSet::new());
+                if is_lazy {
+                    if !self.prepare_lazy_node(node) {
+                        let reason = self
+                            .node(node)
+                            .runtime
+                            .lock()
+                            .unwrap()
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "预发布失败".into());
+                        return Err(ZpfError::new(ErrorCode::PluginFault, reason));
+                    }
+                } else {
+                    if let Err(reason) = self.start_node(node).await {
+                        return Err(ZpfError::new(ErrorCode::PluginFault, reason));
+                    }
+                    if !self.activate(node) {
+                        return Err(ZpfError::new(
+                            ErrorCode::PluginFault,
+                            format!("激活插件 `{}` 失败", self.name_of(node)),
+                        ));
+                    }
+                }
+            }
+        }
+
+        self.emit_audit(AuditEvent::ManagementOp(format!(
+            "caller={caller} op=install plugins=[{}]",
+            installed_names.join(",")
+        )));
+        Ok(())
+    }
+
+    /// 按插件标识查找当前活跃/未卸载且未退役的目标节点下标（支持 `name`、`name@version`、`name@version#shortfp`）。
+    fn find_live_node(&self, selector: &str) -> Result<usize> {
+        let nodes = self.nodes_snapshot();
+        let mut matches = Vec::new();
+        for (idx, n) in nodes.iter().enumerate() {
+            let rt = n.runtime.lock().unwrap();
+            if rt.retired || rt.machine.state() == PluginState::Unloaded {
+                continue;
+            }
+            let id = n.manifest.identity();
+            let exact_display = id.to_string();
+            let name_ver = format!("{}@{}", id.name, id.version);
+            let name_short = format!("{}#{}", id.name, short_fingerprint(&id.publisher));
+            if selector == id.name
+                || selector == name_ver
+                || selector == exact_display
+                || selector == name_short
+            {
+                matches.push(idx);
+            }
+        }
+        match matches.as_slice() {
+            [] => Err(ZpfError::new(
+                ErrorCode::NotFound,
+                format!("找不到运行中或待卸载的插件 `{selector}`"),
+            )),
+            [single] => Ok(*single),
+            _ => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("插件标识 `{selector}` 匹配到多个并存版本实例，请指定 `名称@版本` 消歧"),
+            )),
+        }
+    }
+
+    /// 查找直接硬依赖（含加载器依赖）`target_node` 的全部当前存活节点下标。
+    fn direct_live_hard_dependents(&self, target_node: usize) -> Vec<usize> {
+        let target = self.node(target_node);
+        let target_id = target.manifest.identity();
+        let loader_req = InterfaceReq::parse("zpf.kernel/loader@^1").expect("常量接口标识合法");
+        let provided_loader_kinds: Vec<&str> = target
+            .manifest
+            .provides
+            .iter()
+            .filter(|p| p.id().ok().is_some_and(|id| loader_req.matches(&id)))
+            .filter_map(|p| p.attributes.get("kind").map(String::as_str))
+            .collect();
+
+        let mut out = Vec::new();
+        for (idx, cand) in self.active_nodes_snapshot(Some(target_node)) {
+            let hard_dep = cand.manifest.dependencies.iter().any(|(dep_name, spec)| {
+                !spec.optional()
+                    && *dep_name == target_id.name
+                    && cand.manifest.dep_publisher(spec) == target_id.publisher
+                    && spec.req().matches(&target_id.version)
+            });
+            let loader_dep = provided_loader_kinds.contains(&cand.manifest.runtime.loader.as_str());
+            if hard_dep || loader_dep {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    /// 递归收集全部传递硬依赖下游（按下游在前、`target_node` 在后的卸载顺序排列）。
+    fn cascade_unload_order(&self, target_node: usize) -> Vec<usize> {
+        fn visit(inner: &Inner, cur: usize, visited: &mut HashSet<usize>, order: &mut Vec<usize>) {
+            if !visited.insert(cur) {
+                return;
+            }
+            for dep in inner.direct_live_hard_dependents(cur) {
+                visit(inner, dep, visited, order);
+            }
+            order.push(cur);
+        }
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        visit(self, target_node, &mut visited, &mut order);
+        order
+    }
+
+    pub(crate) async fn runtime_unload(
+        self: &Arc<Self>,
+        caller: &str,
+        plugin: &str,
+        policy: UnloadPolicy,
+    ) -> Result<()> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        let target = self.find_live_node(plugin)?;
+        let direct_deps = self.direct_live_hard_dependents(target);
+
+        match policy {
+            UnloadPolicy::Block | UnloadPolicy::Detach => {
+                if !direct_deps.is_empty() {
+                    let dep_names: Vec<String> =
+                        direct_deps.iter().map(|&i| self.name_of(i)).collect();
+                    return Err(ZpfError::new(
+                        ErrorCode::Incompatible,
+                        format!(
+                            "拒绝卸载插件 `{}`（策略 {:?}）：存在处于运行态的硬依赖方 [{}]",
+                            self.name_of(target),
+                            policy,
+                            dep_names.join(", ")
+                        ),
+                    ));
+                }
+                self.unload_single_node(target).await;
+            }
+            UnloadPolicy::Cascade => {
+                let order = self.cascade_unload_order(target);
+                for idx in order {
+                    self.unload_single_node(idx).await;
+                }
+            }
+        }
+
+        self.emit_audit(AuditEvent::ManagementOp(format!(
+            "caller={caller} op=unload plugin={plugin} policy={policy:?}"
+        )));
+        Ok(())
+    }
+
+    async fn unload_single_node(self: &Arc<Self>, node: usize) {
+        let lazy = {
+            let n = self.node(node);
+            let mut rt = n.runtime.lock().unwrap();
+            rt.restart_generation += 1;
+            rt.lazy.take()
+        };
+        if let Some(lazy) = lazy {
+            if let Some(mut rx) = lazy.seal_for_shutdown() {
+                let _ = rx.wait_for(Option::is_some).await;
+            }
+        }
+        match self.state_of(node) {
+            PluginState::Active => self.stop_node(node).await,
+            PluginState::Failed => self.unload_failed(node),
+            PluginState::Resolved => self.unload_resolved(node),
+            _ => {}
+        }
+    }
+
+    pub(crate) async fn runtime_upgrade(
+        self: &Arc<Self>,
+        caller: &str,
+        plugin: &str,
+        spec: &str,
+    ) -> Result<()> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        let old_node = self.find_live_node(plugin)?;
+        let old_name = self.name_of(old_node);
+        let mut specs = self.resolve_specs_for_locator(spec, Some(&old_name))?;
+        if specs.len() != 1 {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "热升级 `{old_name}` 必须精确解析到 1 个目标包，实际 {} 个",
+                    specs.len()
+                ),
+            ));
+        }
+        let new_spec = specs.remove(0);
+        self.runtime_upgrade_locked(caller, old_node, new_spec)
+            .await
+    }
+
+    async fn runtime_upgrade_with_spec(
+        self: &Arc<Self>,
+        caller: &str,
+        plugin: &str,
+        new_spec: PluginSpec,
+    ) -> Result<()> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        let old_node = self.find_live_node(plugin)?;
+        self.runtime_upgrade_locked(caller, old_node, new_spec)
+            .await
+    }
+
+    async fn runtime_upgrade_locked(
+        self: &Arc<Self>,
+        caller: &str,
+        old_node: usize,
+        new_spec: PluginSpec,
+    ) -> Result<()> {
+        let old = self.node(old_node);
+        let old_id = old.manifest.identity();
+        let new_id = new_spec.manifest.identity();
+
+        if new_id.name != old_id.name || new_id.publisher != old_id.publisher {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("升级包身份 `{new_id}` 与目标插件 `{old_id}` 的名称或发布者不一致"),
+            ));
+        }
+        if compat_slot_key(&new_id.version) != compat_slot_key(&old_id.version) {
+            return Err(ZpfError::new(
+                ErrorCode::Incompatible,
+                format!(
+                    "插件 `{}` 从 {} 到 {} 跨越了兼容主版本边界，不属于蓝绿热升级（请使用 install 共存安装）",
+                    old_id.name, old_id.version, new_id.version
+                ),
+            ));
+        }
+
+        let old_state = self.state_of(old_node);
+        if old_state != PluginState::Active {
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "插件 `{}` 当前处于 {old_state:?} 状态，只有 Active 插件可执行蓝绿热升级",
+                    old_id.name
+                ),
+            ));
+        }
+
+        self.validate_incremental_dependencies(&[&new_spec.manifest], Some(old_node))?;
+        if let Some(problem) = self.check_spec_loader(&new_spec) {
+            return Err(ZpfError::new(ErrorCode::Incompatible, problem));
+        }
+
+        let mode = new_spec
+            .manifest
+            .runtime
+            .lifecycle
+            .upgrade
+            .clone()
+            .or_else(|| old.manifest.runtime.lifecycle.upgrade.clone())
+            .unwrap_or_else(|| "stateless".to_string());
+
+        let outcome = match mode.as_str() {
+            "stateless" => self.upgrade_stateless(old_node, new_spec).await,
+            "stateful" => self.upgrade_stateful(old_node, new_spec).await,
+            other => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("未知的升级模式 `{other}`（支持 stateless、stateful）"),
+            )),
+        };
+
+        match &outcome {
+            Ok(()) => self.emit_audit(AuditEvent::ManagementOp(format!(
+                "caller={caller} op=upgrade mode={mode} plugin={} from={} to={} outcome=ok",
+                old_id.name, old_id.version, new_id.version
+            ))),
+            Err(e) => self.emit_audit(AuditEvent::ManagementOp(format!(
+                "caller={caller} op=upgrade mode={mode} plugin={} from={} to={} outcome=rolled_back reason={}",
+                old_id.name, old_id.version, new_id.version, e.message
+            ))),
+        }
+        outcome
+    }
+
+    fn check_spec_loader(&self, spec: &PluginSpec) -> Option<String> {
+        let name = &spec.manifest.plugin.name;
+        match spec.manifest.runtime.loader {
+            LoaderKind::Native if spec.factory.is_none() => {
+                Some(format!("插件 {name} 是 native 插件，但没有提供装入入口"))
+            }
+            LoaderKind::Native | LoaderKind::ContractOnly => None,
+            LoaderKind::Wasm | LoaderKind::Js | LoaderKind::Proc | LoaderKind::Exec
+                if spec.factory.is_some() =>
+            {
+                None
+            }
+            other => Some(format!(
+                "找不到加载器: 插件 {name} 需要 {} 加载器",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// 04 章第 6.1 节无状态蓝绿升级：先完整启动并发布新实例，再排空销毁旧实例。
+    async fn upgrade_stateless(
+        self: &Arc<Self>,
+        old_node: usize,
+        new_spec: PluginSpec,
+    ) -> Result<()> {
+        let old = self.node(old_node);
+        let old_inst_id = old.instance_id();
+        let new_node = self.push_node(new_spec);
+        self.transition(new_node, PluginState::Resolved, None);
+
+        if let Err(reason) = self
+            .start_node_allowing_stdio(new_node, Some(old_inst_id))
+            .await
+        {
+            self.node(new_node).runtime.lock().unwrap().retired = true;
+            self.unload_failed(new_node);
+            let _ = self.try_acquire_stdio_allowing(old_node, None);
+            return Err(ZpfError::new(
+                ErrorCode::PluginFault,
+                format!("无状态热升级失败（旧实例保持继续服务）: {reason}"),
+            ));
+        }
+
+        if !self.activate(new_node) {
+            self.node(new_node).runtime.lock().unwrap().retired = true;
+            self.unload_failed(new_node);
+            let _ = self.try_acquire_stdio_allowing(old_node, None);
+            return Err(ZpfError::new(
+                ErrorCode::PluginFault,
+                "无状态热升级新实例激活后立即发生故障（旧实例保持继续服务）",
+            ));
+        }
+
+        // 新实例已进入 Active 并发布能力，现在让旧实例进入 Stopping、撤回能力并排空销毁
+        {
+            let mut old_rt = old.runtime.lock().unwrap();
+            old_rt.restart_generation += 1;
+            old_rt.retired = true;
+        }
+        self.stop_node(old_node).await;
+        Ok(())
+    }
+
+    /// 04 章第 6.2 & 6.3 节有状态蓝绿升级：`load`+`init` -> 门控排队与排空旧实例 -> `export_state` -> `import_state` -> `start` -> 原子切换放行；
+    /// 任一步失败自动执行 `Stopping -> Active` 回滚。
+    async fn upgrade_stateful(
+        self: &Arc<Self>,
+        old_node: usize,
+        new_spec: PluginSpec,
+    ) -> Result<()> {
+        let old = self.node(old_node);
+        let old_inst_id = old.instance_id();
+        let plugin_name = old.manifest.plugin.name.clone();
+
+        // 第一阶段：装入新实例并完成 init（暂不 start，不影响旧实例继续处理流量）
+        let new_node = self.push_node(new_spec);
+        self.transition(new_node, PluginState::Resolved, None);
+        let new_instance = match self.load_and_init_node(new_node, Some(old_inst_id)).await {
+            Ok(inst) => inst,
+            Err(reason) => {
+                self.node(new_node).runtime.lock().unwrap().retired = true;
+                self.unload_failed(new_node);
+                let _ = self.try_acquire_stdio_allowing(old_node, None);
+                return Err(ZpfError::new(
+                    ErrorCode::PluginFault,
+                    format!("插件 `{plugin_name}` 有状态升级在装入/init 阶段失败: {reason}"),
+                ));
+            }
+        };
+
+        // 第二阶段：挂上切换窗口门控，将旧实例迁入 Stopping、撤回能力并等待在途调用自然排空
+        let gate_keys = self.collect_upgrade_gate_keys(&old, &self.node(new_node));
+        let mut gate = Some(
+            self.router
+                .install_upgrade_gate(gate_keys, DEFAULT_SWITCH_TIMEOUT),
+        );
+
+        old.runtime.lock().unwrap().restart_generation += 1;
+        if !self.transition_if(old_node, PluginState::Active, PluginState::Stopping, None) {
+            if let Some(g) = gate.take() {
+                g.release();
+            }
+            let reason = self.fail(new_node, "旧实例在切换瞬间已离开 Active 状态".into());
+            self.node(new_node).runtime.lock().unwrap().retired = true;
+            self.unload_failed(new_node);
+            return Err(ZpfError::new(ErrorCode::Unavailable, reason));
+        }
+
+        let old_slot_opt = old.runtime.lock().unwrap().slot.clone();
+        let mut saved_entries = Some(self.registry.withdraw(old_inst_id));
+
+        let mut rollback = |why: String| -> Result<()> {
+            if let (Some(old_slot), Some(entries)) = (&old_slot_opt, saved_entries.take()) {
+                let _ = old_slot.reopen();
+                self.registry.restore_withdrawn(old_slot, entries);
+            }
+            self.transition(
+                old_node,
+                PluginState::Active,
+                Some(format!("升级失败回滚: {why}")),
+            );
+            if let Some(g) = gate.take() {
+                g.release();
+            }
+            self.fail(new_node, why.clone());
+            self.node(new_node).runtime.lock().unwrap().retired = true;
+            self.unload_failed(new_node);
+            let _ = self.try_acquire_stdio_allowing(old_node, None);
+            Err(ZpfError::new(
+                ErrorCode::PluginFault,
+                format!("插件 `{plugin_name}` 有状态升级失败并已回滚到旧版本: {why}"),
+            ))
+        };
+
+        if let Some(old_slot) = &old_slot_opt {
+            old_slot.close();
+            let drain_timeout = old
+                .manifest
+                .runtime
+                .lifecycle
+                .drain_timeout
+                .unwrap_or(self.cfg.drain_timeout);
+            if !old_slot.wait_idle(drain_timeout).await {
+                return rollback(format!("旧实例在 {drain_timeout:?} 内未能排空在途调用"));
+            }
+        }
+
+        // 第三阶段：export_state -> import_state -> start
+        let exported =
+            if let Some(old_inst) = old_slot_opt.as_deref().and_then(InstanceSlot::instance) {
+                match tokio::time::timeout(STATE_TRANSFER_TIMEOUT, old_inst.export_state()).await {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(e)) => return rollback(format!("export_state 失败: {e}")),
+                    Err(_) => {
+                        return rollback(format!("export_state 超时（{STATE_TRANSFER_TIMEOUT:?}）"))
+                    }
+                }
+            } else {
+                Bytes::new()
+            };
+
+        if let Some(inst) = &new_instance {
+            match tokio::time::timeout(STATE_TRANSFER_TIMEOUT, inst.import_state(exported)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return rollback(format!("import_state 失败: {e}")),
+                Err(_) => {
+                    return rollback(format!("import_state 超时（{STATE_TRANSFER_TIMEOUT:?}）"))
+                }
+            }
+            if let Err(reason) = self.run_callback("start", inst.start()).await {
+                return rollback(reason);
+            }
+        }
+
+        // 第四阶段：原子提交新实例、放行排队调用，随后停止并卸载旧实例
+        if !self.activate(new_node) {
+            return rollback("新实例进入 Active 时检测到挂起故障".into());
+        }
+        old.runtime.lock().unwrap().retired = true;
+        if let Some(g) = gate.take() {
+            g.release();
+        }
+
+        // 旧实例已在第二阶段排空完毕，执行 stop 并销毁制品
+        if let Some(old_slot) = &old_slot_opt {
+            old_slot.mark_invalidated();
+            if let Some(old_inst) = old_slot.instance() {
+                if let Err(reason) = self.run_stop(old_inst).await {
+                    tracing::warn!("插件 {}: {reason}", old_slot.plugin());
+                }
+            }
+        }
+        self.transition(old_node, PluginState::Stopped, None);
+        self.transition(old_node, PluginState::Unloaded, None);
+        self.release_stdio(old_inst_id);
+        self.router.release_owner(old_inst_id);
+        self.loaders.remove_owner(old_inst_id);
+        self.check_unload_safe_veto(&old, old_slot_opt.as_ref(), old_inst_id);
+        self.release_slot(old_node);
+        Ok(())
+    }
+
+    fn collect_upgrade_gate_keys(
+        &self,
+        old_node: &Node,
+        new_node: &Node,
+    ) -> Vec<(String, String, String)> {
+        let mut set = BTreeSet::new();
+        for entry in self.registry.list() {
+            if entry.instance_id() == old_node.instance_id() {
+                set.insert((
+                    entry.key.publisher.clone(),
+                    entry.key.package.clone(),
+                    entry.key.interface.clone(),
+                ));
+            }
+        }
+        for m in [old_node.manifest.as_ref(), new_node.manifest.as_ref()] {
+            for p in &m.provides {
+                if let Ok(id) = p.id() {
+                    if let Ok(owner_pub) = acl::resolve_interface_owner_publisher(m, &id) {
+                        set.insert((owner_pub, id.package, id.interface));
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// 供有状态升级第一阶段使用：仅执行装入与 `init`，把节点推进到 `Initialized`。
+    async fn load_and_init_node(
+        self: &Arc<Self>,
+        node: usize,
+        allow_stdio_from: Option<InstanceId>,
+    ) -> std::result::Result<Option<Arc<dyn Instance>>, String> {
+        if let Err(reason) = self.try_acquire_stdio_allowing(node, allow_stdio_from) {
+            return Err(self.fail(node, reason));
+        }
+        let n = self.node(node);
+        let inst_id = n.instance_id();
+        let mut instance: Option<Arc<dyn Instance>> = None;
+        if let Some(factory) = &n.factory {
+            let host = HostCtx::new(
+                Caller {
+                    plugin: n.manifest.identity(),
+                    instance: inst_id,
+                },
+                n.manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .with_kernel_permissions(n.kernel_perms)
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+            let created = self
+                .run_callback("装入", async {
+                    instance = Some(factory.create(host).await?);
+                    Ok(())
+                })
+                .await;
+            if let Err(reason) = created {
+                return Err(self.fail(node, reason));
+            }
+        }
+        let slot = instance
+            .clone()
+            .map(|inst| InstanceSlot::with_limits(inst_id, n.manifest.identity(), inst, n.limits));
+        if let Some(slot) = &slot {
+            self.router.attach_slot(slot);
+        }
+        n.runtime.lock().unwrap().slot = slot;
+        self.transition(node, PluginState::Loaded, None);
+
+        if let Some(inst) = &instance {
+            if let Err(reason) = self.run_callback("init", inst.init(n.config.clone())).await {
+                return Err(self.fail(node, reason));
+            }
+        }
+        self.transition(node, PluginState::Initialized, None);
+        Ok(instance)
+    }
+
+    pub(crate) async fn runtime_restart(
+        self: &Arc<Self>,
+        caller: &str,
+        plugin: &str,
+    ) -> Result<()> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        let node = self.find_live_node(plugin)?;
+        {
+            let n = self.node(node);
+            let mut rt = n.runtime.lock().unwrap();
+            rt.restart_generation += 1;
+            rt.restart_timestamps.clear();
+        }
+
+        let current_state = self.state_of(node);
+        match current_state {
+            PluginState::Active => {
+                // 先优雅排空停止到 Stopped，再换新实例 ID 重新装入启动
+                let n = self.node(node);
+                let old_id = n.instance_id();
+                if self.transition_if(node, PluginState::Active, PluginState::Stopping, None) {
+                    let slot = n.runtime.lock().unwrap().slot.clone();
+                    self.registry.withdraw(old_id);
+                    if let Some(slot) = &slot {
+                        let drain_timeout = n
+                            .manifest
+                            .runtime
+                            .lifecycle
+                            .drain_timeout
+                            .unwrap_or(self.cfg.drain_timeout);
+                        let _ = slot.drain(drain_timeout, self.cfg.drain_grace).await;
+                        if let Some(inst) = slot.instance() {
+                            let _ = self.run_stop(inst).await;
+                        }
+                    }
+                    self.transition(node, PluginState::Stopped, None);
+                    self.release_stdio(old_id);
+                    self.router.release_owner(old_id);
+                    self.loaders.remove_owner(old_id);
+                    self.check_unload_safe_veto(&n, slot.as_ref(), old_id);
+                    self.release_slot(node);
+                    // 从 Stopped -> Unloaded 不可逆，为复用状态机合法边，先迁往 Failed? 不：`Stopped -> Initialized` 是合法边，或把旧节点退役并克隆新节点！
+                }
+                // 若节点处于 Stopped，重新装入全新实例并执行 `Stopped -> Initialized -> Active`
+                self.recreate_from_stopped_or_failed(node, false)
+                    .await
+                    .map_err(|r| ZpfError::new(ErrorCode::PluginFault, r))?;
+            }
+            PluginState::Failed => {
+                self.recreate_from_stopped_or_failed(node, true)
+                    .await
+                    .map_err(|r| ZpfError::new(ErrorCode::PluginFault, r))?;
+            }
+            other => {
+                return Err(ZpfError::new(
+                    ErrorCode::Unavailable,
+                    format!("插件 `{plugin}` 当前处于 {other:?} 状态，不支持 restart"),
+                ));
+            }
+        }
+
+        self.emit_audit(AuditEvent::ManagementOp(format!(
+            "caller={caller} op=restart plugin={plugin}"
+        )));
+        Ok(())
+    }
+
+    /// 为处于 `Failed`（迁移 `Failed -> Loaded -> Initialized -> Active`）或 `Stopped`
+    /// （装入新实例后迁移 `Stopped -> Initialized -> Active`）的节点分配新 `InstanceId` 并重建实例。
+    async fn recreate_from_stopped_or_failed(
+        self: &Arc<Self>,
+        node: usize,
+        from_failed: bool,
+    ) -> std::result::Result<(), String> {
+        let n = self.node(node);
+        // 先确保旧实例槽位已被释放，随后轮换全新的 InstanceId
+        self.release_slot(node);
+        let new_inst_id = {
+            let mut rt = n.runtime.lock().unwrap();
+            let fresh = InstanceId::next();
+            rt.instance_id = fresh;
+            rt.fault_pending = false;
+            fresh
+        };
+
+        if let Err(reason) = self.try_acquire_stdio(node) {
+            return Err(self.fail(node, reason));
+        }
+
+        let mut instance: Option<Arc<dyn Instance>> = None;
+        if let Some(factory) = &n.factory {
+            let host = HostCtx::new(
+                Caller {
+                    plugin: n.manifest.identity(),
+                    instance: new_inst_id,
+                },
+                n.manifest.clone(),
+                self.registry.clone(),
+                self.router.clone(),
+            )
+            .with_permissions_override(n.pending_grants.lock().unwrap().clone())
+            .with_kernel_permissions(n.kernel_perms)
+            .with_contracts(self.contracts.clone())
+            .with_loaders(self.loaders.clone());
+
+            let created = self
+                .run_callback("装入", async {
+                    instance = Some(factory.create(host).await?);
+                    Ok(())
+                })
+                .await;
+            if let Err(reason) = created {
+                if !from_failed {
+                    return Err(self.fail(node, reason));
+                }
+                n.runtime.lock().unwrap().reason = Some(reason.clone());
+                self.release_stdio(new_inst_id);
+                return Err(reason);
+            }
+        }
+
+        // 若有待重启生效的权限更新（ADR-016 `RestartRequired`），在 init 前下发给新实例
+        if let (Some(inst), Some(grants)) =
+            (instance.as_ref(), n.pending_grants.lock().unwrap().clone())
+        {
+            let _ = inst.update_grants(grants);
+        }
+
+        let slot = instance.clone().map(|inst| {
+            InstanceSlot::with_limits(new_inst_id, n.manifest.identity(), inst, n.limits)
+        });
+        if let Some(slot) = &slot {
+            self.router.attach_slot(slot);
+        }
+        n.runtime.lock().unwrap().slot = slot;
+
+        if from_failed {
+            self.transition(node, PluginState::Loaded, None);
+        }
+
+        if let Some(inst) = &instance {
+            if let Err(reason) = self.run_callback("init", inst.init(n.config.clone())).await {
+                return Err(self.fail(node, reason));
+            }
+        }
+        self.transition(node, PluginState::Initialized, None);
+
+        if let Some(inst) = &instance {
+            if let Err(reason) = self.run_callback("start", inst.start()).await {
+                return Err(self.fail(node, reason));
+            }
+        }
+
+        if !self.activate(node) {
+            return Err("重启激活后立即发生故障".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn runtime_update_grants_from_caller(
+        self: &Arc<Self>,
+        caller_name: &str,
+        target_plugin: &str,
+        grants_bytes: Bytes,
+    ) -> Result<GrantOutcome> {
+        self.ensure_running().await?;
+        let _mgmt = self.mgmt_lock.lock().await;
+        let target_idx = self.find_live_node(target_plugin)?;
+        let target_node = self.node(target_idx);
+
+        // 支持 TOML 文本字节或 CBOR Map 编码的新授权表（ADR-016）
+        let new_grants_table = parse_grants_payload(&grants_bytes)?;
+
+        let (config_dir, data_dir, workspace, publisher_trust) = {
+            let guard = self.install_ctx.lock().unwrap();
+            match guard.as_ref() {
+                Some(ctx) => {
+                    let pub_key = target_node.manifest.plugin.publisher.as_str();
+                    let trust = ctx
+                        .profile
+                        .publishers
+                        .values()
+                        .find(|e| e.key == pub_key)
+                        .and_then(|e| e.trust.clone());
+                    (
+                        ctx.config_dir.clone(),
+                        ctx.profile.app.data_dir.clone(),
+                        ctx.profile.app.workspace.clone(),
+                        trust,
+                    )
+                }
+                None => (PathBuf::from("."), None, None, None),
+            }
+        };
+        let paths = paths_for(
+            &config_dir,
+            data_dir.as_deref(),
+            workspace.as_deref(),
+            &target_node.manifest.plugin.name,
+        )
+        .map_err(|m| ZpfError::new(ErrorCode::InvalidArgument, m))?;
+
+        let caller_perms = KernelPermissions {
+            kernel_manage: true,
+            ..Default::default()
+        };
+        if let Err(err) = acl::check_update_grants_with_context(
+            caller_name,
+            caller_perms,
+            &target_node.manifest,
+            &new_grants_table,
+            Some(&paths),
+            publisher_trust.as_deref(),
+            acl::detect_host_proc_enforcement(),
+        ) {
+            self.emit_audit(AuditEvent::AclDenied(err.message.clone()));
+            return Err(err);
+        }
+
+        let (effective_toml, warnings) = effective_permissions_toml(
+            &target_node.manifest.permissions,
+            &new_grants_table,
+            &paths,
+        )?;
+        for w in warnings {
+            tracing::warn!(plugin = %target_node.manifest.identity(), "{w}");
+        }
+        let effective_bytes = Bytes::from(effective_toml.clone());
+
+        let is_inproc_native = target_node.manifest.runtime.loader == LoaderKind::Native;
+        let fallback_outcome = if is_inproc_native {
+            // ADR-016 第 2 节：进程内 native 权限为“仅声明”，未实现 update_grants 入口时只更新内核记录并返回 Applied
+            GrantOutcome::Applied
+        } else {
+            GrantOutcome::RestartRequired
+        };
+
+        let slot = target_node.runtime.lock().unwrap().slot.clone();
+        let outcome = match slot.as_deref().and_then(InstanceSlot::instance) {
+            Some(inst) => match inst.update_grants(effective_bytes.clone()) {
+                Some(Ok(out)) => {
+                    *target_node.pending_grants.lock().unwrap() = Some(effective_bytes);
+                    out
+                }
+                Some(Err(e)) => return Err(e),
+                None => {
+                    *target_node.pending_grants.lock().unwrap() = Some(effective_bytes);
+                    fallback_outcome
+                }
+            },
+            None => {
+                *target_node.pending_grants.lock().unwrap() = Some(effective_bytes);
+                fallback_outcome
+            }
+        };
+
+        self.emit_audit(AuditEvent::GrantsUpdated(format!(
+            "caller={caller_name} plugin={} outcome={outcome:?} effective_len={}",
+            target_node.manifest.plugin.name,
+            effective_toml.len()
+        )));
+        Ok(outcome)
+    }
+
+    fn parse_restart_policy(manifest: &Manifest) -> (RestartMode, u32, Duration, Duration) {
+        let lc = &manifest.runtime.lifecycle;
+        let mode = match lc.restart.as_deref().unwrap_or("on-failure") {
+            "never" => RestartMode::Never,
+            "always" => RestartMode::Always,
+            _ => RestartMode::OnFailure,
+        };
+        let max_restarts = lc.max_restarts.unwrap_or(DEFAULT_MAX_RESTARTS);
+        let (min_backoff, max_backoff) = lc
+            .restart_backoff
+            .as_deref()
+            .and_then(parse_backoff_range)
+            .unwrap_or((Duration::from_secs(1), Duration::from_secs(30)));
+        (mode, max_restarts, min_backoff, max_backoff)
+    }
+
+    fn schedule_auto_restart_if_needed(self: &Arc<Self>, node: usize, faulted_inst: InstanceId) {
+        let n = self.node(node);
+        // Wasm 加载器内部已按 ZLoadRequest.{restart, max_restarts} 完成单次 trap 重建，上报到内核时预算已尽
+        if n.manifest.runtime.loader == LoaderKind::Wasm {
+            return;
+        }
+        let (mode, max_restarts, min_backoff, max_backoff) =
+            Self::parse_restart_policy(&n.manifest);
+        if mode == RestartMode::Never || max_restarts == 0 {
+            return;
+        }
+
+        let now = Instant::now();
+        let (attempt_idx, gen) = {
+            let mut rt = n.runtime.lock().unwrap();
+            if rt.retired
+                || rt.instance_id != faulted_inst
+                || rt.machine.state() != PluginState::Failed
+            {
+                return;
+            }
+            rt.restart_timestamps
+                .retain(|&ts| now.saturating_duration_since(ts) <= RESTART_WINDOW);
+            if rt.restart_timestamps.len() >= max_restarts as usize {
+                let exhausted = format!(
+                    "已达到统计窗口内最大自动重启次数上限（{max_restarts} 次），保持 Failed"
+                );
+                tracing::warn!(plugin = %n.manifest.plugin.name, "{exhausted}");
+                rt.reason = Some(exhausted);
+                return;
+            }
+            let idx = rt.restart_timestamps.len() as u32;
+            rt.restart_timestamps.push(now);
+            rt.restart_generation += 1;
+            (idx, rt.restart_generation)
+        };
+
+        let factor = 1u32.checked_shl(attempt_idx.min(16)).unwrap_or(u32::MAX);
+        let delay = min_backoff.saturating_mul(factor).min(max_backoff);
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if *inner.phase.lock().await != Phase::Running {
+                return;
+            }
+            let _mgmt = inner.mgmt_lock.lock().await;
+            let still_valid = {
+                let n = inner.node(node);
+                let rt = n.runtime.lock().unwrap();
+                !rt.retired
+                    && rt.restart_generation == gen
+                    && rt.instance_id == faulted_inst
+                    && rt.machine.state() == PluginState::Failed
+            };
+            if !still_valid {
+                return;
+            }
+            if let Err(reason) = inner.recreate_from_stopped_or_failed(node, true).await {
+                let cur_inst = inner.node(node).instance_id();
+                inner.schedule_auto_restart_if_needed(node, cur_inst);
+                tracing::warn!("自动退避重启失败: {reason}");
+            } else {
+                inner.emit_audit(AuditEvent::ManagementOp(format!(
+                    "caller=kernel op=auto-restart plugin={} attempt={}",
+                    inner.name_of(node),
+                    attempt_idx + 1
+                )));
+            }
+        });
+    }
+
+    // =========================================================================
+    // 节点级基础生命周期操作
+    // =========================================================================
+
+    fn state_of(&self, node: usize) -> PluginState {
+        self.node(node).runtime.lock().unwrap().machine.state()
+    }
+
+    fn name_of(&self, node: usize) -> String {
+        self.node(node).manifest.plugin.name.clone()
     }
 
     /// 执行一次状态迁移并广播事件。非法迁移是内核自身的 bug，只记录错误。
     fn transition(&self, node: usize, to: PluginState, reason: Option<String>) {
-        let mut rt = self.nodes[node].runtime.lock().unwrap();
+        let n = self.node(node);
+        let mut rt = n.runtime.lock().unwrap();
         self.transition_locked(&mut rt, to, reason);
     }
 
@@ -605,7 +2515,8 @@ impl Inner {
         to: PluginState,
         reason: Option<String>,
     ) -> bool {
-        let mut rt = self.nodes[node].runtime.lock().unwrap();
+        let n = self.node(node);
+        let mut rt = n.runtime.lock().unwrap();
         rt.machine.state() == from && self.transition_locked(&mut rt, to, reason)
     }
 
@@ -649,7 +2560,8 @@ impl Inner {
     }
 
     /// 已经 `Active` 的插件发生故障：只有赢得 `Active -> Failed` 的一方才做清理。
-    fn fail_active(&self, node: usize, reason: String) -> bool {
+    fn fail_active(self: &Arc<Self>, node: usize, reason: String) -> bool {
+        let faulted_inst = self.node(node).instance_id();
         if !self.transition_if(
             node,
             PluginState::Active,
@@ -659,42 +2571,105 @@ impl Inner {
             return false;
         }
         self.cleanup_failed(node, &reason);
+        self.schedule_auto_restart_if_needed(node, faulted_inst);
         true
     }
 
-    /// 失败插件的善后：撤回能力，让在途调用以 `PluginFault` 结束
-    /// （04 章第 8 节，消费者可以按可重试处理），并回收它持有的句柄。
-    /// 实例本身留到卸载时再释放。
-    /// 抢占 `host.stdio` 全局独占权限（07 章第 3.2 节）。同一实例重复获取幂等成功；被其他活跃实例持有时失败。
+    pub(crate) fn tty_hub(&self) -> &TtyHub {
+        &self.tty_hub
+    }
+
+    pub(crate) fn is_tty_owner_plugin(&self, plugin_name: &str) -> bool {
+        self.tty_owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, holder)| holder == plugin_name)
+    }
+
+    /// 抢占 `host.stdio` 与 `host.tty` 全局独占权限（07 章第 3.2 节）。同一实例重复获取幂等成功；被其他活跃实例持有时失败。
     fn try_acquire_stdio(&self, node: usize) -> std::result::Result<(), String> {
-        let n = &self.nodes[node];
-        if !n.kernel_perms.host_stdio {
-            return Ok(());
-        }
-        let mut guard = self.stdio_owner.lock().unwrap();
-        match guard.as_ref() {
-            None => {
-                *guard = Some((n.instance_id, n.manifest.plugin.name.clone()));
-                Ok(())
+        self.try_acquire_stdio_allowing(node, None)
+    }
+
+    fn try_acquire_stdio_allowing(
+        &self,
+        node: usize,
+        allow_takeover_from: Option<InstanceId>,
+    ) -> std::result::Result<(), String> {
+        let n = self.node(node);
+        let inst_id = n.instance_id();
+        let mut acquired_stdio_now = false;
+
+        if n.kernel_perms.host_stdio {
+            let mut guard = self.stdio_owner.lock().unwrap();
+            match guard.as_ref() {
+                None => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                    acquired_stdio_now = true;
+                }
+                Some((id, _)) if *id == inst_id => {}
+                Some((id, _)) if Some(*id) == allow_takeover_from => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                    acquired_stdio_now = true;
+                }
+                Some((_, holder)) => {
+                    return Err(format!(
+                        "PermissionDenied: 全局独占权限 `host.stdio` 已被活跃插件 `{holder}` 持有"
+                    ));
+                }
             }
-            Some((id, _)) if *id == n.instance_id => Ok(()),
-            Some((_, holder)) => Err(format!(
-                "PermissionDenied: 全局独占权限 `host.stdio` 已被活跃插件 `{holder}` 持有"
-            )),
         }
+
+        if n.kernel_perms.host_tty {
+            let mut guard = self.tty_owner.lock().unwrap();
+            match guard.as_ref() {
+                None => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                }
+                Some((id, _)) if *id == inst_id => {}
+                Some((id, _)) if Some(*id) == allow_takeover_from => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                }
+                Some((_, holder)) => {
+                    let holder_name = holder.clone();
+                    drop(guard);
+                    if acquired_stdio_now {
+                        let mut sguard = self.stdio_owner.lock().unwrap();
+                        if sguard.as_ref().is_some_and(|(id, _)| *id == inst_id) {
+                            *sguard = None;
+                        }
+                    }
+                    return Err(format!(
+                        "PermissionDenied: 全局独占权限 `host.tty` 已被活跃插件 `{holder_name}` 持有"
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn release_stdio(&self, instance_id: InstanceId) {
-        let mut guard = self.stdio_owner.lock().unwrap();
-        if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
-            *guard = None;
+        {
+            let mut guard = self.stdio_owner.lock().unwrap();
+            if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
+                *guard = None;
+            }
+        }
+        {
+            let mut guard = self.tty_owner.lock().unwrap();
+            if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
+                *guard = None;
+            }
         }
     }
 
     fn cleanup_failed(&self, node: usize, reason: &str) {
-        let n = &self.nodes[node];
+        let n = self.node(node);
+        let inst_id = n.instance_id();
         let slot = n.runtime.lock().unwrap().slot.clone();
-        self.registry.withdraw(n.instance_id);
+        self.registry.withdraw(inst_id);
         if let Some(slot) = slot {
             slot.close();
             slot.cancel_with(ZpfError::new(
@@ -702,15 +2677,15 @@ impl Inner {
                 format!("插件 {} 已失败: {reason}", slot.plugin()),
             ));
         }
-        self.release_stdio(n.instance_id);
-        self.router.release_owner(n.instance_id);
-        self.loaders.remove_owner(n.instance_id);
+        self.release_stdio(inst_id);
+        self.router.release_owner(inst_id);
+        self.loaders.remove_owner(inst_id);
     }
 
     /// wasm / js / proc 已经挂上延迟工厂时，kind 缺失留到 `create` 再失败。
     /// 没有工厂的非 native 加载器在这里拒绝。
     fn loader_problem(&self, node: usize) -> Option<String> {
-        let n = &self.nodes[node];
+        let n = self.node(node);
         let name = &n.manifest.plugin.name;
         match n.manifest.runtime.loader {
             LoaderKind::Native if n.factory.is_none() => {
@@ -733,7 +2708,7 @@ impl Inner {
     fn skip(&self, node: usize, culprit: usize) {
         let reason = format!("因上游插件 {} 不可用而跳过", self.name_of(culprit));
         tracing::warn!("插件 {}: {reason}", self.name_of(node));
-        self.nodes[node].runtime.lock().unwrap().reason = Some(reason);
+        self.node(node).runtime.lock().unwrap().reason = Some(reason);
     }
 
     fn emit_rejected(&self) {
@@ -778,76 +2753,39 @@ impl Inner {
         }
     }
 
-    /// `Resolved -> Loaded -> Initialized`，之后由 `activate` 发布并进入 `Active`。。失败时已经迁移到 `Failed`。
+    /// `Resolved -> Loaded -> Initialized`，之后由 `activate` 发布并进入 `Active`。失败时已经迁移到 `Failed`。
     async fn start_node(self: &Arc<Self>, node: usize) -> std::result::Result<(), String> {
-        if let Err(reason) = self.try_acquire_stdio(node) {
-            return Err(self.fail(node, reason));
-        }
-        let n = &self.nodes[node];
-        let mut instance: Option<Arc<dyn Instance>> = None;
-        if let Some(factory) = &n.factory {
-            let host = HostCtx::new(
-                Caller {
-                    plugin: n.manifest.identity(),
-                    instance: n.instance_id,
-                },
-                n.manifest.clone(),
-                self.registry.clone(),
-                self.router.clone(),
-            )
-            .with_kernel_permissions(n.kernel_perms)
-            .with_contracts(self.contracts.clone())
-            .with_loaders(self.loaders.clone());
-            let created = self
-                .run_callback("装入", async {
-                    instance = Some(factory.create(host).await?);
-                    Ok(())
-                })
-                .await;
-            if let Err(reason) = created {
-                return Err(self.fail(node, reason));
-            }
-        }
-        let slot = instance.clone().map(|instance| {
-            InstanceSlot::with_limits(n.instance_id, n.manifest.identity(), instance, n.limits)
-        });
-        if let Some(slot) = &slot {
-            self.router.attach_slot(slot);
-        }
-        n.runtime.lock().unwrap().slot = slot.clone();
-        self.transition(node, PluginState::Loaded, None);
+        self.start_node_allowing_stdio(node, None).await
+    }
 
-        if let Some(instance) = &instance {
-            let result = self
-                .run_callback("init", instance.init(n.config.clone()))
-                .await;
-            if let Err(reason) = result {
-                return Err(self.fail(node, reason));
-            }
-        }
-        self.transition(node, PluginState::Initialized, None);
-
+    async fn start_node_allowing_stdio(
+        self: &Arc<Self>,
+        node: usize,
+        allow_stdio_from: Option<InstanceId>,
+    ) -> std::result::Result<(), String> {
+        let instance = self.load_and_init_node(node, allow_stdio_from).await?;
         if let Some(instance) = &instance {
             if let Err(reason) = self.run_callback("start", instance.start()).await {
                 return Err(self.fail(node, reason));
             }
         }
-        // 发布能力并进入 Active 由 `activate` 在整层结束后统一完成
+        // 发布能力并进入 Active 由 `activate` 在整层结束后（或升级切换时）统一完成
         Ok(())
     }
 
     /// 发布能力并进入 `Active`。返回 `false` 表示插件在此之前已经失败，或在发布后
     /// 立刻被报告了故障（此时已经转入 `Failed`）。
-    fn activate(&self, node: usize) -> bool {
+    fn activate(self: &Arc<Self>, node: usize) -> bool {
         if self.state_of(node) != PluginState::Initialized {
             return false;
         }
-        let slot = self.nodes[node].runtime.lock().unwrap().slot.clone();
+        let n = self.node(node);
+        let slot = n.runtime.lock().unwrap().slot.clone();
         if let Some(slot) = &slot {
             self.registry.publish(slot);
         }
         self.transition(node, PluginState::Active, None);
-        let faulted = std::mem::take(&mut self.nodes[node].runtime.lock().unwrap().fault_pending);
+        let faulted = std::mem::take(&mut n.runtime.lock().unwrap().fault_pending);
         if faulted {
             self.fail_active(node, FAULT_REASON.to_string());
             return false;
@@ -855,9 +2793,27 @@ impl Inner {
         true
     }
 
+    fn check_unload_safe_veto(
+        &self,
+        n: &Node,
+        slot: Option<&Arc<InstanceSlot>>,
+        inst_id: InstanceId,
+    ) {
+        if !n.manifest.runtime.unload_safe {
+            return;
+        }
+        if let Some(inst) = slot.map(Arc::as_ref).and_then(InstanceSlot::instance) {
+            if self.router.anonymous_object_count_of(inst_id) > 0 || inst.has_pending_completions()
+            {
+                inst.veto_physical_unload();
+            }
+        }
+    }
+
     /// `Active -> Stopping -> Stopped -> Unloaded`。
     async fn stop_node(self: &Arc<Self>, node: usize) {
-        let n = &self.nodes[node];
+        let n = self.node(node);
+        let inst_id = n.instance_id();
         if !self.transition_if(node, PluginState::Active, PluginState::Stopping, None) {
             // 在读到 Active 之后、迁移之前，故障处理抢先把它标成了 Failed：按失败的插件卸载
             if self.state_of(node) == PluginState::Failed {
@@ -867,8 +2823,9 @@ impl Inner {
         }
         let slot = n.runtime.lock().unwrap().slot.clone();
         // 先从快照移除，新的查找看不到它；再排空在途调用
-        self.registry.withdraw(n.instance_id);
+        self.registry.withdraw(inst_id);
         if let Some(slot) = &slot {
+            slot.mark_invalidated();
             let drain_timeout = n
                 .manifest
                 .runtime
@@ -894,39 +2851,45 @@ impl Inner {
         }
         self.transition(node, PluginState::Stopped, None);
         self.transition(node, PluginState::Unloaded, None);
-        self.release_stdio(n.instance_id);
-        self.router.release_owner(n.instance_id);
-        self.loaders.remove_owner(n.instance_id);
+        self.release_stdio(inst_id);
+        self.router.release_owner(inst_id);
+        self.loaders.remove_owner(inst_id);
+        self.check_unload_safe_veto(&n, slot.as_ref(), inst_id);
         self.release_slot(node);
     }
 
     fn unload_failed(&self, node: usize) {
-        let n = &self.nodes[node];
+        let n = self.node(node);
+        let inst_id = n.instance_id();
+        let slot = n.runtime.lock().unwrap().slot.clone();
         self.transition(node, PluginState::Unloaded, None);
-        self.release_stdio(n.instance_id);
-        self.router.release_owner(n.instance_id);
-        self.loaders.remove_owner(n.instance_id);
+        self.release_stdio(inst_id);
+        self.router.release_owner(inst_id);
+        self.loaders.remove_owner(inst_id);
+        self.check_unload_safe_veto(&n, slot.as_ref(), inst_id);
         self.release_slot(node);
     }
 
     fn unload_resolved(&self, node: usize) {
-        let n = &self.nodes[node];
+        let n = self.node(node);
+        let inst_id = n.instance_id();
         let reason = n.runtime.lock().unwrap().reason.clone();
-        self.registry.withdraw(n.instance_id);
+        self.registry.withdraw(inst_id);
         if let Some(slot) = n.runtime.lock().unwrap().slot.clone() {
             slot.close();
         }
         self.transition(node, PluginState::Unloaded, reason);
-        self.release_stdio(n.instance_id);
-        self.router.release_owner(n.instance_id);
-        self.loaders.remove_owner(n.instance_id);
+        self.release_stdio(inst_id);
+        self.router.release_owner(inst_id);
+        self.loaders.remove_owner(inst_id);
         self.release_slot(node);
     }
 
     /// 卸载收尾：让槽位放掉实例（槽位可能还被 sticky 句柄、注册表条目引用），并清掉节点上的引用。
     fn release_slot(&self, node: usize) {
+        let n = self.node(node);
         let slot = {
-            let mut rt = self.nodes[node].runtime.lock().unwrap();
+            let mut rt = n.runtime.lock().unwrap();
             rt.lazy = None;
             rt.slot.take()
         };
@@ -940,10 +2903,11 @@ impl Inner {
         if self.state_of(node) != PluginState::Resolved {
             return false;
         }
-        let n = &self.nodes[node];
+        let n = self.node(node);
+        let inst_id = n.instance_id();
         let lazy = Arc::new(LazyInstance::new(Arc::downgrade(self), node));
         let slot = InstanceSlot::with_limits(
-            n.instance_id,
+            inst_id,
             n.manifest.identity(),
             lazy.clone() as Arc<dyn Instance>,
             n.limits,
@@ -966,8 +2930,9 @@ impl Inner {
 
     /// 首次调用触发的单飞激活：`Resolved -> Loaded -> Initialized -> Active`。
     async fn activate_lazy_node(self: &Arc<Self>, node: usize) -> Result<Arc<dyn Instance>> {
-        let n = &self.nodes[node];
-        let name = self.name_of(node).to_string();
+        let n = self.node(node);
+        let inst_id = n.instance_id();
+        let name = self.name_of(node);
         if self.state_of(node) != PluginState::Resolved {
             return Err(ZpfError::new(
                 ErrorCode::Unavailable,
@@ -995,12 +2960,13 @@ impl Inner {
         let host = HostCtx::new(
             Caller {
                 plugin: n.manifest.identity(),
-                instance: n.instance_id,
+                instance: inst_id,
             },
             n.manifest.clone(),
             self.registry.clone(),
             self.router.clone(),
         )
+        .with_permissions_override(n.pending_grants.lock().unwrap().clone())
         .with_kernel_permissions(n.kernel_perms)
         .with_contracts(self.contracts.clone())
         .with_loaders(self.loaders.clone());
@@ -1059,20 +3025,25 @@ impl Inner {
 
     /// 路由报告某个实例返回了 `PluginFault`。
     ///
-    /// - `Active`：转入 `Failed` 并善后；
+    /// - `Active`：转入 `Failed`、撤回能力并按重启策略触发指数退避重启；
     /// - `Loaded`/`Initialized`（能力刚发布、还没进入 `Active`）：记下来，进入 `Active` 时处理；
     /// - 其他状态（正在停止、已经失败或卸载）：忽略。
-    fn on_fault(&self, instance: InstanceId) {
-        let Some(node) = self.nodes.iter().position(|n| n.instance_id == instance) else {
+    fn on_fault(self: &Arc<Self>, instance: InstanceId) {
+        let nodes = self.nodes_snapshot();
+        let Some(node) = nodes.iter().position(|n| n.instance_id() == instance) else {
             return;
         };
+        let n = &nodes[node];
         let failed_now = {
-            let mut rt = self.nodes[node].runtime.lock().unwrap();
+            let mut rt = n.runtime.lock().unwrap();
+            if rt.instance_id != instance {
+                return;
+            }
             match rt.machine.state() {
                 PluginState::Active => {
                     // 先撤回能力并停止接受调用，再对外报告 `Failed`：订阅者看到事件之后立刻发起的
                     // 调用不会再被路由到已经失败的实例（两个操作都是幂等的，`cleanup_failed` 会再做一遍）
-                    self.registry.withdraw(self.nodes[node].instance_id);
+                    self.registry.withdraw(instance);
                     if let Some(slot) = &rt.slot {
                         slot.close();
                     }
@@ -1087,6 +3058,7 @@ impl Inner {
         };
         if failed_now {
             self.cleanup_failed(node, FAULT_REASON);
+            self.schedule_auto_restart_if_needed(node, instance);
         }
     }
 
@@ -1103,6 +3075,102 @@ impl Inner {
             }
         });
         *self.fault_task.lock().unwrap() = Some(task);
+    }
+}
+
+fn parse_backoff_range(raw: &str) -> Option<(Duration, Duration)> {
+    let (lo_s, hi_s) = raw.split_once("..")?;
+    let lo = parse_duration_simple(lo_s.trim())?;
+    let hi = parse_duration_simple(hi_s.trim())?;
+    Some((lo, hi.max(lo)))
+}
+
+fn parse_duration_simple(s: &str) -> Option<Duration> {
+    if let Some(v) = s.strip_suffix("ms") {
+        v.trim().parse::<u64>().ok().map(Duration::from_millis)
+    } else if let Some(v) = s.strip_suffix("us") {
+        v.trim().parse::<u64>().ok().map(Duration::from_micros)
+    } else if let Some(v) = s.strip_suffix("ns") {
+        v.trim().parse::<u64>().ok().map(Duration::from_nanos)
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.trim().parse::<u64>().ok().map(Duration::from_secs)
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)))
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|h| Duration::from_secs(h.saturating_mul(3600)))
+    } else {
+        None
+    }
+}
+
+fn parse_grants_payload(bytes: &[u8]) -> Result<toml::Table> {
+    if bytes.is_empty() {
+        return Ok(toml::Table::new());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Ok(table) = toml::from_str::<toml::Table>(text) {
+            return Ok(table);
+        }
+    }
+    let mut rest = bytes;
+    let cv: ciborium::value::Value = ciborium::de::from_reader(&mut rest).map_err(|e| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("无法解析 grants（需为有效 TOML 字节或 CBOR Map）: {e}"),
+        )
+    })?;
+    cbor_value_to_toml_table(&cv)
+}
+
+fn cbor_value_to_toml_table(cv: &ciborium::value::Value) -> Result<toml::Table> {
+    let ciborium::value::Value::Map(entries) = cv else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "grants CBOR 顶层必须是 Map",
+        ));
+    };
+    let mut table = toml::Table::new();
+    for (k, v) in entries {
+        let ciborium::value::Value::Text(key) = k else {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "grants CBOR Map 的键必须是字符串",
+            ));
+        };
+        table.insert(key.clone(), cbor_value_to_toml(v)?);
+    }
+    Ok(table)
+}
+
+fn cbor_value_to_toml(cv: &ciborium::value::Value) -> Result<toml::Value> {
+    use ciborium::value::Value as C;
+    match cv {
+        C::Bool(b) => Ok(toml::Value::Boolean(*b)),
+        C::Integer(i) => {
+            let n = i64::try_from(i128::from(*i)).map_err(|_| {
+                ZpfError::new(ErrorCode::InvalidArgument, "grants 中的整数超出 i64 范围")
+            })?;
+            Ok(toml::Value::Integer(n))
+        }
+        C::Text(s) => Ok(toml::Value::String(s.clone())),
+        C::Array(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items {
+                arr.push(cbor_value_to_toml(item)?);
+            }
+            Ok(toml::Value::Array(arr))
+        }
+        C::Map(_) => Ok(toml::Value::Table(cbor_value_to_toml_table(cv)?)),
+        _ => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "grants CBOR 包含不支持的值类型",
+        )),
     }
 }
 
@@ -1874,7 +3942,7 @@ mod tests {
     fn node_of(kernel: &Kernel, name: &str) -> usize {
         kernel
             .inner
-            .nodes
+            .nodes_snapshot()
             .iter()
             .position(|n| n.manifest.plugin.name == name)
             .unwrap_or_else(|| panic!("没有插件 {name}"))
@@ -1882,7 +3950,8 @@ mod tests {
 
     fn report_fault(kernel: &Kernel, name: &str) {
         let node = node_of(kernel, name);
-        kernel.inner.on_fault(kernel.inner.nodes[node].instance_id);
+        let inst_id = kernel.inner.node(node).instance_id();
+        kernel.inner.on_fault(inst_id);
     }
 
     async fn wait_for_log(log: &Log, entry: &str) {

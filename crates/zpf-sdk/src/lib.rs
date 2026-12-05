@@ -50,6 +50,7 @@ pub mod contract;
 pub mod entry;
 mod error;
 mod host;
+pub mod live;
 mod plugin;
 mod stream;
 mod types;
@@ -61,6 +62,7 @@ mod tests;
 pub use entry::{entry_v1, static_plugin};
 pub use error::{Error, ErrorCode, Result};
 pub use host::HostContext;
+pub use live::{CapabilityEvent, CapabilityInfo, LiveMember, LiveServiceSet, LiveServiceWatch};
 pub use plugin::Plugin;
 pub use stream::{StreamEnd, StreamReceiver, StreamSender};
 pub use types::{
@@ -81,9 +83,10 @@ pub use async_trait::async_trait;
 /// 常用类型的集合，`use zpf_sdk::prelude::*;` 即可。
 pub mod prelude {
     pub use crate::{
-        entry_v1, static_plugin, Arg, BindMode, Call, Codec, Error, ErrorCode, Frame, Handle,
-        HostContext, InvokeOpts, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result,
-        ServiceRef, StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
+        entry_v1, static_plugin, Arg, BindMode, Call, CapabilityEvent, CapabilityInfo, Codec,
+        Error, ErrorCode, Frame, Handle, HostContext, InvokeOpts, LiveMember, LiveServiceSet,
+        LiveServiceWatch, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ServiceRef,
+        StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
     };
     pub use zpf_sdk_macros::zpf_plugin;
 }

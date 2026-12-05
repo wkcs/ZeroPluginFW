@@ -1100,9 +1100,13 @@ fn write_failed(
             false,
         ));
     }
-    state
-        .stream_hub()
-        .send_error(sid, err.code, err.retryable, &err.message);
+    state.stream_hub().send_error(
+        sid,
+        err.code,
+        err.retryable,
+        err.code == status::PLUGIN_FAULT,
+        &err.message,
+    );
     slot.fail_writers(err.code, err.retryable, err.message.clone());
     Ok(())
 }

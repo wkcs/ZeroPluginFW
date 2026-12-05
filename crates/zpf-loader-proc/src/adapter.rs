@@ -598,6 +598,7 @@ pub struct ProcAdapter {
     notify_tx: mpsc::UnboundedSender<OutboundNotify>,
     child: Arc<ManagedChild>,
     session: Arc<ProcSession>,
+    env_policy: EnvPolicy,
     options: ProcOptions,
     flights: Arc<Flights>,
     ping_stop_tx: watch::Sender<bool>,
@@ -618,6 +619,22 @@ impl ProcAdapter {
             ProcLoadError::new(status::INVALID_ARGUMENT, format!("ZPF_ZPP_CODEC 无效: {e}"))
         })?;
         let (plugin_id, worker_threads) = host.plugin_identity_and_threads();
+        let sandbox_spec = crate::sandbox::SandboxSpec::from_env_policy(
+            &env_policy,
+            library_path,
+            Some(&host_bin),
+            None,
+        )?;
+        let decision = crate::sandbox::evaluate_sandbox_plan(
+            crate::sandbox::probe_host_sandbox(),
+            &sandbox_spec,
+            options.sandbox,
+            loader_cfg.sandbox_fallback,
+            &plugin_id,
+        )?;
+        if let Some(audit_msg) = &decision.fallback_audit {
+            host.log(3, &format!("[audit:dangerous-option] {audit_msg}"));
+        }
         let spec = plugin_host_command_spec(
             &host_bin,
             library_path,
@@ -625,7 +642,8 @@ impl ProcAdapter {
             worker_threads,
             &options,
             wire_codec,
-        );
+            decision.apply_os_sandbox.then_some(&sandbox_spec),
+        )?;
         Self::open_custom(
             env_policy,
             options,
@@ -785,6 +803,7 @@ impl ProcAdapter {
             notify_tx,
             child,
             session,
+            env_policy,
             options,
             flights: Flights::new(),
             ping_stop_tx,
@@ -1049,8 +1068,22 @@ pub(crate) static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: vt_stream_frame,
     stream_grant: vt_stream_grant,
     destroy: vt_destroy,
-    update_grants: None,
+    update_grants: Some(vt_update_grants),
 };
+
+unsafe extern "C" fn vt_update_grants(this: *mut c_void, mut grants: ZBytes) -> u32 {
+    let bytes = copy_zbytes(&grants);
+    unsafe { grants.release() };
+    if this.is_null() {
+        return status::INVALID_ARGUMENT;
+    }
+    let adapter = unsafe { clone_adapter(this) };
+    match EnvPolicy::from_permissions(&bytes, adapter.env_policy.plugin_data()) {
+        Ok(next) if next == adapter.env_policy => zpf_abi::grant_outcome::APPLIED,
+        Ok(_) => zpf_abi::grant_outcome::RESTART_REQUIRED,
+        Err(e) => e.status,
+    }
+}
 
 unsafe fn clone_adapter(this: *mut c_void) -> Arc<ProcAdapter> {
     let raw = this.cast::<ProcAdapter>().cast_const();
@@ -1167,6 +1200,57 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, call: ZCall, done: ZCompletion
             return;
         }
     };
+
+    if parsed.object_id == 0
+        && (parsed.method == "$export_state" || parsed.method == "$import_state")
+    {
+        adapter.host.release_handles_quiet(&parsed.handles);
+        let is_export = parsed.method == "$export_state";
+        let state_payload = parsed.payload;
+        let task_adapter = Arc::clone(&adapter);
+        adapter.spawn_tracked(async move {
+            if is_export {
+                let res = task_adapter
+                    .conn
+                    .request::<_, zpf_zpp::messages::ExportStateResult>(
+                        method::PLUGIN_EXPORT_STATE,
+                        &EmptyObject {},
+                    )
+                    .await;
+                task_adapter.session.remove_done(done_key);
+                match res {
+                    Ok(out) => {
+                        cell.finish(|| ZResult::ok(owned_bytes(out.state.0), zpf_abi::codec::RAW));
+                    }
+                    Err(err) => {
+                        let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                        cell.finish(|| zres);
+                    }
+                }
+            } else {
+                let res = task_adapter
+                    .conn
+                    .request::<_, EmptyObject>(
+                        method::PLUGIN_IMPORT_STATE,
+                        &zpf_zpp::messages::ImportStateParams {
+                            state: ZppBytes(state_payload),
+                        },
+                    )
+                    .await;
+                task_adapter.session.remove_done(done_key);
+                match res {
+                    Ok(_) => {
+                        cell.finish(ok_empty_zresult);
+                    }
+                    Err(err) => {
+                        let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                        cell.finish(|| zres);
+                    }
+                }
+            }
+        });
+        return;
+    }
 
     let call_id = parsed.call_id;
     let rpc_id = adapter.conn.allocate_id();
@@ -1358,6 +1442,7 @@ unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFr
     let kind = frame.kind;
     let code = frame.code;
     let retryable = frame.retryable != 0;
+    let pad0 = frame._pad[0];
     let data = Bytes::from(copy_zbytes(&frame.data));
     unsafe { frame.data.release() };
     if this.is_null() {
@@ -1385,13 +1470,14 @@ unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFr
             } else {
                 status::INTERNAL
             };
+            let fatal = (norm == status::PLUGIN_FAULT).then_some(pad0 != 1);
             // 若内核以 CANCELLED 终止流，同时释放宿主侧入站流 OriginLease
             lock(&adapter.session.streams).remove(&sid);
             StreamFrameParams {
                 sid,
                 kind: StreamFrameKind::Failed,
                 data: None,
-                error: Some(RpcError::new(norm, msg).with_data(retryable, None, None)),
+                error: Some(RpcError::new(norm, msg).with_data(retryable, None, fatal)),
             }
         }
         _ => return,

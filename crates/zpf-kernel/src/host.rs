@@ -48,6 +48,8 @@ pub struct HostCtx {
     /// 当此 `HostCtx` 来自嵌入式宿主 `Kernel::host_context()` 时，记录 `[host].requires` 声明列表。
     host_requires: Option<Arc<Vec<(String, InterfaceReq)>>>,
     is_kernel_internal: bool,
+    /// 若该插件在运行期调用过 `lifecycle.update-grants`，在下次 `load`（重启或懒激活）时用新权限覆盖启动期静态权限。
+    permissions_override: Option<Bytes>,
     registry: Arc<Registry>,
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
@@ -66,12 +68,22 @@ impl HostCtx {
             manifest,
             host_requires: None,
             is_kernel_internal: false,
+            permissions_override: None,
             registry,
             router,
             contracts: Arc::new(NoContracts),
             // 单元测试直接 `HostCtx::new` 时用一张空表；内核启动会用 `with_loaders` 换上进程内那张。
             loaders: Arc::new(LoaderTable::new()),
         }
+    }
+
+    pub(crate) fn with_permissions_override(mut self, perms: Option<Bytes>) -> Self {
+        self.permissions_override = perms;
+        self
+    }
+
+    pub(crate) fn permissions_override(&self) -> Option<&Bytes> {
+        self.permissions_override.as_ref()
     }
 
     /// 为该实例登记生效的内核级权限（同步写入路由表 ACL）。
@@ -276,17 +288,68 @@ impl HostCtx {
         self.router.release(self.caller.instance, target.0)
     }
 
+    /// 检查指定 `Sticky` 句柄或匿名能力对象的提供者是否已经离开（M-13）。
+    pub fn is_handle_invalidated(&self, target: ServiceRef) -> Result<bool> {
+        Ok(self
+            .router
+            .invalidation_token(self.caller.instance, target.0)?
+            .is_cancelled())
+    }
+
+    /// 异步等待指定 `Sticky` 句柄或匿名能力对象的提供者离开（停止、卸载、升级退役或崩溃，M-13）。
+    /// 若提供者已经离开则立即返回 `Ok(())`。
+    pub async fn wait_handle_invalidated(&self, target: ServiceRef) -> Result<()> {
+        let token = self
+            .router
+            .invalidation_token(self.caller.instance, target.0)?;
+        token.cancelled().await;
+        Ok(())
+    }
+
+    /// 检查当前调用方上下文是否有权看到某条已发布能力条目（用于 `registry.list("")` 与 `registry.watch("")` 裁剪）。
+    pub(crate) fn can_lookup_entry(&self, entry: &Entry) -> bool {
+        if self.is_kernel_internal {
+            return true;
+        }
+        let Ok(req) = InterfaceReq::parse(&format!(
+            "{}/{}@^{}",
+            entry.interface.package,
+            entry.interface.interface,
+            entry.interface.major()
+        )) else {
+            return false;
+        };
+        let pub_res = match &self.host_requires {
+            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req),
+            None => acl::resolve_lookup_publisher(&self.manifest, &req),
+        };
+        pub_res.is_ok_and(|p| p == entry.key.publisher)
+    }
+
+    pub(crate) fn emit_audit(&self, ev: crate::kernel::AuditEvent) {
+        self.router.emit_audit(ev);
+    }
+
     /// 解析查询文本并做查找 ACL：包必须是本插件（或 `[host].requires`）声明过的，且 `loader`/`source` 仅内核自身可查。
     fn query(&self, req: &str, selector: Option<&str>) -> Result<Query> {
         let req = InterfaceReq::parse(req).map_err(invalid_argument)?;
         let selector = Selector::parse(selector.unwrap_or("")).map_err(invalid_argument)?;
-        let publisher = match &self.host_requires {
-            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req)?,
+        let pub_res = match &self.host_requires {
+            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req),
             None => acl::resolve_lookup_publisher_with_privilege(
                 &self.manifest,
                 &req,
                 self.is_kernel_internal,
-            )?,
+            ),
+        };
+        let publisher = match pub_res {
+            Ok(p) => p,
+            Err(err) => {
+                if err.code == ErrorCode::PermissionDenied {
+                    self.emit_audit(crate::kernel::AuditEvent::AclDenied(err.message.clone()));
+                }
+                return Err(err);
+            }
         };
         Ok(Query {
             publisher,

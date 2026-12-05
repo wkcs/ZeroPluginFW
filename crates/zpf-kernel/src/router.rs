@@ -258,11 +258,59 @@ impl Drop for InboundCancelGuard {
     }
 }
 
+type UpgradeGateKey = (String, String, String);
+
+struct UpgradeGate {
+    tx: tokio::sync::watch::Sender<bool>,
+    deadline: Instant,
+}
+
+/// 有状态升级切换门控守卫：在旧实例撤回能力至新实例激活（或失败回滚）期间排队发往该接口的新调用。
+pub(crate) struct UpgradeGateGuard {
+    gates: Arc<Mutex<HashMap<UpgradeGateKey, Arc<UpgradeGate>>>>,
+    keys: Vec<UpgradeGateKey>,
+    gate: Arc<UpgradeGate>,
+    released: bool,
+}
+
+impl UpgradeGateGuard {
+    pub(crate) fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        {
+            let mut map = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+            for key in &self.keys {
+                if map
+                    .get(key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.gate))
+                {
+                    map.remove(key);
+                }
+            }
+        }
+        let _ = self.gate.tx.send_replace(true);
+    }
+}
+
+impl Drop for UpgradeGateGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
 pub struct Router {
     registry: Arc<Registry>,
     limits: StreamLimits,
     bindings: Arc<Mutex<Bindings>>,
     active_inbound: Arc<Mutex<InboundCancelMap>>,
+    upgrade_gates: Arc<Mutex<HashMap<UpgradeGateKey, Arc<UpgradeGate>>>>,
+    audit_tx: Mutex<Option<tokio::sync::broadcast::Sender<crate::kernel::AuditEvent>>>,
     next_handle: AtomicU64,
     /// 提供者返回 fatal 的 `PluginFault` 时，把实例编号送给生命周期编排去标记 `Failed`
     faults: mpsc::UnboundedSender<InstanceId>,
@@ -300,10 +348,68 @@ impl Router {
             limits,
             bindings: Arc::new(Mutex::new(Bindings::default())),
             active_inbound: Arc::new(Mutex::new(HashMap::new())),
+            upgrade_gates: Arc::new(Mutex::new(HashMap::new())),
+            audit_tx: Mutex::new(None),
             next_handle: AtomicU64::new(1),
             faults,
             runtime: Handle::try_current().ok(),
         }
+    }
+
+    pub(crate) fn set_audit_sender(
+        &self,
+        tx: tokio::sync::broadcast::Sender<crate::kernel::AuditEvent>,
+    ) {
+        *self.audit_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    }
+
+    pub(crate) fn emit_audit(&self, ev: crate::kernel::AuditEvent) {
+        let sender = self
+            .audit_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(tx) = sender {
+            let _ = tx.send(ev);
+        }
+    }
+
+    /// 为有状态升级切换窗口安装门控，排队发往 `keys`（`(publisher, package, interface)`）的 `Rebindable` 新调用。
+    pub(crate) fn install_upgrade_gate(
+        &self,
+        keys: Vec<UpgradeGateKey>,
+        switch_timeout: Duration,
+    ) -> UpgradeGateGuard {
+        let (tx, _) = tokio::sync::watch::channel(false);
+        let gate = Arc::new(UpgradeGate {
+            tx,
+            deadline: Instant::now() + switch_timeout,
+        });
+        {
+            let mut map = self
+                .upgrade_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for key in &keys {
+                map.insert(key.clone(), gate.clone());
+            }
+        }
+        UpgradeGateGuard {
+            gates: self.upgrade_gates.clone(),
+            keys,
+            gate,
+            released: false,
+        }
+    }
+
+    /// 统计由指定实例提供的、当前仍在绑定表中存活的匿名服务引用数（04 章第 7 节 `unload_safe` 物理卸载检查）。
+    pub(crate) fn anonymous_object_count_of(&self, provider: InstanceId) -> usize {
+        let bindings = self.lock_bindings();
+        bindings
+            .map
+            .values()
+            .filter(|b| matches!(&b.target, Target::Anonymous(g) if g.slot.id() == provider))
+            .count()
     }
 
     /// 内核配置的流参数。`NativeInstance` 把它作为 `stream_open` 的参数告知插件。
@@ -360,6 +466,55 @@ impl Router {
             },
         );
         Ok(handle)
+    }
+
+    /// 为指定槽位（例如内置 `zpf.kernel/registry`）创建一个直接归 `owner` 持有的匿名对象句柄。
+    pub(crate) fn register_anonymous_for_owner(
+        &self,
+        provider_slot: &Arc<InstanceSlot>,
+        owner: InstanceId,
+        token: u64,
+    ) -> Result<u64> {
+        if token == 0 {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "匿名服务的 token 不能为 0",
+            ));
+        }
+        let object = Arc::new(AnonGuard {
+            slot: provider_slot.clone(),
+            token,
+            runtime: self.runtime.clone(),
+        });
+        self.insert(owner, Target::Anonymous(object))
+    }
+
+    /// 取得 `owner` 名下指定 `Sticky` 句柄或匿名能力对象句柄的提供者失效通知令牌（M-13）。
+    ///
+    /// - 句柄不存在或不属于 `owner`：返回 `NotFound`；
+    /// - `Rebindable` 句柄会随提供者切换自动重绑，不绑定具体实例：返回 `InvalidArgument`。
+    pub(crate) fn invalidation_token(
+        &self,
+        owner: InstanceId,
+        handle: u64,
+    ) -> Result<CancellationToken> {
+        let bindings = self.lock_bindings();
+        let Some(binding) = bindings.map.get(&handle) else {
+            return Err(invalid_handle(handle));
+        };
+        if binding.owner != owner {
+            return Err(invalid_handle(handle));
+        }
+        match &binding.target {
+            Target::Sticky(slot, _) => Ok(slot.invalidation_token().clone()),
+            Target::Anonymous(guard) => Ok(guard.slot.invalidation_token().clone()),
+            Target::Rebindable(_) => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "句柄 {handle} 为 rebindable 模式，仅 sticky 句柄与能力对象支持实例失效通知"
+                ),
+            )),
+        }
     }
 
     /// 登记或更新实例的内核级权限与是否属于内核内部上下文。
@@ -621,6 +776,14 @@ impl Router {
         outcome.map(|()| reply)
     }
 
+    fn reclaim_passed_own_handles(&self, callee: InstanceId, passed: &[u64], temps: &[u64]) {
+        for &h in passed {
+            if !temps.contains(&h) {
+                let _ = self.release(callee, h);
+            }
+        }
+    }
+
     /// 一元调用。
     pub(crate) async fn invoke(
         &self,
@@ -640,9 +803,12 @@ impl Router {
             parent_cancel,
             lease,
             object,
-        } = self.prepare(caller, handle, method, payload, codec, opts, false)?;
+        } = self
+            .prepare(caller, handle, method, payload, codec, opts, false)
+            .await?;
         let max_payload_size = slot.limits().max_payload_size;
         let Some(instance) = slot.instance() else {
+            self.reclaim_passed_own_handles(slot.id(), &call.handles, &lease.temps);
             return Err(unavailable_released(&slot));
         };
         let mut inbound_guard = call
@@ -717,8 +883,11 @@ impl Router {
             parent_cancel,
             lease,
             object,
-        } = self.prepare(caller, handle, method, payload, codec, opts, true)?;
+        } = self
+            .prepare(caller, handle, method, payload, codec, opts, true)
+            .await?;
         let Some(instance) = slot.instance() else {
+            self.reclaim_passed_own_handles(slot.id(), &call.handles, &lease.temps);
             return Err(unavailable_released(&slot));
         };
         let fallback = {
@@ -729,12 +898,21 @@ impl Router {
         // `open_stream` 的返回是接受，不是处理函数结束；租约若在这里丢掉，
         // 处理函数随后通过借来的编号调用会找不到条目。
         // 丢弃顺序与一元调用相同：先租约，再在途数，再匿名对象。
-        let (consumer, provider, control) = stream::pair_with_fallback(
+        let (consumer, mut provider, control) = stream::pair_with_fallback(
             self.limits,
             slot.cancel_token(),
             fallback,
             (lease, guard, object),
         );
+        {
+            let faults = self.faults.clone();
+            let provider_id = slot.id();
+            provider.tx = provider.tx.with_error_hook(Arc::new(move |err| {
+                if err.code == ErrorCode::PluginFault && err.fatal {
+                    let _ = faults.send(provider_id);
+                }
+            }));
+        }
         if let Some(idle_timeout) = explicit_idle_timeout {
             control.abort_on_idle(idle_timeout);
         }
@@ -767,7 +945,7 @@ impl Router {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(
+    async fn prepare(
         &self,
         caller: &Caller,
         handle: u64,
@@ -809,7 +987,17 @@ impl Router {
             slot,
             guard,
             object,
-        } = self.admit(caller, handle, method, is_stream)?;
+        } = self
+            .admit(
+                caller,
+                handle,
+                method,
+                is_stream,
+                opts.deadline,
+                parent_cancel.as_ref(),
+            )
+            .await?;
+        let now = Instant::now();
         let limits = slot.limits();
         if payload.len() > limits.max_payload_size {
             return Err(ZpfError::new(
@@ -841,6 +1029,15 @@ impl Router {
         };
         // 拿到在途数之后才传递句柄：提供者排空结束之前，转给它的句柄不会无人回收
         let (handles, lease) = self.pass_handles(caller, slot.id(), &opts.handles)?;
+        if !handles.is_empty() {
+            self.emit_audit(crate::kernel::AuditEvent::HandleTransferred(format!(
+                "from={} to={} method={} count={}",
+                caller.plugin.name,
+                slot.plugin().name,
+                method,
+                handles.len()
+            )));
+        }
         let mut origin = opts.origin;
         origin.push(caller.plugin.clone());
         let call = Call {
@@ -927,12 +1124,15 @@ impl Router {
     }
 
     /// 解析句柄、执行方法级内核 ACL 检查，并在目标槽位登记在途数（以及流的 `open_streams` 计数）。
-    fn admit(
+    /// 若 `Rebindable` 目标正处于有状态蓝绿升级切换窗口，按 `switch_timeout` 在门控上等待后自动重绑。
+    async fn admit(
         &self,
         caller: &Caller,
         handle: u64,
         method: &str,
         is_stream: bool,
+        caller_deadline: Option<Instant>,
+        parent_cancel: Option<&CancellationToken>,
     ) -> Result<Admitted> {
         let enter_slot = |slot: &Arc<InstanceSlot>| {
             if is_stream {
@@ -954,13 +1154,16 @@ impl Router {
             }
         };
         let target_iface = target.pkg_iface();
-        acl::check_target_invocation(
+        if let Err(err) = acl::check_target_invocation(
             &caller.plugin.name,
             caller_perms,
             is_kernel_internal,
             target_iface.as_ref(),
             method,
-        )?;
+        ) {
+            self.emit_audit(crate::kernel::AuditEvent::AclDenied(err.message.clone()));
+            return Err(err);
+        }
         match target {
             Target::Sticky(slot, _) => {
                 let guard = enter_slot(&slot)?;
@@ -979,30 +1182,92 @@ impl Router {
                 })
             }
             Target::Rebindable(query) => {
-                let mut last = None;
-                for _ in 0..REBIND_ATTEMPTS {
-                    let Some(entry) = self.registry.lookup_one(&query) else {
-                        break;
-                    };
-                    match enter_slot(&entry.slot) {
-                        Ok(guard) => {
-                            return Ok(Admitted {
-                                slot: entry.slot.clone(),
-                                guard,
-                                object: None,
-                            })
+                let gate_key = (
+                    query.publisher.clone(),
+                    query.req.package.clone(),
+                    query.req.interface.clone(),
+                );
+                loop {
+                    let mut last = None;
+                    for _ in 0..REBIND_ATTEMPTS {
+                        let Some(entry) = self.registry.lookup_one(&query) else {
+                            break;
+                        };
+                        match enter_slot(&entry.slot) {
+                            Ok(guard) => {
+                                return Ok(Admitted {
+                                    slot: entry.slot.clone(),
+                                    guard,
+                                    object: None,
+                                })
+                            }
+                            // 只在槽位正在离开（Unavailable）时重新挑选提供者；若该提供者仅达到并发上限（ResourceExhausted），直接返回错误而不盲目重绑
+                            Err(e) if e.code != ErrorCode::Unavailable => return Err(e),
+                            Err(e) => last = Some(e),
                         }
-                        // 只在槽位正在离开（Unavailable）时重新挑选提供者；若该提供者仅达到并发上限（ResourceExhausted），直接返回错误而不盲目重绑
-                        Err(e) if e.code != ErrorCode::Unavailable => return Err(e),
-                        Err(e) => last = Some(e),
+                    }
+
+                    let active_gate = {
+                        let map = self
+                            .upgrade_gates
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        map.get(&gate_key).filter(|g| !*g.tx.borrow()).cloned()
+                    };
+                    let Some(gate) = active_gate else {
+                        return Err(last.unwrap_or_else(|| {
+                            ZpfError::new(
+                                ErrorCode::Unavailable,
+                                format!("`{}` 当前没有可用的提供者", query.req),
+                            )
+                        }));
+                    };
+
+                    let mut rx = gate.tx.subscribe();
+                    let (wait_until, hit_caller_deadline) = match caller_deadline {
+                        Some(cd) if cd <= gate.deadline => (cd, true),
+                        _ => (gate.deadline, false),
+                    };
+                    if Instant::now() >= wait_until {
+                        if hit_caller_deadline {
+                            return Err(ZpfError::new(
+                                ErrorCode::DeadlineExceeded,
+                                format!("调用 `{method}` 在等待有状态升级切换期间超过 deadline"),
+                            ));
+                        }
+                        return Err(ZpfError::new(
+                            ErrorCode::Unavailable,
+                            format!("`{}` 有状态升级切换等待超时", query.req),
+                        ));
+                    }
+
+                    tokio::select! {
+                        biased;
+                        waited = tokio::time::timeout_at(wait_until, rx.wait_for(|&done| done)) => {
+                            match waited {
+                                Ok(_) => continue,
+                                Err(_) if hit_caller_deadline => {
+                                    return Err(ZpfError::new(
+                                        ErrorCode::DeadlineExceeded,
+                                        format!("调用 `{method}` 在等待有状态升级切换期间超过 deadline"),
+                                    ));
+                                }
+                                Err(_) => {
+                                    return Err(ZpfError::new(
+                                        ErrorCode::Unavailable,
+                                        format!("`{}` 有状态升级切换等待超时", query.req),
+                                    ));
+                                }
+                            }
+                        }
+                        _ = cancelled_opt(parent_cancel) => {
+                            return Err(ZpfError::new(
+                                ErrorCode::Cancelled,
+                                format!("上游调用已取消，级联取消 `{method}`"),
+                            ));
+                        }
                     }
                 }
-                Err(last.unwrap_or_else(|| {
-                    ZpfError::new(
-                        ErrorCode::Unavailable,
-                        format!("`{}` 当前没有可用的提供者", query.req),
-                    )
-                }))
             }
         }
     }

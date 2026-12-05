@@ -263,7 +263,7 @@ fn finish_stream(hub: &StreamHub, sid: u64, outcome: Result<(), GuestFail>) {
             slot.fail_writers(err.code, err.retryable, err.message.clone());
             hub.mark_receiver_gone(sid);
             if send {
-                hub.send_error(sid, err.code, err.retryable, &err.message);
+                hub.send_error(sid, err.code, err.retryable, err.fatal, &err.message);
             }
         }
     }
@@ -354,8 +354,18 @@ pub(crate) static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: vt_stream_frame,
     stream_grant: vt_stream_grant,
     destroy: vt_destroy,
-    update_grants: None,
+    update_grants: Some(vt_update_grants),
 };
+
+unsafe extern "C" fn vt_update_grants(this: *mut c_void, mut grants: ZBytes) -> u32 {
+    let bytes = copy_bytes(&grants);
+    unsafe { grants.release() };
+    if this.is_null() {
+        return status::INVALID_ARGUMENT;
+    }
+    let adapter = unsafe { clone_adapter(this) };
+    adapter.pool.update_grants(&bytes)
+}
 
 unsafe extern "C" fn vt_init(this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
     let bytes = copy_bytes(&config);
@@ -407,6 +417,27 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, mut call: ZCall, done: ZComple
     spawn_tracked(&adapter, async move {
         let guard = DoneGuard::new(done);
         let host = task.pool.host();
+        if owned.object_id == 0
+            && (owned.method == "$export_state" || owned.method == "$import_state")
+        {
+            crate::host_impl::release_handles_via_slot(host, &owned.handles);
+            if owned.method == "$export_state" {
+                let outcome = task.export_state().await;
+                unregister_call(&task, call_id);
+                match outcome {
+                    Ok(bytes) => guard.finish(ZResult::ok(ZBytes::borrowed(&bytes), codec::RAW)),
+                    Err(err) => guard.finish(err.to_zresult()),
+                }
+            } else {
+                let outcome = task.import_state(owned.payload).await;
+                unregister_call(&task, call_id);
+                match outcome {
+                    Ok(()) => guard.finish(ZResult::ok(ZBytes::EMPTY, codec::RAW)),
+                    Err(err) => guard.finish(err.to_zresult()),
+                }
+            }
+            return;
+        }
         let lease = match task
             .pool
             .acquire_slot(&owned.origin, &stop, owned.deadline)

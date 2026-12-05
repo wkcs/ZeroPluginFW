@@ -774,6 +774,45 @@ impl HostContext {
             .await
     }
 
+    pub(crate) fn adopt_raw_handle(&self, id: u64) -> Handle {
+        Handle::adopt(self.inner.clone(), id)
+    }
+
+    pub(crate) async fn open_stream_raw_handles(
+        &self,
+        service: ServiceRef,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+        wire_handles: &[u8],
+    ) -> Result<StreamEnd> {
+        crate::stream::open_stream(
+            &self.inner,
+            service,
+            method,
+            payload,
+            codec,
+            opts,
+            wire_handles,
+        )
+        .await
+    }
+
+    /// 查找动态活集合（01 章第 4.3 节），支持查询单调递增版本号、原子快照与 `watch` 增删事件流。
+    pub async fn lookup_live_set(
+        &self,
+        req: &str,
+        selector: &str,
+    ) -> Result<crate::live::LiveServiceSet> {
+        crate::live::LiveServiceSet::lookup(self, req, selector).await
+    }
+
+    /// 异步等待指定 `Sticky` 句柄或匿名能力对象的提供者离开（M-13）。
+    pub async fn wait_handle_invalidated(&self, service: ServiceRef) -> Result<()> {
+        crate::live::wait_handle_invalidated(self, service).await
+    }
+
     /// 释放一个句柄。
     pub fn release(&self, service: ServiceRef) -> Result<()> {
         self.inner.release(service)
@@ -782,6 +821,17 @@ impl HostContext {
     /// 输出日志（经内核的日志管道）。
     pub fn log(&self, level: LogLevel, message: &str) {
         self.inner.log(level, message);
+    }
+
+    /// ADR-011 结构化日志输出：优先发往 `zpf.log/sink@^1`；未安装或不可达时自动经 `ZHostApi.log` 回退。
+    pub async fn emit_log(
+        &self,
+        level: LogLevel,
+        target: &str,
+        message: &str,
+        fields: &[(&str, &str)],
+    ) {
+        crate::live::emit_structured_log(self, level, target, message, fields).await;
     }
 }
 
