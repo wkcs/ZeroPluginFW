@@ -165,7 +165,7 @@ impl ProcOptions {
             )
         })?;
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if parsed.transport == ProcTransport::Uds {
             return Err(ProcLoadError::new(
                 status::INVALID_ARGUMENT,

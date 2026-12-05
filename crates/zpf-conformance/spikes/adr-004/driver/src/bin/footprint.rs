@@ -87,6 +87,7 @@ fn child(args: &[String]) {
 
 /// 本进程到目前为止的峰值常驻内存（KiB），来自 `getrusage`：与 `ps` 的“当前 RSS”相互独立的另一个读数。
 /// macOS 的 `ru_maxrss` 单位是字节，Linux 是 KiB。
+#[cfg(unix)]
 fn peak_rss_kib() -> u64 {
     // SAFETY: `rusage` 是纯数据结构，全零是合法的初始值；`getrusage` 只写入它。
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -99,6 +100,11 @@ fn peak_rss_kib() -> u64 {
     } else {
         raw
     }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_kib() -> u64 {
+    0
 }
 
 // ---------------------------------------------------------------------------

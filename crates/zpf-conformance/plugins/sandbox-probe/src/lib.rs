@@ -91,7 +91,10 @@ impl Plugin for SandboxProbePlugin {
                 }
                 #[cfg(not(unix))]
                 {
-                    Err(Error::new(ErrorCode::PermissionDenied, "unsupported"))
+                    match std::net::UdpSocket::bind("0.0.0.0:0") {
+                        Ok(_sock) => Ok(Reply::new("socket-ok", Codec::Raw)),
+                        Err(e) => Err(map_io_err("inet-socket", e)),
+                    }
                 }
             }
             "tcp-bind" => match TcpListener::bind("127.0.0.1:0") {
@@ -110,7 +113,11 @@ impl Plugin for SandboxProbePlugin {
 }
 
 fn map_io_err(op: &str, err: std::io::Error) -> Error {
-    if err.kind() == ErrorKind::PermissionDenied {
+    // Windows Job Object `ActiveProcessLimit = 1` 拦截 `CreateProcess` 返回 ERROR_NOT_ENOUGH_QUOTA (1816)，
+    // AppContainer 拒绝文件访问返回 ERROR_ACCESS_DENIED (5)，拒绝套接字返回 WSAEACCES (10013)。
+    let is_win_sandbox_denied =
+        cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 1816 | 10013));
+    if err.kind() == ErrorKind::PermissionDenied || is_win_sandbox_denied {
         Error::new(
             ErrorCode::PermissionDenied,
             format!("{op} 被沙箱拦截: {err}"),

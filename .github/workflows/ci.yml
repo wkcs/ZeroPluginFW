@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  # 1. 三平台全量工作区检查与测试矩阵（Linux x86_64 / macOS arm64 / Windows x86_64 + Deno & Node 双引擎）
+  workspace-matrix:
+    name: Workspace (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust MSRV 1.94.0 + wasm32-wasip2
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+          targets: ${{ matrix.target }},wasm32-wasip2
+          components: rustfmt,clippy
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Deno 2
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Pre-fetch Cargo dependencies for offline nested test builds (D-6)
+        run: cargo fetch --locked
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run @zpf/plugin-sdk tests
+        run: npm --prefix packages/plugin-sdk test
+
+  # 2. 双 rustc 版本（stable 宿主 × 最低支持版本 1.94.0 插件 cdylib）C ABI 交叉兼容性测试
+  abi-cross-rustc:
+    name: C ABI Cross-Rustc (stable host x 1.94.0 plugin)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSRV 1.94.0 (plugin compiler)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+
+      - name: Install Rust stable (host compiler)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: abi-cross
+
+      - name: Pre-fetch dependencies
+        run: cargo +1.94.0 fetch --locked
+
+      - name: Build native cdylib plugins with MSRV rustc 1.94.0
+        run: |
+          cargo +1.94.0 build \
+            --target-dir target/msrv-plugins \
+            -p echo-provider \
+            -p echo-consumer \
+            --features echo-provider/zpf_export,echo-consumer/zpf_export
+
+      - name: Run stable host against MSRV 1.94.0 cdylib plugins (in-proc + out-of-proc)
+        env:
+          ZPF_PREBUILT_CDYLIB_DIR: ${{ github.workspace }}/target/msrv-plugins/debug
+        run: |
+          cargo +stable test -p zpf-conformance --test abi_cross_rustc -- --nocapture
+
+  # 3. 物理隔离守卫与独立示例工作区验证（10 章第 5 节：独立 CI 任务，不与框架紧耦合）
+  example-zero-agent:
+    name: Isolation Guard & Example (zero-agent)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.94.0 + wasm32-wasip2
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+          targets: wasm32-wasip2
+          components: clippy
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: example-zero-agent
+
+      - name: Verify kernel minimal dependency closure & workspace physical isolation
+        run: cargo test -p zpf-kernel --test dependency_closure --test workspace_isolation
+
+      - name: Build & test independent examples/zero-agent workspace (when present)
+        shell: bash
+        run: |
+          if [ -f examples/zero-agent/Cargo.toml ]; then
+            cargo clippy --manifest-path examples/zero-agent/Cargo.toml --all-targets -- -D warnings
+            cargo test --manifest-path examples/zero-agent/Cargo.toml
+          else
+            echo "examples/zero-agent not present on this framework-only branch; skipping example tests."
+          fi
+
+  # 4. 三平台性能基准校准任务（按需在 ubuntu / macos / windows 执行 native、wasm 与 20 插件冷启动基准）
+  benchmarks-calibration:
+    name: Benchmarks (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.94.0 + wasm32-wasip2
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+          targets: ${{ matrix.target }},wasm32-wasip2
+
+      - name: Pre-fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Run ADR-004 native boundary benchmark
+        env:
+          ADR004_ONLY: a_full
+          ADR004_SAMPLES: "20000"
+        run: cargo bench -p adr004-driver --bench boundary -- --warm-up-time 1 --measurement-time 2
+
+      - name: Run native -> wasm unary latency benchmark
+        run: cargo bench -p zpf-conformance --bench wasm_unary
+
+      - name: Run 20-plugin cold start benchmark
+        run: cargo bench -p zpf-conformance --bench cold_start_20

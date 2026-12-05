@@ -308,8 +308,15 @@ async fn sigkill_on_proc_provider_isolates_fault_and_keeps_peers_active() {
     let echo_data_dir = env.app_path().join(".zpf/plugins/test.echo");
     let pid = zpf_loader_proc::child_pid_for_data_dir(&echo_data_dir)
         .expect("应能按唯一数据目录查询到当前内核的 test.echo 子进程 PID");
+    #[cfg(unix)]
     unsafe {
         libc::kill(pid as i32, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status();
     }
 
     let err = tokio::time::timeout(Duration::from_secs(5), sleep_task)

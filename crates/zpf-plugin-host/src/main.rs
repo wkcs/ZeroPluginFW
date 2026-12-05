@@ -218,7 +218,22 @@ async fn connect_transport(
                     bridge,
                 ))
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let _ = preconnected_uds;
+                let pipe_path = args.uds_path.as_deref().ok_or("缺少 --uds 命名管道路径")?;
+                let (reader, writer) = zpf_zpp::transport::connect_uds(pipe_path)
+                    .await
+                    .map_err(|e| format!("连接 Windows 命名管道失败: {e}"))?;
+                Ok(Connection::spawn(
+                    reader,
+                    writer,
+                    args.codec,
+                    args.max_frame_size,
+                    bridge,
+                ))
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (preconnected_uds, bridge);
                 Err("当前平台不支持 UDS".to_string())

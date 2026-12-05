@@ -1,13 +1,16 @@
-//! 进程外加载器（`proc` / `exec`）操作系统级沙箱探测、策略生成与实施（ADR-007 第一阶段：Linux + macOS）。
+//! 进程外加载器（`proc` / `exec`）操作系统级沙箱探测、策略生成与实施（ADR-007 全三平台：Linux + macOS + Windows）。
 //!
-//! - **Linux**：`PR_SET_NO_NEW_PRIVS` + Landlock（`fs.read` / `fs.write` 路径白名单、`EXECUTE` 可执行程序白名单、
+//! - **Linux（M5）**：`PR_SET_NO_NEW_PRIVS` + Landlock（`fs.read` / `fs.write` 路径白名单、`EXECUTE` 可执行程序白名单、
 //!   ABI v4+ TCP 出站端口白名单与全禁入站绑定）+ Seccomp-BPF（禁派生子进程但放行 `CLONE_THREAD` 线程创建，
 //!   并在未授权 `net` 时禁建 `AF_INET`/`AF_INET6` 套接字）。
-//! - **macOS**：抽象 [`MacOsSandboxDriver`] 接口与 `sandbox-exec` 后端，按生效权限动态生成 SBPL 策略。
+//! - **macOS（M5）**：抽象 [`MacOsSandboxDriver`] 接口与 `sandbox-exec` 后端，按生效权限动态生成 SBPL 策略。
+//! - **Windows（M6）**：AppContainer（按路径授予显式 DACL 强制隔离 `fs.*`，无网络 capability 时强制禁网；
+//!   非空 `net` 时整体放行客户端出站网络并发出 `windows-proc-net-coarse-allow` 警告审计）+
+//!   Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 防孤儿进程、未授权 `process.spawn` 时设 `ActiveProcessLimit = 1` 强制禁建子进程、并施加 UI 桌面剪贴板隔离）。
 //! - **能力探测与回退审计**：启动/装入时探测当前平台沙箱能力；若能力不足，按宿主回退策略降级并发出
 //!   `[audit:dangerous-option]` 审计事件，或当插件/宿主声明强制要求沙箱时直接拒绝启动。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -56,6 +59,8 @@ pub struct PlatformSandboxCaps {
     pub landlock_abi: u32,
     pub seccomp_available: bool,
     pub macos_sandbox_exec: Option<PathBuf>,
+    pub windows_job_available: bool,
+    pub windows_appcontainer_available: bool,
 }
 
 impl PlatformSandboxCaps {
@@ -90,6 +95,8 @@ fn probe_host_sandbox_uncached() -> PlatformSandboxCaps {
             landlock_abi,
             seccomp_available,
             macos_sandbox_exec: None,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
         }
     }
     #[cfg(target_os = "macos")]
@@ -106,9 +113,28 @@ fn probe_host_sandbox_uncached() -> PlatformSandboxCaps {
             landlock_abi: 0,
             seccomp_available: false,
             macos_sandbox_exec: bin,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let (job_ok, appcontainer_ok) = windows_impl::probe_windows_sandbox();
+        PlatformSandboxCaps {
+            platform: "windows",
+            fs_enforced: appcontainer_ok,
+            process_spawn_enforced: job_ok,
+            // ADR-007：Windows 网络只能整体允许或禁止，不能按主机/端口细粒度限制
+            net_port_enforced: false,
+            net_empty_enforced: appcontainer_ok,
+            landlock_abi: 0,
+            seccomp_available: false,
+            macos_sandbox_exec: None,
+            windows_job_available: job_ok,
+            windows_appcontainer_available: appcontainer_ok,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         PlatformSandboxCaps {
             platform: std::env::consts::OS,
@@ -119,6 +145,8 @@ fn probe_host_sandbox_uncached() -> PlatformSandboxCaps {
             landlock_abi: 0,
             seccomp_available: false,
             macos_sandbox_exec: None,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
         }
     }
 }
@@ -271,12 +299,25 @@ pub fn evaluate_sandbox_plan(
         ));
     }
 
-    let apply_partial =
-        caps.fs_enforced || caps.process_spawn_enforced || caps.macos_sandbox_exec.is_some();
-    let audit_msg = format!(
-        "proc-sandbox-fallback plugin={plugin_id} platform={} degraded=[{missing_desc}] partial_enforced={apply_partial}",
-        caps.platform
-    );
+    let apply_partial = caps.fs_enforced
+        || caps.process_spawn_enforced
+        || caps.macos_sandbox_exec.is_some()
+        || caps.windows_appcontainer_available
+        || caps.windows_job_available;
+    let audit_msg = if caps.platform == "windows"
+        && caps.fs_enforced
+        && caps.process_spawn_enforced
+        && has_non_empty_net
+    {
+        format!(
+            "windows-proc-net-coarse-allow plugin={plugin_id} platform=windows degraded=[{missing_desc}] partial_enforced={apply_partial}"
+        )
+    } else {
+        format!(
+            "proc-sandbox-fallback plugin={plugin_id} platform={} degraded=[{missing_desc}] partial_enforced={apply_partial}",
+            caps.platform
+        )
+    };
     Ok(SandboxDecision {
         apply_os_sandbox: apply_partial,
         fallback_audit: Some(audit_msg),
@@ -538,6 +579,174 @@ pub fn generate_macos_sbpl_profile(spec: &SandboxSpec) -> Result<String, ProcLoa
     }
 
     Ok(lines.join("\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Windows AppContainer + Job Object 策略模型与生成器（ADR-007 第二阶段，跨平台可单测）
+// ---------------------------------------------------------------------------
+
+/// Windows AppContainer 出站客户端网络 Well-Known Capability SID（`internetClient`）。
+pub const WIN_CAP_INTERNET_CLIENT: &str = "S-1-15-3-1";
+/// Windows AppContainer 局域网/内网访问 Well-Known Capability SID（`privateNetworkClientServer`）。
+pub const WIN_CAP_PRIVATE_NETWORK: &str = "S-1-15-3-3";
+
+/// Windows Job Object 默认 UI 隔离掩码（隔离剪贴板、桌面切换、全局原子表、显示与系统参数、关机权限）。
+pub const WIN_JOB_UI_RESTRICTIONS_ALL: u32 = 0x0000_00FF;
+
+/// Windows 文件/目录显式 DACL 授予级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WindowsDaclAccess {
+    /// 只读与可执行（`GENERIC_READ | GENERIC_EXECUTE`）。
+    ReadExecute,
+    /// 完全读写与修改（`GENERIC_ALL`）。
+    ReadWriteModify,
+}
+
+/// 单条目标路径对 AppContainer SID 的显式 DACL 规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsDaclRule {
+    pub path: PathBuf,
+    pub access: WindowsDaclAccess,
+}
+
+/// 跨平台可检验的 Windows `proc` 沙箱执行计划（AppContainer + Job Object）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsSandboxPlan {
+    /// AppContainer 容器唯一名称（满足 Win32 `<= 64` 字符及合法字符集约束）。
+    pub container_name: String,
+    /// AppContainer 显示名称。
+    pub display_name: String,
+    /// 按最小权限去重合并后的路径 DACL 授予表（同路径读写优先于只读）。
+    pub dacl_rules: Vec<WindowsDaclRule>,
+    /// 附加的 AppContainer Capability SID 列表：空 `net` 时为空（OS 级完全禁网），非空 `net` 时附加客户端出站能力。
+    pub capability_sids: Vec<&'static str>,
+    /// 当非空 `net` 触发粗粒度整体放行时，附带 ADR-007 规定的警告说明。
+    pub net_coarse_allow_warning: Option<String>,
+    /// Job Object 关闭时自动终止关联进程树（防孤儿进程）。
+    pub job_kill_on_close: bool,
+    /// Job Object 最大活跃进程数限制：未授予任何 `process.spawn` 时设为 `Some(1)` 阻止 `CreateProcess`。
+    pub job_active_process_limit: Option<u32>,
+    /// Job Object 基础 UI 隔离标志位。
+    pub job_ui_restrictions: u32,
+}
+
+fn fnv1a_64_pair(a: &str, b: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in a.as_bytes().iter().chain([&0xff]).chain(b.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn validate_windows_path(path: &Path, field: &str) -> Result<(), ProcLoadError> {
+    let s = path.to_str().ok_or_else(|| {
+        ProcLoadError::new(
+            status::INVALID_ARGUMENT,
+            format!("Windows 沙箱路径 `{field}` 不是合法 UTF-8"),
+        )
+    })?;
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return Err(ProcLoadError::new(
+            status::INVALID_ARGUMENT,
+            format!("Windows 沙箱路径 `{field}` 不能为空或包含控制字符"),
+        ));
+    }
+    Ok(())
+}
+
+/// 根据生效 [`SandboxSpec`] 生成确定性的 Windows AppContainer + Job Object 执行计划（ADR-007 第二阶段）。
+pub fn generate_windows_sandbox_plan(
+    plugin_id: &str,
+    spec: &SandboxSpec,
+) -> Result<WindowsSandboxPlan, ProcLoadError> {
+    validate_windows_path(&spec.artifact_path, "artifact_path")?;
+    let digest = fnv1a_64_pair(plugin_id, &spec.artifact_path.to_string_lossy());
+    let short_prefix: String = plugin_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .take(24)
+        .collect();
+    let container_name = if short_prefix.is_empty() {
+        format!("zpf.proc.{digest:016x}")
+    } else {
+        format!(
+            "zpf.proc.{}.{digest:016x}",
+            short_prefix.to_ascii_lowercase()
+        )
+    };
+
+    let mut rule_map: BTreeMap<PathBuf, WindowsDaclAccess> = BTreeMap::new();
+    let mut upsert_rule = |p: &Path, access: WindowsDaclAccess| {
+        let entry = rule_map
+            .entry(p.to_path_buf())
+            .or_insert(WindowsDaclAccess::ReadExecute);
+        if access > *entry {
+            *entry = access;
+        }
+    };
+
+    upsert_rule(&spec.artifact_path, WindowsDaclAccess::ReadExecute);
+    if let Some(hb) = &spec.host_bin {
+        validate_windows_path(hb, "host_bin")?;
+        upsert_rule(hb, WindowsDaclAccess::ReadExecute);
+    }
+    for ro in &spec.fs_read {
+        validate_windows_path(ro, "fs.read")?;
+        upsert_rule(ro, WindowsDaclAccess::ReadExecute);
+    }
+    for bin in &spec.process_spawn_bins {
+        validate_windows_path(bin, "process.spawn")?;
+        upsert_rule(bin, WindowsDaclAccess::ReadExecute);
+    }
+    for rw in &spec.fs_write {
+        validate_windows_path(rw, "fs.write")?;
+        upsert_rule(rw, WindowsDaclAccess::ReadWriteModify);
+    }
+
+    let dacl_rules = rule_map
+        .into_iter()
+        .map(|(path, access)| WindowsDaclRule { path, access })
+        .collect();
+
+    let (capability_sids, net_coarse_allow_warning) = if spec.net.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let endpoints: Vec<String> = spec
+            .net
+            .iter()
+            .map(|r| match r.port {
+                Some(p) => format!("{}:{p}", r.host),
+                None => format!("{}:*", r.host),
+            })
+            .collect();
+        let warn = format!(
+            "windows-proc-net-coarse-allow plugin={plugin_id} requested=[{}] action=allow-all-outbound",
+            endpoints.join(",")
+        );
+        (
+            vec![WIN_CAP_INTERNET_CLIENT, WIN_CAP_PRIVATE_NETWORK],
+            Some(warn),
+        )
+    };
+
+    let job_active_process_limit =
+        if !spec.allow_any_process_spawn && spec.process_spawn_bins.is_empty() {
+            Some(1)
+        } else {
+            None
+        };
+
+    Ok(WindowsSandboxPlan {
+        display_name: format!("ZPF Proc Sandbox ({container_name})"),
+        container_name,
+        dacl_rules,
+        capability_sids,
+        net_coarse_allow_warning,
+        job_kill_on_close: true,
+        job_active_process_limit,
+        job_ui_restrictions: WIN_JOB_UI_RESTRICTIONS_ALL,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,6 +1421,713 @@ mod linux_impl {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Windows 原生 AppContainer + DACL + Job Object 实施模块（ADR-007 第二阶段）
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+pub mod windows_impl {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::RawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use zpf_abi::status;
+
+    use super::{
+        generate_windows_sandbox_plan, SandboxSpec, WindowsDaclAccess, WindowsSandboxPlan,
+    };
+    use crate::options::ProcLoadError;
+
+    type HANDLE = *mut c_void;
+    type BOOL = i32;
+    type DWORD = u32;
+    type HRESULT = i32;
+    type PSID = *mut c_void;
+    type PACL = *mut c_void;
+    type PSECURITY_DESCRIPTOR = *mut c_void;
+    type LPCWSTR = *const u16;
+    type LPWSTR = *mut u16;
+
+    const ERROR_SUCCESS: DWORD = 0;
+    const HRESULT_ALREADY_EXISTS: HRESULT = -2_147_024_713; // 0x800700B7 (ERROR_ALREADY_EXISTS)
+
+    const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: DWORD = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: DWORD = 0x0000_0400;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
+
+    const SE_FILE_OBJECT: i32 = 1;
+    const SE_KERNEL_OBJECT: i32 = 6;
+    const DACL_SECURITY_INFORMATION: DWORD = 0x0000_0004;
+    const GRANT_ACCESS: i32 = 1;
+    const NO_INHERITANCE: DWORD = 0x0;
+    const OBJECT_AND_CONTAINER_INHERIT: DWORD = 0x3; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    const TRUSTEE_IS_SID: i32 = 0;
+    const TRUSTEE_IS_UNKNOWN: i32 = 0;
+    const GENERIC_ALL_MASK: DWORD = 0x1000_0000;
+    const GENERIC_READ_EXECUTE_MASK: DWORD = 0xA000_0000; // GENERIC_READ | GENERIC_EXECUTE
+    const GENERIC_READ_WRITE_MASK: DWORD = 0xC000_0000; // GENERIC_READ | GENERIC_WRITE
+    const SE_GROUP_ENABLED: DWORD = 0x0000_0004;
+
+    /// `ProcThreadAttributeValue(ProcThreadAttributeSecurityCapabilities=9, FALSE, TRUE, FALSE)`
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: DWORD,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: DWORD,
+        affinity: usize,
+        priority_class: DWORD,
+        scheduling_class: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IO_COUNTERS {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        io_counters: IO_COUNTERS,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        ui_restrictions_class: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SID_AND_ATTRIBUTES {
+        sid: PSID,
+        attributes: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SECURITY_CAPABILITIES {
+        app_container_sid: PSID,
+        capabilities: *mut SID_AND_ATTRIBUTES,
+        capability_count: DWORD,
+        reserved: DWORD,
+    }
+
+    /// 供 `CommandExt::raw_attribute` 按值传递的透明包装；底层指针生命周期由 [`WindowsAppContainerContext`] 保持至 `spawn()` 返回之后。
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct SendSecurityCapabilities(pub SECURITY_CAPABILITIES);
+    unsafe impl Send for SendSecurityCapabilities {}
+    unsafe impl Sync for SendSecurityCapabilities {}
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TRUSTEE_W {
+        p_multiple_trustee: *mut TRUSTEE_W,
+        multiple_trustee_operation: i32,
+        trustee_form: i32,
+        trustee_type: i32,
+        ptstr_name: LPWSTR,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct EXPLICIT_ACCESS_W {
+        grf_access_permissions: DWORD,
+        grf_access_mode: i32,
+        grf_inheritance: DWORD,
+        trustee: TRUSTEE_W,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: LPCWSTR) -> HANDLE;
+        fn SetInformationJobObject(
+            h_job: HANDLE,
+            job_object_info_class: i32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: DWORD,
+        ) -> BOOL;
+        fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
+        fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> DWORD;
+    }
+
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateAppContainerProfile(
+            psz_app_container_name: LPCWSTR,
+            psz_display_name: LPCWSTR,
+            psz_description: LPCWSTR,
+            p_capabilities: *mut SID_AND_ATTRIBUTES,
+            dw_capability_count: DWORD,
+            pp_sid_app_container_sid: *mut PSID,
+        ) -> HRESULT;
+        fn DeriveAppContainerSidFromAppContainerName(
+            psz_app_container_name: LPCWSTR,
+            ppsid_app_container_sid: *mut PSID,
+        ) -> HRESULT;
+        fn DeleteAppContainerProfile(psz_app_container_name: LPCWSTR) -> HRESULT;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn FreeSid(p_sid: PSID) -> *mut c_void;
+        fn ConvertStringSidToSidW(string_sid: LPCWSTR, sid: *mut PSID) -> BOOL;
+        fn GetNamedSecurityInfoW(
+            p_object_name: LPCWSTR,
+            object_type: i32,
+            security_info: DWORD,
+            ppsid_owner: *mut PSID,
+            ppsid_group: *mut PSID,
+            pp_dacl: *mut PACL,
+            pp_sacl: *mut PACL,
+            pp_security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> DWORD;
+        fn SetEntriesInAclW(
+            c_count_of_explicit_entries: DWORD,
+            p_list_of_explicit_entries: *const EXPLICIT_ACCESS_W,
+            old_acl: PACL,
+            new_acl: *mut PACL,
+        ) -> DWORD;
+        fn SetNamedSecurityInfoW(
+            p_object_name: LPWSTR,
+            object_type: i32,
+            security_info: DWORD,
+            psid_owner: PSID,
+            psid_group: PSID,
+            p_dacl: PACL,
+            p_sacl: PACL,
+        ) -> DWORD;
+        fn GetSecurityInfo(
+            handle: HANDLE,
+            object_type: i32,
+            security_info: DWORD,
+            ppsid_owner: *mut PSID,
+            ppsid_group: *mut PSID,
+            pp_dacl: *mut PACL,
+            pp_sacl: *mut PACL,
+            pp_security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> DWORD;
+        fn SetSecurityInfo(
+            handle: HANDLE,
+            object_type: i32,
+            security_info: DWORD,
+            psid_owner: PSID,
+            psid_group: PSID,
+            p_dacl: PACL,
+            p_sacl: PACL,
+        ) -> DWORD;
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn path_to_wide_nul(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// 探测当前 Windows 环境的 Job Object 与 AppContainer 可用性。
+    pub fn probe_windows_sandbox() -> (bool, bool) {
+        let job_ok = unsafe {
+            let h = CreateJobObjectW(null_mut(), null());
+            if h.is_null() {
+                false
+            } else {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    std::ptr::from_ref(&info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+                ) != 0;
+                CloseHandle(h);
+                ok
+            }
+        };
+
+        if std::env::var_os("ZPF_WINDOWS_APPCONTAINER")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return (job_ok, false);
+        }
+
+        let probe_name = format!("zpf.proc.probe.{}", std::process::id());
+        let w_name = to_wide_nul(&probe_name);
+        let w_disp = to_wide_nul("ZPF Probe AppContainer");
+        let appcontainer_ok = unsafe {
+            let mut sid: PSID = null_mut();
+            let hr = CreateAppContainerProfile(
+                w_name.as_ptr(),
+                w_disp.as_ptr(),
+                w_disp.as_ptr(),
+                null_mut(),
+                0,
+                &mut sid,
+            );
+            if hr == 0 {
+                if !sid.is_null() {
+                    FreeSid(sid);
+                }
+                let _ = DeleteAppContainerProfile(w_name.as_ptr());
+                true
+            } else if hr == HRESULT_ALREADY_EXISTS {
+                let hr2 = DeriveAppContainerSidFromAppContainerName(w_name.as_ptr(), &mut sid);
+                if !sid.is_null() {
+                    FreeSid(sid);
+                }
+                hr2 == 0
+            } else {
+                false
+            }
+        };
+
+        (job_ok, appcontainer_ok)
+    }
+
+    /// 受管 Win32 Job Object 句柄：随 `ManagedChild` 存活，确保进程数上限与孤儿进程强杀生效。
+    #[derive(Debug)]
+    pub struct WindowsJobGuard {
+        handle: HANDLE,
+    }
+    unsafe impl Send for WindowsJobGuard {}
+    unsafe impl Sync for WindowsJobGuard {}
+
+    impl Drop for WindowsJobGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    /// 创建配置完毕的 Job Object 并将子进程句柄加入其中。
+    pub fn attach_child_to_job_object(
+        plan: &WindowsSandboxPlan,
+        child_handle: RawHandle,
+    ) -> Result<WindowsJobGuard, ProcLoadError> {
+        if child_handle.is_null() {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                "子进程句柄为空，无法绑定 Windows Job Object",
+            ));
+        }
+        let job = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if job.is_null() {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("CreateJobObjectW 失败 (err={})", unsafe {
+                    GetLastError()
+                }),
+            ));
+        }
+        let guard = WindowsJobGuard { handle: job };
+
+        let mut ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut flags = JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        if plan.job_kill_on_close {
+            flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        if let Some(limit) = plan.job_active_process_limit {
+            flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            ext.basic_limit_information.active_process_limit = limit;
+        }
+        ext.basic_limit_information.limit_flags = flags;
+
+        let ok_ext = unsafe {
+            SetInformationJobObject(
+                guard.handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                std::ptr::from_ref(&ext).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+            )
+        };
+        if ok_ext == 0 {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!(
+                    "SetInformationJobObject(ExtendedLimit) 失败 (err={})",
+                    unsafe { GetLastError() }
+                ),
+            ));
+        }
+
+        if plan.job_ui_restrictions != 0 {
+            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                ui_restrictions_class: plan.job_ui_restrictions,
+            };
+            let _ = unsafe {
+                SetInformationJobObject(
+                    guard.handle,
+                    JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS,
+                    std::ptr::from_ref(&ui).cast(),
+                    size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as DWORD,
+                )
+            };
+        }
+
+        let assigned = unsafe { AssignProcessToJobObject(guard.handle, child_handle.cast()) };
+        if assigned == 0 {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("AssignProcessToJobObject 失败 (err={})", unsafe {
+                    GetLastError()
+                }),
+            ));
+        }
+
+        Ok(guard)
+    }
+
+    /// 维持 AppContainer SID 与 Capability SIDs 内存存活直到 `Command::spawn()` 完成的上下文守卫。
+    pub struct WindowsAppContainerContext {
+        pub plan: WindowsSandboxPlan,
+        app_sid: PSID,
+        cap_sids: Vec<PSID>,
+        cap_attrs: Vec<SID_AND_ATTRIBUTES>,
+    }
+    unsafe impl Send for WindowsAppContainerContext {}
+    unsafe impl Sync for WindowsAppContainerContext {}
+
+    impl Drop for WindowsAppContainerContext {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.app_sid.is_null() {
+                    FreeSid(self.app_sid);
+                }
+                for sid in self.cap_sids.drain(..) {
+                    if !sid.is_null() {
+                        LocalFree(sid);
+                    }
+                }
+            }
+        }
+    }
+
+    impl WindowsAppContainerContext {
+        /// 将 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` 注入 `std::process::Command`。
+        pub fn apply_to_command(&mut self, cmd: &mut std::process::Command) {
+            let sec_caps = SECURITY_CAPABILITIES {
+                app_container_sid: self.app_sid,
+                capabilities: if self.cap_attrs.is_empty() {
+                    null_mut()
+                } else {
+                    self.cap_attrs.as_mut_ptr()
+                },
+                capability_count: self.cap_attrs.len() as DWORD,
+                reserved: 0,
+            };
+            // SAFETY: `self` 在调用方栈帧中保持存活直到 `cmd.spawn()` 完成返回。
+            unsafe {
+                cmd.raw_attribute(
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    SendSecurityCapabilities(sec_caps),
+                );
+            }
+        }
+
+        /// 向宿主创建的本地命名管道句柄授予当前 AppContainer SID 读写权限。
+        pub fn grant_named_pipe_handle(&self, pipe_handle: RawHandle) -> Result<(), ProcLoadError> {
+            grant_sid_on_kernel_handle(pipe_handle.cast(), self.app_sid, GENERIC_READ_WRITE_MASK)
+        }
+    }
+
+    /// 创建/派生 AppContainer Profile，按 `plan.dacl_rules` 为授权路径写入显式 DACL，并返回启动属性上下文。
+    pub fn prepare_appcontainer_context(
+        plugin_id: &str,
+        spec: &SandboxSpec,
+    ) -> Result<WindowsAppContainerContext, ProcLoadError> {
+        let plan = generate_windows_sandbox_plan(plugin_id, spec)?;
+        let w_name = to_wide_nul(&plan.container_name);
+        let w_disp = to_wide_nul(&plan.display_name);
+
+        let mut app_sid: PSID = null_mut();
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                w_name.as_ptr(),
+                w_disp.as_ptr(),
+                w_disp.as_ptr(),
+                null_mut(),
+                0,
+                &mut app_sid,
+            )
+        };
+        if hr != 0 {
+            if hr == HRESULT_ALREADY_EXISTS {
+                let hr2 = unsafe {
+                    DeriveAppContainerSidFromAppContainerName(w_name.as_ptr(), &mut app_sid)
+                };
+                if hr2 != 0 || app_sid.is_null() {
+                    return Err(ProcLoadError::new(
+                        status::INTERNAL,
+                        format!("DeriveAppContainerSidFromAppContainerName 失败 (hr={hr2:#x})"),
+                    ));
+                }
+            } else {
+                return Err(ProcLoadError::new(
+                    status::INTERNAL,
+                    format!("CreateAppContainerProfile 失败 (hr={hr:#x})"),
+                ));
+            }
+        }
+
+        let mut ctx = WindowsAppContainerContext {
+            plan,
+            app_sid,
+            cap_sids: Vec::new(),
+            cap_attrs: Vec::new(),
+        };
+
+        for sid_str in &ctx.plan.capability_sids {
+            let w_sid = to_wide_nul(sid_str);
+            let mut cap_psid: PSID = null_mut();
+            let ok = unsafe { ConvertStringSidToSidW(w_sid.as_ptr(), &mut cap_psid) };
+            if ok == 0 || cap_psid.is_null() {
+                return Err(ProcLoadError::new(
+                    status::INTERNAL,
+                    format!("ConvertStringSidToSidW({sid_str}) 失败 (err={})", unsafe {
+                        GetLastError()
+                    }),
+                ));
+            }
+            ctx.cap_sids.push(cap_psid);
+            ctx.cap_attrs.push(SID_AND_ATTRIBUTES {
+                sid: cap_psid,
+                attributes: SE_GROUP_ENABLED,
+            });
+        }
+
+        for rule in &ctx.plan.dacl_rules {
+            if !rule.path.exists() {
+                continue;
+            }
+            let is_dir = rule.path.is_dir();
+            let (mask, inherit) = match rule.access {
+                WindowsDaclAccess::ReadExecute => (
+                    GENERIC_READ_EXECUTE_MASK,
+                    if is_dir {
+                        OBJECT_AND_CONTAINER_INHERIT
+                    } else {
+                        NO_INHERITANCE
+                    },
+                ),
+                WindowsDaclAccess::ReadWriteModify => (
+                    GENERIC_ALL_MASK,
+                    if is_dir {
+                        OBJECT_AND_CONTAINER_INHERIT
+                    } else {
+                        NO_INHERITANCE
+                    },
+                ),
+            };
+            // 对系统只读目录（如 System32，本身已向 ALL APPLICATION PACKAGES 开放 RX）忽略拒绝修改 DACL 的错误；
+            // 对读写目录（如 $PLUGIN_DATA）严格检查成功。
+            if let Err(e) = grant_sid_on_file_path(&rule.path, ctx.app_sid, mask, inherit) {
+                if rule.access == WindowsDaclAccess::ReadWriteModify {
+                    return Err(e);
+                }
+            }
+        }
+
+        Ok(ctx)
+    }
+
+    fn grant_sid_on_file_path(
+        path: &Path,
+        sid: PSID,
+        access_mask: DWORD,
+        inheritance: DWORD,
+    ) -> Result<(), ProcLoadError> {
+        let mut w_path = path_to_wide_nul(path);
+        let mut old_dacl: PACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+
+        let get_rc = unsafe {
+            GetNamedSecurityInfoW(
+                w_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if get_rc != ERROR_SUCCESS {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("GetNamedSecurityInfoW(`{}`) 失败: {get_rc}", path.display()),
+            ));
+        }
+
+        let ea = EXPLICIT_ACCESS_W {
+            grf_access_permissions: access_mask,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: inheritance,
+            trustee: TRUSTEE_W {
+                p_multiple_trustee: null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid.cast(),
+            },
+        };
+
+        let mut new_dacl: PACL = null_mut();
+        let acl_rc = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if acl_rc != ERROR_SUCCESS {
+            unsafe {
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+            }
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("SetEntriesInAclW(`{}`) 失败: {acl_rc}", path.display()),
+            ));
+        }
+
+        let set_rc = unsafe {
+            SetNamedSecurityInfoW(
+                w_path.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        unsafe {
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl);
+            }
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+        }
+        if set_rc != ERROR_SUCCESS {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("SetNamedSecurityInfoW(`{}`) 失败: {set_rc}", path.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn grant_sid_on_kernel_handle(
+        handle: HANDLE,
+        sid: PSID,
+        access_mask: DWORD,
+    ) -> Result<(), ProcLoadError> {
+        let mut old_dacl: PACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let get_rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if get_rc != ERROR_SUCCESS {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("GetSecurityInfo(pipe) 失败: {get_rc}"),
+            ));
+        }
+        let ea = EXPLICIT_ACCESS_W {
+            grf_access_permissions: access_mask,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: NO_INHERITANCE,
+            trustee: TRUSTEE_W {
+                p_multiple_trustee: null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid.cast(),
+            },
+        };
+        let mut new_dacl: PACL = null_mut();
+        let acl_rc = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if acl_rc != ERROR_SUCCESS {
+            unsafe {
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+            }
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("SetEntriesInAclW(pipe) 失败: {acl_rc}"),
+            ));
+        }
+        let set_rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        unsafe {
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl);
+            }
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+        }
+        if set_rc != ERROR_SUCCESS {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("SetSecurityInfo(pipe) 失败: {set_rc}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,6 +2282,8 @@ mod tests {
             landlock_abi: 3,
             seccomp_available: true,
             macos_sandbox_exec: None,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
         };
         let no_net_spec = SandboxSpec::default();
         // 无 net 授予时，ABI 3 + seccomp 已 100% 强制执行所有权限
@@ -1415,6 +2333,130 @@ mod tests {
         assert_eq!(err.status, status::PERMISSION_DENIED);
     }
 
+    #[test]
+    fn windows_sandbox_plan_enforces_least_privilege_and_coarse_net_audit() {
+        let win_caps = PlatformSandboxCaps {
+            platform: "windows",
+            fs_enforced: true,
+            process_spawn_enforced: true,
+            net_port_enforced: false,
+            net_empty_enforced: true,
+            landlock_abi: 0,
+            seccomp_available: false,
+            macos_sandbox_exec: None,
+            windows_job_available: true,
+            windows_appcontainer_available: true,
+        };
+
+        // 1. 空 net 且未授予 process.spawn：禁网 + Job ActiveProcessLimit = 1 + Strict 全通过
+        let strict_spec = SandboxSpec {
+            artifact_path: PathBuf::from(r"C:\zpf\plugins\echo_provider.dll"),
+            host_bin: Some(PathBuf::from(r"C:\zpf\bin\zpf-plugin-host.exe")),
+            fs_read: vec![
+                PathBuf::from(r"C:\zpf\workspace"),
+                PathBuf::from(r"C:\zpf\data"),
+            ],
+            fs_write: vec![PathBuf::from(r"C:\zpf\data")],
+            net: vec![],
+            allow_any_process_spawn: false,
+            process_spawn_bins: vec![],
+            uds_path: None,
+        };
+        let plan1 =
+            generate_windows_sandbox_plan("demo.win-plug@1.0.0#7q3kx2ab", &strict_spec).unwrap();
+        assert!(plan1.container_name.starts_with("zpf.proc.demo.win-plug"));
+        assert!(
+            plan1.container_name.len() <= 64,
+            "Win32 AppContainer 名称不得超过 64 字符: {}",
+            plan1.container_name
+        );
+        assert!(
+            plan1.capability_sids.is_empty(),
+            "空 net 必须不授予任何网络 Capability SID"
+        );
+        assert!(plan1.net_coarse_allow_warning.is_none());
+        assert_eq!(plan1.job_active_process_limit, Some(1));
+        assert!(plan1.job_kill_on_close);
+        // C:\zpf\data 同时出现在 fs_read 与 fs_write 时必须去重并升级为 ReadWriteModify
+        let data_rule = plan1
+            .dacl_rules
+            .iter()
+            .find(|r| r.path == Path::new(r"C:\zpf\data"))
+            .unwrap();
+        assert_eq!(data_rule.access, WindowsDaclAccess::ReadWriteModify);
+
+        let dec_empty_net = evaluate_sandbox_plan(
+            &win_caps,
+            &strict_spec,
+            SandboxMode::Strict,
+            SandboxFallbackPolicy::Deny,
+            "demo.win-plug@1.0.0#7q3kx2ab",
+        )
+        .unwrap();
+        assert!(dec_empty_net.apply_os_sandbox);
+        assert!(dec_empty_net.fallback_audit.is_none());
+
+        // 2. 非空 net 且授予白名单 process.spawn：放开 ActiveProcessLimit，附加客户端网络 SID 并产生粗粒度告警
+        let net_spec = SandboxSpec {
+            artifact_path: PathBuf::from(r"C:\zpf\plugins\net_plug.dll"),
+            host_bin: None,
+            fs_read: vec![],
+            fs_write: vec![PathBuf::from(r"C:\zpf\data")],
+            net: vec![NetEndpointRule {
+                host: "api.openai.com".into(),
+                port: Some(443),
+            }],
+            allow_any_process_spawn: false,
+            process_spawn_bins: vec![PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")],
+            uds_path: None,
+        };
+        let plan2 =
+            generate_windows_sandbox_plan("demo.net-plug@1.0.0#7q3kx2ab", &net_spec).unwrap();
+        assert_eq!(
+            plan2.capability_sids,
+            vec![WIN_CAP_INTERNET_CLIENT, WIN_CAP_PRIVATE_NETWORK]
+        );
+        assert!(plan2
+            .net_coarse_allow_warning
+            .as_deref()
+            .unwrap()
+            .contains("windows-proc-net-coarse-allow"));
+        assert_eq!(plan2.job_active_process_limit, None);
+
+        // Windows 下非空 net 在 Auto + WarnAndFallback 发出 windows-proc-net-coarse-allow 审计事件并继续启用沙箱
+        let dec_net_auto = evaluate_sandbox_plan(
+            &win_caps,
+            &net_spec,
+            SandboxMode::Auto,
+            SandboxFallbackPolicy::WarnAndFallback,
+            "demo.net-plug@1.0.0#7q3kx2ab",
+        )
+        .unwrap();
+        assert!(dec_net_auto.apply_os_sandbox);
+        assert!(dec_net_auto
+            .fallback_audit
+            .as_deref()
+            .unwrap()
+            .contains("windows-proc-net-coarse-allow"));
+
+        // Windows 下非空 net 在 Strict 模式被拒绝（防止误以为按端口隔离）
+        assert!(evaluate_sandbox_plan(
+            &win_caps,
+            &net_spec,
+            SandboxMode::Strict,
+            SandboxFallbackPolicy::WarnAndFallback,
+            "demo.net-plug@1.0.0#7q3kx2ab",
+        )
+        .is_err());
+
+        // 控制字符路径拒绝
+        let bad_spec = SandboxSpec {
+            artifact_path: PathBuf::from("C:\\zpf\\bad\0path.dll"),
+            ..Default::default()
+        };
+        assert!(generate_windows_sandbox_plan("demo.bad", &bad_spec).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn host_linux_sandbox_probe_detects_seccomp_and_consistent_landlock_state() {
@@ -1425,5 +2467,20 @@ mod tests {
         assert!(caps.net_empty_enforced);
         assert_eq!(caps.fs_enforced, caps.landlock_abi >= 1);
         assert_eq!(caps.net_port_enforced, caps.landlock_abi >= 4);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn host_windows_sandbox_probe_detects_job_and_appcontainer() {
+        let caps = probe_host_sandbox();
+        assert_eq!(caps.platform, "windows");
+        assert!(
+            caps.windows_job_available,
+            "Windows 宿主应支持 Win32 Job Object"
+        );
+        assert!(caps.process_spawn_enforced);
+        assert!(!caps.net_port_enforced);
+        assert_eq!(caps.fs_enforced, caps.windows_appcontainer_available);
+        assert_eq!(caps.net_empty_enforced, caps.windows_appcontainer_available);
     }
 }
