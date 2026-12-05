@@ -37,13 +37,15 @@ pub struct CustomCommandSpec {
     pub pre_exec_sandbox: Option<Box<SandboxSpec>>,
 }
 
-/// 托管的子进程句柄（或共享进程会话守卫）与 UDS 套接字清理守卫。
+/// 托管的子进程句柄（或共享进程会话守卫）、UDS/命名管道清理守卫与 Windows Job Object 守卫。
 pub struct ManagedChild {
     pid: Option<u32>,
     child: AsyncMutex<Option<Child>>,
     shared_hooks: Option<SharedSessionHooks>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     uds_guard: Mutex<Option<zpf_zpp::transport::UdsCleanupGuard>>,
+    #[cfg(target_os = "windows")]
+    win_job_guard: Mutex<Option<crate::sandbox::windows_impl::WindowsJobGuard>>,
 }
 
 impl ManagedChild {
@@ -70,14 +72,18 @@ impl ManagedChild {
         self.pid
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn cleanup_uds(&self) {
         if let Some(mut g) = lock(&self.uds_guard).take() {
             g.cleanup();
         }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = lock(&self.win_job_guard).take();
+        }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn cleanup_uds(&self) {}
 
     /// 正常销毁路径：`zpp/shutdown` -> 等待 `grace` -> `SIGTERM` -> 等待 `grace` -> `SIGKILL` + `wait` 回收。
@@ -227,6 +233,68 @@ fn prepare_effective_spec(
     Ok(effective)
 }
 
+#[cfg(target_os = "windows")]
+fn spawn_with_optional_windows_sandbox(
+    mut cmd: Command,
+    effective: &CustomCommandSpec,
+    pipe_raw_handle: Option<std::os::windows::io::RawHandle>,
+    err_label: &str,
+) -> Result<(Child, Option<crate::sandbox::windows_impl::WindowsJobGuard>), ProcLoadError> {
+    use crate::sandbox::{generate_windows_sandbox_plan, probe_host_sandbox, windows_impl};
+
+    let caps = probe_host_sandbox();
+    let mut ac_ctx = if let Some(sb) = &effective.pre_exec_sandbox {
+        if caps.windows_appcontainer_available {
+            let plugin_hint = sb
+                .artifact_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("plugin");
+            let mut ctx = windows_impl::prepare_appcontainer_context(plugin_hint, sb)?;
+            if let Some(ph) = pipe_raw_handle {
+                ctx.grant_named_pipe_handle(ph)?;
+            }
+            ctx.apply_to_command(cmd.as_std_mut());
+            Some(ctx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut child = cmd.spawn().map_err(|e| {
+        ProcLoadError::new(
+            status::INTERNAL,
+            format!("{err_label} `{}` 失败: {e}", effective.program.display()),
+        )
+    })?;
+    drop(ac_ctx.take());
+
+    let job_guard = if let Some(sb) = &effective.pre_exec_sandbox {
+        if caps.windows_job_available {
+            let plan = generate_windows_sandbox_plan("win-job", sb)?;
+            if let Some(raw_h) = child.raw_handle() {
+                match windows_impl::attach_child_to_job_object(&plan, raw_h) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        let _ = child.start_kill();
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((child, job_guard))
+}
+
 /// 按通用命令行描述启动独立子进程并建立底层 ZPP `Connection`（尚未完成 `zpp/hello` 协商）。
 pub async fn spawn_custom_process<H: RpcHandler>(
     spec: &CustomCommandSpec,
@@ -246,12 +314,17 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
+            #[cfg(target_os = "windows")]
+            let (mut child, win_job) =
+                spawn_with_optional_windows_sandbox(cmd, &effective, None, "启动子进程")?;
+            #[cfg(not(target_os = "windows"))]
             let mut child = cmd.spawn().map_err(|e| {
                 ProcLoadError::new(
                     status::INTERNAL,
                     format!("启动子进程 `{}` 失败: {e}", effective.program.display()),
                 )
             })?;
+
             let pid = child.id();
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
@@ -264,19 +337,21 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                 pid,
                 child: AsyncMutex::new(Some(child)),
                 shared_hooks: None,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 uds_guard: Mutex::new(None),
+                #[cfg(target_os = "windows")]
+                win_job_guard: Mutex::new(win_job),
             });
             Ok((conn, managed))
         }
         ProcTransport::Uds => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let run_dir = env_policy.uds_run_dir();
                 let server = zpf_zpp::transport::UdsServer::bind(&run_dir, "zpp").map_err(|e| {
                     ProcLoadError::new(
                         status::INVALID_ARGUMENT,
-                        format!("绑定 UDS 套接字失败: {e}"),
+                        format!("绑定 UDS/命名管道失败: {e}"),
                     )
                 })?;
                 let sock_path = server.path().to_path_buf();
@@ -287,6 +362,14 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
 
+                #[cfg(target_os = "windows")]
+                let (mut child, win_job) = spawn_with_optional_windows_sandbox(
+                    cmd,
+                    &effective,
+                    Some(server.raw_handle()),
+                    "启动 UDS 子进程",
+                )?;
+                #[cfg(not(target_os = "windows"))]
                 let mut child = cmd.spawn().map_err(|e| {
                     ProcLoadError::new(
                         status::INTERNAL,
@@ -296,6 +379,7 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                         ),
                     )
                 })?;
+
                 let pid = child.id();
                 if let Some(stdout) = child.stdout.take() {
                     spawn_stream_logger(stdout, host_slot, spec.log_prefix, "stdout");
@@ -332,10 +416,12 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                     child: AsyncMutex::new(Some(child)),
                     shared_hooks: None,
                     uds_guard: Mutex::new(Some(uds_guard)),
+                    #[cfg(target_os = "windows")]
+                    win_job_guard: Mutex::new(win_job),
                 });
                 Ok((conn, managed))
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (
                     spec,

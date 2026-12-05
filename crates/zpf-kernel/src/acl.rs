@@ -219,7 +219,18 @@ pub fn detect_host_proc_enforcement() -> ProcPlatformEnforcement {
             net_enforced: ok,
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        // ADR-007 第二阶段（M6）：Windows 8+ 通过 AppContainer 强制隔离 `fs.*` 与空 `net` 禁网，
+        // 通过 Job Object 强制限制 `process.spawn`；但非空 `net` 只能整体放行全部主机（不能按主机/端口限制），
+        // 故非空 `net` 仍要求 `full` 信任级别。
+        ProcPlatformEnforcement {
+            fs_enforced: true,
+            process_spawn_enforced: true,
+            net_enforced: false,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         ProcPlatformEnforcement {
             fs_enforced: false,

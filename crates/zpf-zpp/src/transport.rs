@@ -127,3 +127,112 @@ mod unix {
 
 #[cfg(unix)]
 pub use unix::{connect_uds, UdsCleanupGuard, UdsServer, SUN_PATH_LIMIT};
+
+#[cfg(windows)]
+mod windows_pipe {
+    use tokio::io::{ReadHalf, WriteHalf};
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+
+    use super::*;
+
+    static NEXT_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// Windows 命名管道清理守卫（内核命名空间随最后一个句柄关闭自动回收，保持与 Unix API 对称）。
+    #[derive(Debug)]
+    pub struct UdsCleanupGuard {
+        path: Option<PathBuf>,
+    }
+
+    impl UdsCleanupGuard {
+        fn new(path: PathBuf) -> Self {
+            Self { path: Some(path) }
+        }
+
+        /// 命名管道路径（形如 `\\.\pipe\zpf-...`）。
+        pub fn path(&self) -> Option<&Path> {
+            self.path.as_deref()
+        }
+
+        /// 幂等清理标记。
+        pub fn cleanup(&mut self) {
+            let _ = self.path.take();
+        }
+    }
+
+    impl Drop for UdsCleanupGuard {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    /// Windows 宿主侧单实例本地命名管道服务端（拒绝远程 SMB 客户端，严守 ADR-010 不监听网络）。
+    pub struct UdsServer {
+        server: NamedPipeServer,
+        guard: UdsCleanupGuard,
+    }
+
+    impl UdsServer {
+        /// 创建唯一本地命名管道 `\\.\pipe\zpf-<prefix>-<pid>-<seq>`。
+        pub fn bind(_run_dir: &Path, prefix: &str) -> Result<Self, ZppError> {
+            let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let clean_prefix: String = prefix
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let pipe_name = format!(r"\\.\pipe\zpf-{clean_prefix}-{}-{seq}", std::process::id());
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .max_instances(1)
+                .reject_remote_clients(true)
+                .create(&pipe_name)?;
+            let guard = UdsCleanupGuard::new(PathBuf::from(pipe_name));
+            Ok(Self { server, guard })
+        }
+
+        /// 绑定的命名管道路径（传给子进程 `--uds <path>`）。
+        pub fn path(&self) -> &Path {
+            self.guard.path().expect("UdsServer 存活期间路径恒存在")
+        }
+
+        /// 底层命名管道句柄（供 AppContainer 沙箱在 `accept_once` 前直接授予 DACL）。
+        pub fn raw_handle(&self) -> std::os::windows::io::RawHandle {
+            std::os::windows::io::AsRawHandle::as_raw_handle(&self.server)
+        }
+
+        /// 等待唯一一个子进程连接命名管道并返回异步读写半部。
+        pub async fn accept_once(
+            self,
+        ) -> Result<
+            (
+                ReadHalf<NamedPipeServer>,
+                WriteHalf<NamedPipeServer>,
+                UdsCleanupGuard,
+            ),
+            ZppError,
+        > {
+            let Self { server, guard } = self;
+            server.connect().await?;
+            let (read_half, write_half) = tokio::io::split(server);
+            Ok((read_half, write_half, guard))
+        }
+    }
+
+    /// Windows 子进程侧连接到宿主已创建的本地命名管道。
+    pub async fn connect_uds(
+        path: &Path,
+    ) -> Result<(ReadHalf<NamedPipeClient>, WriteHalf<NamedPipeClient>), ZppError> {
+        let client = ClientOptions::new().open(path)?;
+        Ok(tokio::io::split(client))
+    }
+}
+
+#[cfg(windows)]
+pub use windows_pipe::{connect_uds, UdsCleanupGuard, UdsServer};

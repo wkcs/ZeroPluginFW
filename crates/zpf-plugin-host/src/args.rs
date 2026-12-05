@@ -88,11 +88,11 @@ impl HostArgs {
                 }
             }
             TransportKind::Uds => {
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 {
                     return Err("当前平台不支持 --transport uds".to_string());
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if raw.uds.is_none() {
                     return Err("--transport uds 必须同时提供 --uds <路径>".to_string());
                 }

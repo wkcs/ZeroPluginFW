@@ -426,3 +426,139 @@ net = ["127.0.0.1:443"]
     host.release(probe).unwrap();
     kernel.shutdown().await;
 }
+
+#[cfg(target_os = "windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_os_sandbox_enforces_appcontainer_fs_net_and_job_object_spawn() {
+    let caps = zpf_loader_proc::sandbox::probe_host_sandbox();
+
+    // 1. 非空 net 在 sandbox = "strict" 下必须拒绝启动（ADR-007：Windows 不能按端口隔离）
+    let strict_tmp = tempfile::Builder::new()
+        .prefix("zsbx-win-strict")
+        .tempdir()
+        .unwrap();
+    let net_perms = "net = ['example.com:443']\n";
+    let strict_app =
+        setup_proc_probe_app(strict_tmp.path(), "stdio", "strict", net_perms, net_perms);
+    let strict_kernel = Boot::new()
+        .profile(&strict_app)
+        .static_plugin(&zpf_loader_proc::PLUGIN)
+        .build()
+        .unwrap();
+    let _ = strict_kernel.start().await;
+    assert_eq!(
+        strict_kernel.state("test.sandbox-probe"),
+        Some(PluginState::Failed),
+        "Windows 下非空 net 配合 sandbox = \"strict\" 必须拒绝启动"
+    );
+    strict_kernel.shutdown().await;
+
+    // 2. 空 net + 未授权 process.spawn：验证 AppContainer 文件/禁网隔离与 Job Object ActiveProcessLimit = 1
+    let tmp = tempfile::Builder::new()
+        .prefix("zsbx-win")
+        .tempdir()
+        .unwrap();
+    let allowed_ro = tmp.path().join("ro-allowed");
+    let allowed_rw = tmp.path().join("rw-allowed");
+    let forbidden_dir = tmp.path().join("secret-dir");
+    fs::create_dir_all(&allowed_ro).unwrap();
+    fs::create_dir_all(&allowed_rw).unwrap();
+    fs::create_dir_all(&forbidden_dir).unwrap();
+
+    let ro_file = allowed_ro.join("public.txt");
+    let secret_file = forbidden_dir.join("secret.txt");
+    fs::write(&ro_file, b"win-allowed-read").unwrap();
+    fs::write(&secret_file, b"win-secret-token").unwrap();
+
+    let perms = format!(
+        "\"fs.read\" = ['{}']\n\"fs.write\" = ['{}']\n",
+        allowed_ro.display(),
+        allowed_rw.display()
+    );
+    let app_path = setup_proc_probe_app(tmp.path(), "uds", "auto", &perms, &perms);
+    let kernel = Boot::new()
+        .profile(&app_path)
+        .static_plugin(&zpf_loader_proc::PLUGIN)
+        .build()
+        .unwrap();
+    kernel.start().await.unwrap();
+
+    let host = kernel.host_context();
+    let probe = host
+        .lookup_one("test.sandbox-probe/probe@^1", None, BindMode::Rebindable)
+        .unwrap();
+
+    // 线程创建正常
+    let th = host
+        .invoke(
+            probe,
+            "thread-spawn",
+            Bytes::new(),
+            Codec::Raw,
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(&th.payload[..], b"42");
+
+    // Job Object ActiveProcessLimit = 1 拦截派生子进程
+    if caps.process_spawn_enforced {
+        let spawn_err = host
+            .invoke(
+                probe,
+                "spawn-cmd",
+                Bytes::from_static(b"cmd.exe\n/C\necho\nhi"),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect_err("未授权 process.spawn 时 Job Object 应阻止创建子进程");
+        assert_eq!(spawn_err.code, ErrorCode::PermissionDenied, "{spawn_err}");
+    }
+
+    // AppContainer 文件与禁网隔离
+    if caps.fs_enforced {
+        let ok_read = host
+            .invoke(
+                probe,
+                "read-file",
+                Bytes::from(ro_file.to_string_lossy().into_owned()),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&ok_read.payload[..], b"win-allowed-read");
+
+        let denied_read = host
+            .invoke(
+                probe,
+                "read-file",
+                Bytes::from(secret_file.to_string_lossy().into_owned()),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect_err("AppContainer 必须阻止读取未授权目录");
+        assert_eq!(
+            denied_read.code,
+            ErrorCode::PermissionDenied,
+            "{denied_read}"
+        );
+
+        let rw_out = allowed_rw.join("written.txt");
+        host.invoke(
+            probe,
+            "write-file",
+            Bytes::from(format!("{}\nok-win", rw_out.display())),
+            Codec::Raw,
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&rw_out).unwrap(), b"ok-win");
+    }
+
+    host.release(probe).unwrap();
+    kernel.shutdown().await;
+}

@@ -90,6 +90,9 @@ fn build_once() -> &'static Path {
 }
 
 /// 某个测试插件的动态库产物路径（必要时先构建）。`crate_name` 是包名，例如 `echo-provider`。
+///
+/// 若设置了环境变量 `ZPF_PREBUILT_CDYLIB_DIR` 且其中包含对应动态库（例如双 `rustc` ABI 交叉测试中由 MSRV 编译的产物），
+/// 则优先使用该预编译产物。
 pub fn library_path(crate_name: &str) -> PathBuf {
     let file = format!(
         "{}{}{}",
@@ -97,6 +100,12 @@ pub fn library_path(crate_name: &str) -> PathBuf {
         crate_name.replace('-', "_"),
         std::env::consts::DLL_SUFFIX
     );
+    if let Ok(prebuilt_dir) = std::env::var("ZPF_PREBUILT_CDYLIB_DIR") {
+        let candidate = PathBuf::from(prebuilt_dir).join(&file);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
     let path = build_once().join(file);
     assert!(path.is_file(), "构建之后找不到产物 {}", path.display());
     path
