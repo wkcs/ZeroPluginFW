@@ -1,0 +1,24 @@
+schema = 1
+
+[plugin]
+name = "zero.llm.openai"
+version = "0.2.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[runtime.lifecycle]
+# 演示 M3.5 ③ 懒激活：仅在用户实际选择 openai/* 模型时才装入并初始化本插件！
+activation = "lazy"
+
+[contracts]
+"zero.llm" = "^1.2"
+
+[[provides]]
+interface = "zero.llm/provider@1.2.0"
+attributes = { vendor = "openai" }
+
+[permissions]
+net = ["api.openai.com:443"]
+env = ["OPENAI_API_KEY"]

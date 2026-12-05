@@ -1,0 +1,280 @@
+/// Zero Agent 示例契约集（09 章场景示例 + ADR-015 开放变体 + ADR-016 权限能力对象化 + M3.5 @timeout）。
+package zero:sdk-agent@1.0.0;
+
+interface api {
+  use zero:agent/types@1.0.0.{session-options, agent-event};
+
+  record ask-result {
+    text: string,
+    turns: u32,
+  }
+
+  record preset {
+    name: string,
+    options: session-options,
+  }
+
+  /// 一次性问答：内部创建会话，执行完毕后自动关闭并释放句柄。
+  /// @timeout(120s)
+  ask: func(prompt: string, preset: option<string>) -> result<ask-result, string>;
+
+  /// 流式执行单次任务。
+  run: func(prompt: string, preset: option<string>) -> stream<agent-event>;
+
+  /// 持久化命名对话：按名称加载历史并在完成后写回 $PLUGIN_DATA。
+  chat: func(conversation: string, prompt: string) -> stream<agent-event>;
+
+  /// 查询已配置的预设列表。
+  /// @idempotent
+  presets: func() -> list<preset>;
+}
+
+package zero:llm@1.2.0 {
+  interface types {
+    enum role {
+      system,
+      user,
+      assistant,
+      tool,
+    }
+
+    record image-ref {
+      mime: string,
+      data: list<u8>,
+    }
+
+    /// 消息内容片段，开放变体（ADR-015）：未来新增音频/推理块只升 minor。
+    /// @open
+    variant content-part {
+      text(string),
+      image(image-ref),
+    }
+
+    record tool-call {
+      id: string,
+      name: string,
+      arguments-json: string,
+    }
+
+    record tool-spec {
+      name: string,
+      description: string,
+      parameters-schema: string,
+    }
+
+    record message {
+      role: role,
+      content: list<content-part>,
+      tool-call-id: option<string>,
+      tool-calls: option<list<tool-call>>,
+    }
+
+    record chat-request {
+      model: option<string>,
+      messages: list<message>,
+      tools: option<list<tool-spec>>,
+      temperature: option<f32>,
+      max-tokens: option<u32>,
+    }
+
+    record usage {
+      input-tokens: u32,
+      output-tokens: u32,
+    }
+
+    /// 流式输出块，开放变体（ADR-015）。
+    /// @open
+    variant chat-chunk {
+      text-delta(string),
+      tool-call(tool-call),
+      done(usage),
+    }
+
+    record chat-response {
+      message: message,
+      usage: usage,
+    }
+
+    /// 供应商错误，开放变体（ADR-015）。
+    /// @open
+    variant llm-error {
+      rate-limited(u32),
+      context-overflow,
+      auth-failed,
+      provider(string),
+    }
+
+    record model-info {
+      id: string,
+      context-window: u32,
+    }
+  }
+
+  interface provider {
+    use types.{chat-request, chat-response, chat-chunk, llm-error, model-info};
+
+    /// @idempotent
+    models: func() -> list<model-info>;
+
+    /// @timeout(120s)
+    complete: func(req: chat-request) -> result<chat-response, llm-error>;
+
+    complete-stream: func(req: chat-request) -> result<stream<chat-chunk>, llm-error>;
+  }
+
+  interface chat {
+    use types.{chat-request, chat-response, chat-chunk, llm-error, model-info};
+
+    /// @idempotent
+    models: func() -> list<model-info>;
+
+    /// @timeout(120s)
+    complete: func(req: chat-request) -> result<chat-response, llm-error>;
+
+    complete-stream: func(req: chat-request) -> result<stream<chat-chunk>, llm-error>;
+  }
+}
+
+package zero:tool@1.0.0 {
+  interface types {
+    record tool-descriptor {
+      name: string,
+      description: string,
+      parameters-schema: string,
+    }
+
+    record tool-output {
+      content: string,
+      is-error: bool,
+    }
+
+    /// @open
+    variant tool-error {
+      invalid-arguments(string),
+      denied(string),
+      failed(string),
+    }
+  }
+
+  interface tool {
+    use types.{tool-descriptor, tool-output, tool-error};
+
+    /// @idempotent
+    describe: func() -> tool-descriptor;
+
+    /// @timeout(60s)
+    call: func(arguments-json: string) -> result<tool-output, tool-error>;
+  }
+}
+
+/// 演示 ADR-016 第 3 节“权限能力对象化”：
+/// 由持有底层执行能力的 `zero.exec` 按策略签发受限的 `sandbox` 能力对象，
+/// `zero.tool.shell` 只拿受限能力句柄工作，句柄丢弃时触发 `$release` 自动回收。
+package zero:exec@1.0.0 {
+  interface sandbox-api {
+    record sandbox-policy {
+      cwd: string,
+      allowed-programs: list<string>,
+      timeout-ms: u64,
+    }
+
+    record exec-result {
+      exit-code: s32,
+      stdout: string,
+      stderr: string,
+    }
+
+    resource lease {
+      /// 在受限工作目录与程序白名单内执行命令。
+      /// @timeout(60s)
+      run: func(program: string, args: list<string>) -> result<exec-result, string>;
+      /// 查询本租约关联的受限目录。
+      cwd: func() -> string;
+    }
+
+    /// 签发一个受限执行租约能力对象。
+    issue: func(policy: sandbox-policy) -> result<own<lease>, string>;
+    /// 诊断统计：当前活跃租约数与累计已释放（`$release`）租约数。
+    stats: func() -> tuple<u32, u32>;
+  }
+}
+
+/// MCP 动态桥接控制契约：演示 M3.5 ① 进入 Active 之后动态注册与注销 `zero.tool/tool@1.0.0`。
+package zero:mcp@1.0.0 {
+  interface bridge {
+    record mcp-tool-def {
+      name: string,
+      description: string,
+      canned-response: string,
+    }
+
+    /// 动态挂载一组外部 MCP 工具并立即向注册表 `register`。
+    mount-server: func(server-name: string, tools: list<mcp-tool-def>) -> result<u32, string>;
+    /// 卸载指定 MCP 服务并对已注册工具执行 `unregister`。
+    unmount-server: func(server-name: string) -> result<u32, string>;
+  }
+}
+
+package zero:agent@1.0.0 {
+  interface types {
+    use zero:llm/types@1.2.0.{message, chat-request, chat-response, tool-call, usage};
+    use zero:tool/types@1.0.0.{tool-output};
+
+    record session-options {
+      system-prompt: option<string>,
+      model: option<string>,
+      tools: option<list<string>>,
+      max-turns: option<u32>,
+    }
+
+    /// 会话事件流（开放变体 ADR-015）。
+    /// @open
+    variant agent-event {
+      text-delta(string),
+      tool-started(tool-call),
+      tool-finished(tuple<string, tool-output>),
+      turn-finished(usage),
+      completed,
+      failed(string),
+    }
+
+    record hook-context {
+      session-id: string,
+      turn: u32,
+    }
+
+    /// 安全决策保持封闭（ADR-015）：未知安全决策绝不可被旧版 Agent 误放行。
+    variant tool-decision {
+      allow,
+      deny(string),
+      rewrite(tool-call),
+    }
+  }
+
+  interface session {
+    use types.{session-options, agent-event};
+    use zero:llm/types@1.2.0.{message};
+
+    resource agent-session {
+      constructor(options: session-options);
+      id: func() -> string;
+      history: func() -> list<message>;
+      send: func(msg: message) -> stream<agent-event>;
+      cancel: func();
+    }
+  }
+
+  interface hook {
+    use types.{hook-context, tool-decision, agent-event};
+    use zero:llm/types@1.2.0.{chat-request, chat-response, tool-call};
+    use zero:tool/types@1.0.0.{tool-output};
+
+    before-llm: func(ctx: hook-context, req: chat-request) -> chat-request;
+    after-llm: func(ctx: hook-context, resp: chat-response);
+    /// 人工审批 Hook 可能长时间等待用户确认，显式标注无默认超时（M3.5 ⑤）。
+    /// @timeout(none)
+    before-tool: func(ctx: hook-context, call: tool-call) -> tool-decision;
+    after-tool: func(ctx: hook-context, call: tool-call, output: tool-output) -> tool-output;
+    on-event: func(ctx: hook-context, ev: agent-event);
+  }
+}

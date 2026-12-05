@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zero-contracts",
+    "crates/zero-llm",
+    "crates/zero-llm-mock",
+    "crates/zero-llm-openai",
+    "crates/zero-exec",
+    "crates/zero-tool-fs",
+    "crates/zero-tool-shell",
+    "crates/zero-mcp-bridge",
+    "crates/zero-hook-audit",
+    "crates/zero-agent-core",
+    "crates/zero-sdk-agent",
+    "crates/zero-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+
+# 仅通过相对路径依赖 zpf 框架公开 crate（ADR-017）
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }
+zpf-codec = { path = "../../crates/zpf-codec", default-features = false }
+zpf-contract-kernel = { path = "../../crates/zpf-contract-kernel" }
+zpf-kernel = { path = "../../crates/zpf-kernel" }
+zpf-sdk = { path = "../../crates/zpf-sdk" }
+zpf-sdk-macros = { path = "../../crates/zpf-sdk-macros" }
+
+zero-contracts = { path = "crates/zero-contracts" }
+zero-llm = { path = "crates/zero-llm" }
+zero-llm-mock = { path = "crates/zero-llm-mock" }
+zero-llm-openai = { path = "crates/zero-llm-openai" }
+zero-exec = { path = "crates/zero-exec" }
+zero-tool-fs = { path = "crates/zero-tool-fs" }
+zero-tool-shell = { path = "crates/zero-tool-shell" }
+zero-mcp-bridge = { path = "crates/zero-mcp-bridge" }
+zero-hook-audit = { path = "crates/zero-hook-audit" }
+zero-agent-core = { path = "crates/zero-agent-core" }
+zero-sdk-agent = { path = "crates/zero-sdk-agent" }
