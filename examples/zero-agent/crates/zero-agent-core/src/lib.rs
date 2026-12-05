@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zero_contracts::{
     zero_agent::{
         hook::{self, HookClient},
@@ -334,31 +334,133 @@ impl AgentSessionResource for AgentSessionObj {
     }
 }
 
-struct SessionServiceImpl {
+#[derive(Clone)]
+struct SharedAgentSession(Arc<AgentSessionObj>);
+
+#[zpf_sdk::async_trait]
+impl AgentSessionResource for SharedAgentSession {
+    async fn id(&self) -> Result<String> {
+        self.0.id().await
+    }
+
+    async fn history(&self) -> Result<Vec<Message>> {
+        self.0.history().await
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        self.0.cancel().await
+    }
+
+    async fn send(&self, msg: Message, out: TypedSender<AgentEvent>) -> Result<()> {
+        self.0.send(msg, out).await
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedSession {
+    id: String,
+    options: SessionOptions,
+    history: Vec<Message>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AgentStateSnapshot {
+    next_seq: u64,
+    sessions: Vec<PersistedSession>,
+}
+
+#[derive(Clone)]
+struct SessionStore {
     ctx: HostContext,
     chat: Arc<ChatClient>,
-    cfg: AgentCoreConfig,
-    next_seq: AtomicU64,
+    default_max_turns: u32,
+    next_seq: Arc<AtomicU64>,
+    sessions: Arc<Mutex<BTreeMap<String, Arc<AgentSessionObj>>>>,
+}
+
+impl SessionStore {
+    fn export_snapshot(&self) -> Result<bytes::Bytes> {
+        let guard = self.sessions.lock().unwrap();
+        let sessions = guard
+            .values()
+            .map(|s| PersistedSession {
+                id: s.id.clone(),
+                options: s.options.clone(),
+                history: s.history.lock().unwrap().clone(),
+            })
+            .collect();
+        let snap = AgentStateSnapshot {
+            next_seq: self.next_seq.load(Ordering::SeqCst),
+            sessions,
+        };
+        let encoded = serde_json::to_vec(&snap)
+            .map_err(|e| Error::internal(format!("序列化 zero.agent 会话状态失败: {e}")))?;
+        Ok(bytes::Bytes::from(encoded))
+    }
+
+    fn import_snapshot(&self, raw: &[u8]) -> Result<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let snap: AgentStateSnapshot = serde_json::from_slice(raw).map_err(|e| {
+            Error::invalid_argument(format!("反序列化 zero.agent 会话状态失败: {e}"))
+        })?;
+        self.next_seq.store(snap.next_seq.max(1), Ordering::SeqCst);
+        let mut guard = self.sessions.lock().unwrap();
+        guard.clear();
+        for ps in snap.sessions {
+            let obj = Arc::new(AgentSessionObj {
+                id: ps.id.clone(),
+                ctx: self.ctx.clone(),
+                chat: Arc::clone(&self.chat),
+                options: ps.options,
+                default_max_turns: self.default_max_turns,
+                history: Mutex::new(ps.history),
+                cancelled: AtomicBool::new(false),
+            });
+            guard.insert(ps.id, obj);
+        }
+        Ok(())
+    }
+}
+
+struct SessionServiceImpl {
+    store: SessionStore,
 }
 
 #[zpf_sdk::async_trait]
 impl Session for SessionServiceImpl {
     async fn agent_session_new(&self, options: SessionOptions) -> Result<AgentSession> {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let session_obj = AgentSessionObj {
-            id: format!("sess-{seq}"),
-            ctx: self.ctx.clone(),
-            chat: Arc::clone(&self.chat),
+        let seq = self.store.next_seq.fetch_add(1, Ordering::Relaxed);
+        let id = format!("sess-{seq}");
+        let session_obj = Arc::new(AgentSessionObj {
+            id: id.clone(),
+            ctx: self.store.ctx.clone(),
+            chat: Arc::clone(&self.store.chat),
             options,
-            default_max_turns: self.cfg.max_turns,
+            default_max_turns: self.store.default_max_turns,
             history: Mutex::new(Vec::new()),
             cancelled: AtomicBool::new(false),
-        };
-        Ok(AgentSession::local(session_obj))
+        });
+        self.store
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&session_obj));
+        Ok(AgentSession::local(SharedAgentSession(session_obj)))
+    }
+
+    async fn resume_session(&self, id: String) -> Result<WitResult<AgentSession, String>> {
+        let found = self.store.sessions.lock().unwrap().get(&id).cloned();
+        match found {
+            Some(obj) => Ok(WitResult::Ok(AgentSession::local(SharedAgentSession(obj)))),
+            None => Ok(WitResult::Err(format!("找不到会话 `{id}`"))),
+        }
     }
 }
 
 pub struct ZeroAgentCorePlugin {
+    store: SessionStore,
     server: Arc<SessionServer<SessionServiceImpl>>,
 }
 
@@ -377,15 +479,28 @@ impl Plugin for ZeroAgentCorePlugin {
         };
         let chat = Arc::new(ChatClient::lookup(ctx, None)?);
         ctx.register(session::INTERFACE, &session::register_attributes())?;
-        let imp = SessionServiceImpl {
+        let store = SessionStore {
             ctx: ctx.clone(),
             chat,
-            cfg,
-            next_seq: AtomicU64::new(1),
+            default_max_turns: cfg.max_turns,
+            next_seq: Arc::new(AtomicU64::new(1)),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let imp = SessionServiceImpl {
+            store: store.clone(),
         };
         Ok(Self {
+            store,
             server: Arc::new(session::serve_session(ctx, imp)),
         })
+    }
+
+    async fn export_state(&self) -> Result<bytes::Bytes> {
+        self.store.export_snapshot()
+    }
+
+    async fn import_state(&self, state: bytes::Bytes) -> Result<()> {
+        self.store.import_snapshot(&state)
     }
 
     async fn invoke(&self, call: Call) -> Result<Reply> {

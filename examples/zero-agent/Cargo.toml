@@ -37,6 +37,8 @@ zpf-bindgen = { path = "../../crates/zpf-bindgen" }
 zpf-codec = { path = "../../crates/zpf-codec", default-features = false }
 zpf-contract-kernel = { path = "../../crates/zpf-contract-kernel" }
 zpf-kernel = { path = "../../crates/zpf-kernel" }
+zpf-pack = { path = "../../crates/zpf-pack" }
+zpf-plan = { path = "../../crates/zpf-plan" }
 zpf-sdk = { path = "../../crates/zpf-sdk" }
 zpf-sdk-macros = { path = "../../crates/zpf-sdk-macros" }
 

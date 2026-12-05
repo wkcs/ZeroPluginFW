@@ -3,12 +3,15 @@
 //! 仅使用 `zpf` 框架公开 API（`Boot`、`DirContractRegistry`、`PluginSpec`、`HostContext`）
 //! 启动整套 Zero Agent 插件图，对外提供类型安全的 `AgentApp` 句柄。
 
+pub mod zpk_dist;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use zero_contracts::{
     contracts_dir,
+    kernel_meta::zpf_kernel::lifecycle::LifecycleClient,
     zero_agent::{session::SessionClient, types::AgentEvent},
     zero_exec::sandbox_api::SandboxApiClient,
     zero_mcp::bridge::{BridgeClient, McpToolDef},
@@ -17,6 +20,7 @@ use zero_contracts::{
 use zpf_codec::WitResult;
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::Boot;
+use zpf_kernel::grants::KernelPermissions;
 use zpf_kernel::host::{HostCtx, PluginFactory};
 use zpf_kernel::instance::Instance;
 use zpf_kernel::kernel::{Kernel, PluginSpec, PluginStatus};
@@ -26,13 +30,19 @@ use zpf_sdk::prelude::*;
 
 pub const ZERO_PUBLISHER: &str = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k";
 
-const HOST_DRIVER_MANIFEST: &str = r#"
-schema = 1
+fn render_host_driver_manifest(publisher: &str, with_manage: bool) -> String {
+    let perms = if with_manage {
+        "\n[permissions]\nkernel = [\"manage\"]\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"schema = 1
 
 [plugin]
 name = "zero.host.driver"
 version = "0.1.0"
-publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+publisher = "{publisher}"
 
 [runtime]
 loader = "native"
@@ -60,11 +70,25 @@ interface = "zero.exec/sandbox-api@^1.0"
 interface = "zero.tool/tool@^1.0"
 cardinality = "many"
 when = "lazy"
+{perms}"#
+    )
+}
+
+const HOST_DRIVER_STATIC_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zero.host.driver"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
 "#;
 
-static CAPTURED_CTX: Mutex<Option<HostContext>> = Mutex::new(None);
+pub(crate) static CAPTURED_CTX: Mutex<Option<HostContext>> = Mutex::new(None);
 /// 多实例并发测试锁：静态桥接插件每次捕获当前活跃实例的 `HostContext`。
-static BOOT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static BOOT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct HostDriverPlugin;
 
@@ -83,7 +107,8 @@ impl Plugin for HostDriverPlugin {
     }
 }
 
-static HOST_DRIVER_STATIC: StaticPlugin = static_plugin::<HostDriverPlugin>(HOST_DRIVER_MANIFEST);
+static HOST_DRIVER_STATIC: StaticPlugin =
+    static_plugin::<HostDriverPlugin>(HOST_DRIVER_STATIC_MANIFEST);
 
 struct StaticFactoryAdapter(NativeFactory);
 
@@ -94,9 +119,9 @@ impl PluginFactory for StaticFactoryAdapter {
     }
 }
 
-fn host_driver_spec() -> PluginSpec {
-    let manifest =
-        Manifest::parse(HOST_DRIVER_MANIFEST, "<zero.host.driver>").expect("内置宿主驱动清单合法");
+pub(crate) fn host_driver_spec_for_publisher(publisher: &str, with_manage: bool) -> PluginSpec {
+    let raw = render_host_driver_manifest(publisher, with_manage);
+    let manifest = Manifest::parse(&raw, "<zero.host.driver>").expect("内置宿主驱动清单合法");
     let entry = zpf_sdk::abi::ZPluginEntry {
         size: HOST_DRIVER_STATIC.entry.size,
         abi_major: HOST_DRIVER_STATIC.entry.abi_major,
@@ -108,6 +133,15 @@ fn host_driver_spec() -> PluginSpec {
         manifest,
         Arc::new(StaticFactoryAdapter(NativeFactory::new(entry, None))),
     )
+    .with_kernel_permissions(KernelPermissions {
+        kernel_manage: with_manage,
+        host_stdio: false,
+        host_tty: false,
+    })
+}
+
+fn host_driver_spec() -> PluginSpec {
+    host_driver_spec_for_publisher(ZERO_PUBLISHER, false)
 }
 
 /// 生成指向指定工作区目录的完整应用配置目录，方便终端演示与沙箱集成测试独立运行。
@@ -169,12 +203,62 @@ default_deadline = "60s"
     Ok(profile_path)
 }
 
+/// `zpf.kernel/lifecycle` 的 `audit` 审计流强类型订阅句柄（保持流发送端存活以持续接收服务端事件）。
+pub struct AuditSubscription {
+    _keep_tx: StreamSender,
+    rx: zpf_sdk::contract::TypedReceiver<
+        zero_contracts::kernel_meta::zpf_kernel::types::AuditEvent,
+    >,
+}
+
+impl AuditSubscription {
+    pub async fn recv(
+        &mut self,
+    ) -> Option<zpf_sdk::Result<zero_contracts::kernel_meta::zpf_kernel::types::AuditEvent>> {
+        self.rx.recv().await
+    }
+}
+
 pub struct AgentApp {
-    kernel: Kernel,
-    ctx: HostContext,
+    pub(crate) kernel: Kernel,
+    pub(crate) ctx: HostContext,
 }
 
 impl AgentApp {
+    /// 访问底层微内核句柄（用于诊断状态检查）。
+    pub fn kernel(&self) -> &Kernel {
+        &self.kernel
+    }
+
+    /// 查找内置 `zpf.kernel/lifecycle@1.0.0` 强类型客户端（由 `zpf-bindgen` 从 `kernel.wit` 生成）。
+    pub fn lifecycle_client(&self) -> Result<LifecycleClient> {
+        LifecycleClient::lookup(&self.ctx, None)
+            .map_err(|e| anyhow::anyhow!("查找 zpf.kernel/lifecycle 失败: {e}"))
+    }
+
+    /// 订阅内置 `zpf.kernel/lifecycle@1.0.0` 的 `AuditEvent` 安全与管理审计流。
+    pub async fn subscribe_audit(&self) -> Result<AuditSubscription> {
+        let lc = self.lifecycle_client()?;
+        let StreamEnd { tx, rx } = self
+            .ctx
+            .open_stream(
+                lc.service(),
+                "audit",
+                bytes::Bytes::from_static(&[0xa0]),
+                Codec::Cbor,
+                InvokeOpts {
+                    no_deadline: true,
+                    ..InvokeOpts::default()
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("打开 lifecycle.audit 流失败: {e}"))?;
+        Ok(AuditSubscription {
+            _keep_tx: tx,
+            rx: zpf_sdk::contract::TypedReceiver::new(rx, "audit"),
+        })
+    }
+
     /// 从指定 `zpf.app.toml` 启动整套 Zero Agent 插件系统，并开启契约指纹校验。
     pub async fn boot(profile_path: &Path) -> Result<Self> {
         let _guard = BOOT_LOCK.lock().await;

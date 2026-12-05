@@ -30,7 +30,7 @@ struct SdkAgentConfig {
 struct SdkAgentImpl {
     session_client: SessionClient,
     presets: Vec<Preset>,
-    named_sessions: Mutex<HashMap<String, Arc<AgentSession>>>,
+    named_sessions: Mutex<HashMap<String, (String, Arc<AgentSession>)>>,
 }
 
 impl SdkAgentImpl {
@@ -122,24 +122,51 @@ impl Api for SdkAgentImpl {
             let guard = self.named_sessions.lock().unwrap();
             guard.get(&conversation).cloned()
         };
-        let proxy = match existing {
-            Some(p) => p,
+        let (sess_id, proxy) = match existing {
+            Some(pair) => pair,
             None => {
-                let created = Arc::new(
-                    self.session_client
-                        .agent_session_new(self.options_for(None), InvokeOpts::default())
-                        .await?,
-                );
+                let raw = self
+                    .session_client
+                    .agent_session_new(self.options_for(None), InvokeOpts::default())
+                    .await?;
+                let id = raw.id(InvokeOpts::default()).await?;
+                let created = Arc::new(raw);
                 self.named_sessions
                     .lock()
                     .unwrap()
-                    .insert(conversation, Arc::clone(&created));
-                created
+                    .insert(conversation.clone(), (id.clone(), Arc::clone(&created)));
+                (id, created)
             }
         };
-        let mut rx = proxy
-            .send(Self::user_message(prompt), InvokeOpts::default())
-            .await?;
+
+        let msg = Self::user_message(prompt);
+        let mut rx = match proxy.send(msg.clone(), InvokeOpts::default()).await {
+            Ok(rx) => rx,
+            Err(err) if matches!(err.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
+                // 09 章第 6.4 节：底层 zero.agent 完成有状态蓝绿升级后旧能力对象句柄失效，
+                // 通过可重新绑定的 SessionClient 按保存的 session_id 恢复新句柄并无缝续接会话！
+                let resumed = match self
+                    .session_client
+                    .resume_session(sess_id.clone(), InvokeOpts::default())
+                    .await?
+                {
+                    WitResult::Ok(s) => Arc::new(s),
+                    WitResult::Err(reason) => {
+                        return Err(Error::new(
+                            ErrorCode::NotFound,
+                            format!("有状态升级后恢复会话 `{sess_id}` 失败: {reason}"),
+                        ));
+                    }
+                };
+                self.named_sessions
+                    .lock()
+                    .unwrap()
+                    .insert(conversation, (sess_id, Arc::clone(&resumed)));
+                resumed.send(msg, InvokeOpts::default()).await?
+            }
+            Err(err) => return Err(err),
+        };
+
         while let Some(ev) = rx.recv().await {
             let item = ev?;
             out.send(&item).await?;

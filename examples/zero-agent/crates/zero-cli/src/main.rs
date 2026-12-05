@@ -37,6 +37,10 @@ struct Cli {
     /// 以精简 ACP（JSON-RPC over stdio）模式运行，不监听任何网络端口（ADR-010）
     #[arg(long)]
     acp: bool,
+
+    /// 使用签名 `.zpk` 包仓库、`TrustStore` 与 `zpf.lock`（`--locked`）纯动态模式启动（M6）
+    #[arg(long)]
+    zpk: bool,
 }
 
 #[tokio::main]
@@ -50,24 +54,36 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let (_temp_guard, profile_path) = match &cli.profile {
-        Some(p) => (None, p.clone()),
-        None => {
-            let dir = std::env::temp_dir().join(format!("zero-agent-run-{}", std::process::id()));
-            std::fs::create_dir_all(&dir)?;
-            let ws = cli.workspace.canonicalize()?;
-            let path = write_workspace_profile(&dir, &ws, &cli.model)?;
-            (Some(dir), path)
-        }
-    };
+    let mut temp_guard: Option<PathBuf> = None;
 
-    let app = AgentApp::boot(&profile_path).await?;
+    let app = if cli.zpk {
+        let dir = std::env::temp_dir().join(format!("zero-agent-zpk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let ws = cli.workspace.canonicalize()?;
+        let dist = zero_cli::zpk_dist::ZpkDistEnv::build(&dir, &ws, &cli.model)?;
+        temp_guard = Some(dir);
+        dist.boot_locked().await?
+    } else {
+        let profile_path = match &cli.profile {
+            Some(p) => p.clone(),
+            None => {
+                let dir =
+                    std::env::temp_dir().join(format!("zero-agent-run-{}", std::process::id()));
+                std::fs::create_dir_all(&dir)?;
+                let ws = cli.workspace.canonicalize()?;
+                let path = write_workspace_profile(&dir, &ws, &cli.model)?;
+                temp_guard = Some(dir);
+                path
+            }
+        };
+        AgentApp::boot(&profile_path).await?
+    };
 
     if let Some(prompt) = &cli.prompt {
         let ans = app.ask(prompt, cli.preset.as_deref()).await?;
         println!("{}", ans.text);
         app.shutdown().await;
-        if let Some(dir) = _temp_guard {
+        if let Some(dir) = temp_guard {
             let _ = std::fs::remove_dir_all(dir);
         }
         return Ok(());
@@ -80,7 +96,7 @@ async fn main() -> Result<()> {
     }
 
     app.shutdown().await;
-    if let Some(dir) = _temp_guard {
+    if let Some(dir) = temp_guard {
         let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())

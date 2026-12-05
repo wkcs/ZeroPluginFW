@@ -262,6 +262,9 @@ package zero:agent@1.0.0 {
       send: func(msg: message) -> stream<agent-event>;
       cancel: func();
     }
+
+    /// 09 章第 6.4 节：有状态蓝绿热升级后旧能力对象句柄失效，按 session-id 重新获取迁移后的会话句柄。
+    resume-session: func(id: string) -> result<own<agent-session>, string>;
   }
 
   interface hook {

@@ -15,6 +15,8 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zero-agent-core.workspace = true
@@ -31,7 +33,6 @@ zero-tool-shell.workspace = true
 zpf-codec.workspace = true
 zpf-contract-kernel.workspace = true
 zpf-kernel.workspace = true
+zpf-pack.workspace = true
+zpf-plan.workspace = true
 zpf-sdk.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
