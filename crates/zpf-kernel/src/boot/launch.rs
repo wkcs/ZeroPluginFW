@@ -31,7 +31,7 @@ use super::dynamic::{artifact_path, DynamicFactory};
 use super::HOST_TARGET;
 use crate::contract::ContractRegistry;
 use crate::error::{ConfigError, ErrorCode, ZpfError};
-use crate::grants::{effective_permissions_toml, grant_for, paths_for};
+use crate::grants::{compute_kernel_permissions, effective_permissions_toml, grant_for, paths_for};
 use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec};
 use crate::manifest::{LoaderKind, Manifest};
 use crate::profile::{AppProfile, KernelSection, PluginRequest};
@@ -79,10 +79,17 @@ pub enum BootError {
 ///     .profile("zpf.app.toml")
 ///     .build()?;
 /// ```
+struct PreResolvedPlan {
+    profile: AppProfile,
+    resolved: Vec<ResolvedPlugin>,
+    rejected: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 pub struct Boot {
     statics: Vec<&'static StaticPlugin>,
     profile: Option<PathBuf>,
+    pre_resolved: Option<PreResolvedPlan>,
     contracts: Option<Arc<dyn ContractRegistry>>,
 }
 
@@ -100,10 +107,30 @@ impl Boot {
         self
     }
 
+    /// 获取已登记的静态插件切片（供上层规划器收集静态插件清单候选）。
+    pub fn static_plugins(&self) -> &[&'static StaticPlugin] {
+        &self.statics
+    }
+
     /// 应用配置文件的路径。相对路径按当前工作目录解析；
     /// 配置里 `dir:` 来源和插件产物的相对路径都以配置文件所在目录为基准。
     pub fn profile(mut self, path: impl Into<PathBuf>) -> Self {
         self.profile = Some(path.into());
+        self
+    }
+
+    /// 注入由外部规划器（`zpf-plan`）完成分层合并、PubGrub 求解、锁文件与 CAS 入库后的结果，跳过内置 `DirSource` 扫描与贪心解析。
+    pub fn with_pre_resolved(
+        mut self,
+        profile: AppProfile,
+        resolved: Vec<ResolvedPlugin>,
+        rejected: Vec<(String, String)>,
+    ) -> Self {
+        self.pre_resolved = Some(PreResolvedPlan {
+            profile,
+            resolved,
+            rejected,
+        });
         self
     }
 
@@ -125,6 +152,46 @@ impl Boot {
     pub fn into_builder(self) -> Result<KernelBuilder, BootError> {
         let profile_path = self.profile.as_deref().ok_or(BootError::MissingProfile)?;
         let file = profile_path.display().to_string();
+        let base = profile_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        if let Some(PreResolvedPlan {
+            profile,
+            resolved,
+            rejected,
+        }) = self.pre_resolved
+        {
+            let config = kernel_config(&profile.kernel, &file)?;
+            let host_requires = profile.resolve_host_requires(&file)?;
+            let base_plugin_limits = config.plugin_limits;
+            let mut builder = Kernel::builder()
+                .config(config)
+                .with_host_requires(host_requires);
+            if let Some(contracts) = self.contracts {
+                builder = builder.contracts(contracts);
+            }
+            let mut static_plugins: Vec<&'static StaticPlugin> = Vec::new();
+            for (i, plugin) in self.statics.iter().copied().enumerate() {
+                match PluginSpec::static_native(plugin) {
+                    Ok(_) => static_plugins.push(plugin),
+                    Err(e) => builder = builder.reject(format!("<静态插件#{i}>"), e.to_string()),
+                }
+            }
+            for (name, reason) in rejected {
+                builder = builder.reject(name, reason);
+            }
+            for plugin in resolved {
+                let name = plugin.manifest.plugin.name.clone();
+                match plugin_spec(&plugin, &static_plugins, &profile, base, base_plugin_limits) {
+                    Ok(spec) => builder = builder.plugin(spec),
+                    Err(reason) => builder = builder.reject(name, reason),
+                }
+            }
+            return Ok(builder);
+        }
+
         let text =
             std::fs::read_to_string(profile_path).map_err(|source| BootError::ProfileRead {
                 path: profile_path.to_path_buf(),
@@ -132,18 +199,16 @@ impl Boot {
             })?;
         let profile = AppProfile::parse(&text, &file)?;
         let config = kernel_config(&profile.kernel, &file)?;
+        let host_requires = profile.resolve_host_requires(&file)?;
         let base_plugin_limits = config.plugin_limits;
         if let Some(lockfile) = &profile.kernel.lockfile {
-            tracing::warn!("M1 忽略 [kernel] lockfile = `{lockfile}`（锁文件在 M4 实现）");
+            tracing::warn!("直接引导模式未挂载 zpf-plan，忽略 [kernel] lockfile = `{lockfile}`");
         }
         let requests = profile.plugin_requests(&file)?;
 
-        let base = profile_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-
-        let mut builder = Kernel::builder().config(config);
+        let mut builder = Kernel::builder()
+            .config(config)
+            .with_host_requires(host_requires);
         if let Some(contracts) = self.contracts {
             builder = builder.contracts(contracts);
         }
@@ -366,7 +431,11 @@ fn plugin_spec(
             PluginSpec::new(manifest, factory)
         }
     };
-    spec = spec.with_config(config);
+    let granted = grant_for(&profile.grants, &identity.name, &identity.publisher);
+    let kernel_perms = compute_kernel_permissions(&plugin.manifest.permissions, &granted);
+    spec = spec
+        .with_config(config)
+        .with_kernel_permissions(kernel_perms);
     if let Some(limits) = custom_limits {
         spec = spec.with_limits(limits);
     }

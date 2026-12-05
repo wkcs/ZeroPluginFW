@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer};
 use crate::error::{parse_toml, ConfigError};
 use crate::ids::{
     short_fingerprint, validate_plugin_name, validate_publisher, validate_short_fingerprint,
+    InterfaceReq,
 };
 use crate::manifest::SUPPORTED_SCHEMA;
 use crate::slot::{
@@ -21,11 +22,12 @@ use crate::slot::{
     DEFAULT_MAX_PAYLOAD_SIZE,
 };
 
-// 顶层有意不加 `deny_unknown_fields`：02 章第 3 节描述了应用配置的 `[host]` 段（宿主自身要查找的接口），
-// 但 M1 尚未解析它。整体拒绝会让按文档书写的配置无法加载；等 `[host]` 落地后再开启。
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppProfile {
     pub schema: u32,
+    #[serde(default)]
+    pub include: Vec<String>,
     pub app: AppSection,
     #[serde(default)]
     pub publishers: BTreeMap<String, PublisherEntry>,
@@ -37,6 +39,8 @@ pub struct AppProfile {
     pub grants: BTreeMap<String, toml::Table>,
     #[serde(default)]
     pub limits: BTreeMap<String, PluginLimitsSection>,
+    #[serde(default)]
+    pub host: HostSection,
     #[serde(default)]
     pub debug: DebugSection,
     #[serde(default)]
@@ -103,6 +107,65 @@ pub struct PublisherEntry {
 pub struct SourcesSection {
     #[serde(default)]
     pub catalogs: Vec<String>,
+}
+
+/// `[host]` 嵌入式宿主接口需求段（02 章第 3 节 & 07 章第 4 节）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSection {
+    #[serde(default)]
+    pub requires: Vec<HostRequire>,
+}
+
+/// `[host].requires` 条目：可为紧凑字符串 `"pkg/iface@^1"` 或表 `{ interface = "pkg/iface@^1", publisher = "alias" }`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRequire {
+    pub interface: String,
+    pub publisher: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for HostRequire {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Detailed {
+            interface: String,
+            publisher: Option<String>,
+        }
+
+        struct HostReqVisitor;
+        impl<'de> Visitor<'de> for HostReqVisitor {
+            type Value = HostRequire;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("接口范围字符串（如 `\"pkg/iface@^1\"`）或包含 `interface` 的表")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(HostRequire {
+                    interface: v.to_string(),
+                    publisher: None,
+                })
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(HostRequire {
+                    interface: v,
+                    publisher: None,
+                })
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                let detailed = Detailed::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(HostRequire {
+                    interface: detailed.interface,
+                    publisher: detailed.publisher,
+                })
+            }
+        }
+
+        d.deserialize_any(HostReqVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -340,10 +403,22 @@ impl AppProfile {
                 .map_err(|m| err(&format!("publishers.{alias}.key"), m))?;
         }
         for (i, catalog) in self.sources.catalogs.iter().enumerate() {
-            if !catalog.starts_with("dir:") {
+            let valid_scheme = [
+                "dir:",
+                "file:",
+                "http://",
+                "https://",
+                "git+https://",
+                "git+ssh://",
+                "git+file://",
+                "oci://",
+            ]
+            .iter()
+            .any(|p| catalog.starts_with(p));
+            if !valid_scheme {
                 return Err(err(
                     &format!("sources.catalogs[{i}]"),
-                    format!("M1 仅支持 dir: 本地目录来源，收到 `{catalog}`"),
+                    format!("不支持的目录清单来源协议 `{catalog}`（允许 dir:、file:、http(s)://、git+、oci://）"),
                 ));
             }
         }
@@ -445,7 +520,64 @@ impl AppProfile {
             }
         }
         self.plugin_requests(file)?;
+        self.resolve_host_requires(file)?;
         Ok(())
+    }
+
+    /// 解析 `[host].requires` 为 `(publisher, InterfaceReq)` 列表，供 `Kernel::host_context()` 执行查找 ACL。
+    pub fn resolve_host_requires(
+        &self,
+        file: &str,
+    ) -> Result<Vec<(String, InterfaceReq)>, ConfigError> {
+        let mut out = Vec::with_capacity(self.host.requires.len());
+        for (i, item) in self.host.requires.iter().enumerate() {
+            let field = format!("host.requires[{i}]");
+            let req = InterfaceReq::parse(&item.interface)
+                .map_err(|m| ConfigError::new(file, &field, m))?;
+            let publisher = if req.package == "zpf.kernel" {
+                if item.publisher.is_some() {
+                    return Err(ConfigError::new(
+                        file,
+                        format!("{field}.publisher"),
+                        "内核内置包 `zpf.kernel` 无发布者公钥，不应指定 `publisher`",
+                    ));
+                }
+                String::new()
+            } else if let Some(alias_or_key) = &item.publisher {
+                if let Some(entry) = self.publishers.get(alias_or_key) {
+                    entry.key.clone()
+                } else if validate_publisher(alias_or_key).is_ok() {
+                    alias_or_key.clone()
+                } else {
+                    return Err(ConfigError::new(
+                        file,
+                        format!("{field}.publisher"),
+                        format!("发布者别名 `{alias_or_key}` 未在 [publishers] 中定义"),
+                    ));
+                }
+            } else {
+                let mut it = self.publishers.values();
+                match (it.next(), it.next()) {
+                    (Some(only), None) => only.key.clone(),
+                    (None, _) => {
+                        return Err(ConfigError::new(
+                            file,
+                            &field,
+                            "应用配置没有定义任何发布者别名，无法确定接口契约的发布者",
+                        ))
+                    }
+                    _ => {
+                        return Err(ConfigError::new(
+                            file,
+                            &field,
+                            "存在多个发布者别名，必须通过 `{ interface = \"...\", publisher = \"<别名>\" }` 显式写明 publisher",
+                        ))
+                    }
+                }
+            };
+            out.push((publisher, req));
+        }
+        Ok(out)
     }
 
     /// 判断指定插件是否启用了 `[debug] inspect = true`（短指纹精确匹配优先于仅名称匹配，最后回退全局 `debug.inspect`）。
@@ -784,13 +916,35 @@ max_frame_size = "2MiB"
 
     #[test]
     fn m5_top_level_still_accepts_documented_host_section() {
-        // 02 章第 3 节的 `[host]` 段 M1 尚未解析；顶层不开 deny_unknown_fields，按文档书写的配置仍能加载
         let text = profile_text(
             &one_publisher(),
             "",
-            "[host]\nrequires = [\"zero.sdk.agent/api@^1\"]",
+            "[host]\nrequires = [\"zero.sdk.agent/api@^1\", \"zpf.kernel/lifecycle@^1\"]",
         );
-        assert!(AppProfile::parse(&text, "zpf.app.toml").is_ok());
+        let p = AppProfile::parse(&text, "zpf.app.toml").unwrap();
+        let reqs = p.resolve_host_requires("zpf.app.toml").unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, fp());
+        assert_eq!(reqs[1].0, "");
+    }
+
+    #[test]
+    fn m5_top_level_rejects_unknown_section_and_host_unknown_fields() {
+        let bad_top = profile_text(&one_publisher(), "", "[unknown_section]\nfoo = 1");
+        let err = AppProfile::parse(&bad_top, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err, "unknown_section", "unknown_section");
+
+        let bad_host = profile_text(&one_publisher(), "", "[host]\nrequire = [\"a.b/c@^1\"]");
+        let err2 = AppProfile::parse(&bad_host, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err2, "host", "require");
+
+        let bad_item = profile_text(
+            &one_publisher(),
+            "",
+            "[host]\nrequires = [{ interface = \"a.b/c@^1\", publishe = \"zero\" }]",
+        );
+        let err3 = AppProfile::parse(&bad_item, "zpf.app.toml").unwrap_err();
+        assert_unknown_field(&err3, "host.requires", "publishe");
     }
 
     #[test]
@@ -811,13 +965,33 @@ max_frame_size = "2MiB"
     }
 
     #[test]
-    fn m1_only_supports_dir_sources() {
-        let text = profile_text(
+    fn validates_supported_and_rejects_unknown_catalog_schemes() {
+        for ok_spec in [
+            "dir:./plugins",
+            "file:./bundle.zpk",
+            "http://127.0.0.1:8080/catalog.toml",
+            "https://example.intra/catalog.toml",
+            "git+https://git.example.intra/repo#v1.0.0",
+            "git+file:///tmp/repo#v1.0.0",
+            "oci://registry.intra/ns/pkg:1.0.0",
+        ] {
+            let text = profile_text(
+                &one_publisher(),
+                "",
+                &format!("[sources]\ncatalogs = [{ok_spec:?}]"),
+            );
+            assert!(
+                AppProfile::parse(&text, "zpf.app.toml").is_ok(),
+                "{ok_spec} should be accepted"
+            );
+        }
+
+        let bad = profile_text(
             &one_publisher(),
             "",
-            "[sources]\ncatalogs = [\"https://example.intra/catalog.toml\"]",
+            "[sources]\ncatalogs = [\"ftp://example.intra/catalog.toml\"]",
         );
-        let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
+        let err = AppProfile::parse(&bad, "zpf.app.toml").unwrap_err();
         assert_eq!(err.field, "sources.catalogs[0]");
     }
 

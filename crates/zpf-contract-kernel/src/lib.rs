@@ -13,11 +13,13 @@
 //!
 //! # 目录的读取规则
 //!
-//! - 只读取目录**顶层**的 `*.wit` 文件（按文件名排序，保证行为稳定），**逐个文件**用
-//!   [`zpf_contract::parse_str`] 解析；一个文件可以含多个包，但文件之间不能互相 `use`；
-//! - 解析失败的文件记入 [`DirContractRegistry::invalid`]，**不让构造失败**；
+//! - 支持三种组织形式（M4 收口 `M2-7`）：
+//!   1. **包级子目录**：`contracts/<pkg>/`（可含多个互相 `use` 的 `.wit` 文件及 `deps/` 依赖子目录），用 [`zpf_contract::parse_dir`] 解析；
+//!   2. **单包多文件 + `deps/` 根目录**：当顶层含 `deps/` 子目录，或多个顶层 `.wit` 文件同属一个 WIT 包并跨文件 `use` 时，优先用 [`zpf_contract::parse_dir`] 整体解析；
+//!   3. **顶层多包平铺**：顶层直接放置多个不同包或不同版本的 `*.wit` 文件时，自动按文件名排序逐个用 [`zpf_contract::parse_str`] 解析；
+//! - 解析失败的文件或子目录记入 [`DirContractRegistry::invalid`]，**不让构造失败**；
 //! - 目录不存在、不可读，等同空目录，并带一条 `invalid` 记录说明原因；
-//! - 同一个（包名，版本）出现在多个文件里时，排序靠前的文件生效，后面的记入 `invalid`。
+//! - 同一个（包名，版本）重复定义时，排序靠前的生效，后面的记入 `invalid`（子目录 `deps/` 中附带的依赖包若已存在则静默复用）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,9 +40,9 @@ struct PackageEntry {
     /// WIT 形式的包名，`ns:name`（不含版本）。
     wit_name: String,
     version: Version,
-    /// 来源文件，用于日志与错误信息。
+    /// 来源文件或目录，用于日志与错误信息。
     file: PathBuf,
-    /// 该文件解析出的完整契约（`expand_interface` 需要它）。
+    /// 解析出的完整契约（`expand_interface` 需要它及其中携带的 `deps` 包）。
     contract: Contract,
 }
 
@@ -52,12 +54,23 @@ pub struct DirContractRegistry {
 }
 
 impl DirContractRegistry {
-    /// 扫描 `dir` 下的 `*.wit`。**不会失败**：无法解析的文件、不存在的目录都记入 [`invalid`](Self::invalid)。
-    pub fn open(dir: &Path) -> DirContractRegistry {
-        let mut registry = DirContractRegistry {
+    /// 构造一个空的契约注册表。
+    pub fn empty() -> DirContractRegistry {
+        DirContractRegistry {
             packages: BTreeMap::new(),
             invalid: Vec::new(),
-        };
+        }
+    }
+
+    /// 扫描 `dir` 下的契约文件与包级子目录。**不会失败**：无法解析的文件、子目录或不存在的目录都记入 [`invalid`](Self::invalid)。
+    pub fn open(dir: &Path) -> DirContractRegistry {
+        let mut registry = Self::empty();
+        registry.merge_dir(dir);
+        registry
+    }
+
+    /// 把另一个契约目录中的包合并进当前注册表（已存在的 `(包名, 版本)` 保持先入为主）。
+    pub fn merge_dir(&mut self, dir: &Path) {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -66,32 +79,61 @@ impl DirContractRegistry {
                 } else {
                     format!("无法读取契约目录，按空目录处理：{e}")
                 };
-                registry.invalid.push((dir.to_path_buf(), reason));
-                return registry;
+                self.invalid.push((dir.to_path_buf(), reason));
+                return;
             }
         };
 
         let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        let mut has_deps_dir = false;
         for entry in entries {
             match entry {
                 Ok(entry) => {
                     let path = entry.path();
                     let is_wit = path.extension().is_some_and(|ext| ext == "wit");
-                    // `is_file` 会跟随符号链接；目录、损坏的链接等都不是契约文件
                     if is_wit && path.is_file() {
                         files.push(path);
+                    } else if path.is_dir() {
+                        if path.file_name().is_some_and(|n| n == "deps") {
+                            has_deps_dir = true;
+                        } else {
+                            subdirs.push(path);
+                        }
                     }
                 }
-                Err(e) => registry
+                Err(e) => self
                     .invalid
                     .push((dir.to_path_buf(), format!("读取目录项失败：{e}"))),
             }
         }
         files.sort();
-        for file in files {
-            registry.load_file(file);
+        subdirs.sort();
+
+        if !files.is_empty() {
+            let loaded_as_dir = if has_deps_dir || files.len() > 1 {
+                match zpf_contract::parse_dir(dir) {
+                    Ok(contract) => {
+                        let source = files.first().cloned().unwrap_or_else(|| dir.to_path_buf());
+                        self.insert_parsed_dir_contract(source, contract);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            if !loaded_as_dir {
+                for file in files {
+                    self.load_file(file);
+                }
+            }
         }
-        registry
+
+        for subdir in subdirs {
+            self.load_pkg_dir(subdir);
+        }
     }
 
     /// 预载内置内核元契约 `zpf:kernel@1.0.0`（若目录中已提供同版本则保留目录文件）。
@@ -113,9 +155,46 @@ impl DirContractRegistry {
         self
     }
 
-    /// 解析失败（或被忽略）的文件及原因。目录本身有问题时，路径是目录。
+    /// 解析失败（或被忽略）的文件/子目录及原因。目录本身有问题时，路径是目录。
     pub fn invalid(&self) -> &[(PathBuf, String)] {
         &self.invalid
+    }
+
+    fn load_pkg_dir(&mut self, pkg_dir: PathBuf) {
+        match zpf_contract::parse_dir(&pkg_dir) {
+            Ok(contract) => self.insert_parsed_dir_contract(pkg_dir, contract),
+            Err(e) => self.invalid.push((pkg_dir, e.to_string())),
+        }
+    }
+
+    fn insert_parsed_dir_contract(&mut self, source: PathBuf, contract: Contract) {
+        let last_idx = contract.packages.len().saturating_sub(1);
+        for (idx, package) in contract.packages.iter().enumerate() {
+            let is_main = idx == last_idx;
+            let key = kernel_package_name(&package.name);
+            let versions = self.packages.entry(key).or_default();
+            if let Some(existing) = versions.iter().find(|p| p.version == package.version) {
+                if is_main {
+                    self.invalid.push((
+                        source.clone(),
+                        format!(
+                            "包 `{}@{}` 已在 `{}` 中定义，忽略 `{}` 里的重复定义",
+                            package.name,
+                            package.version,
+                            existing.file.display(),
+                            source.display()
+                        ),
+                    ));
+                }
+                continue;
+            }
+            versions.push(PackageEntry {
+                wit_name: package.name.clone(),
+                version: package.version.clone(),
+                file: source.clone(),
+                contract: contract.clone(),
+            });
+        }
     }
 
     fn load_file(&mut self, file: PathBuf) {
@@ -626,6 +705,125 @@ mod tests {
             lifecycle_json.contains("\"applied\"")
                 && lifecycle_json.contains("\"restart-required\""),
             "grant-outcome 必须包含 applied 与 restart-required: {lifecycle_json}"
+        );
+    }
+
+    #[test]
+    fn cross_file_use_and_deps_directory_are_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. 根目录下含 deps/ 子目录与跨文件 use
+        let deps_shared = dir.path().join("deps/shared");
+        fs::create_dir_all(&deps_shared).unwrap();
+        fs::write(
+            deps_shared.join("shared.wit"),
+            "package demo:shared@1.0.0;\ninterface common {\n  record meta { trace-id: string }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("types.wit"),
+            "package demo:app@1.2.0;\ninterface types {\n  use demo:shared/common@1.0.0.{meta};\n  record req { m: meta, count: u32 }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("service.wit"),
+            "interface service {\n  use types.{req};\n  handle: func(r: req) -> bool;\n}\n",
+        )
+        .unwrap();
+
+        let registry = DirContractRegistry::open(dir.path());
+        assert!(registry.invalid().is_empty(), "{:?}", registry.invalid());
+
+        let expected = zpf_contract::parse_dir(dir.path())
+            .unwrap()
+            .expand_interface("demo:app", "service")
+            .unwrap();
+        let prov = ProviderContract {
+            fingerprint: expected.fingerprint(),
+            tree_json: Some(expected.to_canonical_json()),
+        };
+        assert_eq!(
+            registry.check(&id("demo.app/service@1.2.0"), &prov),
+            ContractVerdict::Identical
+        );
+    }
+
+    #[test]
+    fn package_subdirectories_with_independent_deps_and_invalid_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 子目录 A：合法多文件 + deps
+        let sub_a = dir.path().join("pkg-a");
+        fs::create_dir_all(sub_a.join("deps/base")).unwrap();
+        fs::write(
+            sub_a.join("deps/base/base.wit"),
+            "package demo:base@1.0.0;\ninterface prim { type token = string; }\n",
+        )
+        .unwrap();
+        fs::write(
+            sub_a.join("a1.wit"),
+            "package demo:alpha@2.0.0;\ninterface model { use demo:base/prim@1.0.0.{token}; record auth { t: token } }\n",
+        )
+        .unwrap();
+        fs::write(
+            sub_a.join("a2.wit"),
+            "interface rpc { use model.{auth}; verify: func(a: auth) -> bool; }\n",
+        )
+        .unwrap();
+
+        // 子目录 B：复用同一个 demo:base@1.0.0 依赖且不应报重复错误
+        let sub_b = dir.path().join("pkg-b");
+        fs::create_dir_all(sub_b.join("deps/base")).unwrap();
+        fs::write(
+            sub_b.join("deps/base/base.wit"),
+            "package demo:base@1.0.0;\ninterface prim { type token = string; }\n",
+        )
+        .unwrap();
+        fs::write(
+            sub_b.join("b.wit"),
+            "package demo:beta@1.0.0;\ninterface worker { use demo:base/prim@1.0.0.{token}; run: func(t: token); }\n",
+        )
+        .unwrap();
+
+        // 子目录 C：损坏的契约，只记入 invalid()，不阻断 A 与 B
+        let sub_bad = dir.path().join("pkg-bad");
+        fs::create_dir_all(&sub_bad).unwrap();
+        fs::write(
+            sub_bad.join("broken.wit"),
+            "package demo:bad@1.0.0;\ninterface x { f: func( }\n",
+        )
+        .unwrap();
+
+        let registry = DirContractRegistry::open(dir.path());
+        assert_eq!(registry.invalid().len(), 1, "{:?}", registry.invalid());
+        assert_eq!(registry.invalid()[0].0, sub_bad);
+
+        let exp_a = zpf_contract::parse_dir(&sub_a)
+            .unwrap()
+            .expand_interface("demo:alpha", "rpc")
+            .unwrap();
+        let exp_b = zpf_contract::parse_dir(&sub_b)
+            .unwrap()
+            .expand_interface("demo:beta", "worker")
+            .unwrap();
+        assert_eq!(
+            registry.check(
+                &id("demo.alpha/rpc@2.0.0"),
+                &ProviderContract {
+                    fingerprint: exp_a.fingerprint(),
+                    tree_json: Some(exp_a.to_canonical_json()),
+                }
+            ),
+            ContractVerdict::Identical
+        );
+        assert_eq!(
+            registry.check(
+                &id("demo.beta/worker@1.0.0"),
+                &ProviderContract {
+                    fingerprint: exp_b.fingerprint(),
+                    tree_json: Some(exp_b.to_canonical_json()),
+                }
+            ),
+            ContractVerdict::Identical
         );
     }
 }

@@ -17,11 +17,16 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 clap.workspace = true
+semver.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zpf-abi.workspace = true
 zpf-bindgen = { path = "../zpf-bindgen" }
 zpf-contract-kernel = { path = "../zpf-contract-kernel" }
 zpf-dynamic.workspace = true
@@ -30,11 +35,16 @@ zpf-loader-exec.workspace = true
 zpf-loader-js.workspace = true
 zpf-loader-proc.workspace = true
 zpf-loader-wasm.workspace = true
+zpf-pack.workspace = true
+zpf-plan.workspace = true
+zpf-source-git.workspace = true
+zpf-source-http.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+tar.workspace = true
 zpf-conformance = { path = "../zpf-conformance" }
 zpf-contract.workspace = true
+zstd.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

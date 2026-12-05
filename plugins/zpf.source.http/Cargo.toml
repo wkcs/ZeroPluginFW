@@ -1,0 +1,25 @@
+[package]
+name = "zpf-source-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "官方 HTTP(S) 包与目录清单来源插件（zpf.source.http，实现 zpf.kernel/source@1.0.0）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+blake3.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+toml.workspace = true
+zpf-codec = { workspace = true, default-features = false }
+zpf-pack.workspace = true
+zpf-sdk.workspace = true
+
+[build-dependencies]
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }

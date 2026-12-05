@@ -1,0 +1,17 @@
+schema = 1
+
+[plugin]
+name = "zpf.source.git"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方 Git 仓库包与签名目录清单搬运来源插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_source_git"
+
+[[provides]]
+interface = "zpf.kernel/source@1.0.0"
+attributes = { schemes = "git+https,git+ssh,git+file" }

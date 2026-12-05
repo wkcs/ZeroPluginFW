@@ -1,0 +1,17 @@
+schema = 1
+
+[plugin]
+name = "zpf.source.http"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方 HTTP/HTTPS 包与签名目录清单搬运来源插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_source_http"
+
+[[provides]]
+interface = "zpf.kernel/source@1.0.0"
+attributes = { schemes = "http,https" }

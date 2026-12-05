@@ -26,6 +26,7 @@ use zpf_kernel::boot::{Boot, BootError};
 pub mod call;
 pub mod dev;
 pub mod format;
+pub mod pack_cmds;
 
 use format::{
     format_error_chain, format_event, format_status, outcome_of, Outcome, EXIT_BOOT_FAILED,
@@ -49,6 +50,26 @@ pub enum Command {
     Bindgen(BindgenArgs),
     /// 运行期加载 WIT 契约，校验 JSON 入参并动态发起一元调用或流调用
     Call(call::CallArgs),
+    /// 生成 Argon2id + XChaCha20-Poly1305 加密的 Ed25519 发布者密钥文件
+    Keygen(pack_cmds::KeygenArgs),
+    /// 静态校验并将插件目录确定性打包为 `.zpk`
+    Pack(pack_cmds::PackArgs),
+    /// 用本地密钥或 `--signer-cmd` 为 `.zpk` 追加 Ed25519 角色签名
+    Sign(pack_cmds::SignArgs),
+    /// 对 `.zpk` 执行完整校验与信任分级判定
+    Verify(pack_cmds::VerifyArgs),
+    /// 打印 `.zpk` 清单、契约、权限与签名元数据
+    Inspect(pack_cmds::InspectArgs),
+    /// 生成或签署 `catalog.toml` 目录清单
+    Catalog(pack_cmds::CatalogArgs),
+    /// 管理 `$ZPF_HOME/trust.toml` 用户信任库
+    Trust(pack_cmds::TrustArgs),
+    /// 执行 PubGrub 求解并生成/更新 `zpf.lock`
+    Lock(pack_cmds::LockArgs),
+    /// 将应用依赖的全部 `.zpk` 与自动生成的目录清单导出到离线目录
+    Bundle(pack_cmds::BundleArgs),
+    /// 回收 `$ZPF_HOME/store/` 中未被任何已登记锁文件引用的包
+    Gc(pack_cmds::GcArgs),
 }
 
 #[derive(Debug, Args)]
@@ -56,6 +77,12 @@ pub struct RunArgs {
     /// 应用配置文件（zpf.app.toml）的路径
     #[arg(value_name = "app.toml")]
     pub app: PathBuf,
+    /// 严格锁定模式：要求存在与当前配置一致的 `zpf.lock` 并强制核对包哈希
+    #[arg(long)]
+    pub locked: bool,
+    /// 显式采信应用配置 `[publishers]` 中声明的信任级别（仅用于 CI/容器构建，打印安全警告）
+    #[arg(long)]
+    pub accept_profile_trust: bool,
 }
 
 #[derive(Debug, Args)]
@@ -131,6 +158,16 @@ where
         Command::Dev(args) => dev_app(args),
         Command::Bindgen(args) => bindgen(args),
         Command::Call(args) => call_app(args),
+        Command::Keygen(args) => pack_cmds::cmd_keygen(args),
+        Command::Pack(args) => pack_cmds::cmd_pack(args),
+        Command::Sign(args) => pack_cmds::cmd_sign(args),
+        Command::Verify(args) => pack_cmds::cmd_verify(args),
+        Command::Inspect(args) => pack_cmds::cmd_inspect(args),
+        Command::Catalog(args) => pack_cmds::cmd_catalog(args),
+        Command::Trust(args) => pack_cmds::cmd_trust(args),
+        Command::Lock(args) => pack_cmds::cmd_lock(args),
+        Command::Bundle(args) => pack_cmds::cmd_bundle(args),
+        Command::Gc(args) => pack_cmds::cmd_gc(args),
     }
 }
 
@@ -204,7 +241,26 @@ fn run_app(args: RunArgs) -> ExitCode {
                 return format::EXIT_PLUGIN_FAILED;
             }
         };
-        let boot = app_boot(&args.app);
+        let base_boot = app_boot(&args.app);
+        let boot = if pack_cmds::needs_m4_planner(&args.app, args.locked, args.accept_profile_trust)
+        {
+            match pack_cmds::plan_and_prepare_boot(
+                base_boot,
+                &args.app,
+                args.locked,
+                args.accept_profile_trust,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(msg) => {
+                    eprintln!("错误: {msg}");
+                    return EXIT_BOOT_FAILED;
+                }
+            }
+        } else {
+            base_boot
+        };
         let out: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
         let shutdown = async move {
             let name = signals.recv().await;
@@ -277,7 +333,7 @@ fn call_app(args: call::CallArgs) -> ExitCode {
 /// 应用目录（`zpf.app.toml` 所在目录）下存放契约（`*.wit`）的子目录名。
 pub const CONTRACTS_DIR: &str = "contracts";
 
-/// 由应用配置构造 [`Boot`]：预挂载官方加载器（仅在配置 `[plugins]` 显式声明时启用，遵循 ADR-013），
+/// 由应用配置构造 [`Boot`]：预挂载官方加载器与官方来源插件（仅在配置 `[plugins]` 显式声明或被依赖时启用，遵循 ADR-013），
 /// 并在应用目录下有 `contracts/` 目录时接入契约注册表。
 pub(crate) fn app_boot(app: &Path) -> Boot {
     let boot = Boot::new()
@@ -285,7 +341,9 @@ pub(crate) fn app_boot(app: &Path) -> Boot {
         .static_plugin(&zpf_loader_wasm::PLUGIN)
         .static_plugin(&zpf_loader_proc::PLUGIN)
         .static_plugin(&zpf_loader_js::PLUGIN)
-        .static_plugin(&zpf_loader_exec::PLUGIN);
+        .static_plugin(&zpf_loader_exec::PLUGIN)
+        .static_plugin(&zpf_source_http::PLUGIN)
+        .static_plugin(&zpf_source_git::PLUGIN);
     match load_contracts(app) {
         Some(registry) => boot.contracts(registry),
         None => boot,

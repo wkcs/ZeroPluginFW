@@ -63,7 +63,7 @@ pub struct PluginSection {
     pub keywords: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub enum LoaderKind {
     #[serde(rename = "native")]
     Native,

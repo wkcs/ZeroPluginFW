@@ -13,6 +13,7 @@ use bytes::Bytes;
 use crate::acl;
 use crate::contract::{ContractRegistry, ContractVerdict, NoContracts, ProviderContract};
 use crate::error::{ErrorCode, Result, ZpfError};
+use crate::grants::KernelPermissions;
 use crate::ids::{InterfaceId, InterfaceReq, PluginId};
 use crate::instance::{Codec, Instance, Reply};
 use crate::loader::LoaderTable;
@@ -44,6 +45,9 @@ pub trait PluginFactory: Send + Sync {
 pub struct HostCtx {
     caller: Caller,
     manifest: Arc<Manifest>,
+    /// 当此 `HostCtx` 来自嵌入式宿主 `Kernel::host_context()` 时，记录 `[host].requires` 声明列表。
+    host_requires: Option<Arc<Vec<(String, InterfaceReq)>>>,
+    is_kernel_internal: bool,
     registry: Arc<Registry>,
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
@@ -60,12 +64,45 @@ impl HostCtx {
         Self {
             caller,
             manifest,
+            host_requires: None,
+            is_kernel_internal: false,
             registry,
             router,
             contracts: Arc::new(NoContracts),
             // 单元测试直接 `HostCtx::new` 时用一张空表；内核启动会用 `with_loaders` 换上进程内那张。
             loaders: Arc::new(LoaderTable::new()),
         }
+    }
+
+    /// 为该实例登记生效的内核级权限（同步写入路由表 ACL）。
+    pub(crate) fn with_kernel_permissions(self, perms: KernelPermissions) -> Self {
+        self.router
+            .set_caller_acl(self.caller.instance, perms, self.is_kernel_internal);
+        self
+    }
+
+    /// 构造嵌入式宿主专属上下文（受应用配置 `[host].requires` ACL 约束，02 章第 3 节）。
+    pub(crate) fn with_host_requires(
+        mut self,
+        host_requires: Arc<Vec<(String, InterfaceReq)>>,
+    ) -> Self {
+        self.host_requires = Some(host_requires);
+        self
+    }
+
+    /// 标记为内核自身内部上下文（允许调用 `zpf.kernel/loader` 与 `zpf.kernel/source`）。
+    pub(crate) fn into_kernel_internal(mut self) -> Self {
+        self.is_kernel_internal = true;
+        self.router.set_caller_acl(
+            self.caller.instance,
+            KernelPermissions {
+                kernel_manage: true,
+                host_stdio: false,
+                host_tty: false,
+            },
+            true,
+        );
+        self
     }
 
     /// 指定注册时用来校验契约指纹的 [`ContractRegistry`]；不调用则不校验。
@@ -114,6 +151,7 @@ impl HostCtx {
     pub fn register(&self, interface: &str, attrs: &[(&str, &str)]) -> Result<RegistrationId> {
         let id = InterfaceId::parse(interface).map_err(invalid_argument)?;
         acl::check_register(&self.manifest, &id)?;
+        let owner_pub = acl::resolve_interface_owner_publisher(&self.manifest, &id)?;
         let mut merged: BTreeMap<String, String> = self
             .manifest
             .provides
@@ -125,7 +163,8 @@ impl HostCtx {
             merged.insert((*key).to_string(), (*value).to_string());
         }
         self.check_contract(&id, &mut merged)?;
-        self.registry.register(self.caller.instance, id, merged)
+        self.registry
+            .register_owned(self.caller.instance, Some(owner_pub), id, merged)
     }
 
     /// 按注册号撤回本实例的一条能力。找不到、或注册号属于别的实例时返回 `NotFound`。
@@ -237,11 +276,18 @@ impl HostCtx {
         self.router.release(self.caller.instance, target.0)
     }
 
-    /// 解析查询文本并做查找 ACL：包必须是本插件声明过的。
+    /// 解析查询文本并做查找 ACL：包必须是本插件（或 `[host].requires`）声明过的，且 `loader`/`source` 仅内核自身可查。
     fn query(&self, req: &str, selector: Option<&str>) -> Result<Query> {
         let req = InterfaceReq::parse(req).map_err(invalid_argument)?;
         let selector = Selector::parse(selector.unwrap_or("")).map_err(invalid_argument)?;
-        let publisher = acl::resolve_lookup_publisher(&self.manifest, &req)?;
+        let publisher = match &self.host_requires {
+            Some(hr) => acl::resolve_host_lookup_publisher(hr, &req)?,
+            None => acl::resolve_lookup_publisher_with_privilege(
+                &self.manifest,
+                &req,
+                self.is_kernel_internal,
+            )?,
+        };
         Ok(Query {
             publisher,
             req,

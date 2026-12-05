@@ -29,8 +29,10 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::contract::{ContractRegistry, NoContracts};
 use crate::error::{ErrorCode, Result, ZpfError};
+use crate::grants::KernelPermissions;
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
+use crate::ids::{InterfaceReq, PluginId};
 use crate::instance::{Call, Instance, Reply};
 use crate::loader::LoaderTable;
 use crate::manifest::{ActivationMode, LoaderKind, Manifest};
@@ -42,6 +44,17 @@ use crate::stream::{StreamEnd, StreamLimits};
 
 const EVENT_CAPACITY: usize = 1024;
 const FAULT_REASON: &str = "运行期故障: 提供者返回了 PluginFault";
+const SYNTHETIC_HOST_MANIFEST: &str = "schema = 1\n[plugin]\nname = \"zpf.host\"\nversion = \"1.0.0\"\npublisher = \"ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n[runtime]\nloader = \"none\"\n";
+
+fn compat_slot_key(v: &semver::Version) -> (u8, u64) {
+    if v.major >= 1 {
+        (1, v.major)
+    } else if v.minor >= 1 {
+        (2, v.minor)
+    } else {
+        (3, v.patch)
+    }
+}
 
 /// 一个待启动的插件：清单、启动配置，以及装入后的构造入口。
 pub struct PluginSpec {
@@ -51,6 +64,8 @@ pub struct PluginSpec {
     pub factory: Option<Arc<dyn PluginFactory>>,
     /// 单插件并发/载荷/默认超时限额覆盖；`None` 时采用 [`KernelConfig::plugin_limits`]
     pub limits: Option<PluginLimits>,
+    /// 内核级生效权限（`kernel.manage`、`host.stdio`、`host.tty`）
+    pub kernel_perms: KernelPermissions,
 }
 
 impl PluginSpec {
@@ -60,6 +75,7 @@ impl PluginSpec {
             config: Bytes::new(),
             factory: Some(factory),
             limits: None,
+            kernel_perms: KernelPermissions::default(),
         }
     }
 
@@ -70,6 +86,7 @@ impl PluginSpec {
             config: Bytes::new(),
             factory: None,
             limits: None,
+            kernel_perms: KernelPermissions::default(),
         }
     }
 
@@ -80,6 +97,11 @@ impl PluginSpec {
 
     pub fn with_limits(mut self, limits: PluginLimits) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    pub fn with_kernel_permissions(mut self, perms: KernelPermissions) -> Self {
+        self.kernel_perms = perms;
         self
     }
 }
@@ -131,6 +153,7 @@ pub struct KernelBuilder {
     plugins: Vec<PluginSpec>,
     rejected: Vec<(String, String)>,
     contracts: Option<Arc<dyn ContractRegistry>>,
+    host_requires: Vec<(String, InterfaceReq)>,
 }
 
 impl KernelBuilder {
@@ -150,6 +173,12 @@ impl KernelBuilder {
         self
     }
 
+    /// 设置嵌入式宿主 `Kernel::host_context()` 允许查找的接口列表（对应应用配置 `[host].requires`）。
+    pub fn with_host_requires(mut self, host_requires: Vec<(String, InterfaceReq)>) -> Self {
+        self.host_requires = host_requires;
+        self
+    }
+
     /// 登记一个在装入前就失败的插件（例如清单校验失败、找不到动态库）。
     /// 它不参与启动，但会作为 `Failed` 出现在事件和状态里。
     pub fn reject(mut self, name: impl Into<String>, reason: impl Into<String>) -> Self {
@@ -157,7 +186,7 @@ impl KernelBuilder {
         self
     }
 
-    /// 构建依赖图。有环或有重复插件时拒绝，不会启动任何东西。
+    /// 构建依赖图。有环或有同一兼容主版本槽位的重复插件时拒绝，不会启动任何东西。
     ///
     /// 必须在 tokio 运行时内调用。路由在这里捕获 `Handle::try_current()`，
     /// 供最后一份 `own` 引用丢弃时发送 `$release`。不在运行时内创建时，
@@ -166,7 +195,8 @@ impl KernelBuilder {
         let mut seen = HashSet::new();
         for spec in &self.plugins {
             let id = spec.manifest.identity();
-            if !seen.insert((id.publisher.clone(), id.name.clone())) {
+            let compat = compat_slot_key(&id.version);
+            if !seen.insert((id.publisher.clone(), id.name.clone(), compat)) {
                 return Err(KernelError::Duplicate(id.to_string()));
             }
         }
@@ -199,6 +229,7 @@ impl KernelBuilder {
                     config: spec.config,
                     factory: spec.factory,
                     limits: spec.limits.unwrap_or(default_plugin_limits),
+                    kernel_perms: spec.kernel_perms,
                     instance_id: InstanceId::next(),
                     runtime: Mutex::new(NodeRuntime {
                         machine: StateMachine::new(name),
@@ -217,6 +248,10 @@ impl KernelBuilder {
             rejected.push((machine, reason));
             rejected_events.push(event);
         }
+        let synthetic_manifest = Arc::new(
+            Manifest::parse(SYNTHETIC_HOST_MANIFEST, "<synthetic-host>")
+                .expect("内置合成宿主清单合法"),
+        );
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Ok(Kernel {
             inner: Arc::new(Inner {
@@ -225,6 +260,11 @@ impl KernelBuilder {
                 router,
                 contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
                 loaders,
+                host_requires: Arc::new(self.host_requires),
+                synthetic_manifest,
+                host_instance_id: InstanceId::next(),
+                kernel_instance_id: InstanceId::next(),
+                stdio_owner: Mutex::new(None),
                 nodes,
                 graph,
                 layers,
@@ -261,6 +301,7 @@ struct Node {
     config: Bytes,
     factory: Option<Arc<dyn PluginFactory>>,
     limits: PluginLimits,
+    kernel_perms: KernelPermissions,
     instance_id: InstanceId,
     runtime: Mutex<NodeRuntime>,
 }
@@ -271,6 +312,11 @@ struct Inner {
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
     loaders: Arc<LoaderTable>,
+    host_requires: Arc<Vec<(String, InterfaceReq)>>,
+    synthetic_manifest: Arc<Manifest>,
+    host_instance_id: InstanceId,
+    kernel_instance_id: InstanceId,
+    stdio_owner: Mutex<Option<(InstanceId, String)>>,
     nodes: Vec<Node>,
     graph: Graph,
     layers: Vec<Vec<usize>>,
@@ -301,6 +347,47 @@ impl Kernel {
 
     pub fn registry(&self) -> &Arc<Registry> {
         &self.inner.registry
+    }
+
+    /// 获取嵌入式宿主的受控调用上下文（受应用配置 `[host].requires` 约束，02 章第 3 节 & 07 章第 4 节）。
+    pub fn host_context(&self) -> HostCtx {
+        HostCtx::new(
+            Caller {
+                plugin: PluginId {
+                    name: "host".to_string(),
+                    version: semver::Version::new(1, 0, 0),
+                    publisher: String::new(),
+                },
+                instance: self.inner.host_instance_id,
+            },
+            self.inner.synthetic_manifest.clone(),
+            self.inner.registry.clone(),
+            self.inner.router.clone(),
+        )
+        .with_host_requires(self.inner.host_requires.clone())
+        .with_kernel_permissions(KernelPermissions::default())
+        .with_contracts(self.inner.contracts.clone())
+        .with_loaders(self.inner.loaders.clone())
+    }
+
+    /// 获取内核自身内部特权上下文（唯一允许查找与调用 `zpf.kernel/loader`、`zpf.kernel/source` 的上下文，07 章第 4 节）。
+    pub fn kernel_internal_context(&self) -> HostCtx {
+        HostCtx::new(
+            Caller {
+                plugin: PluginId {
+                    name: "zpf.kernel".to_string(),
+                    version: semver::Version::new(1, 0, 0),
+                    publisher: String::new(),
+                },
+                instance: self.inner.kernel_instance_id,
+            },
+            self.inner.synthetic_manifest.clone(),
+            self.inner.registry.clone(),
+            self.inner.router.clone(),
+        )
+        .into_kernel_internal()
+        .with_contracts(self.inner.contracts.clone())
+        .with_loaders(self.inner.loaders.clone())
     }
 
     pub fn state(&self, name: &str) -> Option<PluginState> {
@@ -412,6 +499,12 @@ impl Inner {
                     lazy_nodes.push(node);
                     continue;
                 }
+                // 在按节点序单线程派发阶段先抢占 `host.stdio` 独占权限，确保同层冲突判定完全确定可复现
+                if let Err(reason) = inner.try_acquire_stdio(node) {
+                    inner.fail(node, reason);
+                    unavailable.insert(node);
+                    continue;
+                }
                 let inner = inner.clone();
                 let handle = set.spawn(async move { (node, inner.start_node(node).await) });
                 task_nodes.insert(handle.id(), node);
@@ -482,6 +575,8 @@ impl Inner {
                 }
             }
         }
+        inner.router.release_owner(inner.host_instance_id);
+        inner.router.release_owner(inner.kernel_instance_id);
         if let Some(task) = inner.fault_task.lock().unwrap().take() {
             task.abort();
         }
@@ -570,6 +665,32 @@ impl Inner {
     /// 失败插件的善后：撤回能力，让在途调用以 `PluginFault` 结束
     /// （04 章第 8 节，消费者可以按可重试处理），并回收它持有的句柄。
     /// 实例本身留到卸载时再释放。
+    /// 抢占 `host.stdio` 全局独占权限（07 章第 3.2 节）。同一实例重复获取幂等成功；被其他活跃实例持有时失败。
+    fn try_acquire_stdio(&self, node: usize) -> std::result::Result<(), String> {
+        let n = &self.nodes[node];
+        if !n.kernel_perms.host_stdio {
+            return Ok(());
+        }
+        let mut guard = self.stdio_owner.lock().unwrap();
+        match guard.as_ref() {
+            None => {
+                *guard = Some((n.instance_id, n.manifest.plugin.name.clone()));
+                Ok(())
+            }
+            Some((id, _)) if *id == n.instance_id => Ok(()),
+            Some((_, holder)) => Err(format!(
+                "PermissionDenied: 全局独占权限 `host.stdio` 已被活跃插件 `{holder}` 持有"
+            )),
+        }
+    }
+
+    fn release_stdio(&self, instance_id: InstanceId) {
+        let mut guard = self.stdio_owner.lock().unwrap();
+        if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
+            *guard = None;
+        }
+    }
+
     fn cleanup_failed(&self, node: usize, reason: &str) {
         let n = &self.nodes[node];
         let slot = n.runtime.lock().unwrap().slot.clone();
@@ -581,6 +702,7 @@ impl Inner {
                 format!("插件 {} 已失败: {reason}", slot.plugin()),
             ));
         }
+        self.release_stdio(n.instance_id);
         self.router.release_owner(n.instance_id);
         self.loaders.remove_owner(n.instance_id);
     }
@@ -658,6 +780,9 @@ impl Inner {
 
     /// `Resolved -> Loaded -> Initialized`，之后由 `activate` 发布并进入 `Active`。。失败时已经迁移到 `Failed`。
     async fn start_node(self: &Arc<Self>, node: usize) -> std::result::Result<(), String> {
+        if let Err(reason) = self.try_acquire_stdio(node) {
+            return Err(self.fail(node, reason));
+        }
         let n = &self.nodes[node];
         let mut instance: Option<Arc<dyn Instance>> = None;
         if let Some(factory) = &n.factory {
@@ -670,6 +795,7 @@ impl Inner {
                 self.registry.clone(),
                 self.router.clone(),
             )
+            .with_kernel_permissions(n.kernel_perms)
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
             let created = self
@@ -768,6 +894,7 @@ impl Inner {
         }
         self.transition(node, PluginState::Stopped, None);
         self.transition(node, PluginState::Unloaded, None);
+        self.release_stdio(n.instance_id);
         self.router.release_owner(n.instance_id);
         self.loaders.remove_owner(n.instance_id);
         self.release_slot(node);
@@ -776,6 +903,7 @@ impl Inner {
     fn unload_failed(&self, node: usize) {
         let n = &self.nodes[node];
         self.transition(node, PluginState::Unloaded, None);
+        self.release_stdio(n.instance_id);
         self.router.release_owner(n.instance_id);
         self.loaders.remove_owner(n.instance_id);
         self.release_slot(node);
@@ -789,6 +917,7 @@ impl Inner {
             slot.close();
         }
         self.transition(node, PluginState::Unloaded, reason);
+        self.release_stdio(n.instance_id);
         self.router.release_owner(n.instance_id);
         self.loaders.remove_owner(n.instance_id);
         self.release_slot(node);
@@ -825,7 +954,10 @@ impl Inner {
             rt.slot = Some(slot.clone());
             rt.lazy = Some(lazy);
         }
-        if let Err(e) = self.registry.prepublish(&slot, &n.manifest.provides) {
+        if let Err(e) =
+            self.registry
+                .prepublish_with_owner(&slot, &n.manifest.provides, Some(&n.manifest))
+        {
             self.fail(node, format!("预发布静态能力失败: {e}"));
             return false;
         }
@@ -852,6 +984,13 @@ impl Inner {
             let reason = self.fail(node, format!("懒激活插件 {name} 缺少装入工厂"));
             return Err(ZpfError::new(ErrorCode::Unavailable, reason));
         };
+        if let Err(reason) = self.try_acquire_stdio(node) {
+            let msg = self.fail(node, reason);
+            return Err(ZpfError::new(
+                ErrorCode::Unavailable,
+                format!("懒激活插件 {name} 失败: {msg}"),
+            ));
+        }
 
         let host = HostCtx::new(
             Caller {
@@ -862,6 +1001,7 @@ impl Inner {
             self.registry.clone(),
             self.router.clone(),
         )
+        .with_kernel_permissions(n.kernel_perms)
         .with_contracts(self.contracts.clone())
         .with_loaders(self.loaders.clone());
 
