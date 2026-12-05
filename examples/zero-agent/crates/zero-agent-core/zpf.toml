@@ -8,6 +8,9 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 [runtime]
 loader = "native"
 
+[runtime.lifecycle]
+upgrade = "stateful"
+
 [contract]
 wit_package = "zero:agent"
 

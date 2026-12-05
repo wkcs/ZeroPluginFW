@@ -5,6 +5,7 @@
 //!   `@grep <pattern>`、`@shell <program> [args...]`、`@mcp <tool_name> <json>`；
 //! - 拿到工具执行结果后自动汇总生成流式 `text-delta` 回复与 `done(usage)`。
 
+use serde::Deserialize;
 use zero_contracts::zero_llm::{
     provider::{self, Provider, ProviderServer},
     types::{
@@ -16,7 +17,34 @@ use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
 
-struct MockProviderImpl;
+#[derive(Debug, Clone, Deserialize)]
+struct MockProviderConfig {
+    #[serde(default = "default_vendor")]
+    vendor: String,
+    #[serde(default = "default_banner")]
+    banner: String,
+}
+
+impl Default for MockProviderConfig {
+    fn default() -> Self {
+        Self {
+            vendor: default_vendor(),
+            banner: default_banner(),
+        }
+    }
+}
+
+fn default_vendor() -> String {
+    "mock".to_string()
+}
+
+fn default_banner() -> String {
+    "mock".to_string()
+}
+
+struct MockProviderImpl {
+    cfg: MockProviderConfig,
+}
 
 impl MockProviderImpl {
     fn extract_text(msg: &Message) -> String {
@@ -32,7 +60,7 @@ impl MockProviderImpl {
         out
     }
 
-    fn plan_response(req: &ChatRequest) -> ChatResponse {
+    fn plan_response(&self, req: &ChatRequest) -> ChatResponse {
         let last = req.messages.last();
         if let Some(msg) = last {
             if msg.role == Role::Tool {
@@ -61,6 +89,34 @@ impl MockProviderImpl {
             .unwrap_or_default();
         let trimmed = user_prompt.trim();
 
+        if trimmed == "@history" {
+            let user_msgs: Vec<String> = req
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .map(Self::extract_text)
+                .collect();
+            let model_tag = req.model.as_deref().unwrap_or("coder-v1");
+            let reply_text = format!(
+                "[{}/{model_tag}] 历史用户消息数={} 内容=[{}]",
+                self.cfg.banner,
+                user_msgs.len(),
+                user_msgs.join(" | ")
+            );
+            return ChatResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentPart::Text(reply_text)],
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+                usage: Usage {
+                    input_tokens: 30,
+                    output_tokens: 20,
+                },
+            };
+        }
+
         if let Some(call) = Self::parse_directive(trimmed) {
             return ChatResponse {
                 message: Message {
@@ -77,7 +133,7 @@ impl MockProviderImpl {
         }
 
         let model_tag = req.model.as_deref().unwrap_or("coder-v1");
-        let reply_text = format!("[mock/{model_tag}] 收到请求：{trimmed}");
+        let reply_text = format!("[{}/{model_tag}] 收到请求：{trimmed}", self.cfg.banner);
         ChatResponse {
             message: Message {
                 role: Role::Assistant,
@@ -167,13 +223,13 @@ impl MockProviderImpl {
 impl Provider for MockProviderImpl {
     async fn models(&self) -> Result<Vec<ModelInfo>> {
         Ok(vec![ModelInfo {
-            id: "mock/coder-v1".into(),
+            id: format!("{}/coder-v1", self.cfg.vendor),
             context_window: 128_000,
         }])
     }
 
     async fn complete(&self, req: ChatRequest) -> Result<WitResult<ChatResponse, LlmError>> {
-        Ok(WitResult::Ok(Self::plan_response(&req)))
+        Ok(WitResult::Ok(self.plan_response(&req)))
     }
 
     async fn complete_stream(
@@ -181,7 +237,7 @@ impl Provider for MockProviderImpl {
         req: ChatRequest,
         out: TypedSender<ChatChunk>,
     ) -> Result<std::result::Result<(), LlmError>> {
-        let planned = Self::plan_response(&req);
+        let planned = self.plan_response(&req);
         if let Some(calls) = planned.message.tool_calls {
             for call in calls {
                 out.send(&ChatChunk::ToolCall(call)).await?;
@@ -216,11 +272,39 @@ pub struct ZeroLlmMockPlugin {
 #[zpf_sdk::async_trait]
 impl Plugin for ZeroLlmMockPlugin {
     async fn init(ctx: &HostContext) -> Result<Self> {
+        let pid = ctx.plugin_id();
+        let raw_cfg = ctx.config();
+        let cfg: MockProviderConfig = if raw_cfg.is_empty() {
+            if pid.starts_with("zero.llm.anthropic@") {
+                MockProviderConfig {
+                    vendor: "anthropic".into(),
+                    banner: "anthropic".into(),
+                }
+            } else if let Some(rest) = pid.strip_prefix("zero.llm.mock@") {
+                let ver = rest.split('#').next().unwrap_or("0.1.0");
+                let banner = if ver == "0.1.0" {
+                    "mock".to_string()
+                } else {
+                    format!("mock-v{ver}")
+                };
+                MockProviderConfig {
+                    vendor: "mock".into(),
+                    banner,
+                }
+            } else {
+                MockProviderConfig::default()
+            }
+        } else {
+            let text = std::str::from_utf8(raw_cfg)
+                .map_err(|e| Error::invalid_argument(format!("配置非 UTF-8: {e}")))?;
+            toml::from_str(text)
+                .map_err(|e| Error::invalid_argument(format!("解析配置失败: {e}")))?
+        };
         let base = provider::register_attributes();
-        let attrs = [base[0], base[1], ("vendor", "mock")];
+        let attrs = [base[0], base[1], ("vendor", cfg.vendor.as_str())];
         ctx.register(provider::INTERFACE, &attrs)?;
         Ok(Self {
-            server: provider::serve_provider(ctx, MockProviderImpl),
+            server: provider::serve_provider(ctx, MockProviderImpl { cfg }),
         })
     }
 
