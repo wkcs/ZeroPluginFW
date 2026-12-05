@@ -354,8 +354,18 @@ pub(crate) static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: vt_stream_frame,
     stream_grant: vt_stream_grant,
     destroy: vt_destroy,
-    update_grants: None,
+    update_grants: Some(vt_update_grants),
 };
+
+unsafe extern "C" fn vt_update_grants(this: *mut c_void, mut grants: ZBytes) -> u32 {
+    let bytes = copy_bytes(&grants);
+    unsafe { grants.release() };
+    if this.is_null() {
+        return status::INVALID_ARGUMENT;
+    }
+    let adapter = unsafe { clone_adapter(this) };
+    adapter.pool.update_grants(&bytes)
+}
 
 unsafe extern "C" fn vt_init(this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
     let bytes = copy_bytes(&config);

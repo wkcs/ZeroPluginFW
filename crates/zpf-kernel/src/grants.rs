@@ -137,7 +137,7 @@ pub(crate) fn effective_permissions_toml(
         let expand = key == "fs.read" || key == "fs.write";
         let declared_items = entries(declared, key, expand, &roots)?;
         let granted_items = entries(granted, key, expand, &roots)?;
-        let (mut kept, extra) = intersect(&declared_items, &granted_items);
+        let (mut kept, extra) = intersect(&declared_items, &granted_items, expand);
         if expand {
             push_last_unique(&mut kept, roots.plugin_data.clone());
         }
@@ -218,6 +218,11 @@ fn string_list(table: &toml::Table, key: &str) -> Result<Vec<String>, ZpfError> 
     Ok(out)
 }
 
+pub(crate) fn expand_permission_path(raw: &str, paths: &Paths) -> Result<String, ZpfError> {
+    let roots = RootText::from_paths(paths)?;
+    expand_path(raw, &roots)
+}
+
 /// 先替换 `$PLUGIN_DATA`，再替换 `$DATA`，避免较长的变量名被 `$DATA` 前缀改写。
 fn expand_path(raw: &str, roots: &RootText) -> Result<String, ZpfError> {
     let replaced = raw
@@ -233,10 +238,16 @@ fn expand_path(raw: &str, roots: &RootText) -> Result<String, ZpfError> {
     utf8_path(&lexical_normalize(&joined), "权限路径")
 }
 
-/// 交集保留声明顺序。返回值是展开后的字符串，以及授予超出声明的 `(原文, 展开后)`。
-fn intersect(declared: &[Entry], granted: &[Entry]) -> (Vec<String>, Vec<(String, String)>) {
+/// 交集：先保留精确命中的声明顺序条目，再补充落在声明目录子路径或 `*` 通配范围内的收窄授予项。
+fn intersect(
+    declared: &[Entry],
+    granted: &[Entry],
+    is_path: bool,
+) -> (Vec<String>, Vec<(String, String)>) {
     let declared_set: BTreeSet<&str> = declared.iter().map(|item| item.expanded.as_str()).collect();
     let granted_set: BTreeSet<&str> = granted.iter().map(|item| item.expanded.as_str()).collect();
+    let has_wildcard = !is_path && declared_set.contains("*");
+
     let mut kept = Vec::new();
     let mut seen_kept = BTreeSet::new();
     for item in declared {
@@ -247,9 +258,21 @@ fn intersect(declared: &[Entry], granted: &[Entry]) -> (Vec<String>, Vec<(String
     let mut extra = Vec::new();
     let mut seen_extra = BTreeSet::new();
     for item in granted {
-        if !declared_set.contains(item.expanded.as_str())
-            && seen_extra.insert(item.original.clone())
-        {
+        if declared_set.contains(item.expanded.as_str()) {
+            continue;
+        }
+        let narrowed_allowed = if is_path {
+            declared.iter().any(|d| {
+                Path::new(item.expanded.as_str()).starts_with(Path::new(d.expanded.as_str()))
+            })
+        } else {
+            has_wildcard
+        };
+        if narrowed_allowed {
+            if seen_kept.insert(item.expanded.clone()) {
+                kept.push(item.expanded.clone());
+            }
+        } else if seen_extra.insert(item.original.clone()) {
             extra.push((item.original.clone(), item.expanded.clone()));
         }
     }

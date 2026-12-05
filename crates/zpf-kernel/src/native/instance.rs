@@ -453,7 +453,7 @@ impl Instance for NativeInstance {
         }
     }
 
-    fn update_grants(&self, grants: Bytes) -> Option<Result<()>> {
+    fn update_grants(&self, grants: Bytes) -> Option<Result<crate::kernel::GrantOutcome>> {
         let plugin = self.state.plugin.acquire()?;
         let func = plugin.vtable().update_grants?;
         let raw_grants = owned_bytes(grants);
@@ -465,12 +465,15 @@ impl Instance for NativeInstance {
                 ErrorCode::PluginFault,
                 "插件 update_grants panic",
             ))),
-            Ok(0) => Some(Ok(())),
+            Ok(zpf_abi::grant_outcome::APPLIED) => Some(Ok(crate::kernel::GrantOutcome::Applied)),
+            Ok(zpf_abi::grant_outcome::RESTART_REQUIRED) => {
+                Some(Ok(crate::kernel::GrantOutcome::RestartRequired))
+            }
             Ok(code) => {
-                let err_code = ErrorCode::from_u32(code).unwrap_or(ErrorCode::Internal);
+                let err_code = ErrorCode::from_u32(code).unwrap_or(ErrorCode::InvalidArgument);
                 Some(Err(ZpfError::new(
                     err_code,
-                    format!("update_grants 返回错误状态码 {code}"),
+                    format!("update_grants 返回非法状态码 {code}"),
                 )))
             }
         }

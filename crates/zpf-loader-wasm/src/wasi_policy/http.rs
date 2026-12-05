@@ -25,8 +25,8 @@ pub(super) struct PolicyHttp;
 
 pub(crate) struct PolicyHttpView<'a> {
     pub(crate) inner: WasiHttpCtxView<'a>,
-    /// `None` 表示 `net` 为空（整段拒绝桩）；`Some` 表示精确允许的 `主机:端口` 集合。
-    pub(crate) allowed_net: Option<&'a BTreeSet<String>>,
+    /// `None` 表示 `net` 为空（整段拒绝桩）；`Some` 表示支持运行期 `update-grants` 原地刷新的 `主机:端口` 集合。
+    pub(crate) allowed_net: Option<&'a std::sync::RwLock<BTreeSet<String>>>,
 }
 
 impl HasData for PolicyHttp {
@@ -46,8 +46,11 @@ impl http::outgoing_handler::Host for PolicyHttpView<'_> {
 
         let allowed = {
             let req = self.inner.table.get(&request_id)?;
+            let guard = allowed_net
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             http_request_target(req.scheme.as_ref(), req.authority.as_deref())
-                .is_some_and(|target| allowed_net.contains(&target))
+                .is_some_and(|target| guard.contains(&target))
         };
         if !allowed {
             cleanup_rejected(&mut self.inner, request_id, options)?;

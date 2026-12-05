@@ -164,6 +164,10 @@ impl Pool {
         self.scheduler.wait_queued_waiters(target, timeout)
     }
 
+    pub(crate) fn update_grants(&self, new_permissions: &[u8]) -> u32 {
+        self.policy.update_grants(new_permissions)
+    }
+
     pub(crate) fn epoch_armed(&self, call_deadline: Option<Duration>) -> bool {
         self.options.epoch_armed(call_deadline)
     }

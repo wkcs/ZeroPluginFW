@@ -598,6 +598,7 @@ pub struct ProcAdapter {
     notify_tx: mpsc::UnboundedSender<OutboundNotify>,
     child: Arc<ManagedChild>,
     session: Arc<ProcSession>,
+    env_policy: EnvPolicy,
     options: ProcOptions,
     flights: Arc<Flights>,
     ping_stop_tx: watch::Sender<bool>,
@@ -802,6 +803,7 @@ impl ProcAdapter {
             notify_tx,
             child,
             session,
+            env_policy,
             options,
             flights: Flights::new(),
             ping_stop_tx,
@@ -1066,8 +1068,22 @@ pub(crate) static INSTANCE_VTABLE: ZInstanceVTable = ZInstanceVTable {
     stream_frame: vt_stream_frame,
     stream_grant: vt_stream_grant,
     destroy: vt_destroy,
-    update_grants: None,
+    update_grants: Some(vt_update_grants),
 };
+
+unsafe extern "C" fn vt_update_grants(this: *mut c_void, mut grants: ZBytes) -> u32 {
+    let bytes = copy_zbytes(&grants);
+    unsafe { grants.release() };
+    if this.is_null() {
+        return status::INVALID_ARGUMENT;
+    }
+    let adapter = unsafe { clone_adapter(this) };
+    match EnvPolicy::from_permissions(&bytes, adapter.env_policy.plugin_data()) {
+        Ok(next) if next == adapter.env_policy => zpf_abi::grant_outcome::APPLIED,
+        Ok(_) => zpf_abi::grant_outcome::RESTART_REQUIRED,
+        Err(e) => e.status,
+    }
+}
 
 unsafe fn clone_adapter(this: *mut c_void) -> Arc<ProcAdapter> {
     let raw = this.cast::<ProcAdapter>().cast_const();

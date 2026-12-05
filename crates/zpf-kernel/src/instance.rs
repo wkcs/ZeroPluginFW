@@ -100,8 +100,8 @@ pub trait Instance: Send + Sync {
     /// 否决物理 `dlclose` 卸载，令底层动态库在实例销毁时退回逻辑卸载。
     fn veto_physical_unload(&self) {}
 
-    /// 运行期在线更新生效权限（ADR-016）。返回 `None` 表示当前运行时未实现在线更新（需 `restart-required`）。
-    fn update_grants(&self, _grants: Bytes) -> Option<Result<()>> {
+    /// 运行期在线更新生效权限（ADR-016）。返回 `None` 表示实例未提供 `update_grants` 入口。
+    fn update_grants(&self, _grants: Bytes) -> Option<Result<crate::kernel::GrantOutcome>> {
         None
     }
 }

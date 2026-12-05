@@ -48,6 +48,8 @@ pub struct HostCtx {
     /// 当此 `HostCtx` 来自嵌入式宿主 `Kernel::host_context()` 时，记录 `[host].requires` 声明列表。
     host_requires: Option<Arc<Vec<(String, InterfaceReq)>>>,
     is_kernel_internal: bool,
+    /// 若该插件在运行期调用过 `lifecycle.update-grants`，在下次 `load`（重启或懒激活）时用新权限覆盖启动期静态权限。
+    permissions_override: Option<Bytes>,
     registry: Arc<Registry>,
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
@@ -66,12 +68,22 @@ impl HostCtx {
             manifest,
             host_requires: None,
             is_kernel_internal: false,
+            permissions_override: None,
             registry,
             router,
             contracts: Arc::new(NoContracts),
             // 单元测试直接 `HostCtx::new` 时用一张空表；内核启动会用 `with_loaders` 换上进程内那张。
             loaders: Arc::new(LoaderTable::new()),
         }
+    }
+
+    pub(crate) fn with_permissions_override(mut self, perms: Option<Bytes>) -> Self {
+        self.permissions_override = perms;
+        self
+    }
+
+    pub(crate) fn permissions_override(&self) -> Option<&Bytes> {
+        self.permissions_override.as_ref()
     }
 
     /// 为该实例登记生效的内核级权限（同步写入路由表 ACL）。

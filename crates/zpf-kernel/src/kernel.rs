@@ -50,6 +50,7 @@ use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
 use crate::source::{dir_from_spec, Candidate, DirSource};
 use crate::state::{LifecycleEvent, PluginState, StateMachine};
 use crate::stream::{StreamEnd, StreamLimits};
+use crate::tty_svc::{TtyEvent, TtyHub, TtySize, TtySystemService};
 
 const EVENT_CAPACITY: usize = 1024;
 const FAULT_REASON: &str = "运行期故障: 提供者返回了 PluginFault";
@@ -328,6 +329,8 @@ impl KernelBuilder {
             host_instance_id: InstanceId::next(),
             kernel_instance_id: InstanceId::next(),
             stdio_owner: Mutex::new(None),
+            tty_owner: Mutex::new(None),
+            tty_hub: TtyHub::new(),
             nodes: RwLock::new(nodes),
             graph,
             layers,
@@ -345,6 +348,7 @@ impl KernelBuilder {
             staged_specs: Mutex::new(HashMap::new()),
             builtin_lifecycle_slot: OnceLock::new(),
             builtin_registry_slot: OnceLock::new(),
+            builtin_tty_slot: OnceLock::new(),
         });
 
         let kernel_plugin_id = PluginId {
@@ -376,7 +380,7 @@ impl KernelBuilder {
         let registry_svc = Arc::new(RegistrySystemService::new(Arc::downgrade(&inner)));
         let registry_slot = InstanceSlot::with_limits(
             InstanceId::next(),
-            kernel_plugin_id,
+            kernel_plugin_id.clone(),
             registry_svc,
             builtin_limits,
         );
@@ -386,6 +390,22 @@ impl KernelBuilder {
             InterfaceId::parse("zpf.kernel/registry@1.0.0").expect("内置接口标识必须合法"),
         );
         let _ = inner.builtin_registry_slot.set(registry_slot);
+
+        let tty_svc = Arc::new(TtySystemService {
+            inner: Arc::downgrade(&inner),
+        });
+        let tty_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id,
+            tty_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&tty_slot);
+        inner.registry.register_builtin(
+            &tty_slot,
+            InterfaceId::parse("zpf.kernel/tty@1.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_tty_slot.set(tty_slot);
 
         Ok(Kernel { inner })
     }
@@ -471,6 +491,8 @@ pub(crate) struct Inner {
     host_instance_id: InstanceId,
     kernel_instance_id: InstanceId,
     stdio_owner: Mutex<Option<(InstanceId, String)>>,
+    tty_owner: Mutex<Option<(InstanceId, String)>>,
+    tty_hub: TtyHub,
     pub(crate) nodes: RwLock<Vec<Arc<Node>>>,
     graph: Graph,
     layers: Vec<Vec<usize>>,
@@ -490,6 +512,7 @@ pub(crate) struct Inner {
     staged_specs: Mutex<HashMap<String, PluginSpec>>,
     builtin_lifecycle_slot: OnceLock<Arc<InstanceSlot>>,
     builtin_registry_slot: OnceLock<Arc<InstanceSlot>>,
+    builtin_tty_slot: OnceLock<Arc<InstanceSlot>>,
 }
 
 #[derive(Clone)]
@@ -514,6 +537,36 @@ impl Kernel {
 
     pub fn registry(&self) -> &Arc<Registry> {
         &self.inner.registry
+    }
+
+    /// 当前持有 `host.tty` 独占权限的活跃插件名称。
+    pub fn tty_owner(&self) -> Option<String> {
+        self.inner
+            .tty_owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, name)| name.clone())
+    }
+
+    /// 当前宿主记录的终端尺寸。
+    pub fn tty_size(&self) -> TtySize {
+        self.inner.tty_hub.size()
+    }
+
+    /// 通知终端窗口尺寸变化（例如宿主捕获到 `SIGWINCH`），向 `host.tty` 持有插件推送 `resize` 事件。
+    pub fn notify_tty_resize(&self, cols: u16, rows: u16) {
+        self.inner.tty_hub.notify_resize(cols, rows);
+    }
+
+    /// 向 `host.tty` 持有插件转发终端中断信号（例如 `SIGINT` / Ctrl-C）。
+    pub fn notify_tty_interrupt(&self) {
+        self.inner.tty_hub.notify_event(TtyEvent::Interrupt);
+    }
+
+    /// 向 `host.tty` 持有插件转发终端挂断信号（例如 `SIGHUP`）。
+    pub fn notify_tty_hangup(&self) {
+        self.inner.tty_hub.notify_event(TtyEvent::Hangup);
     }
 
     /// 预登记一个运行期可按 `locator` 动态安装或热升级的 [`PluginSpec`]（供嵌入式宿主与测试使用）。
@@ -1833,6 +1886,7 @@ impl Inner {
         {
             self.node(new_node).runtime.lock().unwrap().retired = true;
             self.unload_failed(new_node);
+            let _ = self.try_acquire_stdio_allowing(old_node, None);
             return Err(ZpfError::new(
                 ErrorCode::PluginFault,
                 format!("无状态热升级失败（旧实例保持继续服务）: {reason}"),
@@ -1842,6 +1896,7 @@ impl Inner {
         if !self.activate(new_node) {
             self.node(new_node).runtime.lock().unwrap().retired = true;
             self.unload_failed(new_node);
+            let _ = self.try_acquire_stdio_allowing(old_node, None);
             return Err(ZpfError::new(
                 ErrorCode::PluginFault,
                 "无状态热升级新实例激活后立即发生故障（旧实例保持继续服务）",
@@ -1877,6 +1932,7 @@ impl Inner {
             Err(reason) => {
                 self.node(new_node).runtime.lock().unwrap().retired = true;
                 self.unload_failed(new_node);
+                let _ = self.try_acquire_stdio_allowing(old_node, None);
                 return Err(ZpfError::new(
                     ErrorCode::PluginFault,
                     format!("插件 `{plugin_name}` 有状态升级在装入/init 阶段失败: {reason}"),
@@ -1921,6 +1977,7 @@ impl Inner {
             self.fail(new_node, why.clone());
             self.node(new_node).runtime.lock().unwrap().retired = true;
             self.unload_failed(new_node);
+            let _ = self.try_acquire_stdio_allowing(old_node, None);
             Err(ZpfError::new(
                 ErrorCode::PluginFault,
                 format!("插件 `{plugin_name}` 有状态升级失败并已回滚到旧版本: {why}"),
@@ -2176,6 +2233,7 @@ impl Inner {
                 self.registry.clone(),
                 self.router.clone(),
             )
+            .with_permissions_override(n.pending_grants.lock().unwrap().clone())
             .with_kernel_permissions(n.kernel_perms)
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
@@ -2247,26 +2305,26 @@ impl Inner {
 
         // 支持 TOML 文本字节或 CBOR Map 编码的新授权表（ADR-016）
         let new_grants_table = parse_grants_payload(&grants_bytes)?;
-        let caller_perms = KernelPermissions {
-            kernel_manage: true,
-            ..Default::default()
-        };
-        acl::check_update_grants(
-            caller_name,
-            caller_perms,
-            &target_node.manifest,
-            &new_grants_table,
-        )?;
 
-        let (config_dir, data_dir, workspace) = {
+        let (config_dir, data_dir, workspace, publisher_trust) = {
             let guard = self.install_ctx.lock().unwrap();
             match guard.as_ref() {
-                Some(ctx) => (
-                    ctx.config_dir.clone(),
-                    ctx.profile.app.data_dir.clone(),
-                    ctx.profile.app.workspace.clone(),
-                ),
-                None => (PathBuf::from("."), None, None),
+                Some(ctx) => {
+                    let pub_key = target_node.manifest.plugin.publisher.as_str();
+                    let trust = ctx
+                        .profile
+                        .publishers
+                        .values()
+                        .find(|e| e.key == pub_key)
+                        .and_then(|e| e.trust.clone());
+                    (
+                        ctx.config_dir.clone(),
+                        ctx.profile.app.data_dir.clone(),
+                        ctx.profile.app.workspace.clone(),
+                        trust,
+                    )
+                }
+                None => (PathBuf::from("."), None, None, None),
             }
         };
         let paths = paths_for(
@@ -2277,6 +2335,23 @@ impl Inner {
         )
         .map_err(|m| ZpfError::new(ErrorCode::InvalidArgument, m))?;
 
+        let caller_perms = KernelPermissions {
+            kernel_manage: true,
+            ..Default::default()
+        };
+        if let Err(err) = acl::check_update_grants_with_context(
+            caller_name,
+            caller_perms,
+            &target_node.manifest,
+            &new_grants_table,
+            Some(&paths),
+            publisher_trust.as_deref(),
+            acl::detect_host_proc_enforcement(),
+        ) {
+            self.emit_audit(AuditEvent::AclDenied(err.message.clone()));
+            return Err(err);
+        }
+
         let (effective_toml, warnings) = effective_permissions_toml(
             &target_node.manifest.permissions,
             &new_grants_table,
@@ -2285,30 +2360,39 @@ impl Inner {
         for w in warnings {
             tracing::warn!(plugin = %target_node.manifest.identity(), "{w}");
         }
-        let effective_bytes = Bytes::from(effective_toml);
+        let effective_bytes = Bytes::from(effective_toml.clone());
+
+        let is_inproc_native = target_node.manifest.runtime.loader == LoaderKind::Native;
+        let fallback_outcome = if is_inproc_native {
+            // ADR-016 第 2 节：进程内 native 权限为“仅声明”，未实现 update_grants 入口时只更新内核记录并返回 Applied
+            GrantOutcome::Applied
+        } else {
+            GrantOutcome::RestartRequired
+        };
 
         let slot = target_node.runtime.lock().unwrap().slot.clone();
         let outcome = match slot.as_deref().and_then(InstanceSlot::instance) {
             Some(inst) => match inst.update_grants(effective_bytes.clone()) {
-                Some(Ok(())) => {
+                Some(Ok(out)) => {
                     *target_node.pending_grants.lock().unwrap() = Some(effective_bytes);
-                    GrantOutcome::Applied
+                    out
                 }
                 Some(Err(e)) => return Err(e),
                 None => {
                     *target_node.pending_grants.lock().unwrap() = Some(effective_bytes);
-                    GrantOutcome::RestartRequired
+                    fallback_outcome
                 }
             },
             None => {
                 *target_node.pending_grants.lock().unwrap() = Some(effective_bytes);
-                GrantOutcome::RestartRequired
+                fallback_outcome
             }
         };
 
         self.emit_audit(AuditEvent::GrantsUpdated(format!(
-            "caller={caller_name} plugin={} outcome={outcome:?}",
-            target_node.manifest.plugin.name
+            "caller={caller_name} plugin={} outcome={outcome:?} effective_len={}",
+            target_node.manifest.plugin.name,
+            effective_toml.len()
         )));
         Ok(outcome)
     }
@@ -2491,7 +2575,19 @@ impl Inner {
         true
     }
 
-    /// 抢占 `host.stdio` 全局独占权限（07 章第 3.2 节）。同一实例重复获取幂等成功；被其他活跃实例持有时失败。
+    pub(crate) fn tty_hub(&self) -> &TtyHub {
+        &self.tty_hub
+    }
+
+    pub(crate) fn is_tty_owner_plugin(&self, plugin_name: &str) -> bool {
+        self.tty_owner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, holder)| holder == plugin_name)
+    }
+
+    /// 抢占 `host.stdio` 与 `host.tty` 全局独占权限（07 章第 3.2 节）。同一实例重复获取幂等成功；被其他活跃实例持有时失败。
     fn try_acquire_stdio(&self, node: usize) -> std::result::Result<(), String> {
         self.try_acquire_stdio_allowing(node, None)
     }
@@ -2502,31 +2598,70 @@ impl Inner {
         allow_takeover_from: Option<InstanceId>,
     ) -> std::result::Result<(), String> {
         let n = self.node(node);
-        if !n.kernel_perms.host_stdio {
-            return Ok(());
-        }
         let inst_id = n.instance_id();
-        let mut guard = self.stdio_owner.lock().unwrap();
-        match guard.as_ref() {
-            None => {
-                *guard = Some((inst_id, n.manifest.plugin.name.clone()));
-                Ok(())
+        let mut acquired_stdio_now = false;
+
+        if n.kernel_perms.host_stdio {
+            let mut guard = self.stdio_owner.lock().unwrap();
+            match guard.as_ref() {
+                None => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                    acquired_stdio_now = true;
+                }
+                Some((id, _)) if *id == inst_id => {}
+                Some((id, _)) if Some(*id) == allow_takeover_from => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                    acquired_stdio_now = true;
+                }
+                Some((_, holder)) => {
+                    return Err(format!(
+                        "PermissionDenied: 全局独占权限 `host.stdio` 已被活跃插件 `{holder}` 持有"
+                    ));
+                }
             }
-            Some((id, _)) if *id == inst_id => Ok(()),
-            Some((id, _)) if Some(*id) == allow_takeover_from => {
-                *guard = Some((inst_id, n.manifest.plugin.name.clone()));
-                Ok(())
-            }
-            Some((_, holder)) => Err(format!(
-                "PermissionDenied: 全局独占权限 `host.stdio` 已被活跃插件 `{holder}` 持有"
-            )),
         }
+
+        if n.kernel_perms.host_tty {
+            let mut guard = self.tty_owner.lock().unwrap();
+            match guard.as_ref() {
+                None => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                }
+                Some((id, _)) if *id == inst_id => {}
+                Some((id, _)) if Some(*id) == allow_takeover_from => {
+                    *guard = Some((inst_id, n.manifest.plugin.name.clone()));
+                }
+                Some((_, holder)) => {
+                    let holder_name = holder.clone();
+                    drop(guard);
+                    if acquired_stdio_now {
+                        let mut sguard = self.stdio_owner.lock().unwrap();
+                        if sguard.as_ref().is_some_and(|(id, _)| *id == inst_id) {
+                            *sguard = None;
+                        }
+                    }
+                    return Err(format!(
+                        "PermissionDenied: 全局独占权限 `host.tty` 已被活跃插件 `{holder_name}` 持有"
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn release_stdio(&self, instance_id: InstanceId) {
-        let mut guard = self.stdio_owner.lock().unwrap();
-        if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
-            *guard = None;
+        {
+            let mut guard = self.stdio_owner.lock().unwrap();
+            if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
+                *guard = None;
+            }
+        }
+        {
+            let mut guard = self.tty_owner.lock().unwrap();
+            if guard.as_ref().is_some_and(|(id, _)| *id == instance_id) {
+                *guard = None;
+            }
         }
     }
 
@@ -2831,6 +2966,7 @@ impl Inner {
             self.registry.clone(),
             self.router.clone(),
         )
+        .with_permissions_override(n.pending_grants.lock().unwrap().clone())
         .with_kernel_permissions(n.kernel_perms)
         .with_contracts(self.contracts.clone())
         .with_loaders(self.loaders.clone());

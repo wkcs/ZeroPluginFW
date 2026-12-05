@@ -146,7 +146,7 @@ impl ZBytes {
         if self.len == 0 {
             &[]
         } else {
-            core::slice::from_raw_parts(self.ptr, self.len)
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
 
@@ -162,7 +162,7 @@ impl ZBytes {
         // 先置空再回调，即使回调重入或 panic 也不会二次释放。
         *self = ZBytes::EMPTY;
         if let Some(f) = release {
-            f(owner);
+            unsafe { f(owner) };
         }
     }
 }
@@ -372,28 +372,30 @@ impl ZInstanceVTable {
     /// 调用方须保证 `ptr` 非空、对齐合法，且至少可读首字段 `size: usize`；
     /// 当 `size >= Self::MIN_SIZE` 时，`ptr` 指向的内存至少包含 `size.min(core::mem::size_of::<Self>())` 字节的有效初始化字段。
     pub unsafe fn read_compat(ptr: *const Self) -> Result<Self, usize> {
-        let size = core::ptr::addr_of!((*ptr).size).read();
-        if size < Self::MIN_SIZE {
-            return Err(size);
+        unsafe {
+            let size = core::ptr::addr_of!((*ptr).size).read();
+            if size < Self::MIN_SIZE {
+                return Err(size);
+            }
+            let update_grants = if size >= core::mem::size_of::<Self>() {
+                core::ptr::addr_of!((*ptr).update_grants).read()
+            } else {
+                None
+            };
+            Ok(Self {
+                size,
+                init: core::ptr::addr_of!((*ptr).init).read(),
+                start: core::ptr::addr_of!((*ptr).start).read(),
+                stop: core::ptr::addr_of!((*ptr).stop).read(),
+                invoke: core::ptr::addr_of!((*ptr).invoke).read(),
+                cancel: core::ptr::addr_of!((*ptr).cancel).read(),
+                stream_open: core::ptr::addr_of!((*ptr).stream_open).read(),
+                stream_frame: core::ptr::addr_of!((*ptr).stream_frame).read(),
+                stream_grant: core::ptr::addr_of!((*ptr).stream_grant).read(),
+                destroy: core::ptr::addr_of!((*ptr).destroy).read(),
+                update_grants,
+            })
         }
-        let update_grants = if size >= core::mem::size_of::<Self>() {
-            core::ptr::addr_of!((*ptr).update_grants).read()
-        } else {
-            None
-        };
-        Ok(Self {
-            size,
-            init: core::ptr::addr_of!((*ptr).init).read(),
-            start: core::ptr::addr_of!((*ptr).start).read(),
-            stop: core::ptr::addr_of!((*ptr).stop).read(),
-            invoke: core::ptr::addr_of!((*ptr).invoke).read(),
-            cancel: core::ptr::addr_of!((*ptr).cancel).read(),
-            stream_open: core::ptr::addr_of!((*ptr).stream_open).read(),
-            stream_frame: core::ptr::addr_of!((*ptr).stream_frame).read(),
-            stream_grant: core::ptr::addr_of!((*ptr).stream_grant).read(),
-            destroy: core::ptr::addr_of!((*ptr).destroy).read(),
-            update_grants,
-        })
     }
 }
 

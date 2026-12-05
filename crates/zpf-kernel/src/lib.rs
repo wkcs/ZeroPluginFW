@@ -28,6 +28,7 @@ pub mod slot;
 pub mod source;
 pub mod state;
 pub mod stream;
+pub mod tty_svc;
 
 pub use contract::{ContractRegistry, ContractVerdict, NoContracts, ProviderContract};
 

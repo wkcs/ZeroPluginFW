@@ -39,12 +39,15 @@ zpf-pack.workspace = true
 zpf-plan.workspace = true
 zpf-source-git.workspace = true
 zpf-source-http.workspace = true
+zpf-config = { path = "../../plugins/zpf.config" }
+zpf-event = { path = "../../plugins/zpf.event" }
+zpf-log = { path = "../../plugins/zpf.log" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tar.workspace = true
 zpf-conformance = { path = "../zpf-conformance" }
 zpf-contract.workspace = true
 zstd.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true

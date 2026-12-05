@@ -349,25 +349,43 @@ interface = "demo.worker/job@1.0.0"
         "watch 流应收到 demo.worker -> active 事件"
     );
 
-    // 验证 audit 流收到 management-op 事件帧
-    let Some(Frame::Data(audit_bytes)) =
-        tokio::time::timeout(Duration::from_secs(2), audit_stream.rx.recv())
-            .await
-            .unwrap()
-    else {
-        panic!("audit 流应收到 management-op 帧");
-    };
-    let CValue::Map(audit_variant) = decode_cbor(&audit_bytes) else {
-        panic!("audit-event 应为单键 Map");
-    };
-    assert_eq!(audit_variant.len(), 1);
-    let (CValue::Text(case), CValue::Text(detail)) = &audit_variant[0] else {
-        panic!("audit-event 键值应为字符串");
-    };
-    assert_eq!(case, "management-op");
+    // 验证 audit 流先后收到观察者越权的 acl-denied 事件与管理员的 management-op 事件帧
+    let mut saw_acl_denied = false;
+    let mut saw_mgmt_op = false;
+    for _ in 0..2 {
+        let Some(Frame::Data(audit_bytes)) =
+            tokio::time::timeout(Duration::from_secs(2), audit_stream.rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("audit 流应收到审计事件帧");
+        };
+        audit_stream.rx.grant(1);
+        let CValue::Map(audit_variant) = decode_cbor(&audit_bytes) else {
+            panic!("audit-event 应为单键 Map");
+        };
+        assert_eq!(audit_variant.len(), 1);
+        let (CValue::Text(case), CValue::Text(detail)) = &audit_variant[0] else {
+            panic!("audit-event 键值应为字符串");
+        };
+        match case.as_str() {
+            "acl-denied" => {
+                assert!(detail.contains("demo.observer"), "{detail}");
+                saw_acl_denied = true;
+            }
+            "management-op" => {
+                assert!(
+                    detail.contains("caller=demo.admin") && detail.contains("op=install"),
+                    "{detail}"
+                );
+                saw_mgmt_op = true;
+            }
+            other => panic!("意外的审计事件分支: {other}"),
+        }
+    }
     assert!(
-        detail.contains("caller=demo.admin") && detail.contains("op=install"),
-        "{detail}"
+        saw_acl_denied && saw_mgmt_op,
+        "audit 流应同时收到 acl-denied 与 management-op"
     );
 
     drop(watch_stream);

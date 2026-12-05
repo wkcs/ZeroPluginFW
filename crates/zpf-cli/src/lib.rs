@@ -343,7 +343,10 @@ pub(crate) fn app_boot(app: &Path) -> Boot {
         .static_plugin(&zpf_loader_js::PLUGIN)
         .static_plugin(&zpf_loader_exec::PLUGIN)
         .static_plugin(&zpf_source_http::PLUGIN)
-        .static_plugin(&zpf_source_git::PLUGIN);
+        .static_plugin(&zpf_source_git::PLUGIN)
+        .static_plugin(&zpf_log::PLUGIN)
+        .static_plugin(&zpf_config::PLUGIN)
+        .static_plugin(&zpf_event::PLUGIN);
     match load_contracts(app) {
         Some(registry) => boot.contracts(registry),
         None => boot,
@@ -382,6 +385,45 @@ pub(crate) fn write_line(out: &SharedWriter, line: &str) {
     let _ = guard.flush();
 }
 
+#[cfg(unix)]
+fn query_terminal_winsize() -> Option<(u16, u16)> {
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return Some((ws.ws_col, ws.ws_row));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn spawn_sigwinch_forwarder(
+    kernel: zpf_kernel::kernel::Kernel,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    if let Some((cols, rows)) = query_terminal_winsize() {
+        kernel.notify_tty_resize(cols, rows);
+    }
+    let mut sig = signal(SignalKind::window_change()).ok()?;
+    Some(tokio::spawn(async move {
+        while sig.recv().await.is_some() {
+            if let Some((cols, rows)) = query_terminal_winsize() {
+                kernel.notify_tty_resize(cols, rows);
+            }
+        }
+    }))
+}
+
+#[cfg(not(unix))]
+fn spawn_sigwinch_forwarder(
+    _kernel: zpf_kernel::kernel::Kernel,
+) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
 /// 运行一个应用：构建、启动、等待 `shutdown` 完成、停止、打印最终状态。
 ///
 /// - 引导失败返回 [`BootError`]，不打印任何事件；
@@ -396,6 +438,7 @@ pub async fn execute(
     shutdown: impl Future<Output = ()>,
 ) -> Result<Outcome, BootError> {
     let kernel = boot.build()?;
+    let winch_task = spawn_sigwinch_forwarder(kernel.clone());
 
     let (flush_tx, flush_rx) = oneshot::channel::<()>();
     let printer = tokio::spawn(print_events(kernel.subscribe(), out.clone(), flush_rx));
@@ -426,6 +469,9 @@ pub async fn execute(
         shutdown.await;
     }
 
+    if let Some(t) = winch_task {
+        t.abort();
+    }
     kernel.shutdown().await;
 
     // 通知打印任务：把已经发出的事件打印完再结束，保证事件行都排在状态行之前
