@@ -102,10 +102,22 @@ impl PluginInstaller {
         let target_key = if lock.plugins.contains_key(key_or_name) {
             Some(key_or_name.to_string())
         } else {
-            lock.plugins
+            let matches: Vec<String> = lock
+                .plugins
                 .iter()
-                .find(|(_, v)| v.name == key_or_name)
+                .filter(|(_, v)| v.name == key_or_name)
                 .map(|(k, _)| k.clone())
+                .collect();
+            match matches.len() {
+                0 => None,
+                1 => matches.into_iter().next(),
+                _ => {
+                    return Err(InstallError::Manifest(format!(
+                        "存在多个来源的同名插件 `{key_or_name}`（{}），请改用完整 origin 执行卸载",
+                        matches.join("、")
+                    )));
+                }
+            }
         };
         let Some(key) = target_key else {
             return Ok(false);
@@ -324,6 +336,30 @@ impl PluginInstaller {
         let slug = slugify_plugin_name(&loaded.manifest.plugin.name);
         let origin_tag = &blake3::hash(canonical_origin.as_bytes()).to_hex()[..8];
         let install_dir_rel = format!("{slug}-{origin_tag}");
+        lockfile::validate_install_dir_rel(&install_dir_rel)
+            .map_err(|e| InstallError::UnsafeArchive(e.to_string()))?;
+
+        // 在落盘替换前加载并校验锁文件，确保损坏锁文件 fail-fast 且避免同键/同目录碰撞覆写
+        let mut lock = PluginsLockFile::load_or_default(&self.lock_path())?;
+        if let Some(existing) = lock.plugins.get(&canonical_origin) {
+            if existing.name != loaded.manifest.plugin.name {
+                return Err(InstallError::Manifest(format!(
+                    "来源键 `{canonical_origin}` 已安装插件 `{}`，拒绝被 `{}` 静默覆盖",
+                    existing.name, loaded.manifest.plugin.name
+                )));
+            }
+        }
+        if let Some((other_origin, other_entry)) = lock
+            .plugins
+            .iter()
+            .find(|(k, v)| *k != &canonical_origin && v.install_dir_rel == install_dir_rel)
+        {
+            return Err(InstallError::Manifest(format!(
+                "安装目录 `{install_dir_rel}` 已被来源 `{other_origin}`（插件 `{}`）占用，拒绝覆盖",
+                other_entry.name
+            )));
+        }
+
         let target_dir = self.plugins_dir.join(&install_dir_rel);
         staging::atomic_install_dir(&staging_dir, &target_dir)?;
 
@@ -342,7 +378,6 @@ impl PluginInstaller {
             granted_permissions: loaded.manifest.permissions,
         };
 
-        let mut lock = PluginsLockFile::load_or_default(&self.lock_path())?;
         lock.plugins.insert(canonical_origin, entry.clone());
         lock.save(&self.lock_path())?;
         Ok(entry)
@@ -672,5 +707,179 @@ mod tests {
             assert!(matches!(err_sym, InstallError::UnsafeArchive(_)));
             assert!(outside.join("secret.txt").is_file(), "绝不得穿透符号链接删除目标");
         }
+    }
+
+    fn build_signed_zpk_with_signer(
+        signer: &LocalKeySigner,
+        plugin_name: &str,
+        version: &str,
+    ) -> Vec<u8> {
+        let publisher = signer.public_key().to_string();
+        let pkg_dir = tempdir().unwrap();
+        fs::create_dir_all(pkg_dir.path().join("artifacts")).unwrap();
+        fs::write(
+            pkg_dir.path().join("artifacts/plugin.wasm"),
+            b"\0asm\x01\0\0\0",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.path().join("zpf.toml"),
+            format!(
+                "schema = 2\n\n[plugin]\nname = {plugin_name:?}\nversion = {version:?}\npublisher = {publisher:?}\n\n\
+                 [runtime]\nloader = \"wasm\"\nentry = \"artifacts/plugin.wasm\"\n"
+            ),
+        )
+        .unwrap();
+        let (raw_zpk, _) = build_deterministic_zpk_bytes(pkg_dir.path(), 3, None).unwrap();
+        let out_dir = tempdir().unwrap();
+        let zpk_path = out_dir.path().join("plugin.zpk");
+        fs::write(&zpk_path, &raw_zpk).unwrap();
+        sign_zpk_in_place(&zpk_path, signer, ROLE_PUBLISHER, "2026-12-04T00:00:00Z", 3).unwrap();
+        fs::read(&zpk_path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prevents_same_publisher_lock_key_collision_without_overwriting() {
+        let signer = LocalKeySigner::ephemeral();
+        let publisher = signer.public_key().to_string();
+        let mut store = TrustStore::default();
+        store.publishers.insert(
+            "shared-pub".into(),
+            TrustedPublisher {
+                key: publisher.clone(),
+                trust: PackTrustLevel::Sandboxed,
+                note: None,
+                recovery_keys: Vec::new(),
+            },
+        );
+        let url_a = "https://releases.example.test/a.zpk";
+        let url_b = "https://releases.example.test/b.zpk";
+        let http = Arc::new(MapHttp(HashMap::from([
+            (url_a.into(), build_signed_zpk_with_signer(&signer, "@org/a", "1.0.0")),
+            (url_b.into(), build_signed_zpk_with_signer(&signer, "@org/b", "1.0.0")),
+        ])));
+
+        let tmp = tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let installer = PluginInstaller::new(
+            &plugins_dir,
+            SecurityPolicy::permissive_default(),
+            InstallerConfig::default(),
+        )
+        .with_http(http);
+
+        let entry_a = installer
+            .install(
+                &format!("zpk:{url_a}"),
+                &InstallOptions {
+                    trust_store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry_a.name, "@org/a");
+
+        // 同一发布者签发的另一插件 @org/b 不得静默覆写 @org/a
+        let err = installer
+            .install(
+                &format!("zpk:{url_b}"),
+                &InstallOptions {
+                    trust_store: Some(store),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, InstallError::Manifest(_) | InstallError::SecurityDenied(_)),
+            "同一发布者多插件锁键碰撞应显式报错，实际得到: {err:?}"
+        );
+        let list = installer.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "@org/a");
+        assert!(plugins_dir.join(&entry_a.install_dir_rel).is_dir());
+    }
+
+    #[tokio::test]
+    async fn corrupted_lockfile_fails_before_touching_target_dir() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("demo-plugin");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("package.json"),
+            r#"{"name":"@demo/failfast","version":"0.1.0","main":"index.ts","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(src.join("index.ts"), "export default {}").unwrap();
+
+        let plugins_dir = tmp.path().join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::write(plugins_dir.join("plugins.lock.json"), "{broken-json").unwrap();
+
+        let installer = PluginInstaller::new(
+            &plugins_dir,
+            SecurityPolicy::permissive_default(),
+            InstallerConfig::default(),
+        );
+        let err = installer
+            .install(&format!("dir:{}", src.display()), &InstallOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallError::Manifest(_)));
+
+        // 目标插件目录不得被创建
+        let installed_dirs: Vec<_> = fs::read_dir(&plugins_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name != "plugins.lock.json" && name != ".staging"
+            })
+            .collect();
+        assert!(
+            installed_dirs.is_empty(),
+            "锁文件损坏时绝不得先写入目标目录: {installed_dirs:?}"
+        );
+    }
+
+    #[test]
+    fn remove_rejects_ambiguous_plugin_name_across_origins() {
+        let tmp = tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        let installer = PluginInstaller::new(
+            &plugins_dir,
+            SecurityPolicy::permissive_default(),
+            InstallerConfig::default(),
+        );
+
+        let mut lock = PluginsLockFile::default();
+        for (origin, rel) in [("local:a", "dup-a"), ("local:b", "dup-b")] {
+            lock.plugins.insert(
+                origin.into(),
+                LockedPluginEntry {
+                    origin: origin.into(),
+                    name: "@demo/dup".into(),
+                    version: "0.1.0".into(),
+                    spec: format!("dir:/tmp/{rel}"),
+                    resolved: format!("/tmp/{rel}"),
+                    integrity: None,
+                    content_hash: "blake3:00".into(),
+                    loader: "js".into(),
+                    trust_level: TrustLevel::Community,
+                    install_dir_rel: rel.into(),
+                    granted_permissions: toml::Table::new(),
+                },
+            );
+        }
+        lock.save(&installer.lock_path()).unwrap();
+
+        let err = installer.remove("@demo/dup").unwrap_err();
+        assert!(
+            matches!(err, InstallError::Manifest(_)),
+            "多 origin 同名卸载应拒绝并提示使用完整 origin，实际得到: {err:?}"
+        );
+        assert_eq!(installer.list().unwrap().len(), 2);
     }
 }

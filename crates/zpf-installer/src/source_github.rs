@@ -183,7 +183,7 @@ fn validate_owner_repo(owner: &str, repo: &str) -> Result<()> {
         .map_err(InstallError::InvalidSpec)
 }
 
-/// 校验 GitHub `@ref`：拒空、空白、控制字符、`..`、`\`、`?`、`#`、前导 `-`/`/`、`.`。
+/// 校验 GitHub `@ref`：拒空、空白、控制字符、`..`、`//`、`/./`、`%`、`\`、`?`、`#`、前导 `-`/`/`、`.`。
 fn validate_git_ref(git_ref: &str) -> Result<()> {
     if git_ref.is_empty() {
         return Err(InstallError::InvalidSpec("GitHub @ref 不能为空".into()));
@@ -198,6 +198,9 @@ fn validate_git_ref(git_ref: &str) -> Result<()> {
         )));
     }
     if git_ref.contains("..")
+        || git_ref.contains("//")
+        || git_ref.contains("/./")
+        || git_ref.contains('%')
         || git_ref.contains('\\')
         || git_ref.contains('?')
         || git_ref.contains('#')
@@ -337,6 +340,7 @@ pub async fn fetch_and_stage_github(
     let auth_value = cfg
         .token
         .as_deref()
+        .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(|tok| format!("Bearer {tok}"));
 
@@ -354,7 +358,9 @@ pub async fn fetch_and_stage_github(
         };
         let mut api_headers: Vec<(&str, &str)> = vec![("Accept", "application/vnd.github+json")];
         if let Some(auth) = auth_value.as_deref() {
-            api_headers.push(("Authorization", auth));
+            if api_origin.scheme == "https" {
+                api_headers.push(("Authorization", auth));
+            }
         }
 
         let rel_bytes = match http.get_bytes(&rel_endpoint, &api_headers).await {
@@ -367,25 +373,31 @@ pub async fn fetch_and_stage_github(
             let rel_json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
                 InstallError::Manifest(format!("解析 GitHub Release 响应 JSON 失败: {e}"))
             })?;
-            let opt_asset_url = rel_json
+            let opt_zpk_asset = rel_json
                 .get("assets")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|arr| {
-                    arr.iter().find_map(|a| {
-                        let name = a.get("name")?.as_str()?;
-                        if name.ends_with(".zpk") {
-                            a.get("browser_download_url")?.as_str().map(String::from)
-                        } else {
-                            None
-                        }
+                    arr.iter().find(|a| {
+                        a.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| name.ends_with(".zpk"))
                     })
                 });
 
-            if let Some(raw_asset_url) = opt_asset_url {
-                // 已命中 .zpk 资产：以下任一步骤失败都必须直接返回错误，禁止回退未签名 tarball
+            if let Some(zpk_asset) = opt_zpk_asset {
+                // 已命中 .zpk 资产：缺失/非法下载 URL 或以下任一步骤失败都必须直接报错，禁止回退未签名 tarball
+                let raw_asset_url = zpk_asset
+                    .get("browser_download_url")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        InstallError::Manifest(
+                            "GitHub Release 含 .zpk 资产但缺少有效的 browser_download_url".into(),
+                        )
+                    })?;
                 let (asset_url, asset_origin) = parse_and_validate_http_url(
                     "GitHub Release .zpk URL",
-                    &raw_asset_url,
+                    raw_asset_url,
                     true,
                 )?;
                 if policy.mode == SecurityMode::Strict && trust_store.is_none() {
@@ -396,7 +408,7 @@ pub async fn fetch_and_stage_github(
                 }
                 let mut asset_headers: Vec<(&str, &str)> = Vec::new();
                 if let Some(auth) = auth_value.as_deref() {
-                    if api_origin.same_origin(&asset_origin) {
+                    if asset_origin.scheme == "https" && api_origin.same_origin(&asset_origin) {
                         asset_headers.push(("Authorization", auth));
                     }
                 }
@@ -456,12 +468,24 @@ pub async fn fetch_and_stage_github(
     }
     let tgz_bytes = http.get_bytes(&tarball_url, &tarball_headers).await?;
     let tmp = tempfile::tempdir().map_err(|e| InstallError::io(staging_dir, e))?;
-    unpack_tar_gz_safe(&tgz_bytes, tmp.path(), 1, &ArchiveLimits::default())?;
+    if let Err(e) = unpack_tar_gz_safe(&tgz_bytes, tmp.path(), 1, &ArchiveLimits::default()) {
+        let _ = fs::remove_dir_all(staging_dir);
+        return Err(e);
+    }
     let src_root = match subpath_segments {
-        Some((raw_sub, segments)) => resolve_safe_subpath(tmp.path(), &segments, raw_sub)?,
+        Some((raw_sub, segments)) => match resolve_safe_subpath(tmp.path(), &segments, raw_sub) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_dir_all(staging_dir);
+                return Err(e);
+            }
+        },
         None => tmp.path().to_path_buf(),
     };
-    crate::staging::copy_dir_safe(&src_root, staging_dir)?;
+    if let Err(e) = crate::staging::copy_dir_safe(&src_root, staging_dir) {
+        let _ = fs::remove_dir_all(staging_dir);
+        return Err(e);
+    }
     let loaded = match load_manifest_from_dir(staging_dir, manifest_opts) {
         Ok(m) => m,
         Err(e) => {
@@ -1084,5 +1108,113 @@ mod tests {
         let (_, b) =
             parse_and_validate_http_url("b", "http://[0:0:0:0:0:0:0:1]/y", true).unwrap();
         assert!(a.same_origin(&b));
+    }
+
+    #[tokio::test]
+    async fn api_and_same_origin_asset_never_send_token_over_plain_http() {
+        let (zpk_bytes, _, store) = build_signed_zpk("@alice/plain", "1.0.0");
+        let rel_url = "http://api.example.test/repos/alice/plain/releases/latest";
+        let asset_url = "http://api.example.test/repos/alice/plain/releases/assets/1.zpk";
+        let rel_json = serde_json::json!({
+            "assets": [{ "name": "plain.zpk", "browser_download_url": asset_url }]
+        });
+        let http = RecordingHttp::new(HashMap::from([
+            (rel_url.into(), serde_json::to_vec(&rel_json).unwrap()),
+            (asset_url.into(), zpk_bytes),
+        ]));
+        let cfg = GitHubSourceConfig {
+            api_base: "http://api.example.test".into(),
+            tarball_base: "http://codeload.example.test".into(),
+            token: Some("  ghp_plain_api_secret  ".into()),
+        };
+        let dst = tempdir().unwrap();
+        fetch_and_stage_github(
+            &http,
+            &cfg,
+            "alice",
+            "plain",
+            None,
+            None,
+            dst.path(),
+            &ManifestLoadOptions::default(),
+            &SecurityPolicy::permissive_default(),
+            Some(&store),
+        )
+        .await
+        .unwrap();
+
+        let api_hdrs = http.headers_for(rel_url).unwrap();
+        assert!(
+            !api_hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "非 https 的 api_base 绝不得发送 Authorization 头: {api_hdrs:?}"
+        );
+        let asset_hdrs = http.headers_for(asset_url).unwrap();
+        assert!(
+            !asset_hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "非 https 的同源资产 URL 绝不得发送 Authorization 头: {asset_hdrs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_zpk_missing_or_invalid_download_url_never_falls_back_to_tarball() {
+        let rel_url = "https://api.github.com/repos/alice/rel/releases/tags/v1.0.0";
+        let tarball_url = "https://codeload.github.com/alice/rel/tar.gz/v1.0.0";
+        let pkg = br#"{"name":"@alice/rel","version":"1.0.0","main":"./index.ts","zpf":{"loader":"js"}}"#;
+        let tgz = build_tar_gz(&[
+            ("rel-1.0.0/package.json", pkg),
+            ("rel-1.0.0/index.ts", b"export default {}"),
+        ]);
+
+        for bad_asset in [
+            serde_json::json!({ "name": "demo.zpk" }),
+            serde_json::json!({ "name": "demo.zpk", "browser_download_url": null }),
+            serde_json::json!({ "name": "demo.zpk", "browser_download_url": 123 }),
+            serde_json::json!({ "name": "demo.zpk", "browser_download_url": "" }),
+            serde_json::json!({ "name": "demo.zpk", "browser_download_url": "ftp://evil.example/demo.zpk" }),
+        ] {
+            let rel_json = serde_json::json!({ "assets": [bad_asset] });
+            let http = RecordingHttp::new(HashMap::from([
+                (rel_url.into(), serde_json::to_vec(&rel_json).unwrap()),
+                (tarball_url.into(), tgz.clone()),
+            ]));
+            let dst = tempdir().unwrap();
+            let err = fetch_and_stage_github(
+                &http,
+                &GitHubSourceConfig::default(),
+                "alice",
+                "rel",
+                Some("v1.0.0"),
+                None,
+                dst.path(),
+                &ManifestLoadOptions::default(),
+                &SecurityPolicy::permissive_default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, InstallError::Manifest(_) | InstallError::InvalidSpec(_)),
+                "缺少或非法 browser_download_url 应报错，实际得到: {err:?}"
+            );
+            assert!(
+                !http.requested_urls().contains(&tarball_url.to_string()),
+                "命中 .zpk 资产但下载 URL 异常时绝不得回退 tarball"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_git_ref_rejects_double_slash_dot_segment_and_percent() {
+        for bad_ref in ["feature//x", "feature/./x", "v1%2f2", "a%2e%2eb"] {
+            let err = validate_git_ref(bad_ref).unwrap_err();
+            assert!(
+                matches!(err, InstallError::InvalidSpec(_)),
+                "应拒绝非法 git_ref `{bad_ref}`，实际得到: {err:?}"
+            );
+        }
     }
 }
