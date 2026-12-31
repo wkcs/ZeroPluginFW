@@ -49,7 +49,7 @@ impl Default for PluginsLockFile {
 ///
 /// 拒绝空路径、`\0`、`\`、绝对路径、尾随 `/`、空段（`//`）、`.`、`..` 及盘符前缀，
 /// 防止恶意锁文件引发目录越界或符号链接绕过。
-fn validate_install_dir_rel(rel: &str) -> Result<Vec<String>> {
+pub(crate) fn validate_install_dir_rel(rel: &str) -> Result<Vec<String>> {
     if rel.is_empty() || rel.contains('\0') {
         return Err(InstallError::SecurityDenied(format!(
             "锁文件 installDirRel 无效: `{rel}`"
