@@ -53,21 +53,115 @@ fn validate_safe_subpath(sub: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn split_pkg_and_version(value: &str) -> (&str, Option<String>) {
+fn validate_safe_git_ref(gr: &str) -> Result<String> {
+    if gr.is_empty() {
+        return Err(InstallError::InvalidSpec("GitHub @ref 不能为空".into()));
+    }
+    if gr.starts_with('-') || gr.starts_with('/') {
+        return Err(InstallError::InvalidSpec(format!(
+            "GitHub @ref 不能以 `-` 或 `/` 开头: `{gr}`"
+        )));
+    }
+    if gr.contains("..") || gr.contains('\\') || gr.contains('?') || gr.contains('#') {
+        return Err(InstallError::InvalidSpec(format!(
+            "GitHub @ref 包含非法路径或注入字符: `{gr}`"
+        )));
+    }
+    if gr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(InstallError::InvalidSpec(format!(
+            "GitHub @ref 不能包含空白或控制字符: `{gr}`"
+        )));
+    }
+    Ok(gr.to_string())
+}
+
+fn validate_safe_version_req(ver: &str) -> Result<String> {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return Err(InstallError::InvalidSpec("版本约束不能为空".into()));
+    }
+    if trimmed.starts_with('-') {
+        return Err(InstallError::InvalidSpec(format!(
+            "版本约束不能以 `-` 开头: `{ver}`"
+        )));
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(InstallError::InvalidSpec(format!(
+            "版本约束包含非法路径或注入字符: `{ver}`"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(InstallError::InvalidSpec(format!(
+            "版本约束包含控制字符: `{ver}`"
+        )));
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '^' | '~' | '>' | '<' | '=' | ',' | '*' | ' ' | '.' | '-' | '+')
+    }) {
+        return Err(InstallError::InvalidSpec(format!(
+            "版本约束包含非法字符: `{ver}`"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_zpk_url(raw_url: &str) -> Result<String> {
+    let u = raw_url.trim();
+    let after_scheme = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .ok_or_else(|| {
+            InstallError::InvalidSpec(format!("`zpk:` 仅支持 http:// 或 https:// URL: `{u}`"))
+        })?;
+    if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(InstallError::InvalidSpec(format!(
+            "`zpk:` URL 不能包含空白或控制字符: `{u}`"
+        )));
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(InstallError::InvalidSpec(format!(
+            "`zpk:` URL 缺少有效主机名: `{u}`"
+        )));
+    }
+    Ok(u.to_string())
+}
+
+fn normalize_dir_path(raw_path: &str) -> PathBuf {
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() && raw_path.starts_with('/') {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn split_pkg_and_version(value: &str) -> Result<(&str, Option<String>)> {
     // 处理 scoped npm 包 `@scope/pkg@^1.0`：跳过前导 `@` 再从右侧找版本分隔符
     let search_start = if value.starts_with('@') { 1 } else { 0 };
     if let Some(rel_idx) = value[search_start..].rfind('@') {
         let idx = search_start + rel_idx;
         let name = &value[..idx];
-        let ver = value[idx + 1..].trim();
-        let ver_opt = if ver.is_empty() {
-            None
-        } else {
-            Some(ver.to_string())
-        };
-        (name, ver_opt)
+        let ver = &value[idx + 1..];
+        let validated = validate_safe_version_req(ver)?;
+        Ok((name, Some(validated)))
     } else {
-        (value, None)
+        Ok((value, None))
     }
 }
 
@@ -106,25 +200,26 @@ impl InstallSpec {
                 return Err(InstallError::InvalidSpec("`dir:` 路径不能为空".into()));
             }
             return Ok(Self::Dir {
-                path: PathBuf::from(p),
+                path: normalize_dir_path(p),
             });
         }
         if s.starts_with("./") || s.starts_with("../") || s.starts_with('/') {
             return Ok(Self::Dir {
-                path: PathBuf::from(s),
+                path: normalize_dir_path(s),
             });
         }
         if let Some(url) = s.strip_prefix("zpk:") {
-            let u = url.trim();
-            if !u.starts_with("https://") && !u.starts_with("http://") {
-                return Err(InstallError::InvalidSpec(format!(
-                    "`zpk:` 仅支持 http:// 或 https:// URL: `{u}`"
-                )));
-            }
-            return Ok(Self::ZpkUrl { url: u.to_string() });
+            return Ok(Self::ZpkUrl {
+                url: validate_zpk_url(url)?,
+            });
         }
-        if (s.starts_with("https://") || s.starts_with("http://")) && s.ends_with(".zpk") {
-            return Ok(Self::ZpkUrl { url: s.to_string() });
+        if s.starts_with("https://") || s.starts_with("http://") {
+            let path_part = s.split(['?', '#']).next().unwrap_or("");
+            if path_part.ends_with(".zpk") {
+                return Ok(Self::ZpkUrl {
+                    url: validate_zpk_url(s)?,
+                });
+            }
         }
         if let Some(rest) = s.strip_prefix("github:") {
             let (before_sub, subpath) = match rest.split_once('#') {
@@ -132,8 +227,7 @@ impl InstallSpec {
                 None => (rest, None),
             };
             let (repo_part, git_ref) = match before_sub.split_once('@') {
-                Some((r, gr)) if !gr.trim().is_empty() => (r, Some(gr.trim().to_string())),
-                Some((r, _)) => (r, None),
+                Some((r, gr)) => (r, Some(validate_safe_git_ref(gr)?)),
                 None => (before_sub, None),
             };
             let origin_str = format!("github:{repo_part}");
@@ -152,7 +246,7 @@ impl InstallSpec {
         }
         if let Some((scheme, value)) = s.split_once(':') {
             if scheme == "npm" || scheme.starts_with("npm+") {
-                let (pkg, version_req) = split_pkg_and_version(value.trim());
+                let (pkg, version_req) = split_pkg_and_version(value.trim())?;
                 let origin_str = format!("{scheme}:{pkg}");
                 let parsed = PluginOrigin::parse(&origin_str).map_err(InstallError::InvalidSpec)?;
                 let PluginOrigin::Npm { registry, package } = parsed else {
@@ -165,7 +259,7 @@ impl InstallSpec {
                 });
             }
             if scheme == "cargo" || scheme.starts_with("cargo+") {
-                let (crate_name, version_req) = split_pkg_and_version(value.trim());
+                let (crate_name, version_req) = split_pkg_and_version(value.trim())?;
                 let origin_str = format!("{scheme}:{crate_name}");
                 let parsed = PluginOrigin::parse(&origin_str).map_err(InstallError::InvalidSpec)?;
                 let PluginOrigin::Cargo {
@@ -214,9 +308,16 @@ impl InstallSpec {
                     id: format!("zpk-{}", &hash[..12]),
                 }
             }
-            Self::Dir { path } => PluginOrigin::Local {
-                id: sanitize_local_id(path),
-            },
+            Self::Dir { path } => {
+                let raw = path.to_string_lossy();
+                let normalized_path = normalize_dir_path(&raw);
+                let normalized_str = normalized_path.to_string_lossy();
+                let sanitized = sanitize_local_id(&normalized_path);
+                let hash = blake3::hash(normalized_str.as_bytes()).to_hex();
+                PluginOrigin::Local {
+                    id: format!("{sanitized}-{}", &hash[..8]),
+                }
+            }
         }
     }
 
@@ -224,7 +325,11 @@ impl InstallSpec {
     pub fn source_key(&self) -> String {
         match self {
             Self::ZpkUrl { url } => format!("zpk+{url}"),
-            Self::Dir { path } => format!("dir:{}", path.display()),
+            Self::Dir { path } => {
+                let raw = path.to_string_lossy();
+                let normalized_path = normalize_dir_path(&raw);
+                format!("dir:{}", normalized_path.display())
+            }
             other => other.derived_origin().to_string(),
         }
     }
@@ -322,5 +427,59 @@ mod tests {
         assert!(InstallSpec::parse("github:alice/..").is_err());
         assert!(InstallSpec::parse("zpk:ftp://bad/a.zpk").is_err());
         assert!(InstallSpec::parse("unknown:foo").is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_git_ref_version_req_empty_at_and_bad_zpk_url() {
+        assert!(InstallSpec::parse("github:alice/repo@../../evil").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@-flag").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@/abs").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@bad ref").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@").is_err());
+
+        assert!(InstallSpec::parse("npm:pkg@../../evil").is_err());
+        assert!(InstallSpec::parse("npm:pkg@-flag").is_err());
+        assert!(InstallSpec::parse("npm:pkg@").is_err());
+        assert!(InstallSpec::parse("cargo:foo@").is_err());
+        assert!(InstallSpec::parse("cargo:foo@1.0;id").is_err());
+
+        assert!(InstallSpec::parse("zpk:https://").is_err());
+        assert!(InstallSpec::parse("zpk:https:///a.zpk").is_err());
+        assert!(InstallSpec::parse("zpk:https://a.com/x y.zpk").is_err());
+
+        assert_eq!(
+            InstallSpec::parse("zpk:https://a.com/x.zpk?sig=1").unwrap(),
+            InstallSpec::ZpkUrl {
+                url: "https://a.com/x.zpk?sig=1".into(),
+            }
+        );
+        assert_eq!(
+            InstallSpec::parse("https://a.com/x.zpk?sig=1").unwrap(),
+            InstallSpec::ZpkUrl {
+                url: "https://a.com/x.zpk?sig=1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn normalizes_dir_trailing_slashes_and_avoids_derived_origin_collision() {
+        let dir_a = InstallSpec::parse("dir:/tmp/a/my-plugin").unwrap();
+        let dir_a_slash = InstallSpec::parse("dir:/tmp/a/my-plugin/").unwrap();
+        let dir_b = InstallSpec::parse("dir:/tmp/b/my-plugin").unwrap();
+
+        assert_eq!(dir_a, dir_a_slash);
+        assert_eq!(dir_a.derived_origin(), dir_a_slash.derived_origin());
+        assert_ne!(dir_a.derived_origin(), dir_b.derived_origin());
+
+        let origin_str = dir_a.derived_origin().to_string();
+        assert!(origin_str.starts_with("local:my-plugin-"));
+        assert!(PluginOrigin::parse(&origin_str).is_ok());
+
+        assert_eq!(
+            InstallSpec::parse("dir:/").unwrap(),
+            InstallSpec::Dir {
+                path: PathBuf::from("/"),
+            }
+        );
     }
 }
