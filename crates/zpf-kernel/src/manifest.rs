@@ -393,14 +393,12 @@ impl Manifest {
             validate_plugin_name_v2(&self.plugin.name).map_err(|m| err("plugin.name", m))?;
             if let Some(origin) = &self.plugin.origin {
                 validate_origin(origin).map_err(|m| err("plugin.origin", m))?;
-                if !self.plugin.publisher.is_empty() {
-                    validate_publisher(&self.plugin.publisher)
-                        .map_err(|m| err("plugin.publisher", m))?;
-                }
-            } else if !self.plugin.publisher.is_empty() {
+            }
+            if !self.plugin.publisher.is_empty() {
                 validate_publisher(&self.plugin.publisher)
                     .map_err(|m| err("plugin.publisher", m))?;
-            } else {
+            }
+            if self.plugin.origin.is_none() && self.plugin.publisher.is_empty() {
                 return Err(err(
                     "plugin.origin",
                     "schema = 2 清单必须指定 plugin.origin 或 plugin.publisher".into(),
@@ -441,6 +439,8 @@ impl Manifest {
             }
         }
 
+        // 规则 3 仅对 schema = 1 强制执行；schema = 2（含 package.json / Cargo.toml 三轨清单）
+        // 允许直接声明宿主预置契约接口（如 `zeroflow.extension/extension@1.0.0`），无需冗余写入 `[contracts]`。
         for (i, p) in self.provides.iter().enumerate() {
             let field = format!("provides[{i}].interface");
             let id = p.id().map_err(|m| err(&field, m))?;

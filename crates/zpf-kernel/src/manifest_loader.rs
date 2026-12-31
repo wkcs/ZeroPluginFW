@@ -8,7 +8,6 @@ use semver::Version;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
-use crate::ids::slugify_plugin_name;
 use crate::manifest::{
     ActivationMode, BundlePluginRef, BundleSection, LifecycleOptions, LoaderKind, Manifest,
     NativeRuntime, PluginSection, Provide, Require, RuntimeSection, SUPPORTED_SCHEMA_V2,
@@ -43,29 +42,66 @@ pub struct LoadedManifest {
     pub prebuilt_url: Option<String>,
 }
 
-fn json_to_toml_value(val: &serde_json::Value) -> Option<toml::Value> {
+/// 按加载器类型推导默认的 `unload_safe`：原生动态库与纯契约包默认不热卸载，其余隔离运行时默认为安全可卸载。
+fn default_unload_safe(loader: LoaderKind) -> bool {
+    !matches!(loader, LoaderKind::Native | LoaderKind::ContractOnly)
+}
+
+/// 将 JSON 值转换为 TOML 值。
+///
+/// TOML 不支持 `null`：对象字段值为 `null` 时按可选缺省字段跳过；
+/// 数组元素遇到 `null` 则直接报错，避免静默删除元素导致索引偏移。
+fn json_to_toml_value(
+    val: &serde_json::Value,
+    file: &str,
+    field: &str,
+) -> Result<Option<toml::Value>, ConfigError> {
     match val {
-        serde_json::Value::Null => None,
-        serde_json::Value::Bool(b) => Some(toml::Value::Boolean(*b)),
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Bool(b) => Ok(Some(toml::Value::Boolean(*b))),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Some(toml::Value::Integer(i))
+                Ok(Some(toml::Value::Integer(i)))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Some(toml::Value::Float(f)))
             } else {
-                n.as_f64().map(toml::Value::Float)
+                Err(ConfigError::new(
+                    file,
+                    field,
+                    format!("数值 `{n}` 无法转换为 TOML 数值"),
+                ))
             }
         }
-        serde_json::Value::String(s) => Some(toml::Value::String(s.clone())),
-        serde_json::Value::Array(arr) => Some(toml::Value::Array(
-            arr.iter().filter_map(json_to_toml_value).collect(),
-        )),
+        serde_json::Value::String(s) => Ok(Some(toml::Value::String(s.clone()))),
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let item_field = format!("{field}[{i}]");
+                let converted = json_to_toml_value(item, file, &item_field)?;
+                let Some(tv) = converted else {
+                    return Err(ConfigError::new(
+                        file,
+                        item_field,
+                        "数组中不允许出现 null 元素",
+                    ));
+                };
+                out.push(tv);
+            }
+            Ok(Some(toml::Value::Array(out)))
+        }
         serde_json::Value::Object(map) => {
             let mut tbl = toml::map::Map::new();
             for (k, v) in map {
-                if let Some(tv) = json_to_toml_value(v) {
+                let child_field = if field.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{field}.{k}")
+                };
+                if let Some(tv) = json_to_toml_value(v, file, &child_field)? {
                     tbl.insert(k.clone(), tv);
                 }
             }
-            Some(toml::Value::Table(tbl))
+            Ok(Some(toml::Value::Table(tbl)))
         }
     }
 }
@@ -86,59 +122,234 @@ fn parse_loader_kind(raw: &str, file: &str) -> Result<LoaderKind, ConfigError> {
     }
 }
 
-fn parse_activation(raw: Option<&str>) -> ActivationMode {
+fn parse_activation_str(raw: &str, file: &str) -> Result<ActivationMode, ConfigError> {
     match raw {
-        Some("lazy") => ActivationMode::Lazy,
-        _ => ActivationMode::Eager,
+        "eager" => Ok(ActivationMode::Eager),
+        "lazy" => Ok(ActivationMode::Lazy),
+        other => Err(ConfigError::new(
+            file,
+            "runtime.lifecycle.activation",
+            format!("未知的激活模式 `{other}`（仅支持 eager / lazy）"),
+        )),
     }
 }
 
-fn parse_provides_json(val: Option<&serde_json::Value>) -> Vec<Provide> {
-    let Some(arr) = val.and_then(serde_json::Value::as_array) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            if let Some(s) = item.as_str() {
-                Some(Provide {
-                    interface: s.to_string(),
-                    attributes: BTreeMap::new(),
-                })
-            } else {
-                let iface = item.get("interface")?.as_str()?.to_string();
-                let mut attrs = BTreeMap::new();
-                if let Some(obj) = item.get("attributes").and_then(serde_json::Value::as_object) {
-                    for (k, v) in obj {
-                        if let Some(vs) = v.as_str() {
-                            attrs.insert(k.clone(), vs.to_string());
-                        }
-                    }
-                }
-                Some(Provide {
-                    interface: iface,
-                    attributes: attrs,
-                })
-            }
-        })
-        .collect()
+fn parse_activation_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<ActivationMode, ConfigError> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(ActivationMode::Eager),
+        Some(serde_json::Value::String(s)) => parse_activation_str(s, file),
+        Some(_) => Err(ConfigError::new(
+            file,
+            "runtime.lifecycle.activation",
+            "activation 字段必须是字符串（eager / lazy）",
+        )),
+    }
 }
 
-fn parse_requires_json(val: Option<&serde_json::Value>) -> Vec<Require> {
-    let Some(arr) = val.and_then(serde_json::Value::as_array) else {
-        return Vec::new();
+fn parse_provides_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<Vec<Provide>, ConfigError> {
+    let arr = match val {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(a)) => a,
+        Some(_) => {
+            return Err(ConfigError::new(
+                file,
+                "provides",
+                "provides 字段必须是数组",
+            ));
+        }
     };
-    arr.iter()
-        .filter_map(|item| {
-            item.as_str().map(|s| Require {
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let field = format!("provides[{i}]");
+        if let Some(s) = item.as_str() {
+            out.push(Provide {
                 interface: s.to_string(),
-                cardinality: Default::default(),
-                min: None,
-                when: Default::default(),
-                selector: None,
-                optional: false,
-            })
-        })
-        .collect()
+                attributes: BTreeMap::new(),
+            });
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            return Err(ConfigError::new(
+                file,
+                field,
+                "provides 条目必须是接口字符串或对象",
+            ));
+        };
+        let iface = obj
+            .get("interface")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                ConfigError::new(
+                    file,
+                    format!("{field}.interface"),
+                    "缺少字符串类型的 interface 字段",
+                )
+            })?
+            .to_string();
+        let mut attrs = BTreeMap::new();
+        match obj.get("attributes") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(attr_map)) => {
+                for (k, v) in attr_map {
+                    let Some(vs) = v.as_str() else {
+                        return Err(ConfigError::new(
+                            file,
+                            format!("{field}.attributes.{k}"),
+                            "属性值必须是字符串",
+                        ));
+                    };
+                    attrs.insert(k.clone(), vs.to_string());
+                }
+            }
+            Some(_) => {
+                return Err(ConfigError::new(
+                    file,
+                    format!("{field}.attributes"),
+                    "attributes 字段必须是对象",
+                ));
+            }
+        }
+        out.push(Provide {
+            interface: iface,
+            attributes: attrs,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_requires_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<Vec<Require>, ConfigError> {
+    let arr = match val {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(a)) => a,
+        Some(_) => {
+            return Err(ConfigError::new(
+                file,
+                "requires",
+                "requires 字段必须是数组",
+            ));
+        }
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(ConfigError::new(
+                file,
+                format!("requires[{i}]"),
+                "requires 条目必须是接口字符串",
+            ));
+        };
+        out.push(Require {
+            interface: s.to_string(),
+            cardinality: Default::default(),
+            min: None,
+            when: Default::default(),
+            selector: None,
+            optional: false,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_bundle_json(val: &serde_json::Value, file: &str) -> Result<BundleSection, ConfigError> {
+    let Some(obj) = val.as_object() else {
+        return Err(ConfigError::new(file, "bundle", "bundle 字段必须是对象"));
+    };
+    let display_name = match obj.get("displayName").or_else(|| obj.get("display_name")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(ConfigError::new(
+                file,
+                "bundle.display_name",
+                "display_name / displayName 必须是字符串",
+            ));
+        }
+    };
+    let plugins = match obj.get("plugins") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let field = format!("bundle.plugins[{i}]");
+                let Some(p_obj) = item.as_object() else {
+                    return Err(ConfigError::new(
+                        file,
+                        field,
+                        "bundle.plugins 条目必须是对象",
+                    ));
+                };
+                let source = p_obj
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            file,
+                            format!("{field}.source"),
+                            "缺少字符串类型的 source 字段",
+                        )
+                    })?
+                    .to_string();
+                let enabled = match p_obj.get("enabled") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(ConfigError::new(
+                            file,
+                            format!("{field}.enabled"),
+                            "enabled 字段必须是布尔值",
+                        ));
+                    }
+                };
+                out.push(BundlePluginRef { source, enabled });
+            }
+            out
+        }
+        Some(_) => {
+            return Err(ConfigError::new(
+                file,
+                "bundle.plugins",
+                "bundle.plugins 必须是数组",
+            ));
+        }
+    };
+    let assets = match obj.get("assets") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(ConfigError::new(
+                        file,
+                        format!("bundle.assets[{i}]"),
+                        "bundle.assets 条目必须是字符串",
+                    ));
+                };
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(ConfigError::new(
+                file,
+                "bundle.assets",
+                "bundle.assets 必须是数组",
+            ));
+        }
+    };
+    Ok(BundleSection {
+        display_name,
+        plugins,
+        assets,
+    })
 }
 
 fn parse_package_json_manifest(
@@ -150,10 +361,14 @@ fn parse_package_json_manifest(
         .map_err(|e| ConfigError::new(&file, "", format!("读取 package.json 失败: {e}")))?;
     let root: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| ConfigError::new(&file, "", format!("解析 package.json 失败: {e}")))?;
-    let meta = opts
+    let (alias, meta_val) = opts
         .package_json_aliases
         .iter()
-        .find_map(|alias| root.get(alias))
+        .find_map(|alias| {
+            root.get(alias)
+                .filter(|v| !v.is_null())
+                .map(|v| (alias.as_str(), v))
+        })
         .ok_or_else(|| {
             ConfigError::new(
                 &file,
@@ -164,6 +379,13 @@ fn parse_package_json_manifest(
                 ),
             )
         })?;
+    let Some(meta) = meta_val.as_object() else {
+        return Err(ConfigError::new(
+            &file,
+            alias,
+            "package.json 插件元数据字段必须是对象",
+        ));
+    };
 
     let name = root
         .get("name")
@@ -188,48 +410,28 @@ fn parse_package_json_manifest(
         .unwrap_or("")
         .to_string();
 
-    let bundle = meta.get("bundle").map(|b| {
-        let plugins = b
-            .get("plugins")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let source = p.get("source")?.as_str()?.to_string();
-                        let enabled = p
-                            .get("enabled")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(true);
-                        Some(BundlePluginRef { source, enabled })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let assets = b
-            .get("assets")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        BundleSection {
-            display_name: b
-                .get("displayName")
-                .or_else(|| b.get("display_name"))
-                .and_then(serde_json::Value::as_str)
-                .map(String::from),
-            plugins,
-            assets,
-        }
-    });
+    let bundle = match meta.get("bundle") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(b) => Some(parse_bundle_json(b, &file)?),
+    };
 
-    let loader_str = meta
-        .get("loader")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(if bundle.is_some() { "none" } else { "js" });
+    let loader_str = match meta.get("loader") {
+        None | Some(serde_json::Value::Null) => {
+            if bundle.is_some() {
+                "none"
+            } else {
+                "js"
+            }
+        }
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(ConfigError::new(
+                &file,
+                "runtime.loader",
+                "loader 字段必须是字符串",
+            ));
+        }
+    };
     let loader = parse_loader_kind(loader_str, &file)?;
 
     let entry = meta
@@ -238,21 +440,32 @@ fn parse_package_json_manifest(
         .and_then(serde_json::Value::as_str)
         .map(String::from);
 
-    let permissions = meta
-        .get("permissions")
-        .and_then(json_to_toml_value)
-        .and_then(|v| match v {
-            toml::Value::Table(t) => Some(t),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let permissions = match meta.get("permissions") {
+        None | Some(serde_json::Value::Null) => toml::Table::new(),
+        Some(v) => match json_to_toml_value(v, &file, "permissions")? {
+            Some(toml::Value::Table(t)) => t,
+            _ => {
+                return Err(ConfigError::new(
+                    &file,
+                    "permissions",
+                    "permissions 字段必须是对象",
+                ));
+            }
+        },
+    };
 
-    let contributes = meta.get("contributes").and_then(json_to_toml_value);
+    let contributes = match meta.get("contributes") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => json_to_toml_value(v, &file, "contributes")?,
+    };
     let prebuilt_url = meta
         .get("prebuiltUrl")
         .or_else(|| meta.get("prebuilt_url"))
         .and_then(serde_json::Value::as_str)
         .map(String::from);
+    let activation = parse_activation_json(meta.get("activation"), &file)?;
+    let provides = parse_provides_json(meta.get("provides"), &file)?;
+    let requires = parse_requires_json(meta.get("requires"), &file)?;
 
     let manifest = Manifest {
         schema: SUPPORTED_SCHEMA_V2,
@@ -294,12 +507,10 @@ fn parse_package_json_manifest(
         runtime: RuntimeSection {
             loader,
             entry,
-            unload_safe: true,
+            unload_safe: default_unload_safe(loader),
             native: NativeRuntime::default(),
             lifecycle: LifecycleOptions {
-                activation: parse_activation(
-                    meta.get("activation").and_then(serde_json::Value::as_str),
-                ),
+                activation,
                 ..Default::default()
             },
             loader_options: BTreeMap::new(),
@@ -307,15 +518,14 @@ fn parse_package_json_manifest(
         contract: None,
         contracts: BTreeMap::new(),
         dependencies: BTreeMap::new(),
-        provides: parse_provides_json(meta.get("provides")),
-        requires: parse_requires_json(meta.get("requires")),
+        provides,
+        requires,
         permissions,
         config: None,
         contributes,
         bundle,
     };
     manifest.validate(&file)?;
-    let _ = slugify_plugin_name(&name);
     Ok(LoadedManifest {
         format: ManifestFormat::PackageJson,
         source_file: path.to_path_buf(),
@@ -325,6 +535,7 @@ fn parse_package_json_manifest(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CargoMetaZpf {
     display_name: Option<String>,
     loader: Option<String>,
@@ -387,6 +598,10 @@ fn parse_cargo_toml_manifest(path: &Path) -> Result<LoadedManifest, ConfigError>
         )
     })?;
     let loader = parse_loader_kind(meta.loader.as_deref().unwrap_or("wasm"), &file)?;
+    let activation = match meta.activation.as_deref() {
+        None => ActivationMode::Eager,
+        Some(raw) => parse_activation_str(raw, &file)?,
+    };
     let provides = meta
         .provides
         .into_iter()
@@ -435,10 +650,10 @@ fn parse_cargo_toml_manifest(path: &Path) -> Result<LoadedManifest, ConfigError>
         runtime: RuntimeSection {
             loader,
             entry: meta.entry,
-            unload_safe: false,
+            unload_safe: default_unload_safe(loader),
             native: NativeRuntime::default(),
             lifecycle: LifecycleOptions {
-                activation: parse_activation(meta.activation.as_deref()),
+                activation,
                 ..Default::default()
             },
             loader_options: BTreeMap::new(),
@@ -505,8 +720,6 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    use crate::manifest::{ActivationMode, LoaderKind, SUPPORTED_SCHEMA_V2};
-
     #[test]
     fn loads_package_json_with_zpf_or_host_alias_field() {
         let dir = tempdir().unwrap();
@@ -537,6 +750,7 @@ mod tests {
             Some("npm:@community/zf-jira")
         );
         assert_eq!(loaded.manifest.runtime.loader, LoaderKind::Js);
+        assert!(loaded.manifest.runtime.unload_safe);
         assert_eq!(
             loaded.manifest.runtime.entry.as_deref(),
             Some("./src/index.ts")
@@ -581,6 +795,7 @@ net = ["https://open.feishu.cn"]
             Some("cargo:zf-plugin-feishu")
         );
         assert_eq!(loaded.manifest.runtime.loader, LoaderKind::Wasm);
+        assert!(loaded.manifest.runtime.unload_safe);
         assert_eq!(
             loaded.prebuilt_url.as_deref(),
             Some("https://github.com/org/zf-plugin-feishu/releases/download/v{version}/{name}-{target}.zpk")
@@ -638,6 +853,7 @@ entry = "index.ts"
 }"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
         let loaded = load_manifest_from_dir(dir.path(), &ManifestLoadOptions::default()).unwrap();
+        assert!(!loaded.manifest.runtime.unload_safe);
         let bundle = loaded.manifest.bundle.expect("应解析出 bundle 段");
         assert_eq!(bundle.display_name.as_deref(), Some("前端套件"));
         assert_eq!(bundle.plugins.len(), 1);
@@ -652,8 +868,8 @@ entry = "index.ts"
             r#"{"name":"../escape","version":"1.0.0","zpf":{"loader":"js"}}"#,
         )
         .unwrap();
-        let err =
-            load_manifest_from_dir(dir_bad_name.path(), &ManifestLoadOptions::default()).unwrap_err();
+        let err = load_manifest_from_dir(dir_bad_name.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
         assert_eq!(err.field, "plugin.name");
 
         let dir_wasm_spawn = tempdir().unwrap();
@@ -671,8 +887,8 @@ loader = "wasm"
 "#,
         )
         .unwrap();
-        let err =
-            load_manifest_from_dir(dir_wasm_spawn.path(), &ManifestLoadOptions::default()).unwrap_err();
+        let err = load_manifest_from_dir(dir_wasm_spawn.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
         assert_eq!(err.field, "permissions");
 
         let dir_bad_origin = tempdir().unwrap();
@@ -688,8 +904,120 @@ loader = "js"
 "#,
         )
         .unwrap();
-        let err =
-            load_manifest_from_dir(dir_bad_origin.path(), &ManifestLoadOptions::default()).unwrap_err();
+        let err = load_manifest_from_dir(dir_bad_origin.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
         assert_eq!(err.field, "plugin.origin");
+    }
+
+    #[test]
+    fn skips_null_alias_and_rejects_non_object_alias_or_loader() {
+        let dir_fallback = tempdir().unwrap();
+        fs::write(
+            dir_fallback.path().join("package.json"),
+            r#"{"name":"demo-alias","version":"1.0.0","zpf":null,"zeroflow":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        let loaded =
+            load_manifest_from_dir(dir_fallback.path(), &ManifestLoadOptions::default()).unwrap();
+        assert_eq!(loaded.manifest.plugin.name, "demo-alias");
+
+        let dir_non_obj = tempdir().unwrap();
+        fs::write(
+            dir_non_obj.path().join("package.json"),
+            r#"{"name":"demo-bad-alias","version":"1.0.0","zpf":"invalid"}"#,
+        )
+        .unwrap();
+        let err =
+            load_manifest_from_dir(dir_non_obj.path(), &ManifestLoadOptions::default()).unwrap_err();
+        assert_eq!(err.field, "zpf");
+
+        let dir_bad_loader = tempdir().unwrap();
+        fs::write(
+            dir_bad_loader.path().join("package.json"),
+            r#"{"name":"demo-bad-loader","version":"1.0.0","zpf":{"loader":123}}"#,
+        )
+        .unwrap();
+        let err = load_manifest_from_dir(dir_bad_loader.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
+        assert_eq!(err.field, "runtime.loader");
+    }
+
+    #[test]
+    fn rejects_invalid_activation_provides_bundle_and_null_in_array() {
+        let dir_act = tempdir().unwrap();
+        fs::write(
+            dir_act.path().join("package.json"),
+            r#"{"name":"demo-act","version":"1.0.0","zpf":{"activation":"onStartup"}}"#,
+        )
+        .unwrap();
+        let err =
+            load_manifest_from_dir(dir_act.path(), &ManifestLoadOptions::default()).unwrap_err();
+        assert_eq!(err.field, "runtime.lifecycle.activation");
+
+        let dir_cargo_act = tempdir().unwrap();
+        fs::write(
+            dir_cargo_act.path().join("Cargo.toml"),
+            r#"[package]
+name = "zf-bad-act"
+version = "0.1.0"
+
+[package.metadata.zpf]
+activation = "demand"
+"#,
+        )
+        .unwrap();
+        let err = load_manifest_from_dir(dir_cargo_act.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
+        assert_eq!(err.field, "runtime.lifecycle.activation");
+
+        let dir_prov = tempdir().unwrap();
+        fs::write(
+            dir_prov.path().join("package.json"),
+            r#"{"name":"demo-prov","version":"1.0.0","zpf":{"provides":[{"attributes":{"a":"1"}}]}}"#,
+        )
+        .unwrap();
+        let err =
+            load_manifest_from_dir(dir_prov.path(), &ManifestLoadOptions::default()).unwrap_err();
+        assert_eq!(err.field, "provides[0].interface");
+
+        let dir_bundle = tempdir().unwrap();
+        fs::write(
+            dir_bundle.path().join("package.json"),
+            r#"{"name":"demo-bundle","version":"1.0.0","zpf":{"bundle":{"plugins":[{"enabled":true}]}}}"#,
+        )
+        .unwrap();
+        let err =
+            load_manifest_from_dir(dir_bundle.path(), &ManifestLoadOptions::default()).unwrap_err();
+        assert_eq!(err.field, "bundle.plugins[0].source");
+
+        let dir_null_arr = tempdir().unwrap();
+        fs::write(
+            dir_null_arr.path().join("package.json"),
+            r#"{"name":"demo-null-arr","version":"1.0.0","zpf":{"permissions":{"net":["https://a.com",null]}}}"#,
+        )
+        .unwrap();
+        let err = load_manifest_from_dir(dir_null_arr.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
+        assert_eq!(err.field, "permissions.net[1]");
+    }
+
+    #[test]
+    fn cargo_metadata_zpf_rejects_unknown_field() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "zf-unknown"
+version = "0.1.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+unknown_opt = true
+"#,
+        )
+        .unwrap();
+        let err = load_manifest_from_dir(dir.path(), &ManifestLoadOptions::default()).unwrap_err();
+        assert_eq!(err.field, "package.metadata.zpf");
+        assert!(err.message.contains("unknown field"), "{err}");
     }
 }
