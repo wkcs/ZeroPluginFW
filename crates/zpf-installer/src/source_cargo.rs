@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,15 +13,13 @@ use zpf_kernel::boot::HOST_TARGET;
 use zpf_kernel::ids::PluginOrigin;
 use zpf_kernel::manifest::LoaderKind;
 use zpf_kernel::manifest_loader::{load_manifest_from_dir, LoadedManifest, ManifestLoadOptions};
-use zpf_kernel::security::{SecurityMode, SecurityPolicy};
-use zpf_pack::{
-    verify_and_unpack_zpk, PackError, RuntimeTrustContext, TrustLevel as PackTrustLevel,
-    TrustStore, UnpackLimits,
-};
+use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
+use zpf_pack::TrustStore;
 
 use crate::archive::{unpack_tar_gz_safe, verify_sha256_hex, ArchiveLimits};
 use crate::error::{InstallError, Result};
-use crate::http::HttpClient;
+use crate::http::{parse_and_validate_http_url, HttpClient};
+use crate::verify_zpk_with_policy;
 
 /// 源码构建子进程超时上限（600 秒）。
 const CARGO_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -102,92 +99,6 @@ pub struct CargoFetched {
     pub used_prebuilt: bool,
     pub verified_publisher: Option<String>,
     pub manifest: LoadedManifest,
-}
-
-/// 校验可选 `:port` 段：非空、纯 ASCII 数字且为有效非零 `u16`。
-fn validate_optional_port(label: &str, raw: &str, port_str: &str) -> Result<()> {
-    if port_str.is_empty()
-        || !port_str.bytes().all(|b| b.is_ascii_digit())
-        || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
-    {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 包含无效端口号: `{raw}`"
-        )));
-    }
-    Ok(())
-}
-
-/// 校验 URL 必须为 `http://` 或 `https://`，不含空白或 Unicode 控制字符，
-/// 严格禁止 `userinfo@`、反斜杠与畸形 IPv6/端口；registry 基础端点额外禁止 `?` 与 `#`。
-fn validate_http_url(label: &str, raw: &str, allow_query_fragment: bool) -> Result<String> {
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不能包含空白或 Unicode 控制字符: `{raw:?}`"
-        )));
-    }
-    let after_scheme = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .ok_or_else(|| {
-            InstallError::InvalidSpec(format!("{label} 仅支持 http:// 或 https:// URL: `{raw}`"))
-        })?;
-    if !allow_query_fragment && (raw.contains('?') || raw.contains('#')) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不能包含 `?` 或 `#`: `{raw}`"
-        )));
-    }
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不允许包含 userinfo (`@`): `{raw}`"
-        )));
-    }
-    if authority.contains('\\') {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} authority 不允许包含反斜杠: `{raw}`"
-        )));
-    }
-    if authority.starts_with('[') {
-        let Some(close_idx) = authority.find(']') else {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} IPv6 主机名缺少闭合 `]`: `{raw}`"
-            )));
-        };
-        let ip_str = &authority[1..close_idx];
-        if ip_str.parse::<Ipv6Addr>().is_err() {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 包含无效 IPv6 主机名: `{raw}`"
-            )));
-        }
-        let rest = &authority[close_idx + 1..];
-        if !rest.is_empty() {
-            let Some(port_str) = rest.strip_prefix(':') else {
-                return Err(InstallError::InvalidSpec(format!(
-                    "{label} IPv6 主机名后存在非法字符: `{raw}`"
-                )));
-            };
-            validate_optional_port(label, raw, port_str)?;
-        }
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 包含畸形方括号主机名: `{raw}`"
-            )));
-        }
-        let (host, opt_port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        if host.is_empty() {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 缺少有效主机名: `{raw}`"
-            )));
-        }
-        if let Some(port_str) = opt_port {
-            validate_optional_port(label, raw, port_str)?;
-        }
-    }
-    Ok(raw.to_string())
 }
 
 /// 复用 `zpf_kernel::ids::PluginOrigin::parse` 严格校验 Cargo crate 名（前置拦截空串与首尾空白）。
@@ -594,9 +505,8 @@ pub async fn fetch_and_stage_cargo(
             .ok_or_else(|| InstallError::NotFound(format!("未配置 Cargo registry 别名 `{alias}`")))?,
         None => &cfg.default_registry,
     };
-    let validated_index_base =
-        validate_http_url("Cargo index_base URL", &endpoints.index_base, false)?;
-    let validated_dl_base = validate_http_url("Cargo dl_base URL", &endpoints.dl_base, false)?;
+    let validated_index_base = parse_and_validate_http_url(&endpoints.index_base, false)?.raw;
+    let validated_dl_base = parse_and_validate_http_url(&endpoints.dl_base, false)?.raw;
 
     let index_url = format!(
         "{}/{}",
@@ -633,26 +543,15 @@ pub async fn fetch_and_stage_cargo(
             .replace("{version}", &ver.to_string())
             .replace("{name}", crate_name)
             .replace("{target}", &cfg.host_target);
-        let prebuilt_url = validate_http_url("Cargo prebuilt_url", &raw_prebuilt_url, true)?;
+        let prebuilt_url = parse_and_validate_http_url(&raw_prebuilt_url, true)?.raw;
         let zpk_bytes = http.get_bytes(&prebuilt_url, &[]).await?;
-        let trust_ctx = trust_store.map(|ts| {
-            (
-                ts,
-                None::<PackTrustLevel>,
-                false,
-                RuntimeTrustContext::default(),
-            )
-        });
-        let verified = verify_and_unpack_zpk(
+        let verified = verify_zpk_with_policy(
             &zpk_bytes,
             staging_dir,
-            &UnpackLimits::default(),
-            trust_ctx,
-        )
-        .map_err(|e| match e {
-            PackError::TrustDenied(msg) => InstallError::SecurityDenied(msg),
-            other => InstallError::IntegrityMismatch(format!("预编译 .zpk 校验失败: {other}")),
-        })?;
+            policy,
+            trust_store,
+            "Cargo 预编译 .zpk",
+        )?;
         let verified_publisher = if verified.effective_trust.is_some() {
             Some(verified.manifest.plugin.publisher)
         } else {
@@ -682,9 +581,20 @@ pub async fn fetch_and_stage_cargo(
         });
     }
 
-    // 优先级 2/3：源码构建受 SecurityPolicy 与 build.rs 风险确认双门禁约束
+    // 优先级 2/3：源码构建受 SecurityPolicy（源码构建开关 + 加载器策略）与 build.rs 风险确认双门禁约束
     policy
         .check_cargo_source_build_allowed()
+        .map_err(|e| InstallError::SecurityDenied(e.to_string()))?;
+    let canonical_origin = match registry_alias {
+        Some(alias) => format!("cargo+{alias}:{crate_name}"),
+        None => format!("cargo:{crate_name}"),
+    };
+    policy
+        .check_loader_allowed(
+            TrustLevel::Community,
+            meta_manifest.manifest.runtime.loader,
+            &canonical_origin,
+        )
         .map_err(|e| InstallError::SecurityDenied(e.to_string()))?;
     let risk = inspect_cargo_build_risk(src_tmp.path());
     let reasons = risk.reasons();
@@ -910,6 +820,59 @@ loader = "wasm"
             err2,
             InstallError::CargoBuildConfirmationRequired { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn blocks_community_native_source_build_before_confirm_or_exec() {
+        let cargo_toml = br#"[package]
+name = "zf-native-src"
+version = "0.1.0"
+
+[package.metadata.zpf]
+loader = "native"
+entry = "target/release/libzf_native_src.so"
+"#;
+        let (tgz, cksum) = build_crate_tgz(
+            "zf-native-src",
+            "0.1.0",
+            &[("Cargo.toml", cargo_toml), ("build.rs", b"fn main() {}")],
+        );
+        let ndjson = format!(
+            "{{\"name\":\"zf-native-src\",\"vers\":\"0.1.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+        );
+        let mut map = HashMap::new();
+        map.insert(
+            "https://index.crates.io/zf/-n/zf-native-src".into(),
+            ndjson.into_bytes(),
+        );
+        map.insert(
+            "https://static.crates.io/crates/zf-native-src/zf-native-src-0.1.0.crate".into(),
+            tgz,
+        );
+        let http = MockHttp::new(map);
+        let cfg = CargoSourceConfig {
+            allow_local_build_exec: true,
+            ..Default::default()
+        };
+        let dst = tempdir().unwrap();
+        let err = fetch_and_stage_cargo(
+            &http,
+            &cfg,
+            &SecurityPolicy::permissive_default(),
+            None,
+            "zf-native-src",
+            Some("^0.1"),
+            false,
+            dst.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, InstallError::SecurityDenied(_)),
+            "Community + native 源码构建必须在触发确认或执行 cargo build 前返回 SecurityDenied，实际得到: {err:?}"
+        );
     }
 
     #[tokio::test]

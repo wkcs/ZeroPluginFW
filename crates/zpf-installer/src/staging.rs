@@ -1,6 +1,7 @@
 //! 插件目录 BLAKE3 确定性内容指纹、安全拷贝与 Staging 原子落盘替换。
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::error::{InstallError, Result};
@@ -63,18 +64,45 @@ fn collect_files_sorted(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)
 }
 
 /// 计算目录内容的确定性 BLAKE3 指纹（格式 `blake3:<hex>`）。
+///
+/// 对每条相对路径与文件内容均写入小端 64 位长度前缀，并使用 64 KiB 缓冲流式读取，
+/// 既防止 `\0` 分隔符边界歧义碰撞，也避免大文件一次性载入内存。
 pub fn compute_dir_blake3(dir: &Path) -> Result<String> {
     let mut files = Vec::new();
     collect_files_sorted(dir, dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
     for (rel, path) in files {
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let bytes = fs::read(&path).map_err(|e| InstallError::io(&path, e))?;
-        hasher.update(&bytes);
-        hasher.update(b"\0");
+        let rel_bytes = rel.as_bytes();
+        hasher.update(&(rel_bytes.len() as u64).to_le_bytes());
+        hasher.update(rel_bytes);
+
+        let mut file = fs::File::open(&path).map_err(|e| InstallError::io(&path, e))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| InstallError::io(&path, e))?
+            .len();
+        hasher.update(&file_len.to_le_bytes());
+
+        let mut read_total = 0u64;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| InstallError::io(&path, e))?;
+            if n == 0 {
+                break;
+            }
+            read_total = read_total.saturating_add(n as u64);
+            hasher.update(&buf[..n]);
+        }
+        if read_total != file_len {
+            return Err(InstallError::io(
+                &path,
+                std::io::Error::other(format!(
+                    "计算目录指纹期间文件大小发生变化（期望 {file_len} 字节，实读 {read_total} 字节）"
+                )),
+            ));
+        }
     }
     Ok(format!("blake3:{}", hasher.finalize().to_hex()))
 }
@@ -347,5 +375,19 @@ mod tests {
             copy_dir_replace_in_place(src.path(), dst2.path()),
             Err(InstallError::UnsafeArchive(_))
         ));
+    }
+
+    #[test]
+    fn compute_dir_blake3_uses_length_prefixes_to_prevent_nul_collision() {
+        let d1 = tempdir().unwrap();
+        fs::write(d1.path().join("a"), b"1\x00b\x002").unwrap();
+
+        let d2 = tempdir().unwrap();
+        fs::write(d2.path().join("a"), b"1").unwrap();
+        fs::write(d2.path().join("b"), b"2").unwrap();
+
+        let h1 = compute_dir_blake3(d1.path()).unwrap();
+        let h2 = compute_dir_blake3(d2.path()).unwrap();
+        assert_ne!(h1, h2, "长度前缀必须避免 \\0 分隔符拼接碰撞");
     }
 }

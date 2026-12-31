@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::net::Ipv6Addr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use zpf_kernel::manifest_loader::{load_manifest_from_dir, LoadedManifest, Manife
 
 use crate::archive::{unpack_tar_gz_safe, verify_sri_integrity, ArchiveLimits};
 use crate::error::{InstallError, Result};
-use crate::http::HttpClient;
+use crate::http::{parse_and_validate_http_url, HttpClient};
 
 /// 依赖安装子进程超时上限（120 秒）。
 const DEP_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -48,92 +48,6 @@ pub struct NpmFetched {
     pub tarball_url: String,
     pub integrity: String,
     pub manifest: LoadedManifest,
-}
-
-/// 校验可选 `:port` 段：非空、纯 ASCII 数字且为有效非零 `u16`。
-fn validate_optional_port(label: &str, raw: &str, port_str: &str) -> Result<()> {
-    if port_str.is_empty()
-        || !port_str.bytes().all(|b| b.is_ascii_digit())
-        || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
-    {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 包含无效端口号: `{raw}`"
-        )));
-    }
-    Ok(())
-}
-
-/// 校验 URL 必须为 `http://` 或 `https://`，不含空白或 Unicode 控制字符，
-/// 严格禁止 `userinfo@`、反斜杠与畸形 IPv6/端口；`registry` 基础 URL 额外禁止 `?` 与 `#`。
-fn validate_http_url(label: &str, raw: &str, allow_query_fragment: bool) -> Result<String> {
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不能包含空白或 Unicode 控制字符: `{raw:?}`"
-        )));
-    }
-    let after_scheme = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .ok_or_else(|| {
-            InstallError::InvalidSpec(format!("{label} 仅支持 http:// 或 https:// URL: `{raw}`"))
-        })?;
-    if !allow_query_fragment && (raw.contains('?') || raw.contains('#')) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不能包含 `?` 或 `#`: `{raw}`"
-        )));
-    }
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不允许包含 userinfo (`@`): `{raw}`"
-        )));
-    }
-    if authority.contains('\\') {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} authority 不允许包含反斜杠: `{raw}`"
-        )));
-    }
-    if authority.starts_with('[') {
-        let Some(close_idx) = authority.find(']') else {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} IPv6 主机名缺少闭合 `]`: `{raw}`"
-            )));
-        };
-        let ip_str = &authority[1..close_idx];
-        if ip_str.parse::<Ipv6Addr>().is_err() {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 包含无效 IPv6 主机名: `{raw}`"
-            )));
-        }
-        let rest = &authority[close_idx + 1..];
-        if !rest.is_empty() {
-            let Some(port_str) = rest.strip_prefix(':') else {
-                return Err(InstallError::InvalidSpec(format!(
-                    "{label} IPv6 主机名后存在非法字符: `{raw}`"
-                )));
-            };
-            validate_optional_port(label, raw, port_str)?;
-        }
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 包含畸形方括号主机名: `{raw}`"
-            )));
-        }
-        let (host, opt_port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        if host.is_empty() {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 缺少有效主机名: `{raw}`"
-            )));
-        }
-        if let Some(port_str) = opt_port {
-            validate_optional_port(label, raw, port_str)?;
-        }
-    }
-    Ok(raw.to_string())
 }
 
 /// 复用 `zpf_kernel::ids::PluginOrigin::parse` 严格校验 npm 包名（前置拦截首尾空白）。
@@ -219,10 +133,14 @@ fn has_runtime_dependencies(pkg_dir: &Path) -> bool {
 fn reject_forbidden_dep_configs(pkg_dir: &Path) -> Result<()> {
     for name in FORBIDDEN_DEP_CONFIGS {
         let cfg_path = pkg_dir.join(name);
-        if cfg_path.symlink_metadata().is_ok() {
-            return Err(InstallError::UnsafeArchive(format!(
-                "包目录包含禁止的依赖配置文件 `{name}`，已拒绝安装依赖"
-            )));
+        match cfg_path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(InstallError::io(&cfg_path, e)),
+            Ok(_) => {
+                return Err(InstallError::UnsafeArchive(format!(
+                    "包目录包含禁止的依赖配置文件 `{name}`，已拒绝安装依赖"
+                )));
+            }
         }
     }
     Ok(())
@@ -399,14 +317,14 @@ pub async fn fetch_and_unpack_npm(
             .as_str(),
         None => cfg.default_registry.as_str(),
     };
-    let validated_base = validate_http_url("npm registry URL", raw_base, false)?;
+    let validated_base = parse_and_validate_http_url(raw_base, false)?.raw;
     let base = validated_base.trim_end_matches('/');
     let meta_url = format!("{base}/{}", encode_npm_package_for_url(package));
     let meta_bytes = http.get_bytes(&meta_url, &[]).await?;
     let meta: serde_json::Value = serde_json::from_slice(&meta_bytes)
         .map_err(|e| InstallError::Manifest(format!("解析 npm metadata 失败: {e}")))?;
     let (ver, raw_tarball_url, integrity) = select_npm_version(&meta, version_req)?;
-    let tarball_url = validate_http_url("npm dist.tarball URL", &raw_tarball_url, true)?;
+    let tarball_url = parse_and_validate_http_url(&raw_tarball_url, true)?.raw;
 
     let tgz_bytes = http.get_bytes(&tarball_url, &[]).await?;
     verify_sri_integrity(&tgz_bytes, &integrity)?;

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use zpf_kernel::ids::PluginOrigin;
 
 use crate::error::{InstallError, Result};
+use crate::http::parse_and_validate_http_url;
+use crate::source_github::{validate_git_ref, validate_subpath_segments};
 
 /// 已解析的统一安装来源描述。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,44 +36,12 @@ pub enum InstallSpec {
 }
 
 fn validate_safe_subpath(sub: &str) -> Result<String> {
-    let trimmed = sub.trim().trim_start_matches("./");
-    if trimmed.is_empty() {
-        return Err(InstallError::InvalidSpec("GitHub #subpath 不能为空".into()));
-    }
-    if trimmed.starts_with('/') || trimmed.contains('\\') {
-        return Err(InstallError::InvalidSpec(format!(
-            "GitHub #subpath 不允许绝对路径或反斜杠: `{sub}`"
-        )));
-    }
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(InstallError::InvalidSpec(format!(
-                "GitHub #subpath 包含非法路径段: `{sub}`"
-            )));
-        }
-    }
-    Ok(trimmed.to_string())
+    validate_subpath_segments(sub)?;
+    Ok(sub.to_string())
 }
 
 fn validate_safe_git_ref(gr: &str) -> Result<String> {
-    if gr.is_empty() {
-        return Err(InstallError::InvalidSpec("GitHub @ref 不能为空".into()));
-    }
-    if gr.starts_with('-') || gr.starts_with('/') {
-        return Err(InstallError::InvalidSpec(format!(
-            "GitHub @ref 不能以 `-` 或 `/` 开头: `{gr}`"
-        )));
-    }
-    if gr.contains("..") || gr.contains('\\') || gr.contains('?') || gr.contains('#') {
-        return Err(InstallError::InvalidSpec(format!(
-            "GitHub @ref 包含非法路径或注入字符: `{gr}`"
-        )));
-    }
-    if gr.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(InstallError::InvalidSpec(format!(
-            "GitHub @ref 不能包含空白或控制字符: `{gr}`"
-        )));
-    }
+    validate_git_ref(gr)?;
     Ok(gr.to_string())
 }
 
@@ -113,33 +83,7 @@ fn validate_safe_version_req(ver: &str) -> Result<String> {
 
 fn validate_zpk_url(raw_url: &str) -> Result<String> {
     let u = raw_url.trim();
-    let after_scheme = u
-        .strip_prefix("https://")
-        .or_else(|| u.strip_prefix("http://"))
-        .ok_or_else(|| {
-            InstallError::InvalidSpec(format!("`zpk:` 仅支持 http:// 或 https:// URL: `{u}`"))
-        })?;
-    if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(InstallError::InvalidSpec(format!(
-            "`zpk:` URL 不能包含空白或控制字符: `{u}`"
-        )));
-    }
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
-        return Err(InstallError::InvalidSpec(format!(
-            "`zpk:` URL 缺少有效主机名: `{u}`"
-        )));
-    }
-    Ok(u.to_string())
+    Ok(parse_and_validate_http_url(u, true)?.raw)
 }
 
 fn normalize_dir_path(raw_path: &str) -> PathBuf {
@@ -446,6 +390,14 @@ mod tests {
         assert!(InstallSpec::parse("zpk:https://").is_err());
         assert!(InstallSpec::parse("zpk:https:///a.zpk").is_err());
         assert!(InstallSpec::parse("zpk:https://a.com/x y.zpk").is_err());
+        assert!(InstallSpec::parse("zpk:https://[]").is_err());
+        assert!(InstallSpec::parse("zpk:https://user:pass@a.com/x.zpk").is_err());
+        assert!(InstallSpec::parse("zpk:https://a.com\\evil/x.zpk").is_err());
+        assert!(InstallSpec::parse("zpk:https://a.com:0/x.zpk").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@feature/.").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@feature//x").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@main#C:/evil").is_err());
+        assert!(InstallSpec::parse("github:alice/repo@main#plugins/").is_err());
 
         assert_eq!(
             InstallSpec::parse("zpk:https://a.com/x.zpk?sig=1").unwrap(),

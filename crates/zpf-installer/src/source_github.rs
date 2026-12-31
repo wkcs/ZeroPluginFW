@@ -2,20 +2,17 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 
 use zpf_kernel::ids::PluginOrigin;
 use zpf_kernel::manifest_loader::{load_manifest_from_dir, LoadedManifest, ManifestLoadOptions};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy};
-use zpf_pack::{
-    verify_and_unpack_zpk, PackError, RuntimeTrustContext, TrustLevel as PackTrustLevel,
-    TrustStore, UnpackLimits,
-};
+use zpf_pack::TrustStore;
 
 use crate::archive::{unpack_tar_gz_safe, ArchiveLimits};
 use crate::error::{InstallError, Result};
-use crate::http::HttpClient;
+use crate::http::{parse_and_validate_http_url, HttpClient};
+use crate::verify_zpk_with_policy;
 
 /// `github:` 来源配置（支持自定义 API / Tarball 镜像地址与可选 Bearer Token）。
 #[derive(Debug, Clone)]
@@ -44,128 +41,6 @@ pub struct GitHubFetched {
     pub verified_publisher: Option<String>,
 }
 
-/// 解析并校验后的 HTTP(S) URL 源信息（用于严格同源判定，防止凭据跨域泄漏）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedOrigin {
-    scheme: &'static str,
-    host_lower: String,
-    port: u16,
-}
-
-impl ParsedOrigin {
-    fn same_origin(&self, other: &Self) -> bool {
-        self.scheme == other.scheme
-            && self.host_lower == other.host_lower
-            && self.port == other.port
-    }
-}
-
-fn validate_optional_port(label: &str, raw: &str, port_str: &str) -> Result<u16> {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 包含无效端口号: `{raw}`"
-        )));
-    }
-    let port = port_str.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| {
-        InstallError::InvalidSpec(format!("{label} 端口号必须在 1..=65535 之间: `{raw}`"))
-    })?;
-    Ok(port)
-}
-
-/// 严格校验 `http://` / `https://` URL 并返回其归一化源信息。
-///
-/// 禁止空白与 Unicode 控制字符、`userinfo@`、authority 内 `\`、畸形 IPv6 及非法/0 端口；
-/// `allow_query_fragment == false` 时额外禁止 `?` 与 `#`。
-fn parse_and_validate_http_url(
-    label: &str,
-    raw: &str,
-    allow_query_fragment: bool,
-) -> Result<(String, ParsedOrigin)> {
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不能包含空白或 Unicode 控制字符: `{raw:?}`"
-        )));
-    }
-    let (scheme, default_port, after_scheme) = if let Some(rest) = raw.strip_prefix("https://") {
-        ("https", 443u16, rest)
-    } else if let Some(rest) = raw.strip_prefix("http://") {
-        ("http", 80u16, rest)
-    } else {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 仅支持 http:// 或 https:// URL: `{raw}`"
-        )));
-    };
-    if !allow_query_fragment && (raw.contains('?') || raw.contains('#')) {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不能包含 `?` 或 `#`: `{raw}`"
-        )));
-    }
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} 不允许包含 userinfo (`@`): `{raw}`"
-        )));
-    }
-    if authority.contains('\\') {
-        return Err(InstallError::InvalidSpec(format!(
-            "{label} authority 不允许包含反斜杠: `{raw}`"
-        )));
-    }
-
-    let (host_lower, port) = if authority.starts_with('[') {
-        let Some(close_idx) = authority.find(']') else {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} IPv6 主机名缺少闭合 `]`: `{raw}`"
-            )));
-        };
-        let ip_str = &authority[1..close_idx];
-        let ipv6 = ip_str.parse::<Ipv6Addr>().map_err(|_| {
-            InstallError::InvalidSpec(format!("{label} 包含无效 IPv6 主机名: `{raw}`"))
-        })?;
-        let rest = &authority[close_idx + 1..];
-        let port = if rest.is_empty() {
-            default_port
-        } else {
-            let Some(port_str) = rest.strip_prefix(':') else {
-                return Err(InstallError::InvalidSpec(format!(
-                    "{label} IPv6 主机名后存在非法字符: `{raw}`"
-                )));
-            };
-            validate_optional_port(label, raw, port_str)?
-        };
-        (format!("[{ipv6}]"), port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 包含畸形方括号主机名: `{raw}`"
-            )));
-        }
-        let (host, opt_port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        if host.is_empty() {
-            return Err(InstallError::InvalidSpec(format!(
-                "{label} 缺少有效主机名: `{raw}`"
-            )));
-        }
-        let port = match opt_port {
-            Some(port_str) => validate_optional_port(label, raw, port_str)?,
-            None => default_port,
-        };
-        (host.to_ascii_lowercase(), port)
-    };
-
-    Ok((
-        raw.to_string(),
-        ParsedOrigin {
-            scheme,
-            host_lower,
-            port,
-        },
-    ))
-}
-
 /// 复用 `PluginOrigin::parse` 校验 GitHub `owner` 与 `repo`（前置拦截空串与首尾空白）。
 fn validate_owner_repo(owner: &str, repo: &str) -> Result<()> {
     if owner.is_empty() || repo.is_empty() {
@@ -183,8 +58,8 @@ fn validate_owner_repo(owner: &str, repo: &str) -> Result<()> {
         .map_err(InstallError::InvalidSpec)
 }
 
-/// 校验 GitHub `@ref`：拒空、空白、控制字符、`..`、`//`、`/./`、`%`、`\`、`?`、`#`、前导 `-`/`/`、`.`。
-fn validate_git_ref(git_ref: &str) -> Result<()> {
+/// 校验 GitHub `@ref`：拒空、空白、控制字符、`..`、`//`、`/./`、`%`、`\`、`?`、`#`、前导 `-`/`/`、`.`、尾随 `/` 与 `/.`。
+pub(crate) fn validate_git_ref(git_ref: &str) -> Result<()> {
     if git_ref.is_empty() {
         return Err(InstallError::InvalidSpec("GitHub @ref 不能为空".into()));
     }
@@ -192,9 +67,10 @@ fn validate_git_ref(git_ref: &str) -> Result<()> {
         || git_ref.starts_with('/')
         || git_ref.starts_with('.')
         || git_ref.ends_with('/')
+        || git_ref.ends_with("/.")
     {
         return Err(InstallError::InvalidSpec(format!(
-            "GitHub @ref 不能以 `-`、`/` 或 `.` 开头，也不能以 `/` 结尾: `{git_ref}`"
+            "GitHub @ref 不能以 `-`、`/` 或 `.` 开头，也不能以 `/` 或 `/.` 结尾: `{git_ref}`"
         )));
     }
     if git_ref.contains("..")
@@ -218,7 +94,7 @@ fn validate_git_ref(git_ref: &str) -> Result<()> {
 }
 
 /// 校验 `#subpath` 仅允许相对多段纯 `Normal` 路径，返回各段名称。
-fn validate_subpath_segments(sub: &str) -> Result<Vec<String>> {
+pub(crate) fn validate_subpath_segments(sub: &str) -> Result<Vec<String>> {
     if sub.is_empty() || sub.contains('\0') {
         return Err(InstallError::InvalidSpec(format!(
             "GitHub #subpath 无效: `{sub:?}`"
@@ -332,10 +208,10 @@ pub async fn fetch_and_stage_github(
         None => None,
     };
 
-    let (api_base, api_origin) =
-        parse_and_validate_http_url("GitHub api_base URL", &cfg.api_base, false)?;
-    let (tarball_base, tarball_origin) =
-        parse_and_validate_http_url("GitHub tarball_base URL", &cfg.tarball_base, false)?;
+    let api_parsed = parse_and_validate_http_url(&cfg.api_base, false)?;
+    let tarball_parsed = parse_and_validate_http_url(&cfg.tarball_base, false)?;
+    let api_base = &api_parsed.raw;
+    let tarball_base = &tarball_parsed.raw;
 
     let auth_value = cfg
         .token
@@ -358,7 +234,7 @@ pub async fn fetch_and_stage_github(
         };
         let mut api_headers: Vec<(&str, &str)> = vec![("Accept", "application/vnd.github+json")];
         if let Some(auth) = auth_value.as_deref() {
-            if api_origin.scheme == "https" {
+            if api_parsed.scheme == "https" {
                 api_headers.push(("Authorization", auth));
             }
         }
@@ -395,11 +271,8 @@ pub async fn fetch_and_stage_github(
                             "GitHub Release 含 .zpk 资产但缺少有效的 browser_download_url".into(),
                         )
                     })?;
-                let (asset_url, asset_origin) = parse_and_validate_http_url(
-                    "GitHub Release .zpk URL",
-                    raw_asset_url,
-                    true,
-                )?;
+                let asset_parsed = parse_and_validate_http_url(raw_asset_url, true)?;
+                let asset_url = asset_parsed.raw.clone();
                 if policy.mode == SecurityMode::Strict && trust_store.is_none() {
                     return Err(InstallError::SecurityDenied(
                         "strict 安全模式下 GitHub Release .zpk 必须提供 TrustStore 进行信任校验"
@@ -408,31 +281,18 @@ pub async fn fetch_and_stage_github(
                 }
                 let mut asset_headers: Vec<(&str, &str)> = Vec::new();
                 if let Some(auth) = auth_value.as_deref() {
-                    if asset_origin.scheme == "https" && api_origin.same_origin(&asset_origin) {
+                    if asset_parsed.scheme == "https" && api_parsed.same_origin(&asset_parsed) {
                         asset_headers.push(("Authorization", auth));
                     }
                 }
                 let zpk_bytes = http.get_bytes(&asset_url, &asset_headers).await?;
-                let trust_ctx = trust_store.map(|ts| {
-                    (
-                        ts,
-                        None::<PackTrustLevel>,
-                        false,
-                        RuntimeTrustContext::default(),
-                    )
-                });
-                let verified = verify_and_unpack_zpk(
+                let verified = verify_zpk_with_policy(
                     &zpk_bytes,
                     staging_dir,
-                    &UnpackLimits::default(),
-                    trust_ctx,
-                )
-                .map_err(|e| match e {
-                    PackError::TrustDenied(msg) => InstallError::SecurityDenied(msg),
-                    other => {
-                        InstallError::IntegrityMismatch(format!("Release .zpk 校验失败: {other}"))
-                    }
-                })?;
+                    policy,
+                    trust_store,
+                    "GitHub Release .zpk",
+                )?;
                 let loaded = match load_manifest_from_dir(staging_dir, manifest_opts) {
                     Ok(m) => m,
                     Err(e) => {
@@ -462,7 +322,7 @@ pub async fn fetch_and_stage_github(
     );
     let mut tarball_headers: Vec<(&str, &str)> = Vec::new();
     if let Some(auth) = auth_value.as_deref() {
-        if tarball_origin.scheme == "https" {
+        if tarball_parsed.scheme == "https" {
             tarball_headers.push(("Authorization", auth));
         }
     }
@@ -1097,16 +957,15 @@ mod tests {
             "https://example.com/a\n",
             "https://example.com/a b",
         ] {
-            let err = parse_and_validate_http_url("测试 URL", bad, true).unwrap_err();
+            let err = parse_and_validate_http_url(bad, true).unwrap_err();
             assert!(
                 matches!(err, InstallError::InvalidSpec(_)),
                 "应拒绝非法 URL `{bad}`，实际得到: {err:?}"
             );
         }
 
-        let (_, a) = parse_and_validate_http_url("a", "http://[::1]:80/x", true).unwrap();
-        let (_, b) =
-            parse_and_validate_http_url("b", "http://[0:0:0:0:0:0:0:1]/y", true).unwrap();
+        let a = parse_and_validate_http_url("http://[::1]:80/x", true).unwrap();
+        let b = parse_and_validate_http_url("http://[0:0:0:0:0:0:0:1]/y", true).unwrap();
         assert!(a.same_origin(&b));
     }
 
@@ -1209,7 +1068,7 @@ mod tests {
 
     #[test]
     fn validate_git_ref_rejects_double_slash_dot_segment_and_percent() {
-        for bad_ref in ["feature//x", "feature/./x", "v1%2f2", "a%2e%2eb"] {
+        for bad_ref in ["feature//x", "feature/./x", "feature/.", "v1%2f2", "a%2e%2eb"] {
             let err = validate_git_ref(bad_ref).unwrap_err();
             assert!(
                 matches!(err, InstallError::InvalidSpec(_)),

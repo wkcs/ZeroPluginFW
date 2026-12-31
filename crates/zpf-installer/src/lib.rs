@@ -12,7 +12,7 @@ pub mod staging;
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use zpf_kernel::ids::slugify_plugin_name;
@@ -20,7 +20,7 @@ use zpf_kernel::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
 use zpf_pack::{
     verify_and_unpack_zpk, PackError, RuntimeTrustContext, TrustLevel as PackTrustLevel,
-    TrustStore, UnpackLimits,
+    TrustStore, UnpackLimits, VerifiedPackage, ROLE_AUDITOR,
 };
 
 pub use error::{InstallError, Result};
@@ -32,6 +32,86 @@ pub use source_npm::NpmSourceConfig;
 pub use spec::InstallSpec;
 
 const LOCK_FILE_NAME: &str = "plugins.lock.json";
+
+/// 边界安全前缀匹配（与 `zpf-kernel::security` 保持一致），防止前缀越界误放行。
+fn matches_prefix_boundary(value: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    if prefix.ends_with('/') || prefix.ends_with(':') {
+        return true;
+    }
+    rest.is_empty()
+        || rest.starts_with('/')
+        || rest.starts_with(':')
+        || rest.starts_with('?')
+        || rest.starts_with('#')
+}
+
+/// 按安全策略统一校验并解包 `.zpk` 包（供 `ZpkUrl`、Cargo `prebuilt_url`、GitHub Release `.zpk` 三路复用）。
+///
+/// 统一落实：
+/// - `Strict` 模式下缺失 `TrustStore` 直接拒绝（`SecurityDenied`）；
+/// - `PackError::TrustDenied` 映射为 `SecurityDenied`，其余错误映射为 `IntegrityMismatch`；
+/// - `policy.require_auditor == true` 且未命中 `exemptions.skip_auditor` 时，要求存在至少一条
+///   `role = "auditor"` 且公钥命中 `trust_store.auditors` 的签名，否则清理 `staging_dir` 并返回 `SecurityDenied`。
+pub(crate) fn verify_zpk_with_policy(
+    zpk_bytes: &[u8],
+    staging_dir: &Path,
+    policy: &SecurityPolicy,
+    trust_store: Option<&TrustStore>,
+    context_label: &str,
+) -> Result<VerifiedPackage> {
+    if policy.mode == SecurityMode::Strict && trust_store.is_none() {
+        return Err(InstallError::SecurityDenied(format!(
+            "strict 安全模式下 {context_label} 必须提供 TrustStore 进行信任校验"
+        )));
+    }
+    let trust_ctx = trust_store.map(|ts| {
+        (
+            ts,
+            None::<PackTrustLevel>,
+            false,
+            RuntimeTrustContext::default(),
+        )
+    });
+    let verified =
+        verify_and_unpack_zpk(zpk_bytes, staging_dir, &UnpackLimits::default(), trust_ctx).map_err(
+            |e| match e {
+                PackError::TrustDenied(msg) => InstallError::SecurityDenied(msg),
+                other => {
+                    InstallError::IntegrityMismatch(format!("{context_label} 校验失败: {other}"))
+                }
+            },
+        )?;
+
+    if policy.require_auditor {
+        let publisher = verified.manifest.plugin.publisher.as_str();
+        let exempted = policy
+            .exemptions
+            .iter()
+            .any(|e| e.skip_auditor && matches_prefix_boundary(publisher, &e.origin_prefix));
+        if !exempted {
+            let has_trusted_auditor = trust_store.is_some_and(|ts| {
+                verified.signatures.signatures.iter().any(|s| {
+                    s.role == ROLE_AUDITOR && ts.auditors.values().any(|a| a.key == s.key)
+                })
+            });
+            if !has_trusted_auditor {
+                let _ = fs::remove_dir_all(staging_dir);
+                return Err(InstallError::SecurityDenied(format!(
+                    "安全策略要求受信 auditor 签名背书，{context_label} `{}` 缺少受信 auditor 签名",
+                    verified.manifest.plugin.name
+                )));
+            }
+        }
+    }
+
+    Ok(verified)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct InstallerConfig {
@@ -123,8 +203,7 @@ impl PluginInstaller {
             return Ok(false);
         };
         let install_dir_rel = lock.plugins[&key].install_dir_rel.clone();
-        let segments = lockfile::validate_install_dir_rel(&install_dir_rel)
-            .map_err(|e| InstallError::UnsafeArchive(e.to_string()))?;
+        let segments = lockfile::validate_install_dir_rel(&install_dir_rel)?;
 
         let mut cur = self.plugins_dir.clone();
         let mut dir_exists = true;
@@ -163,9 +242,59 @@ impl PluginInstaller {
     pub async fn install(&self, raw_spec: &str, opts: &InstallOptions) -> Result<LockedPluginEntry> {
         let spec = InstallSpec::parse(raw_spec)?;
         let source_key = spec.source_key();
-        self.policy
-            .check_source_allowed(&source_key)
-            .map_err(|e| InstallError::SecurityDenied(e.to_string()))?;
+        // 对 npm/cargo 额外构造带 registry URL 的规范键，与 spec.source_key() 任一命中白名单即放行
+        // （对齐 zpf-kernel::security 示例；二级 CDN 下载 URL 出站白名单留待 M3 网络策略统一收口）。
+        let url_source_key = match &spec {
+            InstallSpec::Npm {
+                registry, package, ..
+            } => {
+                let (prefix, base_opt) = match registry {
+                    Some(alias) => (
+                        format!("npm+{alias}"),
+                        self.config
+                            .npm
+                            .named_registries
+                            .get(alias)
+                            .map(String::as_str),
+                    ),
+                    None => (
+                        "npm".to_string(),
+                        Some(self.config.npm.default_registry.as_str()),
+                    ),
+                };
+                base_opt.map(|base| format!("{prefix}:{}/{package}", base.trim_end_matches('/')))
+            }
+            InstallSpec::Cargo {
+                registry,
+                crate_name,
+                ..
+            } => {
+                let (prefix, base_opt) = match registry {
+                    Some(alias) => (
+                        format!("cargo+{alias}"),
+                        self.config
+                            .cargo
+                            .named_registries
+                            .get(alias)
+                            .map(|e| e.index_base.as_str()),
+                    ),
+                    None => (
+                        "cargo".to_string(),
+                        Some(self.config.cargo.default_registry.index_base.as_str()),
+                    ),
+                };
+                base_opt.map(|base| format!("{prefix}:{}/{crate_name}", base.trim_end_matches('/')))
+            }
+            _ => None,
+        };
+        let source_check = self.policy.check_source_allowed(&source_key);
+        let url_check = url_source_key
+            .as_deref()
+            .map(|k| self.policy.check_source_allowed(k));
+        match (source_check, url_check) {
+            (Ok(()), _) | (_, Some(Ok(()))) => {}
+            (Err(e), _) => return Err(InstallError::SecurityDenied(e.to_string())),
+        }
 
         fs::create_dir_all(&self.plugins_dir).map_err(|e| InstallError::io(&self.plugins_dir, e))?;
         let staging_parent = self.plugins_dir.join(".staging");
@@ -248,26 +377,13 @@ impl PluginInstaller {
                     ));
                 }
                 let zpk_bytes = self.http.get_bytes(url, &[]).await?;
-                let trust_ctx = opts.trust_store.as_ref().map(|ts| {
-                    (
-                        ts,
-                        None::<PackTrustLevel>,
-                        false,
-                        RuntimeTrustContext::default(),
-                    )
-                });
-                let verified = verify_and_unpack_zpk(
+                let verified = verify_zpk_with_policy(
                     &zpk_bytes,
                     &staging_dir,
-                    &UnpackLimits::default(),
-                    trust_ctx,
-                )
-                .map_err(|e| match e {
-                    PackError::TrustDenied(msg) => InstallError::SecurityDenied(msg),
-                    other => {
-                        InstallError::IntegrityMismatch(format!(".zpk 验签或解包失败: {other}"))
-                    }
-                })?;
+                    &self.policy,
+                    opts.trust_store.as_ref(),
+                    ".zpk URL",
+                )?;
                 let lm = match load_manifest_from_dir(&staging_dir, &self.config.manifest_options) {
                     Ok(m) => m,
                     Err(e) => {
@@ -336,8 +452,7 @@ impl PluginInstaller {
         let slug = slugify_plugin_name(&loaded.manifest.plugin.name);
         let origin_tag = &blake3::hash(canonical_origin.as_bytes()).to_hex()[..8];
         let install_dir_rel = format!("{slug}-{origin_tag}");
-        lockfile::validate_install_dir_rel(&install_dir_rel)
-            .map_err(|e| InstallError::UnsafeArchive(e.to_string()))?;
+        lockfile::validate_install_dir_rel(&install_dir_rel)?;
 
         // 在落盘替换前加载并校验锁文件，确保损坏锁文件 fail-fast 且避免同键/同目录碰撞覆写
         let mut lock = PluginsLockFile::load_or_default(&self.lock_path())?;
@@ -677,7 +792,10 @@ mod tests {
         lock.save(&installer.lock_path()).unwrap();
 
         let err = installer.remove("local:bad").unwrap_err();
-        assert!(matches!(err, InstallError::UnsafeArchive(_)));
+        assert!(
+            matches!(err, InstallError::SecurityDenied(_)),
+            "篡改 install_dir_rel 应保持返回 SecurityDenied，实际得到: {err:?}"
+        );
         assert!(outside.join("secret.txt").is_file(), "绝不得删除越界目录");
 
         #[cfg(unix)]
@@ -881,5 +999,208 @@ mod tests {
             "多 origin 同名卸载应拒绝并提示使用完整 origin，实际得到: {err:?}"
         );
         assert_eq!(installer.list().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn allowed_sources_matches_npm_named_registry_url_key() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use ring::digest;
+
+        let pkg_json =
+            br#"{"name":"@corp/demo","version":"1.0.0","main":"./index.ts","zpf":{"loader":"js"}}"#;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(pkg_json.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder
+                .append_data(&mut h1, "package/package.json", &pkg_json[..])
+                .unwrap();
+            let entry = b"export default {}";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(entry.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            builder
+                .append_data(&mut h2, "package/index.ts", &entry[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let tgz = gz.finish().unwrap();
+        let sri = format!(
+            "sha512-{}",
+            STANDARD.encode(digest::digest(&digest::SHA512, &tgz).as_ref())
+        );
+        let meta = serde_json::json!({
+            "versions": {
+                "1.0.0": {
+                    "dist": {
+                        "tarball": "https://npm.corp.internal/@corp/demo/-/demo-1.0.0.tgz",
+                        "integrity": sri
+                    }
+                }
+            }
+        });
+
+        let http = Arc::new(MapHttp(HashMap::from([
+            (
+                "https://npm.corp.internal/@corp%2Fdemo".into(),
+                serde_json::to_vec(&meta).unwrap(),
+            ),
+            (
+                "https://npm.corp.internal/@corp/demo/-/demo-1.0.0.tgz".into(),
+                tgz,
+            ),
+        ])));
+
+        let mut cfg = InstallerConfig::default();
+        cfg.npm.run_dep_install = false;
+        cfg.npm
+            .named_registries
+            .insert("corp".into(), "https://npm.corp.internal".into());
+
+        // Strict 模式下 allowed_sources = ["npm+corp:https://npm.corp.internal/"] 放行 npm+corp:@corp/demo
+        let mut policy = SecurityPolicy::strict_default();
+        policy.allowed_sources = vec!["npm+corp:https://npm.corp.internal/".into()];
+
+        let tmp = tempdir().unwrap();
+        let installer = PluginInstaller::new(tmp.path().join("plugins"), policy, cfg).with_http(http);
+        let err = installer
+            .install("npm+corp:@corp/demo", &InstallOptions::default())
+            .await
+            .unwrap_err();
+        // 来源白名单已放行，后续进入 Strict 信任级别门禁（Community 被拒绝）
+        assert!(
+            matches!(err, InstallError::SecurityDenied(ref msg) if msg.contains("未签名插件")),
+            "allowed_sources 应放行 npm+corp:@corp/demo 并进入信任等级检查，实际得到: {err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_zpk_with_policy_enforces_require_auditor_and_exemptions() {
+        use zpf_kernel::security::PolicyExemption;
+        use zpf_pack::TrustedAuditor;
+
+        let pub_signer = LocalKeySigner::ephemeral();
+        let auditor_signer = LocalKeySigner::ephemeral();
+        let untrusted_auditor = LocalKeySigner::ephemeral();
+        let publisher = pub_signer.public_key().to_string();
+
+        let unsigned_by_auditor =
+            build_signed_zpk_with_signer(&pub_signer, "@corp/audited", "1.0.0");
+
+        let audited_dir = tempdir().unwrap();
+        let audited_path = audited_dir.path().join("audited.zpk");
+        fs::write(&audited_path, &unsigned_by_auditor).unwrap();
+        sign_zpk_in_place(
+            &audited_path,
+            &auditor_signer,
+            ROLE_AUDITOR,
+            "2026-12-04T00:01:00Z",
+            3,
+        )
+        .unwrap();
+        let with_trusted_auditor = fs::read(&audited_path).unwrap();
+
+        let untrusted_dir = tempdir().unwrap();
+        let untrusted_path = untrusted_dir.path().join("untrusted-aud.zpk");
+        fs::write(&untrusted_path, &unsigned_by_auditor).unwrap();
+        sign_zpk_in_place(
+            &untrusted_path,
+            &untrusted_auditor,
+            ROLE_AUDITOR,
+            "2026-12-04T00:01:00Z",
+            3,
+        )
+        .unwrap();
+        let with_untrusted_auditor = fs::read(&untrusted_path).unwrap();
+
+        let mut store = TrustStore::default();
+        store.publishers.insert(
+            "pub".into(),
+            TrustedPublisher {
+                key: publisher.clone(),
+                trust: PackTrustLevel::Sandboxed,
+                note: None,
+                recovery_keys: Vec::new(),
+            },
+        );
+        store.auditors.insert(
+            "sec-team".into(),
+            TrustedAuditor {
+                key: auditor_signer.public_key().to_string(),
+                note: None,
+            },
+        );
+
+        let mut policy = SecurityPolicy::strict_default();
+        policy.require_auditor = true;
+
+        // 1. 无 auditor 签名被拒且清理 staging_dir
+        let d1 = tempdir().unwrap();
+        let s1 = d1.path().join("pkg");
+        let err1 = verify_zpk_with_policy(
+            &unsigned_by_auditor,
+            &s1,
+            &policy,
+            Some(&store),
+            ".zpk URL",
+        )
+        .unwrap_err();
+        assert!(matches!(err1, InstallError::SecurityDenied(_)));
+        assert!(!s1.exists(), "缺少 auditor 签名拒绝后必须清理 staging_dir");
+
+        // 2. 非受信 auditor 签名被拒且清理 staging_dir
+        let d2 = tempdir().unwrap();
+        let s2 = d2.path().join("pkg");
+        let err2 = verify_zpk_with_policy(
+            &with_untrusted_auditor,
+            &s2,
+            &policy,
+            Some(&store),
+            ".zpk URL",
+        )
+        .unwrap_err();
+        assert!(matches!(err2, InstallError::SecurityDenied(_)));
+        assert!(!s2.exists());
+
+        // 3. 含受信 auditor 签名通过
+        let d3 = tempdir().unwrap();
+        let s3 = d3.path().join("pkg");
+        let ok = verify_zpk_with_policy(
+            &with_trusted_auditor,
+            &s3,
+            &policy,
+            Some(&store),
+            ".zpk URL",
+        )
+        .unwrap();
+        assert_eq!(ok.manifest.plugin.publisher, publisher);
+        assert!(s3.join("zpf.toml").is_file());
+
+        // 4. 命中 exemptions.skip_auditor 放行
+        let mut exempt_policy = policy.clone();
+        exempt_policy.exemptions.push(PolicyExemption {
+            origin_prefix: publisher.clone(),
+            allow_unsigned_native: false,
+            skip_auditor: true,
+        });
+        let d4 = tempdir().unwrap();
+        let s4 = d4.path().join("pkg");
+        let ok_exempt = verify_zpk_with_policy(
+            &unsigned_by_auditor,
+            &s4,
+            &exempt_policy,
+            Some(&store),
+            ".zpk URL",
+        )
+        .unwrap();
+        assert_eq!(ok_exempt.manifest.plugin.publisher, publisher);
+        assert!(s4.join("zpf.toml").is_file());
     }
 }

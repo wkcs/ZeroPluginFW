@@ -1,6 +1,7 @@
 //! `zpf plugin` 子命令实现（复用 `zpf-installer` 安全安装管线）。
 
 use std::env::VarError;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,7 +24,7 @@ pub struct PluginArgs {
 pub enum PluginAction {
     /// 从 npm / Cargo / GitHub / .zpk / 本地目录安装插件
     Add {
-        /// 插件来源声明（如 `npm:@scope/pkg`、`dir:./my-plugin`、`./pkg.zpk`）
+        /// 插件来源声明（如 `npm:@scope/pkg`、`dir:./my-plugin`、`zpk:https://.../pkg.zpk`）
         spec: String,
         /// 自定义插件安装根目录（默认 `$ZPF_HOME/plugins` 或 `~/.zpf/plugins`）
         #[arg(long, value_name = "目录")]
@@ -69,20 +70,39 @@ pub enum PluginAction {
     },
 }
 
-fn default_plugins_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("ZPF_HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("plugins");
+fn resolve_default_plugins_dir(
+    zpf_home: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(zpf) = zpf_home {
+        let is_blank = zpf.is_empty() || zpf.to_str().is_some_and(|s| s.trim().is_empty());
+        if !is_blank {
+            return Ok(PathBuf::from(zpf).join("plugins"));
         }
     }
-    if let Some(user_home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-    {
-        return PathBuf::from(user_home).join(".zpf").join("plugins");
+    if let Some(user_home) = home.or(userprofile).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(user_home).join(".zpf").join("plugins"));
     }
-    std::env::temp_dir().join("zpf").join("plugins")
+    Err(
+        "无法确定默认插件目录：未设置 ZPF_HOME、HOME 或 USERPROFILE，请显式传入 --plugins-dir"
+            .to_string(),
+    )
+}
+
+fn default_plugins_dir() -> Result<PathBuf, String> {
+    resolve_default_plugins_dir(
+        std::env::var_os("ZPF_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn resolve_plugins_dir(plugins_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    match plugins_dir {
+        Some(dir) => Ok(dir),
+        None => default_plugins_dir(),
+    }
 }
 
 /// 根据 `ZPF_SECURITY_MODE` 环境变量字符串解析上层安全策略上限（fail-closed）。
@@ -163,7 +183,7 @@ pub fn cmd_plugin(args: PluginArgs) -> ExitCode {
                 }
             };
             let loaded_trust_store = match trust_store {
-                Some(ref path) => match TrustStore::load(path) {
+                Some(ref path) => match TrustStore::from_file(path) {
                     Ok(store) => Some(store),
                     Err(e) => {
                         eprintln!("加载信任库 `{}` 失败: {e}", path.display());
@@ -172,14 +192,23 @@ pub fn cmd_plugin(args: PluginArgs) -> ExitCode {
                 },
                 None => None,
             };
-            let dir = plugins_dir.unwrap_or_else(default_plugins_dir);
+            let dir = match resolve_plugins_dir(plugins_dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("错误: {e}");
+                    return ExitCode::from(EXIT_BOOT_FAILED);
+                }
+            };
             let installer = PluginInstaller::new(dir, effective_policy, InstallerConfig::default());
             let opts = InstallOptions {
                 approve_permissions,
                 confirm_cargo_build,
                 trust_store: loaded_trust_store,
             };
-            let rt = match tokio::runtime::Runtime::new() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("初始化异步运行时失败: {e}");
@@ -204,7 +233,13 @@ pub fn cmd_plugin(args: PluginArgs) -> ExitCode {
             target,
             plugins_dir,
         } => {
-            let dir = plugins_dir.unwrap_or_else(default_plugins_dir);
+            let dir = match resolve_plugins_dir(plugins_dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("错误: {e}");
+                    return ExitCode::from(EXIT_BOOT_FAILED);
+                }
+            };
             let installer = PluginInstaller::new(
                 dir,
                 SecurityPolicy::permissive_default(),
@@ -226,7 +261,13 @@ pub fn cmd_plugin(args: PluginArgs) -> ExitCode {
             }
         }
         PluginAction::List { plugins_dir } => {
-            let dir = plugins_dir.unwrap_or_else(default_plugins_dir);
+            let dir = match resolve_plugins_dir(plugins_dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("错误: {e}");
+                    return ExitCode::from(EXIT_BOOT_FAILED);
+                }
+            };
             let installer = PluginInstaller::new(
                 dir,
                 SecurityPolicy::permissive_default(),
@@ -249,7 +290,13 @@ pub fn cmd_plugin(args: PluginArgs) -> ExitCode {
             }
         }
         PluginAction::VerifyLock { plugins_dir } => {
-            let dir = plugins_dir.unwrap_or_else(default_plugins_dir);
+            let dir = match resolve_plugins_dir(plugins_dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("错误: {e}");
+                    return ExitCode::from(EXIT_BOOT_FAILED);
+                }
+            };
             let installer = PluginInstaller::new(
                 dir,
                 SecurityPolicy::permissive_default(),
@@ -312,5 +359,31 @@ mod tests {
     fn ceiling_rejects_unknown_mode_fail_closed() {
         let err = parse_security_mode_ceiling(Some("unknown_mode")).unwrap_err();
         assert!(err.contains("未知的 ZPF_SECURITY_MODE"), "err: {err}");
+    }
+
+    #[test]
+    fn default_plugins_dir_uses_env_and_fails_without_home() {
+        assert_eq!(
+            resolve_default_plugins_dir(Some(OsString::from("/opt/zpf")), None, None).unwrap(),
+            PathBuf::from("/opt/zpf/plugins")
+        );
+        assert_eq!(
+            resolve_default_plugins_dir(
+                Some(OsString::from("   ")),
+                Some(OsString::from("/home/alice")),
+                None
+            )
+            .unwrap(),
+            PathBuf::from("/home/alice/.zpf/plugins")
+        );
+        assert_eq!(
+            resolve_default_plugins_dir(None, None, Some(OsString::from("C:\\Users\\alice")))
+                .unwrap(),
+            PathBuf::from("C:\\Users\\alice")
+                .join(".zpf")
+                .join("plugins")
+        );
+        let err = resolve_default_plugins_dir(None, None, None).unwrap_err();
+        assert!(err.contains("ZPF_HOME"), "err: {err}");
     }
 }

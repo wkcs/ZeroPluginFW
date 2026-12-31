@@ -285,3 +285,35 @@ fn zpf_plugin_invalid_trust_store_fails_closed() {
         "stderr 应包含信任库加载错误信息，实际: {err}"
     );
 }
+
+#[test]
+fn zpf_plugin_missing_trust_store_fails_closed() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("demo-plugin");
+    create_demo_plugin(&src, "@cli/demo");
+    let missing_trust = tmp.path().join("does-not-exist-trust.toml");
+    let bin = env!("CARGO_BIN_EXE_zpf");
+
+    let out = Command::new(bin)
+        .env_remove("ZPF_SECURITY_MODE")
+        .args([
+            "plugin",
+            "add",
+            &format!("dir:{}", src.display()),
+            "--plugins-dir",
+            &tmp.path().join("plugins").display().to_string(),
+            "--trust-store",
+            &missing_trust.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "不存在的 --trust-store 文件必须返回非 0 退出码"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("加载信任库"),
+        "stderr 应包含信任库加载错误信息，实际: {err}"
+    );
+}

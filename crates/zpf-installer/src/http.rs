@@ -1,5 +1,6 @@
 //! 轻量出站 HTTP(S) 客户端抽象（零常驻监听端口，严守 ADR-010）。
 
+use std::net::Ipv6Addr;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -11,10 +12,181 @@ use crate::error::{InstallError, Result};
 
 const MAX_REDIRECTS: usize = 5;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// curl 外层总超时（略大于 `--max-time`），防止管道/子进程异常挂起。
+const CURL_TIMEOUT: Duration = Duration::from_secs(35);
 /// 响应体与原始 HTTP 响应的硬上限（128 MiB），防止无限响应导致 OOM。
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 /// curl stderr 缓冲上限（64 KiB），防止异常子进程输出无限增长。
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// 解析并校验后的 HTTP(S) URL 信息（供各来源模块与重定向安全判定统一复用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedHttpUrl {
+    pub(crate) raw: String,
+    pub(crate) scheme: &'static str,
+    pub(crate) host_lower: String,
+    pub(crate) port: u16,
+    pub(crate) path_and_query: String,
+}
+
+impl ParsedHttpUrl {
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.host_lower == other.host_lower
+            && self.port == other.port
+    }
+
+    pub(crate) fn connect_addr(&self) -> String {
+        format!("{}:{}", self.host_lower, self.port)
+    }
+
+    pub(crate) fn host_header(&self) -> String {
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        if self.port == default_port {
+            self.host_lower.clone()
+        } else {
+            format!("{}:{}", self.host_lower, self.port)
+        }
+    }
+}
+
+fn validate_optional_port(raw: &str, port_str: &str) -> Result<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(InstallError::InvalidSpec(format!(
+            "URL 包含无效端口号: `{raw}`"
+        )));
+    }
+    port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| InstallError::InvalidSpec(format!("URL 端口号必须在 1..=65535 之间: `{raw}`")))
+}
+
+/// 严格校验 `http://` / `https://` URL 并返回归一化结构信息。
+///
+/// 禁止空白与 Unicode 控制字符、`userinfo@`、authority 内 `\`、畸形 IPv6 及非法/0 端口；
+/// `allow_query_fragment == false` 时额外禁止 `?` 与 `#`。
+pub(crate) fn parse_and_validate_http_url(
+    url: &str,
+    allow_query_fragment: bool,
+) -> Result<ParsedHttpUrl> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(InstallError::InvalidSpec(format!(
+            "URL 不能包含空白或 Unicode 控制字符: `{url:?}`"
+        )));
+    }
+    let (scheme, default_port, after_scheme) = if let Some(rest) = url.strip_prefix("https://") {
+        ("https", 443u16, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        ("http", 80u16, rest)
+    } else {
+        return Err(InstallError::InvalidSpec(format!(
+            "仅支持 http:// 或 https:// URL: `{url}`"
+        )));
+    };
+    if !allow_query_fragment && (url.contains('?') || url.contains('#')) {
+        return Err(InstallError::InvalidSpec(format!(
+            "URL 不能包含 `?` 或 `#`: `{url}`"
+        )));
+    }
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let rest = &after_scheme[auth_end..];
+    if authority.contains('@') {
+        return Err(InstallError::InvalidSpec(format!(
+            "URL 不允许包含 userinfo (`@`): `{url}`"
+        )));
+    }
+    if authority.contains('\\') {
+        return Err(InstallError::InvalidSpec(format!(
+            "URL authority 不允许包含反斜杠: `{url}`"
+        )));
+    }
+
+    let (host_lower, port) = if authority.starts_with('[') {
+        let Some(close_idx) = authority.find(']') else {
+            return Err(InstallError::InvalidSpec(format!(
+                "URL IPv6 主机名缺少闭合 `]`: `{url}`"
+            )));
+        };
+        let ip_str = &authority[1..close_idx];
+        let ipv6 = ip_str
+            .parse::<Ipv6Addr>()
+            .map_err(|_| InstallError::InvalidSpec(format!("URL 包含无效 IPv6 主机名: `{url}`")))?;
+        let port_part = &authority[close_idx + 1..];
+        let port = if port_part.is_empty() {
+            default_port
+        } else {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return Err(InstallError::InvalidSpec(format!(
+                    "URL IPv6 主机名后存在非法字符: `{url}`"
+                )));
+            };
+            validate_optional_port(url, port_str)?
+        };
+        (format!("[{ipv6}]"), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(InstallError::InvalidSpec(format!(
+                "URL 包含畸形方括号主机名: `{url}`"
+            )));
+        }
+        let (host, opt_port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host.is_empty() {
+            return Err(InstallError::InvalidSpec(format!(
+                "URL 缺少有效主机名: `{url}`"
+            )));
+        }
+        let port = match opt_port {
+            Some(port_str) => validate_optional_port(url, port_str)?,
+            None => default_port,
+        };
+        (host.to_ascii_lowercase(), port)
+    };
+
+    let without_fragment = rest.split('#').next().unwrap_or("");
+    let path_and_query = if without_fragment.is_empty() {
+        "/".to_string()
+    } else if without_fragment.starts_with('?') {
+        format!("/{without_fragment}")
+    } else {
+        without_fragment.to_string()
+    };
+
+    Ok(ParsedHttpUrl {
+        raw: url.to_string(),
+        scheme,
+        host_lower,
+        port,
+        path_and_query,
+    })
+}
+
+/// 在跨域或 HTTPS→HTTP 降级重定向时剥离敏感凭据头（`Authorization`、`Cookie`）。
+fn filter_redirect_headers<'a>(
+    headers: &[(&'a str, &'a str)],
+    from: &ParsedHttpUrl,
+    to: &ParsedHttpUrl,
+) -> Vec<(&'a str, &'a str)> {
+    let strip_sensitive =
+        !from.same_origin(to) || (from.scheme == "https" && to.scheme == "http");
+    if !strip_sensitive {
+        return headers.to_vec();
+    }
+    headers
+        .iter()
+        .copied()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+        })
+        .collect()
+}
 
 /// 可注入的出站 HTTP 客户端抽象（便于离线 Mock 测试）。
 #[async_trait]
@@ -77,7 +249,9 @@ fn resolve_relative_url(base_url: &str, loc: &str) -> String {
     if loc.starts_with('/') {
         if let Some(scheme_end) = base_url.find("://") {
             let after_scheme = &base_url[scheme_end + 3..];
-            let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let authority_end = after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len());
             return format!("{}{loc}", &base_url[..scheme_end + 3 + authority_end]);
         }
     }
@@ -133,39 +307,29 @@ async fn http11_get_with_limit(
     max_bytes: usize,
 ) -> Result<HttpOutcome> {
     validate_headers(headers)?;
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| InstallError::Network(format!("无效 http URL: {url}")))?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty()
-        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
+    let parsed = parse_and_validate_http_url(url, true)
+        .map_err(|_| InstallError::Network(format!("无效 http URL: {url}")))?;
+    if parsed.scheme != "http" {
         return Err(InstallError::Network(format!("无效 http URL: {url}")));
     }
-    let connect_addr = if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:80")
-    };
+    let connect_addr = parsed.connect_addr();
+    let host_header = parsed.host_header();
+    let path = &parsed.path_and_query;
     let mut stream = tokio::time::timeout(HTTP_TIMEOUT, TcpStream::connect(&connect_addr))
         .await
         .map_err(|_| InstallError::Network(format!("连接 {connect_addr} 超时")))?
         .map_err(|e| InstallError::Network(format!("连接 {connect_addr} 失败: {e}")))?;
 
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: zpf-installer/2.0\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: zpf-installer/2.0\r\n"
     );
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
+    tokio::time::timeout(HTTP_TIMEOUT, stream.write_all(req.as_bytes()))
         .await
+        .map_err(|_| InstallError::Network(format!("发送请求超时: {url}")))?
         .map_err(|e| InstallError::Network(format!("发送请求失败: {e}")))?;
 
     let mut raw = Vec::new();
@@ -248,6 +412,7 @@ async fn curl_get_with_limit(
     validate_headers(headers)?;
     let mut cmd = tokio::process::Command::new("curl");
     cmd.arg("-fsSL")
+        .args(["--proto", "=https", "--proto-redir", "=https"])
         .arg("--max-redirs")
         .arg(MAX_REDIRECTS.to_string())
         .arg("--max-time")
@@ -299,30 +464,46 @@ async fn curl_get_with_limit(
     let marker_overhead = 4usize;
     let max_with_marker = max_bytes.saturating_add(marker_overhead);
     let stream_limit = (max_with_marker as u64).saturating_add(1);
-    let mut raw_stdout = Vec::new();
-    let read_res = (&mut stdout)
-        .take(stream_limit)
-        .read_to_end(&mut raw_stdout)
-        .await;
-    if let Err(e) = read_res {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        stderr_task.abort();
-        return Err(InstallError::Network(format!("读取 curl 响应失败: {e}")));
-    }
-    if raw_stdout.len() > max_with_marker {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        stderr_task.abort();
-        return Err(InstallError::Network(format!(
-            "HTTP 响应超过大小上限 {max_bytes} 字节: {url}"
-        )));
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| InstallError::Network(format!("等待 curl 退出失败: {e}")))?;
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr_abort = stderr_task.abort_handle();
+    let result = tokio::time::timeout(CURL_TIMEOUT, async {
+        let mut raw_stdout = Vec::new();
+        (&mut stdout)
+            .take(stream_limit)
+            .read_to_end(&mut raw_stdout)
+            .await
+            .map_err(|e| InstallError::Network(format!("读取 curl 响应失败: {e}")))?;
+        if raw_stdout.len() > max_with_marker {
+            return Err(InstallError::Network(format!(
+                "HTTP 响应超过大小上限 {max_bytes} 字节: {url}"
+            )));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| InstallError::Network(format!("等待 curl 退出失败: {e}")))?;
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        Ok((raw_stdout, status, stderr_bytes))
+    })
+    .await;
+
+    let (raw_stdout, status, stderr_bytes) = match result {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_abort.abort();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_abort.abort();
+            return Err(InstallError::Network(format!(
+                "curl 请求 `{url}` 超时（>{}s）",
+                CURL_TIMEOUT.as_secs()
+            )));
+        }
+    };
 
     let (body, status_code) = parse_curl_status_marker(&raw_stdout);
     if !status.success() {
@@ -358,14 +539,23 @@ impl DefaultHttpClient {
     ) -> Result<Vec<u8>> {
         validate_headers(headers)?;
         let mut current = url.to_string();
+        let mut active_headers: Vec<(&str, &str)> = headers.to_vec();
         for _ in 0..=MAX_REDIRECTS {
             if current.starts_with("http://") {
-                match http11_get_with_limit(&current, headers, max_bytes).await? {
+                match http11_get_with_limit(&current, &active_headers, max_bytes).await? {
                     HttpOutcome::Body(body) => return Ok(body),
-                    HttpOutcome::Redirect(loc) => current = resolve_relative_url(&current, &loc),
+                    HttpOutcome::Redirect(loc) => {
+                        let next_url = resolve_relative_url(&current, &loc);
+                        let cur_parsed = parse_and_validate_http_url(&current, true)
+                            .map_err(|_| InstallError::Network(format!("无效 http URL: `{current}`")))?;
+                        let next_parsed = parse_and_validate_http_url(&next_url, true)
+                            .map_err(|_| InstallError::Network(format!("无效重定向目标 URL: `{next_url}`")))?;
+                        active_headers = filter_redirect_headers(&active_headers, &cur_parsed, &next_parsed);
+                        current = next_url;
+                    }
                 }
             } else if current.starts_with("https://") {
-                return curl_get_with_limit(&current, headers, max_bytes).await;
+                return curl_get_with_limit(&current, &active_headers, max_bytes).await;
             } else {
                 return Err(InstallError::Network(format!(
                     "不支持的 URL 协议: `{current}`"
@@ -518,5 +708,108 @@ mod tests {
         let (body, code) = parse_curl_status_marker(b"raw-without-marker");
         assert_eq!(body, b"raw-without-marker");
         assert_eq!(code, None);
+    }
+
+    #[test]
+    fn parse_and_validate_http_url_handles_ipv6_query_without_slash_and_rejects_bad_urls() {
+        for bad in [
+            "ftp://example.com/a",
+            "https://user@example.com/a",
+            "https://example.com\\evil/a",
+            "https://[]/a",
+            "https://[::1/a",
+            "https://[not-ipv6]/a",
+            "https://example.com:0/a",
+            "https://example.com:99999/a",
+            "https://example.com:abc/a",
+            "https://example.com/a\n",
+            "https://example.com/a b",
+        ] {
+            let err = parse_and_validate_http_url(bad, true).unwrap_err();
+            assert!(
+                matches!(err, InstallError::InvalidSpec(_)),
+                "应拒绝非法 URL `{bad}`，实际得到: {err:?}"
+            );
+        }
+
+        let no_slash_q = parse_and_validate_http_url("http://127.0.0.1:8080?a=1#frag", true).unwrap();
+        assert_eq!(no_slash_q.connect_addr(), "127.0.0.1:8080");
+        assert_eq!(no_slash_q.path_and_query, "/?a=1");
+
+        let ipv6_no_port = parse_and_validate_http_url("http://[::1]/x", true).unwrap();
+        assert_eq!(ipv6_no_port.connect_addr(), "[::1]:80");
+        assert_eq!(ipv6_no_port.host_header(), "[::1]");
+
+        let ipv6_expanded = parse_and_validate_http_url("http://[0:0:0:0:0:0:0:1]:80/y", true).unwrap();
+        assert!(ipv6_no_port.same_origin(&ipv6_expanded));
+
+        // 跨域或 HTTPS→HTTP 降级重定向应剥离 Authorization 与 Cookie
+        let hdrs = [
+            ("Authorization", "Bearer secret"),
+            ("Cookie", "sid=abc"),
+            ("Accept", "application/json"),
+        ];
+        let https_a = parse_and_validate_http_url("https://a.example.test/r", true).unwrap();
+        let https_a_same = parse_and_validate_http_url("https://A.EXAMPLE.TEST:443/next", true).unwrap();
+        let http_a_downgrade = parse_and_validate_http_url("http://a.example.test/next", true).unwrap();
+        let https_b_cross = parse_and_validate_http_url("https://b.example.test/next", true).unwrap();
+
+        assert_eq!(filter_redirect_headers(&hdrs, &https_a, &https_a_same).len(), 3);
+        assert_eq!(
+            filter_redirect_headers(&hdrs, &https_a, &http_a_downgrade),
+            vec![("Accept", "application/json")]
+        );
+        assert_eq!(
+            filter_redirect_headers(&hdrs, &https_a, &https_b_cross),
+            vec![("Accept", "application/json")]
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_authorization_and_cookie() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let origin_srv = tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let target_srv = tokio::spawn(async move {
+            let (mut sock, _) = target_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let client = DefaultHttpClient;
+        let body = client
+            .get_bytes(
+                &format!("http://{origin_addr}/start"),
+                &[
+                    ("Authorization", "Bearer topsecret"),
+                    ("Cookie", "session=xyz"),
+                    ("X-Custom", "keep"),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(body, b"ok");
+        let received_req = target_srv.await.unwrap();
+        let req_lower = received_req.to_ascii_lowercase();
+        assert!(!req_lower.contains("authorization:"), "跨域重定向不应携带 Authorization: {received_req}");
+        assert!(!req_lower.contains("cookie:"), "跨域重定向不应携带 Cookie: {received_req}");
+        assert!(req_lower.contains("x-custom: keep"), "非敏感头应保留: {received_req}");
+        origin_srv.abort();
     }
 }

@@ -4056,6 +4056,7 @@ dependencies = [
  "zpf-contract-kernel",
  "zpf-dynamic",
  "zpf-event",
+ "zpf-installer",
  "zpf-kernel",
  "zpf-loader-exec",
  "zpf-loader-js",
