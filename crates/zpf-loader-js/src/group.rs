@@ -127,11 +127,6 @@ mod imp {
         let sdk_root = infer_sdk_root(js_host_script);
 
         let mut cmd = Command::new(&engine.binary);
-        #[cfg(windows)]
-        {
-            // Release 版桌面端无控制台，禁止子进程弹出黑色命令行窗口
-            cmd.creation_flags(0x0800_0000);
-        }
         cmd.env_clear()
             .envs(env_policy.filtered_env())
             .env("ZPF_ZPP_CODEC", wire_codec.as_str())
@@ -153,14 +148,24 @@ mod imp {
                         "@zpf/plugin-sdk": format!("file://{}", sdk_index.display()),
                     }
                 });
+                let plugin_data = env_policy.plugin_data();
+                let plugin_data_parent = plugin_data.parent().unwrap_or(plugin_data);
+                let mut write_set = std::collections::BTreeSet::new();
+                for p in [run_dir.as_path(), plugin_data_parent] {
+                    write_set.insert(p.to_string_lossy().into_owned());
+                    if let Ok(canon) = std::fs::canonicalize(p) {
+                        write_set.insert(canon.to_string_lossy().into_owned());
+                    }
+                }
+                let allow_write = write_set.into_iter().collect::<Vec<_>>().join(",");
                 cmd.arg("run")
                     .arg("--no-prompt")
                     .arg("--cached-only")
                     .arg(format!("--import-map=data:application/json,{import_map}"))
                     .arg(format!("--v8-flags=--max-old-space-size={mem_mib}"))
                     .arg("--allow-read")
-                    .arg("--allow-write")
-                    .arg("--allow-env");
+                    .arg(format!("--allow-write={allow_write}"))
+                    .arg("--allow-env=ZPF_ZPP_CODEC,ZPF_JS_NET_ALLOW");
                 if !env_policy.net().is_empty() {
                     cmd.arg(format!("--allow-net={}", env_policy.net().join(",")));
                 }
@@ -406,6 +411,8 @@ mod imp {
 #[cfg(unix)]
 pub use imp::mount_in_group;
 
+// Windows 暂回退至 `zpf-loader-proc/src/process.rs` 单进程路径（已设置 `CREATE_NO_WINDOW`）；
+// 后续实现 Named Pipe 共享进程池时亦须设置 `CREATE_NO_WINDOW (0x0800_0000)`。
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 pub async fn mount_in_group(

@@ -179,6 +179,7 @@ pub(crate) fn plugin_host_command_spec(
     wire_codec: ZppCodec,
     sandbox_spec: Option<&SandboxSpec>,
 ) -> Result<CustomCommandSpec, ProcLoadError> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut args = vec![
         OsString::from("--library"),
         library_path.as_os_str().to_owned(),

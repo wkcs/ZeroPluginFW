@@ -1,4 +1,4 @@
-//! 将生效权限映射为 Deno `--allow-*` 与 Node 20+ `--permission` 命令行参数（03 章第 5.3–5.4 节）。
+//! 将生效权限映射为 Deno `--allow-*`、Node 22+ `--permission` 与 Bun 启动参数（03 章第 5.3–5.4 节）。
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -12,15 +12,26 @@ use zpf_zpp::ZppCodec;
 use crate::engine::{JsEngineKind, ResolvedEngine};
 use crate::options::JsRuntimeOptions;
 
-/// 默认社区共享常驻进程组名称（未显式指定 `host_group` 且未申请 `process.spawn` 时启用）。
+/// 默认社区共享常驻进程组名称（未显式指定 `host_group`、非调试且零权限时启用）。
 pub const DEFAULT_COMMUNITY_HOST_GROUP: &str = "zpf-community-shared";
 
-/// 智能分池策略：未显式指定 `host_group` 且未申请 `process.spawn` 的低风险插件共享常驻进程，高敏插件独享独立进程。
+/// 智能分池策略：
+/// - 开启 `debug_inspect` 时始终返回空串走独立单进程，确保 `--inspect=127.0.0.1:0` 真正生效；
+/// - 显式指定 `host_group` 时尊重配置（显式 opt-in）；
+/// - 仅当插件零权限且非调试时归入 `DEFAULT_COMMUNITY_HOST_GROUP` 共享常驻进程，其余插件独享独立进程强沙箱隔离。
 pub fn resolve_effective_host_group(options: &JsRuntimeOptions, env_policy: &EnvPolicy) -> String {
+    if options.debug_inspect {
+        return String::new();
+    }
     if !options.host_group.is_empty() {
         return options.host_group.clone();
     }
-    if env_policy.process_spawn().is_empty() {
+    let is_zero_perm = env_policy.net().is_empty()
+        && env_policy.allowed_env_keys().is_empty()
+        && env_policy.fs_read().is_empty()
+        && env_policy.fs_write().is_empty()
+        && env_policy.process_spawn().is_empty();
+    if is_zero_perm {
         DEFAULT_COMMUNITY_HOST_GROUP.to_string()
     } else {
         String::new()
@@ -133,6 +144,7 @@ pub fn build_single_plugin_args(
 
     match engine.kind {
         JsEngineKind::Bun => {
+            // Bun 暂不支持 V8 `--max-old-space-size` 及引擎级文件系统/网络权限沙箱，仅通过 ZPF_JS_NET_ALLOW 注入 fetch 白名单守卫
             args.push(OsString::from("run"));
             if options.debug_inspect {
                 args.push(OsString::from("--inspect=127.0.0.1:0"));
@@ -317,6 +329,7 @@ mod tests {
         let entry = pkg_dir.join("index.ts");
         std::fs::write(&entry, "export default {}").unwrap();
 
+        // 仅零权限且非调试插件自动进入共享组
         let low_policy = EnvPolicy::from_permissions(b"", &entry).unwrap();
         let opts = JsRuntimeOptions::default();
         assert_eq!(
@@ -324,9 +337,50 @@ mod tests {
             DEFAULT_COMMUNITY_HOST_GROUP
         );
 
+        // 任何权限或 debug_inspect 均强制走独立单进程
+        let net_policy =
+            EnvPolicy::from_permissions(br#"net = ["api.example.com:443"]"#, &entry).unwrap();
+        assert_eq!(resolve_effective_host_group(&opts, &net_policy), "");
+
+        let env_pol = EnvPolicy::from_permissions(br#"env = ["API_KEY"]"#, &entry).unwrap();
+        assert_eq!(resolve_effective_host_group(&opts, &env_pol), "");
+
+        let read_dir = tmp.path().join("extra-read");
+        std::fs::create_dir_all(&read_dir).unwrap();
+        let fs_read_policy = EnvPolicy::from_permissions(
+            format!("\"fs.read\" = [\"{}\"]\n", read_dir.display()).as_bytes(),
+            &entry,
+        )
+        .unwrap();
+        assert_eq!(resolve_effective_host_group(&opts, &fs_read_policy), "");
+
+        let write_dir = tmp.path().join("extra-write");
+        let fs_write_policy = EnvPolicy::from_permissions(
+            format!("\"fs.write\" = [\"{}\"]\n", write_dir.display()).as_bytes(),
+            &entry,
+        )
+        .unwrap();
+        assert_eq!(resolve_effective_host_group(&opts, &fs_write_policy), "");
+
         let high_policy =
             EnvPolicy::from_permissions(br#""process.spawn" = ["echo"]"#, &entry).unwrap();
         assert_eq!(resolve_effective_host_group(&opts, &high_policy), "");
+
+        let debug_opts = JsRuntimeOptions {
+            debug_inspect: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_effective_host_group(&debug_opts, &low_policy), "");
+
+        let explicit_group_debug_opts = JsRuntimeOptions {
+            host_group: "custom-group".to_string(),
+            debug_inspect: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_effective_host_group(&explicit_group_debug_opts, &low_policy),
+            ""
+        );
 
         let bun_engine = ResolvedEngine {
             kind: JsEngineKind::Bun,
@@ -349,7 +403,7 @@ mod tests {
         assert!(strs.iter().any(|s| s == "run"));
         assert!(strs.iter().any(|s| s.ends_with("zpf-js-host.mjs")));
 
-        // 验证 Deno 与 Node 沙箱只读白名单均显式包含私有 node_modules 目录
+        // 验证 Deno（按逗号精确切分）与 Node 沙箱只读白名单均显式包含私有 node_modules 目录
         let nm_str = node_modules_dir.to_string_lossy().into_owned();
         let deno_engine = ResolvedEngine {
             kind: JsEngineKind::Deno,
@@ -369,9 +423,11 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(deno_strs
+        let allow_read = deno_strs
             .iter()
-            .any(|s| s.starts_with("--allow-read=") && s.contains(&nm_str)));
+            .find_map(|s| s.strip_prefix("--allow-read="))
+            .expect("Deno 应包含 --allow-read");
+        assert!(allow_read.split(',').any(|p| p == nm_str));
 
         let node_engine = ResolvedEngine {
             kind: JsEngineKind::Node,
@@ -394,5 +450,52 @@ mod tests {
         assert!(node_strs
             .iter()
             .any(|s| s == &format!("--allow-fs-read={nm_str}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_symlinked_node_modules_with_literal_and_canonical_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_nm = tmp.path().join("shared-store/node_modules");
+        std::fs::create_dir_all(&real_nm).unwrap();
+        let pkg_dir = tmp.path().join("sym-plugin");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let link_nm = pkg_dir.join("node_modules");
+        std::os::unix::fs::symlink(&real_nm, &link_nm).unwrap();
+        let entry = pkg_dir.join("index.ts");
+        std::fs::write(&entry, "export default {}").unwrap();
+
+        let policy = EnvPolicy::from_permissions(b"", &entry).unwrap();
+        let opts = JsRuntimeOptions::default();
+        let deno_engine = ResolvedEngine {
+            kind: JsEngineKind::Deno,
+            binary: PathBuf::from("/usr/bin/deno"),
+            version: Version::new(2, 1, 0),
+        };
+        let (deno_args, _) = build_single_plugin_args(
+            &deno_engine,
+            Path::new("/sdk/bin/zpf-js-host.mjs"),
+            &entry,
+            "npm:@ok/sym-plugin@0.1.0",
+            &policy,
+            &opts,
+            ZppCodec::Msgpack,
+        );
+        let deno_strs: Vec<String> = deno_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let allow_read = deno_strs
+            .iter()
+            .find_map(|s| s.strip_prefix("--allow-read="))
+            .expect("Deno 应包含 --allow-read");
+        let entries: Vec<&str> = allow_read.split(',').collect();
+        let link_str = link_nm.to_string_lossy().into_owned();
+        let real_str = std::fs::canonicalize(&real_nm)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(entries.contains(&link_str.as_str()));
+        assert!(entries.contains(&real_str.as_str()));
     }
 }

@@ -105,11 +105,11 @@ fn parse_size_str(raw: &str) -> Result<u64, String> {
 /// 解析校验后的单插件 `[runtime.js]` 选项。
 #[derive(Debug, Clone)]
 pub struct JsRuntimeOptions {
-    /// 按优先级排列的引擎版本要求，默认 `["bun>=1", "deno>=2", "node>=22"]`。
+    /// 按优先级排列的引擎版本要求，默认 `["deno>=2", "node>=22", "bun>=1"]`（安全优先）。
     pub engines: Vec<String>,
-    /// 非空时同组插件共享同一个 JS 守护进程。
+    /// 非空时同组插件共享同一个 JS 守护进程；为空时仅零权限且非调试插件自动归入默认社区共享组。
     pub host_group: String,
-    /// V8 堆内存上限字节数（默认 `512MiB`）。
+    /// V8 堆内存上限字节数（默认 `512MiB`；注意 Bun 引擎暂未应用此参数）。
     pub memory_limit: u64,
     pub transport: ProcTransport,
     pub ping_interval: Duration,
@@ -125,9 +125,9 @@ impl Default for JsRuntimeOptions {
     fn default() -> Self {
         Self {
             engines: vec![
-                "bun>=1".to_string(),
                 "deno>=2".to_string(),
                 "node>=22".to_string(),
+                "bun>=1".to_string(),
             ],
             host_group: String::new(),
             memory_limit: DEFAULT_MEMORY_LIMIT,
@@ -282,6 +282,6 @@ mod tests {
         let cfg = JsLoaderConfig::parse(br#"bun_bin = "/usr/local/bin/bun""#).unwrap();
         assert_eq!(cfg.bun_bin, Some(PathBuf::from("/usr/local/bin/bun")));
         let opts = JsRuntimeOptions::default();
-        assert_eq!(opts.engines, vec!["bun>=1", "deno>=2", "node>=22"]);
+        assert_eq!(opts.engines, vec!["deno>=2", "node>=22", "bun>=1"]);
     }
 }

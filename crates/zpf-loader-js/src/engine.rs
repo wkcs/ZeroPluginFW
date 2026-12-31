@@ -40,17 +40,29 @@ pub struct ResolvedEngine {
 /// 解析形如 `"bun>=1"`、`"deno>=2"`、`"node>=22"`、`"deno@^2.1"` 的引擎规格字符串。
 pub fn parse_engine_spec(spec: &str) -> Result<(JsEngineKind, VersionReq), ProcLoadError> {
     let s = spec.trim();
-    let (name, raw_req) = if let Some(rest) = s.strip_prefix("bun") {
-        (JsEngineKind::Bun, rest.trim())
-    } else if let Some(rest) = s.strip_prefix("deno") {
-        (JsEngineKind::Deno, rest.trim())
-    } else if let Some(rest) = s.strip_prefix("node") {
-        (JsEngineKind::Node, rest.trim())
-    } else {
-        return Err(ProcLoadError::new(
-            status::INCOMPATIBLE,
-            format!("不支持的 JS 引擎 `{s}`（官方支持 bun、deno 与 node）"),
-        ));
+    let matched = s
+        .strip_prefix("bun")
+        .map(|rest| (JsEngineKind::Bun, rest))
+        .or_else(|| s.strip_prefix("deno").map(|rest| (JsEngineKind::Deno, rest)))
+        .or_else(|| s.strip_prefix("node").map(|rest| (JsEngineKind::Node, rest)));
+
+    let (name, raw_req) = match matched {
+        Some((name, rest))
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '@' | '>' | '<' | '=' | '^' | '~' | '*')
+                        || c.is_ascii_digit()
+                }) =>
+        {
+            (name, rest.trim())
+        }
+        _ => {
+            return Err(ProcLoadError::new(
+                status::INCOMPATIBLE,
+                format!("不支持的 JS 引擎 `{s}`（官方支持 bun、deno 与 node）"),
+            ));
+        }
     };
 
     let normalized_req = if raw_req.is_empty() {
@@ -135,7 +147,7 @@ fn probe_engine_binary(kind: JsEngineKind, bin: &Path) -> Result<Version, String
     })
 }
 
-/// 按 `specs` 顺序（默认 `["bun>=1", "deno>=2", "node>=22"]`）选择宿主上第一个可用且版本匹配的 JS 引擎。
+/// 按 `specs` 顺序（默认 `["deno>=2", "node>=22", "bun>=1"]`）选择宿主上第一个可用且版本匹配的 JS 引擎。
 pub fn resolve_js_engine(
     specs: &[String],
     loader_cfg: &JsLoaderConfig,
@@ -237,6 +249,7 @@ mod tests {
         assert_eq!(k3, JsEngineKind::Bun);
         let bv = extract_semver_from_output(JsEngineKind::Bun, "1.2.4\n").unwrap();
         assert!(r3.matches(&bv));
+        assert!(parse_engine_spec("bunk>=1").is_err());
         assert!(parse_engine_spec("unknown>=1").is_err());
     }
 }

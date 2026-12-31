@@ -1,6 +1,6 @@
 //! `zpf.loader.js` 官方 JS/TS 加载器插件（03 章第 5 节、ADR-009、ADR-010）。
 //!
-//! 在 `init` 阶段登记 `kind = js`，按 `["bun>=1", "deno>=2", "node>=22"]` 顺序发现本地引擎，
+//! 在 `init` 阶段登记 `kind = js`，按 `["deno>=2", "node>=22", "bun>=1"]` 顺序发现本地引擎，
 //! 映射生效权限与 `[debug] inspect = true`（强制回环且生产环境拒绝），并通过 ZPP 协议承载插件。
 
 pub mod engine;
@@ -22,7 +22,7 @@ use zpf_loader_proc::process::CustomCommandSpec;
 use zpf_sdk::prelude::*;
 use zpf_zpp::ZppCodec;
 
-use crate::engine::{resolve_js_engine, resolve_js_host_script};
+use crate::engine::{resolve_js_engine, resolve_js_host_script, JsEngineKind};
 use crate::options::{JsLoaderConfig, JsRuntimeOptions};
 use crate::sandbox_args::{build_single_plugin_args, resolve_effective_host_group};
 
@@ -92,6 +92,15 @@ async fn open_js_instance(
         ProcLoadError::new(status::INVALID_ARGUMENT, format!("ZPF_ZPP_CODEC 无效: {e}"))
     })?;
     let (plugin_id, _threads) = host.plugin_identity_and_threads();
+
+    if engine.kind == JsEngineKind::Bun {
+        host.log(
+            3,
+            &format!(
+                "[js:security] 插件 {plugin_id} 运行于 Bun 引擎（暂不具备引擎级文件系统/网络权限沙箱），请确认插件来源可信"
+            ),
+        );
+    }
 
     if js_opts.debug_inspect {
         host.log(

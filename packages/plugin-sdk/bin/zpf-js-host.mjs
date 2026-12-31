@@ -13,7 +13,8 @@ import net from "node:net";
 import path from "node:path";
 import process from "node:process";
 import { Duplex, Readable, Writable } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as sdkNamespace from "../src/index.mjs";
 import { runPluginSession, ZpfError } from "../src/index.mjs";
 
 const SDK_ENTRY_URL = new URL("../src/index.mjs", import.meta.url).href;
@@ -24,6 +25,22 @@ if (typeof Module.registerHooks === "function") {
         return { url: SDK_ENTRY_URL, shortCircuit: true };
       }
       return nextResolve(specifier, context);
+    },
+  });
+} else if (typeof globalThis.Bun?.plugin === "function") {
+  // Bun 1.3+ 动态 import() 下 onResolve 无法拦截裸包名（会触发自动安装扫描），优先使用 build.module 注册虚拟模块
+  const sdkEntryPath = fileURLToPath(SDK_ENTRY_URL);
+  globalThis.Bun.plugin({
+    name: "zpf-plugin-sdk-resolver",
+    setup(build) {
+      if (typeof build.module === "function") {
+        build.module("@zpf/plugin-sdk", () => ({
+          exports: sdkNamespace,
+          loader: "object",
+        }));
+      } else {
+        build.onResolve({ filter: /^@zpf\/plugin-sdk$/ }, () => ({ path: sdkEntryPath }));
+      }
     },
   });
 }
