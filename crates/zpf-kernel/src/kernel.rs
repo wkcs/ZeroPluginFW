@@ -32,6 +32,7 @@ use tokio::time::Instant;
 use crate::acl;
 use crate::contract::{ContractRegistry, NoContracts};
 use crate::error::{ErrorCode, Result, ZpfError};
+use crate::ext::ExtRegistry;
 use crate::grants::{effective_permissions_toml, paths_for, KernelPermissions};
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
@@ -296,6 +297,7 @@ impl KernelBuilder {
 
         let registry = Arc::new(Registry::new());
         let loaders = Arc::new(LoaderTable::new());
+        let ext = Arc::new(ExtRegistry::new());
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
         let default_plugin_limits = self.config.plugin_limits;
@@ -324,6 +326,7 @@ impl KernelBuilder {
             router,
             contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
             loaders,
+            ext,
             host_requires: Arc::new(self.host_requires),
             synthetic_manifest,
             host_instance_id: InstanceId::next(),
@@ -486,6 +489,7 @@ pub(crate) struct Inner {
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
     loaders: Arc<LoaderTable>,
+    ext: Arc<ExtRegistry>,
     host_requires: Arc<Vec<(String, InterfaceReq)>>,
     synthetic_manifest: Arc<Manifest>,
     host_instance_id: InstanceId,
@@ -537,6 +541,11 @@ impl Kernel {
 
     pub fn registry(&self) -> &Arc<Registry> {
         &self.inner.registry
+    }
+
+    /// 获取内核级动态扩展与 EffectScope 注册表（`zpf.kernel/ext`）。
+    pub fn ext(&self) -> &Arc<ExtRegistry> {
+        &self.inner.ext
     }
 
     /// 当前持有 `host.tty` 独占权限的活跃插件名称。
@@ -2047,6 +2056,7 @@ impl Inner {
         self.release_stdio(old_inst_id);
         self.router.release_owner(old_inst_id);
         self.loaders.remove_owner(old_inst_id);
+        self.ext.dispose_instance(old_inst_id);
         self.check_unload_safe_veto(&old, old_slot_opt.as_ref(), old_inst_id);
         self.release_slot(old_node);
         Ok(())
@@ -2172,6 +2182,7 @@ impl Inner {
                     self.release_stdio(old_id);
                     self.router.release_owner(old_id);
                     self.loaders.remove_owner(old_id);
+                    self.ext.dispose_instance(old_id);
                     self.check_unload_safe_veto(&n, slot.as_ref(), old_id);
                     self.release_slot(node);
                     // 从 Stopped -> Unloaded 不可逆，为复用状态机合法边，先迁往 Failed? 不：`Stopped -> Initialized` 是合法边，或把旧节点退役并克隆新节点！
@@ -2680,6 +2691,7 @@ impl Inner {
         self.release_stdio(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
+        self.ext.dispose_instance(inst_id);
     }
 
     /// wasm / js / proc 已经挂上延迟工厂时，kind 缺失留到 `create` 再失败。
@@ -2854,6 +2866,7 @@ impl Inner {
         self.release_stdio(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
+        self.ext.dispose_instance(inst_id);
         self.check_unload_safe_veto(&n, slot.as_ref(), inst_id);
         self.release_slot(node);
     }
@@ -2866,6 +2879,7 @@ impl Inner {
         self.release_stdio(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
+        self.ext.dispose_instance(inst_id);
         self.check_unload_safe_veto(&n, slot.as_ref(), inst_id);
         self.release_slot(node);
     }
@@ -2882,6 +2896,7 @@ impl Inner {
         self.release_stdio(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
+        self.ext.dispose_instance(inst_id);
         self.release_slot(node);
     }
 
@@ -4803,5 +4818,42 @@ interface = "demo.lazy-tool/run@^1"
 
         kernel.shutdown().await;
         assert_eq!(kernel.state("demo.lazy-tool"), Some(Unloaded));
+    }
+
+    #[tokio::test]
+    async fn unloading_plugin_disposes_ext_contributions_and_runs_cleanups() {
+        let log = new_log();
+        let f = mock_factory("test.ext-plugin", &log);
+        let kernel = Kernel::builder()
+            .plugin(spec("test.ext-plugin", "", &f))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("test.ext-plugin"), Some(Active));
+
+        let inst_id = f.host().instance_id();
+        let ext = kernel.ext();
+        ext.declare_extension_point("tool", None);
+        ext.contribute(inst_id, "tool", serde_json::json!({"name": "demo_tool"}))
+            .unwrap();
+
+        let order = Arc::new(StdMutex::new(Vec::new()));
+        let o1 = order.clone();
+        ext.register_cleanup(inst_id, Box::new(move || o1.lock().unwrap().push(1)));
+        let o2 = order.clone();
+        ext.register_cleanup(inst_id, Box::new(move || o2.lock().unwrap().push(2)));
+
+        assert_eq!(ext.list_contributions("tool").len(), 1);
+        assert!(order.lock().unwrap().is_empty());
+
+        kernel
+            .unload("test.ext-plugin", UnloadPolicy::Block)
+            .await
+            .unwrap();
+        assert_eq!(kernel.state("test.ext-plugin"), Some(Unloaded));
+        assert!(ext.list_contributions("tool").is_empty());
+        assert_eq!(*order.lock().unwrap(), vec![2, 1]);
+
+        kernel.shutdown().await;
     }
 }
