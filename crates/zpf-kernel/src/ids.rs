@@ -218,11 +218,35 @@ fn validate_npm_bare_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("npm 包名不能为空".into());
     }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return Err(format!("npm 包名 `{name}` 不能为 `.`、`..` 或以 `.` 开头"));
+    }
     if !name
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(format!("npm 包名 `{name}` 包含非法字符"));
+    }
+    Ok(())
+}
+
+/// 校验 `owner/repo` 形式的双段标识，拒绝特殊点名与路径穿越序列。
+fn validate_owner_repo(owner: &str, repo: &str, owner_label: &str) -> Result<(), String> {
+    validate_simple_token(owner, owner_label)?;
+    if repo.is_empty()
+        || repo == "."
+        || repo == ".."
+        || repo.contains("..")
+        || repo.starts_with('.')
+        || repo.contains('/')
+    {
+        return Err(format!("仓库名 `{repo}` 不能包含 `/`、特殊点名或路径穿越序列"));
+    }
+    if !repo
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("仓库名 `{repo}` 包含非法字符"));
     }
     Ok(())
 }
@@ -302,17 +326,7 @@ impl PluginOrigin {
             let Some((owner, repo)) = value.split_once('/') else {
                 return Err(format!("GitHub 来源 `{raw}` 必须形如 `github:<owner>/<repo>`"));
             };
-            if repo.contains('/') {
-                return Err(format!("GitHub 来源 `{raw}` 不能包含多余的 `/`"));
-            }
-            validate_simple_token(owner, "GitHub owner")?;
-            if repo.is_empty()
-                || !repo
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(format!("GitHub repo 名 `{repo}` 包含非法字符"));
-            }
+            validate_owner_repo(owner, repo, "GitHub owner")?;
             return Ok(Self::GitHub {
                 owner: owner.to_string(),
                 repo: repo.to_string(),
@@ -396,13 +410,7 @@ pub fn validate_plugin_name_v2(name: &str) -> Result<(), String> {
         return Ok(());
     }
     if let Some((owner, repo)) = name.split_once('/') {
-        if !repo.contains('/')
-            && validate_simple_token(owner, "命名空间").is_ok()
-            && !repo.is_empty()
-            && repo
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if validate_owner_repo(owner, repo, "命名空间").is_ok() {
             return Ok(());
         }
     }
@@ -412,9 +420,10 @@ pub fn validate_plugin_name_v2(name: &str) -> Result<(), String> {
     Err(format!("插件名 `{name}` 不符合 v2 生态命名规范"))
 }
 
-/// 将任意合法 v2 插件名转换为可安全用于目录名或 URL 协议段的确定性 slug。
+/// 将任意合法 v2 插件名转换为可读的确定性目录前缀（或 URL 协议段）slug。
+/// 仅作可读目录前缀映射，跨来源全局唯一性应结合 `origin` 保证。
 pub fn slugify_plugin_name(name: &str) -> String {
-    name.trim_start_matches('@').replace('/', "__")
+    name.strip_prefix('@').unwrap_or(name).replace('/', "__")
 }
 
 #[cfg(test)]
@@ -570,10 +579,14 @@ mod tests {
         assert!(PluginOrigin::parse("unknown:foo").is_err());
         assert!(PluginOrigin::parse("npm:").is_err());
         assert!(PluginOrigin::parse("npm:../evil").is_err());
+        assert!(PluginOrigin::parse("npm:.").is_err());
+        assert!(PluginOrigin::parse("npm:@scope/.").is_err());
         assert!(PluginOrigin::parse("cargo:").is_err());
         assert!(PluginOrigin::parse("cargo+bad/reg:foo").is_err());
         assert!(PluginOrigin::parse("github:only-owner").is_err());
         assert!(PluginOrigin::parse("github:a/b/c").is_err());
+        assert!(PluginOrigin::parse("github:alice/..").is_err());
+        assert!(PluginOrigin::parse("github:alice/.").is_err());
         assert!(PluginOrigin::parse("local:../escape").is_err());
         assert!(PluginOrigin::parse("ed25519:short").is_err());
     }
@@ -590,6 +603,9 @@ mod tests {
         assert!(validate_plugin_name_v2("../escape").is_err());
         assert!(validate_plugin_name_v2("a\\b").is_err());
         assert!(validate_plugin_name_v2("bad name").is_err());
+        assert!(validate_plugin_name_v2("alice/.").is_err());
+        assert!(validate_plugin_name_v2(".").is_err());
+        assert!(validate_plugin_name_v2(".hidden").is_err());
         assert!(validate_plugin_name_v2(&"a".repeat(129)).is_err());
 
         assert_eq!(slugify_plugin_name("@community/zf-jira"), "community__zf-jira");
