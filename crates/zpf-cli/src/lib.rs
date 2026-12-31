@@ -27,6 +27,7 @@ pub mod call;
 pub mod dev;
 pub mod format;
 pub mod pack_cmds;
+pub mod plugin_cmds;
 
 use format::{
     format_error_chain, format_event, format_status, outcome_of, Outcome, EXIT_BOOT_FAILED,
@@ -70,6 +71,8 @@ pub enum Command {
     Bundle(pack_cmds::BundleArgs),
     /// 回收 `$ZPF_HOME/store/` 中未被任何已登记锁文件引用的包
     Gc(pack_cmds::GcArgs),
+    /// 管理开源生态插件（add / remove / list / verify-lock / mode）
+    Plugin(plugin_cmds::PluginArgs),
 }
 
 #[derive(Debug, Args)]
@@ -168,6 +171,7 @@ where
         Command::Lock(args) => pack_cmds::cmd_lock(args),
         Command::Bundle(args) => pack_cmds::cmd_bundle(args),
         Command::Gc(args) => pack_cmds::cmd_gc(args),
+        Command::Plugin(args) => plugin_cmds::cmd_plugin(args),
     }
 }
 

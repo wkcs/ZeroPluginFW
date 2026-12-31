@@ -30,6 +30,7 @@ zpf-abi.workspace = true
 zpf-bindgen = { path = "../zpf-bindgen" }
 zpf-contract-kernel = { path = "../zpf-contract-kernel" }
 zpf-dynamic.workspace = true
+zpf-installer.workspace = true
 zpf-kernel = { path = "../zpf-kernel" }
 zpf-loader-exec.workspace = true
 zpf-loader-js.workspace = true
