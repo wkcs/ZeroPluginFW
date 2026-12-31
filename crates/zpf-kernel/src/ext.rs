@@ -20,6 +20,7 @@ pub enum HookMode {
 #[derive(Debug, Clone)]
 pub struct ExtensionPointSpec {
     pub name: String,
+    /// 预留 JSON Schema，当前未执行运行时校验。
     pub schema: Option<serde_json::Value>,
 }
 
@@ -257,7 +258,7 @@ impl ExtRegistry {
         final_decision
     }
 
-    /// 向指定主题的所有订阅者广播事件（在释放锁后再调用用户回调）。
+    /// 向指定主题的所有订阅者广播事件（在释放锁后再调用用户回调，并隔离单个观察者 panic）。
     pub fn emit_event(&self, topic: &str, payload: &serde_json::Value) {
         let handlers: Vec<EventHandler> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -267,28 +268,35 @@ impl ExtRegistry {
                 .unwrap_or_default()
         };
         for h in handlers {
-            h(payload);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(payload))).is_err() {
+                tracing::error!(topic = %topic, "事件观察者 panic，已隔离并继续广播");
+            }
         }
     }
 
-    /// 原子回收指定插件实例的 EffectScope（先释放锁再逆序执行自定义清理回调，清除贡献、Hook 与事件订阅）。
+    /// 原子回收指定插件实例的 EffectScope（先释放锁再逆序执行自定义清理回调，清除贡献、Hook、事件订阅及空键）。
     pub fn dispose_instance(&self, owner: InstanceId) {
         let cleanups: Vec<CleanupFn> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.contributions.retain(|c| c.owner != owner);
-            for slots in st.waterfalls.values_mut() {
+            st.waterfalls.retain(|_, slots| {
                 slots.retain(|s| s.owner != owner);
-            }
-            for slots in st.decisions.values_mut() {
+                !slots.is_empty()
+            });
+            st.decisions.retain(|_, slots| {
                 slots.retain(|s| s.owner != owner);
-            }
-            for slots in st.events.values_mut() {
+                !slots.is_empty()
+            });
+            st.events.retain(|_, slots| {
                 slots.retain(|s| s.owner != owner);
-            }
+                !slots.is_empty()
+            });
             st.cleanups.remove(&owner).unwrap_or_default()
         };
         for f in cleanups.into_iter().rev() {
-            f();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                tracing::error!(owner = ?owner, "EffectScope 清理回调 panic，已隔离并继续清理");
+            }
         }
     }
 }
@@ -387,5 +395,153 @@ mod tests {
         );
         reg.emit_event("flow:completed", &serde_json::json!({"flowId": "f2"}));
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn decision_hook_short_circuits_and_aggregates_priority() {
+        let reg = ExtRegistry::new();
+        reg.declare_hook_point("tool:before", HookMode::Decision);
+        let owner = InstanceId::next();
+
+        // Rewrite + RequireApproval 混合：RequireApproval 优先级高于 Rewrite
+        reg.register_decision(
+            owner,
+            "tool:before",
+            10,
+            Arc::new(|_| DecisionOutcome::Rewrite(serde_json::json!({"cmd": "safe"}))),
+        )
+        .unwrap();
+        reg.register_decision(
+            owner,
+            "tool:before",
+            20,
+            Arc::new(|_| DecisionOutcome::RequireApproval("需要人工审批".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.run_decision("tool:before", &serde_json::json!({"cmd": "rm"})),
+            DecisionOutcome::RequireApproval("需要人工审批".into())
+        );
+
+        // 更低优先级的处理器在遇到 Deny 后必须短路，不得被调用
+        let low_prio_calls = Arc::new(AtomicUsize::new(0));
+        let low_clone = low_prio_calls.clone();
+        reg.register_decision(
+            owner,
+            "tool:before",
+            15,
+            Arc::new(|_| DecisionOutcome::Deny("命中安全红线".into())),
+        )
+        .unwrap();
+        reg.register_decision(
+            owner,
+            "tool:before",
+            30,
+            Arc::new(move |_| {
+                low_clone.fetch_add(1, Ordering::Relaxed);
+                DecisionOutcome::Allow
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.run_decision("tool:before", &serde_json::json!({"cmd": "rm -rf /"})),
+            DecisionOutcome::Deny("命中安全红线".into())
+        );
+        assert_eq!(low_prio_calls.load(Ordering::Relaxed), 0);
+
+        // 单独验证 RequireApproval 后跟 Rewrite 时仍保留 RequireApproval
+        let owner2 = InstanceId::next();
+        reg.declare_hook_point("tool:review", HookMode::Decision);
+        reg.register_decision(
+            owner2,
+            "tool:review",
+            1,
+            Arc::new(|_| DecisionOutcome::RequireApproval("先审批".into())),
+        )
+        .unwrap();
+        reg.register_decision(
+            owner2,
+            "tool:review",
+            2,
+            Arc::new(|_| DecisionOutcome::Rewrite(serde_json::json!({"cmd": "rewritten"}))),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.run_decision("tool:review", &serde_json::json!({})),
+            DecisionOutcome::RequireApproval("先审批".into())
+        );
+    }
+
+    #[test]
+    fn undeclared_or_mismatched_points_return_err() {
+        let reg = ExtRegistry::new();
+        let owner = InstanceId::next();
+
+        assert!(reg
+            .contribute(owner, "missing_ext", serde_json::json!({}))
+            .is_err());
+        assert!(reg
+            .register_waterfall(owner, "missing_wf", 1, Arc::new(|v| v))
+            .is_err());
+        assert!(reg
+            .register_decision(owner, "missing_dec", 1, Arc::new(|_| DecisionOutcome::Allow))
+            .is_err());
+
+        reg.declare_hook_point("only_waterfall", HookMode::Waterfall);
+        reg.declare_hook_point("only_decision", HookMode::Decision);
+        assert!(reg
+            .register_decision(
+                owner,
+                "only_waterfall",
+                1,
+                Arc::new(|_| DecisionOutcome::Allow),
+            )
+            .is_err());
+        assert!(reg
+            .register_waterfall(owner, "only_decision", 1, Arc::new(|v| v))
+            .is_err());
+    }
+
+    #[test]
+    fn dispose_and_emit_isolate_panics_and_prune_empty_keys() {
+        let reg = ExtRegistry::new();
+        let owner = InstanceId::next();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o1 = order.clone();
+        reg.register_cleanup(owner, Box::new(move || o1.lock().unwrap().push(1)));
+        // LIFO 先执行该回调并故意 panic，后续的 `1` 仍必须完成
+        reg.register_cleanup(owner, Box::new(|| panic!("清理回调故障")));
+        let o3 = order.clone();
+        reg.register_cleanup(owner, Box::new(move || o3.lock().unwrap().push(3)));
+
+        let event_hits = Arc::new(AtomicUsize::new(0));
+        let eh = event_hits.clone();
+        reg.subscribe_event(owner, "evt", Arc::new(|_| panic!("观察者故障")));
+        reg.subscribe_event(
+            owner,
+            "evt",
+            Arc::new(move |_| {
+                eh.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        reg.emit_event("evt", &serde_json::json!({}));
+        assert_eq!(event_hits.load(Ordering::Relaxed), 1);
+
+        reg.declare_hook_point("wf", HookMode::Waterfall);
+        reg.register_waterfall(owner, "wf", 1, Arc::new(|v| v))
+            .unwrap();
+        reg.declare_hook_point("dec", HookMode::Decision);
+        reg.register_decision(owner, "dec", 1, Arc::new(|_| DecisionOutcome::Allow))
+            .unwrap();
+
+        reg.dispose_instance(owner);
+        assert_eq!(*order.lock().unwrap(), vec![3, 1]);
+
+        let st = reg.state.lock().unwrap();
+        assert!(!st.waterfalls.contains_key("wf"));
+        assert!(!st.decisions.contains_key("dec"));
+        assert!(!st.events.contains_key("evt"));
+        assert!(!st.cleanups.contains_key(&owner));
     }
 }
