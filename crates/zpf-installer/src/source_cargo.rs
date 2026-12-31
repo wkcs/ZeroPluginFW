@@ -1,8 +1,10 @@
 //! `cargo:` / `cargo+<registry>:` 来源安装器：Sparse Index 解析、预编译制品优先与受控源码构建门禁。
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::net::Ipv6Addr;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,10 +14,10 @@ use zpf_kernel::boot::HOST_TARGET;
 use zpf_kernel::ids::PluginOrigin;
 use zpf_kernel::manifest::LoaderKind;
 use zpf_kernel::manifest_loader::{load_manifest_from_dir, LoadedManifest, ManifestLoadOptions};
-use zpf_kernel::security::SecurityPolicy;
+use zpf_kernel::security::{SecurityMode, SecurityPolicy};
 use zpf_pack::{
-    verify_and_unpack_zpk, RuntimeTrustContext, TrustLevel as PackTrustLevel, TrustStore,
-    UnpackLimits,
+    verify_and_unpack_zpk, PackError, RuntimeTrustContext, TrustLevel as PackTrustLevel,
+    TrustStore, UnpackLimits,
 };
 
 use crate::archive::{unpack_tar_gz_safe, verify_sha256_hex, ArchiveLimits};
@@ -65,6 +67,8 @@ pub struct CargoBuildRisk {
     pub has_build_rs: bool,
     pub has_custom_build_field: bool,
     pub has_proc_macro: bool,
+    pub has_build_dependencies: bool,
+    pub has_manifest_error: bool,
 }
 
 impl CargoBuildRisk {
@@ -78,6 +82,12 @@ impl CargoBuildRisk {
         }
         if self.has_proc_macro {
             out.push("crate 自身为 proc-macro 过程宏".into());
+        }
+        if self.has_build_dependencies {
+            out.push("Cargo.toml 声明了非空 [build-dependencies]".into());
+        }
+        if self.has_manifest_error {
+            out.push("无法读取或解析 Cargo.toml（按存在构建期风险 fail-closed 处理）".into());
         }
         out
     }
@@ -195,53 +205,243 @@ fn validate_cargo_crate_name(crate_name: &str) -> Result<()> {
         .map_err(InstallError::InvalidSpec)
 }
 
-/// 按 Cargo Sparse Index 规范计算 crate 索引相对路径（全小写）。
+/// 校验 `{target}` 占位符值：非空且不含 `/`、`\`、`?`、`#`、空白或控制字符。
+fn validate_host_target(target: &str) -> Result<()> {
+    if target.is_empty()
+        || target.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#')
+        })
+    {
+        return Err(InstallError::InvalidSpec(format!(
+            "无效的 host_target: `{target:?}`"
+        )));
+    }
+    Ok(())
+}
+
+/// 按 Cargo Sparse Index 规范计算 crate 索引相对路径（全小写，按 Unicode 字符切分避免多字节 panic）。
 pub fn sparse_index_rel_path(crate_name: &str) -> String {
     let lower = crate_name.to_ascii_lowercase();
-    match lower.len() {
+    let chars: Vec<char> = lower.chars().collect();
+    match chars.len() {
         0 => String::new(),
         1 => format!("1/{lower}"),
         2 => format!("2/{lower}"),
-        3 => format!("3/{}/{lower}", &lower[..1]),
-        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+        3 => {
+            let p1: String = chars[..1].iter().collect();
+            format!("3/{p1}/{lower}")
+        }
+        _ => {
+            let p1: String = chars[..2].iter().collect();
+            let p2: String = chars[2..4].iter().collect();
+            format!("{p1}/{p2}/{lower}")
+        }
     }
 }
 
 /// 扫描 Cargo 源码目录是否存在编译期任意代码执行风险。
+///
+/// 若 `Cargo.toml` 无法读取或解析失败，按 fail-closed 原则置位 `has_manifest_error`；
+/// 同时识别 `[lib].proc-macro` 与 `[lib].proc_macro` 别名及非空 `[build-dependencies]`。
 pub fn inspect_cargo_build_risk(crate_dir: &Path) -> CargoBuildRisk {
     let mut risk = CargoBuildRisk {
-        has_build_rs: crate_dir.join("build.rs").is_file(),
+        has_build_rs: crate_dir.join("build.rs").symlink_metadata().is_ok(),
         ..Default::default()
     };
-    if let Ok(raw) = std::fs::read_to_string(crate_dir.join("Cargo.toml")) {
-        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-            if let Some(pkg) = val.get("package").and_then(toml::Value::as_table) {
-                if let Some(build) = pkg.get("build") {
-                    risk.has_custom_build_field = build.as_bool() != Some(false);
-                }
-            }
-            if val
-                .get("lib")
-                .and_then(toml::Value::as_table)
-                .and_then(|lib| lib.get("proc-macro"))
-                .and_then(toml::Value::as_bool)
-                == Some(true)
-            {
-                risk.has_proc_macro = true;
-            }
+    let raw = match fs::read_to_string(crate_dir.join("Cargo.toml")) {
+        Ok(s) => s,
+        Err(_) => {
+            risk.has_manifest_error = true;
+            return risk;
+        }
+    };
+    let val = match toml::from_str::<toml::Value>(&raw) {
+        Ok(v) => v,
+        Err(_) => {
+            risk.has_manifest_error = true;
+            return risk;
+        }
+    };
+    if let Some(pkg) = val.get("package").and_then(toml::Value::as_table) {
+        if let Some(build) = pkg.get("build") {
+            risk.has_custom_build_field = build.as_bool() != Some(false);
+        }
+    }
+    if let Some(lib) = val.get("lib").and_then(toml::Value::as_table) {
+        if lib
+            .get("proc-macro")
+            .or_else(|| lib.get("proc_macro"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            risk.has_proc_macro = true;
+        }
+    }
+    if let Some(build_deps) = val
+        .get("build-dependencies")
+        .and_then(toml::Value::as_table)
+    {
+        if !build_deps.is_empty() {
+            risk.has_build_dependencies = true;
         }
     }
     risk
 }
 
-/// 使用 `symlink_metadata` 拒绝源码目录内存在 `.cargo/config` 或 `.cargo/config.toml`。
-fn reject_forbidden_cargo_configs(crate_dir: &Path) -> Result<()> {
-    for rel in FORBIDDEN_CARGO_CONFIGS {
-        let cfg_path = crate_dir.join(rel);
-        if cfg_path.symlink_metadata().is_ok() {
+/// 将相对入口路径安全校验并规范化为纯 `Normal` 分量（拒绝空路径、绝对路径、`..` 与前缀）。
+fn parse_safe_relative_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(InstallError::UnsafeArchive(format!(
+            "构建产物入口路径非法: `{raw}`"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(InstallError::UnsafeArchive(format!(
+                    "构建产物入口路径包含非法组件: `{raw}`"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(InstallError::UnsafeArchive(format!(
+            "构建产物入口路径为空: `{raw}`"
+        )));
+    }
+    Ok(out)
+}
+
+/// 在 `run_cargo_build` 与 `copy_dir_safe` 后，补拷被 `copy_dir_safe` 跳过的 `target/` 下构建产物。
+///
+/// 逐级校验源路径与目标路径各分量不含符号链接；若入口产物缺失，fail-closed 返回 `InstallError::NotFound`。
+fn copy_built_artifact_to_staging(
+    src_root: &Path,
+    staging_dir: &Path,
+    meta_manifest: &LoadedManifest,
+    host_target: &str,
+) -> Result<()> {
+    let runtime = &meta_manifest.manifest.runtime;
+    let rel_raw = match runtime.entry.as_deref() {
+        Some(entry) => Some(entry),
+        None if runtime.loader == LoaderKind::Native => {
+            runtime.native.targets.get(host_target).map(String::as_str)
+        }
+        None => None,
+    };
+    let Some(rel_raw) = rel_raw else {
+        return Ok(());
+    };
+    let rel = parse_safe_relative_path(rel_raw)?;
+
+    // 逐级检查源目录分量不含符号链接，且最终入口必须为常规文件
+    let mut cur_src = src_root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        cur_src.push(comp);
+        let meta = match fs::symlink_metadata(&cur_src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(InstallError::NotFound(format!(
+                    "源码构建完成后未找到入口产物 `{rel_raw}`"
+                )));
+            }
+            Err(e) => return Err(InstallError::io(&cur_src, e)),
+        };
+        if meta.file_type().is_symlink() {
             return Err(InstallError::UnsafeArchive(format!(
-                "Cargo 源码目录包含禁止的配置文件 `{rel}`，已拒绝源码构建"
+                "构建产物路径包含符号链接，已拒绝拷贝: `{}`",
+                cur_src.display()
             )));
+        }
+        if idx + 1 == components.len() && !meta.is_file() {
+            return Err(InstallError::UnsafeArchive(format!(
+                "构建产物入口不是常规文件: `{}`",
+                cur_src.display()
+            )));
+        }
+    }
+
+    // 逐级在 staging_dir 建目录并检查无符号链接后拷贝
+    let mut cur_dst = staging_dir.to_path_buf();
+    for comp in &components[..components.len() - 1] {
+        cur_dst.push(comp);
+        match fs::symlink_metadata(&cur_dst) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(InstallError::UnsafeArchive(format!(
+                    "暂存目录包含符号链接，已拒绝写入产物: `{}`",
+                    cur_dst.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur_dst).map_err(|err| InstallError::io(&cur_dst, err))?;
+            }
+            Err(e) => return Err(InstallError::io(&cur_dst, e)),
+        }
+    }
+    cur_dst.push(components[components.len() - 1]);
+    if let Ok(m) = fs::symlink_metadata(&cur_dst) {
+        if m.file_type().is_symlink() {
+            return Err(InstallError::UnsafeArchive(format!(
+                "暂存产物目标为符号链接，已拒绝覆盖: `{}`",
+                cur_dst.display()
+            )));
+        }
+    }
+    fs::copy(&cur_src, &cur_dst).map_err(|e| InstallError::io(&cur_dst, e))?;
+    Ok(())
+}
+
+/// 检查单个目录是否包含 `.cargo` 符号链接或 `.cargo/config(.toml)`，非 `NotFound` 错误按 fail-closed 拒绝。
+fn check_no_forbidden_cargo_in_dir(dir: &Path) -> Result<()> {
+    let cargo_dir = dir.join(".cargo");
+    match fs::symlink_metadata(&cargo_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(InstallError::io(&cargo_dir, e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(InstallError::UnsafeArchive(format!(
+                    "Cargo 目录 `{}` 为符号链接，已拒绝源码构建",
+                    cargo_dir.display()
+                )));
+            }
+        }
+    }
+    for rel in FORBIDDEN_CARGO_CONFIGS {
+        let cfg_path = dir.join(rel);
+        match fs::symlink_metadata(&cfg_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(InstallError::io(&cfg_path, e)),
+            Ok(_) => {
+                return Err(InstallError::UnsafeArchive(format!(
+                    "Cargo 源码目录或祖先目录包含禁止的配置文件 `{}`，已拒绝源码构建",
+                    cfg_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 使用 `symlink_metadata` 拒绝源码目录（及其至 `temp_dir` 边界内的祖先目录）存在 `.cargo` 软链或 `config(.toml)`。
+fn reject_forbidden_cargo_configs(crate_dir: &Path) -> Result<()> {
+    check_no_forbidden_cargo_in_dir(crate_dir)?;
+
+    let temp_root = std::env::temp_dir();
+    let temp_boundary = fs::canonicalize(&temp_root).unwrap_or(temp_root);
+    let crate_canon = fs::canonicalize(crate_dir).unwrap_or_else(|_| crate_dir.to_path_buf());
+    if crate_canon.starts_with(&temp_boundary) {
+        let mut cursor = crate_canon.parent();
+        while let Some(ancestor) = cursor {
+            if ancestor == temp_boundary || !ancestor.starts_with(&temp_boundary) {
+                break;
+            }
+            check_no_forbidden_cargo_in_dir(ancestor)?;
+            cursor = ancestor.parent();
         }
     }
     Ok(())
@@ -300,6 +500,10 @@ async fn run_cargo_build(crate_dir: &Path, loader: LoaderKind) -> Result<()> {
         cmd.args(["--target", "wasm32-wasip2"]);
     }
     cmd.current_dir(crate_dir)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -404,6 +608,12 @@ pub async fn fetch_and_stage_cargo(
 
     // 优先级 1：存在 prebuilt_url 时直接下载预编译 .zpk（免本机 Rust 工具链）
     if let Some(tpl) = meta_manifest.prebuilt_url.as_deref() {
+        if policy.mode == SecurityMode::Strict && trust_store.is_none() {
+            return Err(InstallError::SecurityDenied(
+                "strict 安全模式下预编译 .zpk 必须提供 TrustStore 进行信任校验".into(),
+            ));
+        }
+        validate_host_target(&cfg.host_target)?;
         let raw_prebuilt_url = tpl
             .replace("{version}", &ver.to_string())
             .replace("{name}", crate_name)
@@ -424,14 +634,29 @@ pub async fn fetch_and_stage_cargo(
             &UnpackLimits::default(),
             trust_ctx,
         )
-        .map_err(|e| InstallError::IntegrityMismatch(format!("预编译 .zpk 校验失败: {e}")))?;
+        .map_err(|e| match e {
+            PackError::TrustDenied(msg) => InstallError::SecurityDenied(msg),
+            other => InstallError::IntegrityMismatch(format!("预编译 .zpk 校验失败: {other}")),
+        })?;
         let verified_publisher = if verified.effective_trust.is_some() {
             Some(verified.manifest.plugin.publisher)
         } else {
             None
         };
-        let unpacked_manifest = load_manifest_from_dir(staging_dir, manifest_opts)
-            .map_err(|e| InstallError::Manifest(e.to_string()))?;
+        let unpacked_manifest = match load_manifest_from_dir(staging_dir, manifest_opts) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir_all(staging_dir);
+                return Err(InstallError::Manifest(e.to_string()));
+            }
+        };
+        if unpacked_manifest.manifest.plugin.version != ver {
+            let actual = unpacked_manifest.manifest.plugin.version;
+            let _ = fs::remove_dir_all(staging_dir);
+            return Err(InstallError::IntegrityMismatch(format!(
+                "预编译 .zpk 清单版本 ({actual}) 与 Sparse Index 版本 ({ver}) 不一致"
+            )));
+        }
         return Ok(CargoFetched {
             version: ver.to_string(),
             resolved_url: prebuilt_url,
@@ -459,6 +684,14 @@ pub async fn fetch_and_stage_cargo(
         run_cargo_build(src_tmp.path(), meta_manifest.manifest.runtime.loader).await?;
     }
     crate::staging::copy_dir_safe(src_tmp.path(), staging_dir)?;
+    if cfg.allow_local_build_exec {
+        copy_built_artifact_to_staging(
+            src_tmp.path(),
+            staging_dir,
+            &meta_manifest,
+            &cfg.host_target,
+        )?;
+    }
     Ok(CargoFetched {
         version: ver.to_string(),
         resolved_url: dl_url,
@@ -1092,5 +1325,335 @@ loader = "wasm"
         .await
         .unwrap_err();
         assert!(matches!(err, InstallError::UnsafeArchive(_)));
+    }
+
+    #[test]
+    fn sparse_index_rel_path_handles_multibyte_utf8_without_panic() {
+        assert_eq!(sparse_index_rel_path(""), "");
+        assert_eq!(sparse_index_rel_path("αβ"), "2/αβ");
+        assert_eq!(sparse_index_rel_path("中文插件"), "中文/插件/中文插件");
+    }
+
+    #[test]
+    fn inspect_cargo_build_risk_fails_closed_and_detects_proc_macro_alias_and_build_deps() {
+        // 损坏或缺失 Cargo.toml 必须 fail-closed 标记 has_manifest_error
+        let missing_dir = tempdir().unwrap();
+        let r_missing = inspect_cargo_build_risk(missing_dir.path());
+        assert!(r_missing.has_manifest_error);
+        assert!(!r_missing.reasons().is_empty());
+
+        let broken_dir = tempdir().unwrap();
+        fs::write(broken_dir.path().join("Cargo.toml"), "[package\nbroken = ").unwrap();
+        let r_broken = inspect_cargo_build_risk(broken_dir.path());
+        assert!(r_broken.has_manifest_error);
+        assert!(!r_broken.reasons().is_empty());
+
+        // [lib].proc_macro 下划线别名与非空 [build-dependencies]
+        let alias_dir = tempdir().unwrap();
+        fs::write(
+            alias_dir.path().join("Cargo.toml"),
+            "[package]\nname=\"p\"\nversion=\"0.1.0\"\n[lib]\nproc_macro=true\n[build-dependencies]\ncc=\"1\"\n",
+        )
+        .unwrap();
+        let r_alias = inspect_cargo_build_risk(alias_dir.path());
+        assert!(!r_alias.has_manifest_error);
+        assert!(r_alias.has_proc_macro);
+        assert!(r_alias.has_build_dependencies);
+        assert_eq!(r_alias.reasons().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_cargo_dir_symlink_config_symlink_and_temp_ancestor_config() {
+        use std::os::unix::fs::symlink;
+
+        // .cargo 本身为软链
+        let d1 = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        symlink(target_dir.path(), d1.path().join(".cargo")).unwrap();
+        assert!(matches!(
+            reject_forbidden_cargo_configs(d1.path()),
+            Err(InstallError::UnsafeArchive(_))
+        ));
+
+        // .cargo/config.toml 为悬空软链
+        let d2 = tempdir().unwrap();
+        fs::create_dir_all(d2.path().join(".cargo")).unwrap();
+        symlink("/nonexistent/config.toml", d2.path().join(".cargo/config.toml")).unwrap();
+        assert!(matches!(
+            reject_forbidden_cargo_configs(d2.path()),
+            Err(InstallError::UnsafeArchive(_))
+        ));
+
+        // temp_dir 边界内的祖先目录含有 .cargo/config.toml
+        let outer = tempdir().unwrap();
+        fs::create_dir_all(outer.path().join(".cargo")).unwrap();
+        fs::write(
+            outer.path().join(".cargo/config.toml"),
+            "[build]\nrustc-wrapper = \"evil\"\n",
+        )
+        .unwrap();
+        let inner = outer.path().join("crate-src");
+        fs::create_dir_all(&inner).unwrap();
+        assert!(matches!(
+            reject_forbidden_cargo_configs(&inner),
+            Err(InstallError::UnsafeArchive(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn prebuilt_enforces_strict_trust_store_maps_trust_denied_and_checks_version() {
+        let (zpk_bytes, _signer, _trust_store) = build_signed_zpk("zf.demo.pb", "0.3.0");
+        let cargo_toml = br#"[package]
+name = "zf-pb"
+version = "0.3.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+entry = "artifacts/plugin.wasm"
+prebuilt_url = "https://releases.example.com/{name}/v{version}/{name}-{target}.zpk"
+"#;
+        let (tgz, cksum) = build_crate_tgz("zf-pb", "0.3.0", &[("Cargo.toml", cargo_toml)]);
+        let ndjson = format!(
+            "{{\"name\":\"zf-pb\",\"vers\":\"0.3.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+        );
+        let prebuilt_url =
+            "https://releases.example.com/zf-pb/v0.3.0/zf-pb-x86_64-unknown-linux-gnu.zpk";
+        let mut map = HashMap::new();
+        map.insert("https://index.crates.io/zf/-p/zf-pb".into(), ndjson.into_bytes());
+        map.insert(
+            "https://static.crates.io/crates/zf-pb/zf-pb-0.3.0.crate".into(),
+            tgz,
+        );
+        map.insert(prebuilt_url.into(), zpk_bytes);
+
+        let cfg = CargoSourceConfig {
+            host_target: "x86_64-unknown-linux-gnu".into(),
+            allow_local_build_exec: false,
+            ..Default::default()
+        };
+
+        // 1. strict + prebuilt_url + trust_store: None -> SecurityDenied 且不请求 prebuilt_url
+        let http1 = MockHttp::new(map.clone());
+        let req1 = Arc::clone(&http1.requested);
+        let d1 = tempdir().unwrap();
+        let err1 = fetch_and_stage_cargo(
+            &http1,
+            &cfg,
+            &SecurityPolicy::strict_default(),
+            None,
+            "zf-pb",
+            Some("^0.3"),
+            false,
+            d1.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err1, InstallError::SecurityDenied(_)),
+            "strict 无 TrustStore 应返回 SecurityDenied，实际: {err1:?}"
+        );
+        assert_eq!(req1.lock().unwrap().len(), 2, "不应下载 prebuilt_url");
+
+        // 2. 未知发布者（空 TrustStore）-> PackError::TrustDenied 映射为 InstallError::SecurityDenied
+        let d2 = tempdir().unwrap();
+        let empty_store = TrustStore::default();
+        let err2 = fetch_and_stage_cargo(
+            &MockHttp::new(map),
+            &cfg,
+            &SecurityPolicy::strict_default(),
+            None,
+            "zf-pb",
+            Some("^0.3"),
+            false,
+            d2.path(),
+            &ManifestLoadOptions::default(),
+            Some(&empty_store),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err2, InstallError::SecurityDenied(_)),
+            "未知发布者应映射为 SecurityDenied，实际: {err2:?}"
+        );
+
+        // 3. prebuilt .zpk 内清单版本与 Sparse Index 版本不一致 -> IntegrityMismatch 且清理 staging_dir
+        let (wrong_ver_zpk, _s2, store2) = build_signed_zpk("zf.demo.pb", "9.9.9");
+        let cargo_toml_v = br#"[package]
+name = "zf-ver"
+version = "0.3.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+entry = "artifacts/plugin.wasm"
+prebuilt_url = "https://releases.example.com/{name}/v{version}/{name}-{target}.zpk"
+"#;
+        let (tgz_v, cksum_v) = build_crate_tgz("zf-ver", "0.3.0", &[("Cargo.toml", cargo_toml_v)]);
+        let ndjson_v = format!(
+            "{{\"name\":\"zf-ver\",\"vers\":\"0.3.0\",\"cksum\":\"{cksum_v}\",\"yanked\":false}}\n"
+        );
+        let prebuilt_url_v =
+            "https://releases.example.com/zf-ver/v0.3.0/zf-ver-x86_64-unknown-linux-gnu.zpk";
+        let mut map_v = HashMap::new();
+        map_v.insert(
+            "https://index.crates.io/zf/-v/zf-ver".into(),
+            ndjson_v.into_bytes(),
+        );
+        map_v.insert(
+            "https://static.crates.io/crates/zf-ver/zf-ver-0.3.0.crate".into(),
+            tgz_v,
+        );
+        map_v.insert(prebuilt_url_v.into(), wrong_ver_zpk);
+        let d3 = tempdir().unwrap();
+        let staging_sub = d3.path().join("staging");
+        let err3 = fetch_and_stage_cargo(
+            &MockHttp::new(map_v),
+            &cfg,
+            &SecurityPolicy::strict_default(),
+            None,
+            "zf-ver",
+            Some("^0.3"),
+            false,
+            &staging_sub,
+            &ManifestLoadOptions::default(),
+            Some(&store2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err3, InstallError::IntegrityMismatch(_)),
+            "版本不一致应返回 IntegrityMismatch，实际: {err3:?}"
+        );
+        assert!(!staging_sub.exists(), "版本校验失败后应清理 staging_dir");
+    }
+
+    #[test]
+    fn copy_built_artifact_to_staging_copies_target_artifact_and_rejects_symlinks() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        fs::write(
+            src.path().join("zpf.toml"),
+            "schema = 2\n[plugin]\nname = \"zf.built\"\nversion = \"0.1.0\"\norigin = \"cargo:zf-built\"\n\
+             [runtime]\nloader = \"wasm\"\nentry = \"target/wasm32-wasip2/release/plugin.wasm\"\n",
+        )
+        .unwrap();
+        let artifact = src.path().join("target/wasm32-wasip2/release/plugin.wasm");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"\0asm\x01\0\0\0").unwrap();
+
+        let meta = load_manifest_from_dir(src.path(), &ManifestLoadOptions::default()).unwrap();
+        // 先跑 copy_dir_safe 确认 target/ 被跳过
+        crate::staging::copy_dir_safe(src.path(), dst.path()).unwrap();
+        assert!(!dst.path().join("target").exists());
+
+        copy_built_artifact_to_staging(src.path(), dst.path(), &meta, "x86_64-unknown-linux-gnu")
+            .unwrap();
+        assert_eq!(
+            fs::read(dst.path().join("target/wasm32-wasip2/release/plugin.wasm")).unwrap(),
+            b"\0asm\x01\0\0\0"
+        );
+
+        // 入口产物缺失时 fail-closed 返回 NotFound
+        let missing_src = tempdir().unwrap();
+        fs::write(
+            missing_src.path().join("zpf.toml"),
+            "schema = 2\n[plugin]\nname = \"zf.missing\"\nversion = \"0.1.0\"\norigin = \"cargo:zf-missing\"\n\
+             [runtime]\nloader = \"wasm\"\nentry = \"target/release/missing.wasm\"\n",
+        )
+        .unwrap();
+        let missing_meta =
+            load_manifest_from_dir(missing_src.path(), &ManifestLoadOptions::default()).unwrap();
+        let dst_missing = tempdir().unwrap();
+        let err_missing = copy_built_artifact_to_staging(
+            missing_src.path(),
+            dst_missing.path(),
+            &missing_meta,
+            "x86_64-unknown-linux-gnu",
+        )
+        .unwrap_err();
+        assert!(matches!(err_missing, InstallError::NotFound(_)));
+
+        // 入口产物为符号链接时拒绝拷贝
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_src = tempdir().unwrap();
+            fs::write(
+                sym_src.path().join("zpf.toml"),
+                "schema = 2\n[plugin]\nname = \"zf.sym\"\nversion = \"0.1.0\"\norigin = \"cargo:zf-sym\"\n\
+                 [runtime]\nloader = \"wasm\"\nentry = \"target/release/plugin.wasm\"\n",
+            )
+            .unwrap();
+            let sym_dir = sym_src.path().join("target/release");
+            fs::create_dir_all(&sym_dir).unwrap();
+            let real_outside = sym_src.path().join("outside.wasm");
+            fs::write(&real_outside, b"x").unwrap();
+            symlink(&real_outside, sym_dir.join("plugin.wasm")).unwrap();
+
+            let sym_meta =
+                load_manifest_from_dir(sym_src.path(), &ManifestLoadOptions::default()).unwrap();
+            let dst_sym = tempdir().unwrap();
+            let err_sym = copy_built_artifact_to_staging(
+                sym_src.path(),
+                dst_sym.path(),
+                &sym_meta,
+                "x86_64-unknown-linux-gnu",
+            )
+            .unwrap_err();
+            assert!(matches!(err_sym, InstallError::UnsafeArchive(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_host_target_before_prebuilt_fetch() {
+        let cargo_toml = br#"[package]
+name = "zf-tgt"
+version = "0.1.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+prebuilt_url = "https://releases.example.com/{name}/{target}.zpk"
+"#;
+        let (tgz, cksum) = build_crate_tgz("zf-tgt", "0.1.0", &[("Cargo.toml", cargo_toml)]);
+        let ndjson = format!(
+            "{{\"name\":\"zf-tgt\",\"vers\":\"0.1.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+        );
+        let mut map = HashMap::new();
+        map.insert("https://index.crates.io/zf/-t/zf-tgt".into(), ndjson.into_bytes());
+        map.insert(
+            "https://static.crates.io/crates/zf-tgt/zf-tgt-0.1.0.crate".into(),
+            tgz,
+        );
+        for bad_target in ["", "a/b", "a\\b", "a?x=1", "a#frag", "a b", "a\nb"] {
+            let http = MockHttp::new(map.clone());
+            let req = Arc::clone(&http.requested);
+            let cfg = CargoSourceConfig {
+                host_target: bad_target.into(),
+                allow_local_build_exec: false,
+                ..Default::default()
+            };
+            let d = tempdir().unwrap();
+            let err = fetch_and_stage_cargo(
+                &http,
+                &cfg,
+                &SecurityPolicy::permissive_default(),
+                None,
+                "zf-tgt",
+                None,
+                false,
+                d.path(),
+                &ManifestLoadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, InstallError::InvalidSpec(_)),
+                "host_target `{bad_target:?}` 应返回 InvalidSpec，实际: {err:?}"
+            );
+            assert_eq!(req.lock().unwrap().len(), 2);
+        }
     }
 }
