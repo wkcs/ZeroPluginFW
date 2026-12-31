@@ -50,11 +50,11 @@ pub struct NpmFetched {
     pub manifest: LoadedManifest,
 }
 
-/// 校验可选 `:port` 段：非空、纯 ASCII 数字且为有效 `u16`。
+/// 校验可选 `:port` 段：非空、纯 ASCII 数字且为有效非零 `u16`。
 fn validate_optional_port(label: &str, raw: &str, port_str: &str) -> Result<()> {
     if port_str.is_empty()
         || !port_str.bytes().all(|b| b.is_ascii_digit())
-        || port_str.parse::<u16>().is_err()
+        || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
     {
         return Err(InstallError::InvalidSpec(format!(
             "{label} 包含无效端口号: `{raw}`"
@@ -294,6 +294,7 @@ async fn install_npm_deps_ignore_scripts(pkg_dir: &Path, registry_url: &str) -> 
         })?,
         Err(_) => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return Err(InstallError::ProcessFailed(format!(
                 "{tool_name} 安装依赖超时（>{}s）",
                 DEP_INSTALL_TIMEOUT.as_secs()
@@ -328,26 +329,38 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn which_path_in(bin: &str, path_os: &OsStr) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let candidates: Vec<String> = {
-        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        let mut exts = Vec::new();
-        let lower_bin = bin.to_ascii_lowercase();
-        let has_known_ext = pathext
-            .split(';')
-            .filter(|e| !e.is_empty())
-            .any(|e| lower_bin.ends_with(&e.to_ascii_lowercase()));
-        if has_known_ext {
-            exts.push(bin.to_string());
-        } else {
-            exts.push(bin.to_string());
-            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
-                exts.push(format!("{bin}{ext}"));
-            }
-        }
+/// 按 Windows `PATHEXT` 顺序生成候选可执行文件名（不含裸名，避免误选无扩展名的 POSIX 脚本）。
+#[cfg(any(windows, test))]
+fn windows_executable_candidates(bin: &str, pathext_raw: Option<&str>) -> Vec<String> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+    let exts: Vec<&str> = pathext_raw
+        .unwrap_or(DEFAULT_PATHEXT)
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect();
+    let effective_exts: Vec<&str> = if exts.is_empty() {
+        DEFAULT_PATHEXT.split(';').collect()
+    } else {
         exts
     };
+    let lower_bin = bin.to_ascii_lowercase();
+    if effective_exts
+        .iter()
+        .any(|e| lower_bin.ends_with(&e.to_ascii_lowercase()))
+    {
+        return vec![bin.to_string()];
+    }
+    effective_exts
+        .into_iter()
+        .map(|ext| format!("{bin}{ext}"))
+        .collect()
+}
+
+fn which_path_in(bin: &str, path_os: &OsStr) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates: Vec<String> =
+        windows_executable_candidates(bin, std::env::var("PATHEXT").ok().as_deref());
     #[cfg(not(windows))]
     let candidates: Vec<String> = vec![bin.to_string()];
 
@@ -631,6 +644,7 @@ mod tests {
             "https://[foo]bar/demo.tgz",
             "https://[::1]:/demo.tgz",
             "https://[::1]:99999/demo.tgz",
+            "https://registry.npmjs.org:0/demo.tgz",
         ] {
             let meta = serde_json::json!({
                 "versions": {
@@ -681,6 +695,7 @@ mod tests {
             "https://[foo]bar",
             "https://npm.internal?x=1",
             "https://npm.internal#frag",
+            "https://[::1]:0",
         ] {
             let http = MockHttp::new(HashMap::new());
             let requested = Arc::clone(&http.requested);
@@ -947,5 +962,27 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, InstallError::NotFound(_)));
+    }
+
+    #[test]
+    fn windows_candidates_follow_pathext_without_bare_name() {
+        let expected_default = vec!["npm.COM", "npm.EXE", "npm.BAT", "npm.CMD"];
+        assert_eq!(windows_executable_candidates("npm", None), expected_default);
+        assert_eq!(
+            windows_executable_candidates("npm", Some("")),
+            expected_default
+        );
+        assert_eq!(
+            windows_executable_candidates("npm", Some(" ; ; ")),
+            expected_default
+        );
+        assert_eq!(
+            windows_executable_candidates("npm", Some(".EXE;.CMD")),
+            vec!["npm.EXE", "npm.CMD"]
+        );
+        assert_eq!(
+            windows_executable_candidates("npm.cmd", Some(".EXE;.CMD")),
+            vec!["npm.cmd"]
+        );
     }
 }
