@@ -12,27 +12,15 @@ use zpf_zpp::ZppCodec;
 use crate::engine::{JsEngineKind, ResolvedEngine};
 use crate::options::JsRuntimeOptions;
 
-/// 默认社区共享常驻进程组名称（未显式指定 `host_group`、非调试且零权限时启用）。
+/// 默认社区共享常驻进程组名称（预留给未来支持启动期全组路径白名单与 Node `--permission` 的自动合池模式）。
 pub const DEFAULT_COMMUNITY_HOST_GROUP: &str = "zpf-community-shared";
 
-/// 智能分池策略：
-/// - 开启 `debug_inspect` 时始终返回空串走独立单进程，确保 `--inspect=127.0.0.1:0` 真正生效；
-/// - 显式指定 `host_group` 时尊重配置（显式 opt-in）；
-/// - 仅当插件零权限且非调试时归入 `DEFAULT_COMMUNITY_HOST_GROUP` 共享常驻进程，其余插件独享独立进程强沙箱隔离。
-pub fn resolve_effective_host_group(options: &JsRuntimeOptions, env_policy: &EnvPolicy) -> String {
-    if options.debug_inspect {
-        return String::new();
-    }
-    if !options.host_group.is_empty() {
-        return options.host_group.clone();
-    }
-    let is_zero_perm = env_policy.net().is_empty()
-        && env_policy.allowed_env_keys().is_empty()
-        && env_policy.fs_read().is_empty()
-        && env_policy.fs_write().is_empty()
-        && env_policy.process_spawn().is_empty();
-    if is_zero_perm {
-        DEFAULT_COMMUNITY_HOST_GROUP.to_string()
+/// 进程分组策略（严格显式 opt-in）：
+/// 默认走独立单进程强沙箱隔离，彻底消除共享进程权限倒挂风险；
+/// 仅当非调试且显式配置 `host_group` 时合池共享守护进程（待共享进程支持启动期全组路径白名单与 Node `--permission` 后再默认启用自动合池）。
+pub fn resolve_effective_host_group(options: &JsRuntimeOptions, _env_policy: &EnvPolicy) -> String {
+    if !options.debug_inspect && !options.host_group.is_empty() {
+        options.host_group.clone()
     } else {
         String::new()
     }
@@ -103,7 +91,7 @@ pub fn build_single_plugin_args(
 ) -> (Vec<OsString>, Vec<(String, OsString)>) {
     let pkg_root = infer_plugin_package_root(entry_path);
     let sdk_root = infer_sdk_root(js_host_script);
-    let uses_uds = options.transport == ProcTransport::Uds || !options.host_group.is_empty();
+    let uses_uds = options.transport == ProcTransport::Uds;
 
     let node_modules_dir = pkg_root.join("node_modules");
     let mut read_paths = vec![
@@ -144,8 +132,11 @@ pub fn build_single_plugin_args(
 
     match engine.kind {
         JsEngineKind::Bun => {
-            // Bun 暂不支持 V8 `--max-old-space-size` 及引擎级文件系统/网络权限沙箱，仅通过 ZPF_JS_NET_ALLOW 注入 fetch 白名单守卫
+            // Bun 暂不支持 V8 `--max-old-space-size` 及引擎级文件系统/网络权限沙箱，仅通过 ZPF_JS_NET_ALLOW 注入 fetch 白名单守卫；
+            // 强制禁用自动安装与 .env 文件加载，保证离线与环境隔离安全边界。
             args.push(OsString::from("run"));
+            args.push(OsString::from("--no-install"));
+            args.push(OsString::from("--no-env-file"));
             if options.debug_inspect {
                 args.push(OsString::from("--inspect=127.0.0.1:0"));
             }
@@ -329,15 +320,22 @@ mod tests {
         let entry = pkg_dir.join("index.ts");
         std::fs::write(&entry, "export default {}").unwrap();
 
-        // 仅零权限且非调试插件自动进入共享组
+        // 默认空 host_group 一律走独立单进程强沙箱隔离（严格显式 opt-in）
         let low_policy = EnvPolicy::from_permissions(b"", &entry).unwrap();
         let opts = JsRuntimeOptions::default();
+        assert_eq!(resolve_effective_host_group(&opts, &low_policy), "");
+
+        // 显式 host_group 且非调试时返回显式组名
+        let explicit_group_opts = JsRuntimeOptions {
+            host_group: DEFAULT_COMMUNITY_HOST_GROUP.to_string(),
+            ..Default::default()
+        };
         assert_eq!(
-            resolve_effective_host_group(&opts, &low_policy),
+            resolve_effective_host_group(&explicit_group_opts, &low_policy),
             DEFAULT_COMMUNITY_HOST_GROUP
         );
 
-        // 任何权限或 debug_inspect 均强制走独立单进程
+        // 任何权限或 debug_inspect 在默认配置下均保持独立单进程
         let net_policy =
             EnvPolicy::from_permissions(br#"net = ["api.example.com:443"]"#, &entry).unwrap();
         assert_eq!(resolve_effective_host_group(&opts, &net_policy), "");
@@ -401,6 +399,8 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(strs.iter().any(|s| s == "run"));
+        assert!(strs.iter().any(|s| s == "--no-install"));
+        assert!(strs.iter().any(|s| s == "--no-env-file"));
         assert!(strs.iter().any(|s| s.ends_with("zpf-js-host.mjs")));
 
         // 验证 Deno（按逗号精确切分）与 Node 沙箱只读白名单均显式包含私有 node_modules 目录

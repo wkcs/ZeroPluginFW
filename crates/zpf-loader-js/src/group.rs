@@ -138,7 +138,8 @@ mod imp {
 
         match engine.kind {
             JsEngineKind::Bun => {
-                cmd.arg("run");
+                // 强制禁用自动安装与 .env 文件加载，保证离线与环境隔离安全边界
+                cmd.arg("run").arg("--no-install").arg("--no-env-file");
             }
             JsEngineKind::Deno => {
                 let sdk_index = std::fs::canonicalize(sdk_root.join("src/index.mjs"))
@@ -148,6 +149,8 @@ mod imp {
                         "@zpf/plugin-sdk": format!("file://{}", sdk_index.display()),
                     }
                 });
+                // 注意：共享进程组内多个插件的数据目录通常位于同一父目录下，此处以 plugin_data.parent()
+                // 作为同组共享可写目录边界，因此仅限显式配置 host_group 的互信插件合池使用。
                 let plugin_data = env_policy.plugin_data();
                 let plugin_data_parent = plugin_data.parent().unwrap_or(plugin_data);
                 let mut write_set = std::collections::BTreeSet::new();

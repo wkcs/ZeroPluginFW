@@ -15,7 +15,8 @@ import process from "node:process";
 import { Duplex, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as sdkNamespace from "../src/index.mjs";
-import { runPluginSession, ZpfError } from "../src/index.mjs";
+
+const { runPluginSession, ZpfError } = sdkNamespace;
 
 const SDK_ENTRY_URL = new URL("../src/index.mjs", import.meta.url).href;
 if (typeof Module.registerHooks === "function") {
