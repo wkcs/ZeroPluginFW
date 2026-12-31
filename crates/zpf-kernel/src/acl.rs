@@ -14,7 +14,7 @@
 use crate::error::{ErrorCode, Result, ZpfError};
 use crate::grants::KernelPermissions;
 use crate::ids::{InterfaceId, InterfaceReq};
-use crate::manifest::{Manifest, KERNEL_PACKAGE};
+use crate::manifest::{Manifest, KERNEL_PACKAGE, SUPPORTED_SCHEMA_V2};
 
 /// 调用链（`origin`）的最大长度，含最初的发起者（07 章第 5 节）。
 pub const MAX_CALL_DEPTH: usize = 32;
@@ -55,7 +55,7 @@ pub fn resolve_interface_owner_publisher(
         return Ok(String::new());
     }
     if pkg == manifest.plugin.name {
-        return Ok(manifest.plugin.publisher.clone());
+        return Ok(manifest.effective_publisher().to_string());
     }
     if let Some(spec) = manifest
         .dependencies
@@ -63,6 +63,16 @@ pub fn resolve_interface_owner_publisher(
         .or_else(|| manifest.contracts.get(pkg))
     {
         return Ok(manifest.dep_publisher(spec));
+    }
+    // schema = 2（含 package.json / Cargo.toml 三轨清单）允许直接声明宿主预置契约接口，
+    // 无需冗余写入 [contracts]；此处仅放行显式出现在 [[provides]] 中的接口包，不影响 schema = 1 严格校验。
+    if manifest.schema == SUPPORTED_SCHEMA_V2
+        && manifest
+            .provides
+            .iter()
+            .any(|p| p.id().ok().is_some_and(|id| id.package == pkg))
+    {
+        return Ok(String::new());
     }
     Err(ZpfError::new(
         ErrorCode::PermissionDenied,
@@ -99,7 +109,7 @@ pub fn resolve_lookup_publisher_with_privilege(
         return Ok(String::new());
     }
     if package == manifest.plugin.name {
-        return Ok(manifest.plugin.publisher.clone());
+        return Ok(manifest.effective_publisher().to_string());
     }
     if let Some(spec) = manifest
         .dependencies
@@ -107,6 +117,21 @@ pub fn resolve_lookup_publisher_with_privilege(
         .or_else(|| manifest.contracts.get(package))
     {
         return Ok(manifest.dep_publisher(spec));
+    }
+    // schema = 2（含 package.json / Cargo.toml 三轨清单）允许直接声明宿主预置契约接口，
+    // 无需冗余写入 [contracts]；此处仅放行显式出现在 [[provides]] 或 [[requires]] 中的接口包，
+    // 不影响 schema = 1 的严格校验。
+    if manifest.schema == SUPPORTED_SCHEMA_V2
+        && (manifest
+            .provides
+            .iter()
+            .any(|p| p.id().ok().is_some_and(|id| id.package == package))
+            || manifest
+                .requires
+                .iter()
+                .any(|r| r.req().ok().is_some_and(|rr| rr.package == package)))
+    {
+        return Ok(String::new());
     }
     Err(ZpfError::new(
         ErrorCode::PermissionDenied,
@@ -660,6 +685,53 @@ mod tests {
         let excess: toml::Table = toml::from_str("net = [\"evil.com:443\"]").unwrap();
         assert_eq!(
             check_update_grants("demo.admin", with_manage, &target_m, &excess)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn schema_v2_origin_only_uses_effective_publisher_and_declared_host_interfaces() {
+        let toml_text = r#"schema = 2
+[plugin]
+name = "@comm/ext"
+version = "0.2.0"
+origin = "npm:@comm/ext"
+
+[runtime]
+loader = "js"
+entry = "index.js"
+
+[[provides]]
+interface = "zeroflow.extension/provider@1.0.0"
+
+[[requires]]
+interface = "zeroflow.host/context@^1.0"
+"#;
+        let m = Manifest::parse(toml_text, "zpf.toml").unwrap();
+        assert_eq!(m.effective_publisher(), "npm:@comm/ext");
+        assert_eq!(m.identity().publisher, "npm:@comm/ext");
+        assert_eq!(m.identity().to_string(), "@comm/ext@0.2.0#npm");
+
+        // 无 [contracts] 的 schema = 2 插件仍可解析自身 [[provides]] 与 [[requires]] 中声明的宿主接口
+        let provided = InterfaceId::parse("zeroflow.extension/provider@1.0.0").unwrap();
+        assert!(check_register(&m, &provided).is_ok());
+        assert_eq!(resolve_interface_owner_publisher(&m, &provided).unwrap(), "");
+        assert_eq!(
+            resolve_lookup_publisher(&m, &req("zeroflow.host/context@^1.0")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_lookup_publisher(&m, &req("zeroflow.extension/provider@^1.0")).unwrap(),
+            ""
+        );
+        // 未声明的包仍然拒绝
+        let err = resolve_lookup_publisher(&m, &req("undeclared.pkg/secret@^1.0")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        let undeclared_id = InterfaceId::parse("undeclared.pkg/secret@1.0.0").unwrap();
+        assert_eq!(
+            resolve_interface_owner_publisher(&m, &undeclared_id)
                 .unwrap_err()
                 .code,
             ErrorCode::PermissionDenied

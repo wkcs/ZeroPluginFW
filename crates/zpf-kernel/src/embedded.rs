@@ -204,6 +204,9 @@ impl EmbeddedKernel {
     /// 从任意遵循三轨清单规范的本地目录动态安装并启动插件（受 `SecurityPolicy` 硬约束）。
     ///
     /// 安全约定：
+    /// - 调用方（如 M2 `zpf-installer`）**必须**对真实下载/加载来源执行校验并在需要时覆写
+    ///   `manifest.plugin.origin`，不得仅信任插件自报字段；`strict` 模式下
+    ///   [`PluginFactoryBuilder::from_manifest`] 会额外校验 `origin` 是否命中 `allowed_sources`；
     /// - `trust` 须由调用方完成 Ed25519 验签或信任分级判定后传入，本方法不会自行验签；
     /// - `effective_perms` 仅透传给隔离加载器（`DeferredLoaderFactory`），不会授予任何内核级权限；
     /// - `data_dir` / `plugins_dir` 仅保存元信息，不参与此处的目录拼接或自动创建。
@@ -320,6 +323,37 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        ek.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_strict_rejects_verified_plugin_outside_allowed_sources() {
+        let tmp = tempdir().unwrap();
+        let mut policy = SecurityPolicy::strict_default();
+        policy.allowed_sources = vec!["npm:@corp/".into()];
+        let ek = EmbeddedKernel::builder()
+            .security_policy(policy)
+            .build()
+            .await
+            .unwrap();
+
+        let plug_dir = tmp.path().join("verified-outside");
+        fs::create_dir_all(&plug_dir).unwrap();
+        fs::write(
+            plug_dir.join("package.json"),
+            r#"{"name":"@other/demo","version":"0.1.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(plug_dir.join("index.js"), "export default {}").unwrap();
+
+        // 即便调用方标记为 TrustLevel::Verified，只要 origin 不在 allowed_sources 白名单仍被拒绝
+        let err = ek
+            .install_dir(&plug_dir, TrustLevel::Verified, Bytes::new(), Bytes::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(err.message.contains("allowed_sources") || err.message.contains("白名单"), "{err}");
 
         ek.shutdown().await.unwrap();
     }

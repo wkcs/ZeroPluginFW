@@ -167,15 +167,12 @@ pub struct PluginId {
 }
 
 impl fmt::Display for PluginId {
-    /// 显示形式：`zero.llm.openai@0.3.0#7q3kx2ab`
+    /// 显示形式：`zero.llm.openai@0.3.0#7q3kx2ab`（签名发布者）或 `@community/tool@1.0.0#npm`（多源来源）。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}@{}#{}",
-            self.name,
-            self.version,
-            short_fingerprint(&self.publisher)
-        )
+        let tag = PluginOrigin::parse(&self.publisher)
+            .map(|origin| origin.short_tag())
+            .unwrap_or_else(|_| short_fingerprint(&self.publisher).to_string());
+        write!(f, "{}@{}#{}", self.name, self.version, tag)
     }
 }
 
@@ -281,6 +278,8 @@ pub enum PluginOrigin {
 
 impl PluginOrigin {
     /// 解析统一来源标识字符串，例如 `ed25519:...`、`npm:@scope/pkg`、`npm+corp:@team/pkg`、`cargo:foo`、`github:owner/repo`、`local:dev`。
+    ///
+    /// 注意：解析前会裁剪首尾空白，调用方落盘时应当使用 [`PluginOrigin::to_string()`] 归一化后的值。
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let Some((scheme, value)) = trimmed.split_once(':') else {
@@ -524,6 +523,34 @@ mod tests {
             publisher: format!("ed25519:{KEY}"),
         };
         assert_eq!(id.to_string(), "zero.llm.openai@0.3.0#7q3kx2ab");
+
+        let npm_id = PluginId {
+            name: "@community/zf-jira".into(),
+            version: semver::Version::new(1, 0, 0),
+            publisher: "npm:@community/zf-jira".into(),
+        };
+        assert_eq!(npm_id.to_string(), "@community/zf-jira@1.0.0#npm");
+
+        let cargo_id = PluginId {
+            name: "zf-plugin-feishu".into(),
+            version: semver::Version::new(1, 0, 0),
+            publisher: "cargo:zf-plugin-feishu".into(),
+        };
+        assert_eq!(cargo_id.to_string(), "zf-plugin-feishu@1.0.0#cargo");
+
+        // 不同来源前缀展示标签清晰且互不碰撞
+        assert_ne!(
+            npm_id.to_string().rsplit_once('#').unwrap().1,
+            cargo_id.to_string().rsplit_once('#').unwrap().1
+        );
+        assert_ne!(
+            npm_id.to_string().rsplit_once('#').unwrap().1,
+            id.to_string().rsplit_once('#').unwrap().1
+        );
+        assert_ne!(
+            cargo_id.to_string().rsplit_once('#').unwrap().1,
+            id.to_string().rsplit_once('#').unwrap().1
+        );
     }
 
     #[test]

@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn allows_private_node_modules_and_auto_groups_low_risk_plugins() {
+    fn allows_private_node_modules_and_requires_explicit_host_group() {
         let tmp = tempfile::tempdir().unwrap();
         let pkg_dir = tmp.path().join("my-plugin");
         let node_modules_dir = pkg_dir.join("node_modules");

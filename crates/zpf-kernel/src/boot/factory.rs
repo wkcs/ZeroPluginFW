@@ -115,7 +115,12 @@ fn build_loader_options(
 
 impl PluginFactoryBuilder {
     /// 根据统一 `Manifest` IR 构造插件工厂：
-    /// - 优先执行 `SecurityPolicy::check_loader_allowed` 硬门禁；
+    /// - 优先执行 `SecurityPolicy::check_source_allowed` 与 `SecurityPolicy::check_loader_allowed` 硬门禁；
+    /// - 调用方（如 M2 `zpf-installer`）**必须**对真实下载/加载来源执行校验并在需要时覆写 `manifest.plugin.origin`，
+    ///   不得仅信任插件自报字段；
+    /// - 若 `manifest.runtime.loader == LoaderKind::Js` 且 `!policy.approved_js_engines.is_empty()`，
+    ///   此处不向 `[runtime.js]` 透传表写入未知字段（避免破坏 `zpf-loader-js` 配置的 `deny_unknown_fields`），
+    ///   须由宿主在构造 `JsLoaderConfig` 时强制收敛到 `approved_js_engines` 列表；
     /// - `native` 分派至 `DynamicFactory`；
     /// - `wasm`/`js`/`proc`/`exec` 复查 `wasm` 禁止 `process.spawn`、校验入口文件并固化绝对路径、
     ///   严格过滤并校验 `[runtime.<kind>]` 后分派至 `DeferredLoaderFactory`。
@@ -133,6 +138,7 @@ impl PluginFactoryBuilder {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(manifest.plugin.publisher.as_str());
+        policy.check_source_allowed(origin_label)?;
         policy.check_loader_allowed(trust, manifest.runtime.loader, origin_label)?;
 
         match manifest.runtime.loader {

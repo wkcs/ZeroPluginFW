@@ -1,8 +1,11 @@
 //! `host_group` 同组 JS 插件共享单进程守护管理（03 章第 5.2 节）。
 //!
-//! 同一 `(run_dir, host_group)` 下的插件共享一个 `zpf-js-host --group-control <uds>` 子进程，
-//! 但每个插件各自建立独立的 UDS ZPP 数据连接；组内引用计数归零时优雅关闭守护进程，
-//! 任一成员触发故障或进程被强杀时整组连接同步断开并自动驱逐失效记录。
+//! 同一 `(run_dir, effective_group, engine_kind, sorted_net)` 下的插件共享一个
+//! `zpf-js-host --group-control <uds>` 子进程，但每个插件各自建立独立的 UDS ZPP 数据连接；
+//! 组内引用计数归零时优雅关闭守护进程，任一成员触发故障或进程被强杀时整组连接同步断开并自动驱逐失效记录。
+//!
+//! 安全警告：显式 `host_group` 仅限同引擎、同权限的互信插件合池使用（因 Deno 组进程使用无限制
+//! `--allow-read` 及 `plugin_data.parent()`，Node 组进程未开启 `--permission`）。
 
 #[cfg(unix)]
 mod imp {
@@ -89,7 +92,9 @@ mod imp {
         }
     }
 
-    type GroupKey = (PathBuf, String);
+    /// 守护进程合池键：`(run_dir, effective_group, engine_kind, sorted_net)`，
+    /// 确保不同引擎类型或不同网络白名单的插件绝不会静默混入同一守护进程。
+    type GroupKey = (PathBuf, String, String, Vec<String>);
     type GroupCell = Arc<AsyncMutex<Option<GroupDaemon>>>;
 
     fn group_table() -> &'static Mutex<HashMap<GroupKey, GroupCell>> {
@@ -247,7 +252,15 @@ mod imp {
         host: HostSlot,
     ) -> Result<SpawnStrategy, ProcLoadError> {
         let run_dir = env_policy.uds_run_dir();
-        let key = (run_dir.clone(), effective_group.to_owned());
+        let mut sorted_net: Vec<String> = env_policy.net().to_vec();
+        sorted_net.sort();
+        sorted_net.dedup();
+        let key = (
+            run_dir.clone(),
+            effective_group.to_owned(),
+            engine.kind.as_str().to_string(),
+            sorted_net,
+        );
         let cell = cell_for(&key);
 
         let mut guard = cell.lock().await;

@@ -107,7 +107,8 @@ fn parse_size_str(raw: &str) -> Result<u64, String> {
 pub struct JsRuntimeOptions {
     /// 按优先级排列的引擎版本要求，默认 `["deno>=2", "node>=22", "bun>=1"]`（安全优先）。
     pub engines: Vec<String>,
-    /// 非空时同组插件共享同一个 JS 守护进程；为空时仅零权限且非调试插件自动归入默认社区共享组。
+    /// 显式 opt-in：非空且非调试时，同引擎、同网络白名单的互信同组插件共享同一个 JS 守护进程；
+    /// 默认空值一律走独立单进程强沙箱隔离。
     pub host_group: String,
     /// V8 堆内存上限字节数（默认 `512MiB`；注意 Bun 引擎暂未应用此参数）。
     pub memory_limit: u64,

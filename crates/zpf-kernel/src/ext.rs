@@ -510,7 +510,7 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let o1 = order.clone();
         reg.register_cleanup(owner, Box::new(move || o1.lock().unwrap().push(1)));
-        // LIFO 先执行该回调并故意 panic，后续的 `1` 仍必须完成
+        // LIFO 第二个执行该回调并故意 panic，后续的 `1` 仍必须完成
         reg.register_cleanup(owner, Box::new(|| panic!("清理回调故障")));
         let o3 = order.clone();
         reg.register_cleanup(owner, Box::new(move || o3.lock().unwrap().push(3)));

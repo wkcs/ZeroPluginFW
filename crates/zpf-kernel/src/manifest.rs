@@ -350,23 +350,27 @@ impl Manifest {
         Ok(manifest)
     }
 
-    pub fn identity(&self) -> PluginId {
-        let publisher = if self.plugin.publisher.is_empty() {
-            self.plugin.origin.clone().unwrap_or_default()
+    /// 返回生效发布者标识：若 `plugin.publisher` 非空则返回它，否则返回 `plugin.origin`（缺省为空串）。
+    pub fn effective_publisher(&self) -> &str {
+        if !self.plugin.publisher.is_empty() {
+            &self.plugin.publisher
         } else {
-            self.plugin.publisher.clone()
-        };
-        PluginId {
-            name: self.plugin.name.clone(),
-            version: self.plugin.version.clone(),
-            publisher,
+            self.plugin.origin.as_deref().unwrap_or("")
         }
     }
 
-    /// 依赖项的发布者指纹：别名查 `[publishers]`，直接写指纹则原样使用，省略则与本插件相同。
+    pub fn identity(&self) -> PluginId {
+        PluginId {
+            name: self.plugin.name.clone(),
+            version: self.plugin.version.clone(),
+            publisher: self.effective_publisher().to_string(),
+        }
+    }
+
+    /// 依赖项的发布者指纹：别名查 `[publishers]`，直接写指纹则原样使用，省略则与本插件生效发布者相同。
     pub fn dep_publisher(&self, spec: &DepSpec) -> String {
         match spec.publisher() {
-            None => self.plugin.publisher.clone(),
+            None => self.effective_publisher().to_string(),
             Some(p) => self
                 .publishers
                 .get(p)
@@ -429,7 +433,7 @@ impl Manifest {
                 }
                 if table == "dependencies"
                     && *name == self.plugin.name
-                    && self.dep_publisher(spec) == self.plugin.publisher
+                    && self.dep_publisher(spec) == self.effective_publisher()
                 {
                     return Err(err(
                         &format!("dependencies.{name}"),

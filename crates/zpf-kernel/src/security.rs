@@ -62,7 +62,11 @@ pub enum TrustLevel {
     Dev,
 }
 
-/// 严格模式下的细粒度企业豁免项。
+/// 细粒度企业豁免项。
+///
+/// 注意：
+/// - `allow_unsigned_native` 仅作用于非 `Strict` 模式（`Strict` 模式始终先拒绝所有 `Community | Dev`）；
+/// - `skip_auditor` 预留给 M2 签名审计管线。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyExemption {

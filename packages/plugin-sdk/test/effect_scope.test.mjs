@@ -287,3 +287,48 @@ test("timer/contribute/hook/on 入参校验与 hook 非法 priority 按 100 处�
   await ctx.disposeEffects();
 });
 
+test("emitEvent 单观察者同步抛错或 reject 不阻塞后续订阅者", async () => {
+  const fakeConn = { request: async () => ({}) };
+  const ctx = new HostContext(fakeConn, "npm:@demo/emit-isolation@1.0.0");
+
+  const received = [];
+  ctx.on("alert", () => {
+    throw new Error("sync observer error");
+  });
+  ctx.on("alert", async () => {
+    throw new Error("async observer error");
+  });
+  ctx.on("alert", (payload) => {
+    received.push(payload);
+  });
+
+  await ctx.emitEvent("alert", { id: 42 });
+  assert.deepEqual(received, [{ id: 42 }]);
+  await ctx.disposeEffects();
+});
+
+test("EffectScope.add 重复登记同一函数时取消句柄精确定位自身条目", async () => {
+  const scope = new EffectScope();
+  let calls = 0;
+  const shared = () => {
+    calls += 1;
+  };
+  const cancelFirst = scope.add(shared);
+  const cancelSecond = scope.add(shared);
+
+  // 取消第二条应只执行并移除第二条，不影响第一条
+  cancelSecond();
+  assert.equal(calls, 1);
+
+  // 再次调用第二条必须幂等，不得误删第一条
+  cancelSecond();
+  assert.equal(calls, 1);
+
+  // 销毁作用域时第一条仍必须执行一次
+  await scope.dispose();
+  assert.equal(calls, 2);
+
+  cancelFirst();
+  assert.equal(calls, 2);
+});
+

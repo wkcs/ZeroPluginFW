@@ -275,14 +275,15 @@ export class EffectScope {
       void Promise.resolve().then(() => disposeFn()).catch(() => {});
       return () => {};
     }
-    this.#disposers.push(disposeFn);
+    const entry = { fn: disposeFn };
+    this.#disposers.push(entry);
     return () => {
       if (this.#disposed) return;
-      const idx = this.#disposers.indexOf(disposeFn);
+      const idx = this.#disposers.indexOf(entry);
       if (idx < 0) return;
       this.#disposers.splice(idx, 1);
       try {
-        const ret = disposeFn();
+        const ret = entry.fn();
         if (ret && typeof ret.then === "function") {
           void Promise.resolve(ret).catch(() => {});
         }
@@ -300,9 +301,9 @@ export class EffectScope {
     if (this.#disposed) return;
     this.#disposed = true;
     const list = this.#disposers.splice(0).reverse();
-    for (const fn of list) {
+    for (const entry of list) {
       try {
-        await fn();
+        await entry.fn();
       } catch {
         // 单条清理异常不阻塞其余资源回收
       }
@@ -657,20 +658,31 @@ export class HostContext {
 
   /**
    * 注册随插件作用域自动回收的周期定时器，返回幂等取消句柄。
+   * 同步抛错或返回的 Rejected Promise 会被内部捕获，避免中断宿主进程。
    * @param {number} intervalMs
-   * @param {() => void} fn
+   * @param {() => void | Promise<void>} fn
    * @returns {() => void}
    */
   timer(intervalMs, fn) {
     if (typeof fn !== "function") {
       throw new TypeError("HostContext.timer 需要传入回调函数");
     }
-    const id = setInterval(fn, intervalMs);
+    const id = setInterval(() => {
+      try {
+        const ret = fn();
+        if (ret && typeof ret.then === "function") {
+          ret.catch(() => {});
+        }
+      } catch {
+        // 定时回调异常不阻塞后续周期或引发未捕获异常
+      }
+    }, intervalMs);
     return this.effect(() => clearInterval(id));
   }
 
   /**
    * 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
    * @param {string} point
    * @param {Record<string, unknown>} descriptor
    * @param {(...args: any[]) => unknown} handler
@@ -695,6 +707,7 @@ export class HostContext {
 
   /**
    * 查询指定扩展点当前已注册的贡献条目快照。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
    * @param {string} point
    */
   listContributions(point) {
@@ -703,6 +716,7 @@ export class HostContext {
 
   /**
    * 向指定流水线钩子点注册拦截处理器（按 priority 升序执行，默认 100）。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
    * @template T
    * @param {string} point
    * @param {{ priority?: number } | ((payload: T) => T | Promise<T>)} opts
@@ -735,6 +749,7 @@ export class HostContext {
 
   /**
    * 按优先级顺序串行执行指定钩子点的瀑布流转换。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
    * @template T
    * @param {string} point
    * @param {T} initial
@@ -751,6 +766,7 @@ export class HostContext {
 
   /**
    * 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
    * @template T
    * @param {string} topic
    * @param {(payload: T) => void | Promise<void>} handler
@@ -773,7 +789,8 @@ export class HostContext {
   }
 
   /**
-   * 向指定主题的当前订阅者依次派发本地事件。
+   * 向指定主题的当前订阅者依次派发本地事件（单观察者异常不阻塞其余订阅者）。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
    * @template T
    * @param {string} topic
    * @param {T} payload
@@ -782,7 +799,11 @@ export class HostContext {
   async emitEvent(topic, payload) {
     const list = [...(this.#listeners.get(topic) ?? [])];
     for (const fn of list) {
-      await fn(payload);
+      try {
+        await fn(payload);
+      } catch {
+        // 单观察者异常不阻塞其余订阅者
+      }
     }
   }
 

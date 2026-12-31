@@ -234,32 +234,53 @@ export declare class HostContext {
   ): Promise<unknown>;
   /** 向当前插件作用域登记一条副作用清理函数，返回幂等取消句柄。 */
   effect(disposeFn: () => void | Promise<void>): () => void;
-  /** 注册随插件作用域自动回收的周期定时器，返回幂等取消句柄。 */
-  timer(intervalMs: number, fn: () => void): () => void;
-  /** 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。 */
+  /**
+   * 注册随插件作用域自动回收的周期定时器，返回幂等取消句柄。
+   * 同步抛错或返回的 Rejected Promise 会被内部捕获。
+   */
+  timer(intervalMs: number, fn: () => void | Promise<void>): () => void;
+  /**
+   * 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
+   */
   contribute(
     point: string,
     descriptor: Record<string, unknown>,
     handler: (...args: any[]) => unknown,
   ): () => void;
-  /** 查询指定扩展点当前已注册的贡献条目快照。 */
+  /**
+   * 查询指定扩展点当前已注册的贡献条目快照。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
+   */
   listContributions(point: string): Array<{
     point: string;
     descriptor: Record<string, unknown>;
     handler: (...args: any[]) => unknown;
   }>;
-  /** 向指定流水线钩子点注册拦截处理器（默认优先级 100）。 */
+  /**
+   * 向指定流水线钩子点注册拦截处理器（默认优先级 100）。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
+   */
   hook<T = unknown>(point: string, handler: (payload: T) => T | Promise<T>): () => void;
   hook<T = unknown>(
     point: string,
     opts: { priority?: number },
     handler: (payload: T) => T | Promise<T>,
   ): () => void;
-  /** 按优先级顺序串行执行指定钩子点的瀑布流转换。 */
+  /**
+   * 按优先级顺序串行执行指定钩子点的瀑布流转换。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
+   */
   runWaterfall<T = unknown>(point: string, initial: T): Promise<T>;
-  /** 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。 */
+  /**
+   * 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
+   */
   on<T = unknown>(topic: string, handler: (payload: T) => void | Promise<void>): () => void;
-  /** 向指定主题的当前订阅者依次派发本地事件。 */
+  /**
+   * 向指定主题的当前订阅者依次派发本地事件（单观察者异常不阻塞其余订阅者）。
+   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
+   */
   emitEvent<T = unknown>(topic: string, payload: T): Promise<void>;
   /** 释放当前插件上下文登记的所有副作用（幂等）。 */
   disposeEffects(): Promise<void>;
