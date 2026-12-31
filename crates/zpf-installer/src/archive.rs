@@ -1,7 +1,7 @@
 //! 防御性 `.tar.gz` 解包与密码学摘要校验（SRI `sha512`/`sha256`、SHA-256 hex）。
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
@@ -11,6 +11,12 @@ use ring::digest;
 use tar::Archive;
 
 use crate::error::{InstallError, Result};
+
+/// 归档解包时为 tar header 与块对齐预留的额外解压字节容忍度（1 MiB）。
+const TAR_HEADER_OVERHEAD_ALLOWANCE: u64 = 1024 * 1024;
+
+/// `LimitedReader` 触发解压总字节超限时使用的错误关键字。
+const DECOMPRESSED_LIMIT_ERR_MSG: &str = "归档解压总字节数超过安全上限";
 
 /// 归档解包安全上限。
 #[derive(Debug, Clone, Copy)]
@@ -30,9 +36,68 @@ impl Default for ArchiveLimits {
     }
 }
 
-/// 使用恒定时间方式校验两个字节切片相等。
+/// 限制实际读取字节总数的包装器，用于封死 gzip 炸弹、超大扩展头及被 strip 跳过的大文件。
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> LimitedReader<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            // 仅在底层流确实仍有剩余字节时报错，避免恰好等于上限时误报
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    DECOMPRESSED_LIMIT_ERR_MSG,
+                )),
+            };
+        }
+        let max_read = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// 使用恒定时间 XOR fold 方式比较两个字节切片相等（避免使用当前 `ring` 已标记弃用的 `constant_time` 模块）。
 fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// 校验单个 Base64 编码的摘要。
+fn verify_digest_b64(
+    bytes: &[u8],
+    algo: &'static digest::Algorithm,
+    b64: &str,
+    label: &str,
+) -> Result<()> {
+    let expected = STANDARD
+        .decode(b64)
+        .map_err(|e| InstallError::IntegrityMismatch(format!("无效 {label} Base64: {e}")))?;
+    let actual = digest::digest(algo, bytes);
+    if eq_bytes(actual.as_ref(), &expected) {
+        Ok(())
+    } else {
+        Err(InstallError::IntegrityMismatch(format!(
+            "{} SRI 摘要不匹配，归档可能已被篡改",
+            label.to_ascii_uppercase()
+        )))
+    }
 }
 
 /// 校验 Subresource Integrity 字符串（支持 `sha512-<base64>` 与 `sha256-<base64>`，允许多值空格分隔）。
@@ -50,44 +115,18 @@ pub fn verify_sri_integrity(bytes: &[u8], sri: &str) -> Result<()> {
     let mut last_err: Option<InstallError> = None;
 
     for token in trimmed.split_whitespace() {
-        if let Some(b64) = token.strip_prefix("sha512-") {
+        let check = if let Some(b64) = token.strip_prefix("sha512-") {
             supported = true;
-            let expected = match STANDARD.decode(b64) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = Some(InstallError::IntegrityMismatch(format!(
-                        "无效 sha512 Base64: {e}"
-                    )));
-                    continue;
-                }
-            };
-            let actual = digest::digest(&digest::SHA512, bytes);
-            if eq_bytes(actual.as_ref(), &expected) {
-                return Ok(());
-            }
-            last_err = Some(InstallError::IntegrityMismatch(
-                "SHA-512 SRI 摘要不匹配，归档可能已被篡改".into(),
-            ));
+            verify_digest_b64(bytes, &digest::SHA512, b64, "sha512")
+        } else if let Some(b64) = token.strip_prefix("sha256-") {
+            supported = true;
+            verify_digest_b64(bytes, &digest::SHA256, b64, "sha256")
+        } else {
             continue;
-        }
-        if let Some(b64) = token.strip_prefix("sha256-") {
-            supported = true;
-            let expected = match STANDARD.decode(b64) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = Some(InstallError::IntegrityMismatch(format!(
-                        "无效 sha256 Base64: {e}"
-                    )));
-                    continue;
-                }
-            };
-            let actual = digest::digest(&digest::SHA256, bytes);
-            if eq_bytes(actual.as_ref(), &expected) {
-                return Ok(());
-            }
-            last_err = Some(InstallError::IntegrityMismatch(
-                "SHA-256 SRI 摘要不匹配，归档可能已被篡改".into(),
-            ));
+        };
+        match check {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(err),
         }
     }
 
@@ -96,9 +135,7 @@ pub fn verify_sri_integrity(bytes: &[u8], sri: &str) -> Result<()> {
             "不支持的 SRI 算法（仅支持 sha512 / sha256）: `{trimmed}`"
         )))
     } else {
-        Err(last_err.unwrap_or_else(|| {
-            InstallError::IntegrityMismatch("SRI 摘要校验未通过".into())
-        }))
+        Err(last_err.unwrap_or_else(|| InstallError::IntegrityMismatch("SRI 摘要校验未通过".into())))
     }
 }
 
@@ -144,7 +181,9 @@ fn safe_stripped_rel_path(raw: &Path, strip_components: usize) -> Result<Option<
 
 /// 防御性解压 `.tar.gz` 到 `dest_dir`：拒绝符号链接、硬链接、绝对路径、`..` 穿越与超限压缩炸弹。
 ///
-/// 同时校验 tar header 声明大小与实际流式读取字节数（单文件与总累计均按上限严格拦截）。
+/// 调用方应传入空目录或新建的临时 `dest_dir`；解包完成后再由 `staging::atomic_install_dir` 原子切换。
+/// 在解压流外层施加总字节硬上限（`max_total_bytes + 1 MiB` 容忍 tar header 开销），
+/// 同时限制总条目数（含目录与被 strip 跳过的条目）、常规文件数、header 声明大小与实际流式读取字节数。
 pub fn unpack_tar_gz_safe(
     bytes: &[u8],
     dest_dir: &Path,
@@ -152,16 +191,27 @@ pub fn unpack_tar_gz_safe(
     limits: &ArchiveLimits,
 ) -> Result<()> {
     fs::create_dir_all(dest_dir).map_err(|e| InstallError::io(dest_dir, e))?;
-    let gz = GzDecoder::new(bytes);
+    let max_decompressed = limits
+        .max_total_bytes
+        .saturating_add(TAR_HEADER_OVERHEAD_ALLOWANCE);
+    let gz = LimitedReader::new(GzDecoder::new(bytes), max_decompressed);
     let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
         .map_err(|e| InstallError::UnsafeArchive(format!("无法读取 tar.gz 条目: {e}")))?;
 
+    let max_entries = limits.max_files.saturating_mul(2).saturating_add(64);
+    let mut entry_count = 0usize;
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
 
     for entry_res in entries {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(InstallError::UnsafeArchive(format!(
+                "归档总条目数超过上限 ({max_entries})"
+            )));
+        }
         let entry = entry_res
             .map_err(|e| InstallError::UnsafeArchive(format!("读取归档条目失败: {e}")))?;
         let entry_type = entry.header().entry_type();
@@ -223,7 +273,13 @@ pub fn unpack_tar_gz_safe(
         entry
             .take(read_cap)
             .read_to_end(&mut content)
-            .map_err(|e| InstallError::io(&target, e))?;
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    InstallError::UnsafeArchive(format!("读取归档流失败: {e}"))
+                } else {
+                    InstallError::io(&target, e)
+                }
+            })?;
         let actual_len = content.len() as u64;
         if actual_len > limits.max_single_file_bytes {
             return Err(InstallError::UnsafeArchive(
@@ -282,7 +338,7 @@ mod tests {
         hdr.set_entry_type(tar::EntryType::Regular);
         hdr.set_mode(0o644);
         hdr.set_size(data.len() as u64);
-        // 绕过 tar::Builder 对 `..` 的构造期拦截，手工写入 name 字段以模拟恶意归档
+        // 绕过 tar::Builder 对 `..` 与绝对路径的构造期拦截，手工写入 name 字段以模拟恶意归档
         let hdr_bytes = hdr.as_mut_bytes();
         let path_bytes = raw_path.as_bytes();
         hdr_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
@@ -297,7 +353,7 @@ mod tests {
         raw_tar.resize(raw_tar.len() + 1024, 0);
 
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        std::io::Write::write_all(&mut gz, &raw_tar).unwrap();
+        io::Write::write_all(&mut gz, &raw_tar).unwrap();
         gz.finish().unwrap()
     }
 
@@ -321,10 +377,18 @@ mod tests {
         assert!(verify_sri_integrity(payload, "").is_err());
         assert!(verify_sha256_hex(payload, &sha_hex).is_ok());
         assert!(verify_sha256_hex(b"tampered", &sha_hex).is_err());
+        assert!(matches!(
+            verify_sha256_hex(payload, "not-valid-hex"),
+            Err(InstallError::IntegrityMismatch(_))
+        ));
+        assert!(matches!(
+            verify_sha256_hex(payload, "deadbeef"),
+            Err(InstallError::IntegrityMismatch(_))
+        ));
     }
 
     #[test]
-    fn verifies_multi_value_sri_continues_after_mismatch() {
+    fn verifies_multi_value_sri_continues_after_mismatch_and_unknown_algo() {
         let payload = b"zeroflow-v2-multi-sri";
         let bad_s512 = format!(
             "sha512-{}",
@@ -341,6 +405,9 @@ mod tests {
 
         let multi_ok = format!("{bad_s512} {good_s256}");
         assert!(verify_sri_integrity(payload, &multi_ok).is_ok());
+
+        let multi_unknown_then_ok = format!("sha384-xxx {good_s256}");
+        assert!(verify_sri_integrity(payload, &multi_unknown_then_ok).is_ok());
 
         let multi_invalid_b64_then_ok = format!("sha512-!!!not-base64!!! {good_s256}");
         assert!(verify_sri_integrity(payload, &multi_invalid_b64_then_ok).is_ok());
@@ -400,7 +467,47 @@ mod tests {
     }
 
     #[test]
-    fn unpack_tracks_actual_stream_bytes_against_single_and_total_limits() {
+    fn rejects_absolute_path_hard_link_fifo_and_max_files() {
+        let abs_tgz = make_raw_path_tgz("/etc/passwd", b"root");
+        let d1 = tempdir().unwrap();
+        assert!(matches!(
+            unpack_tar_gz_safe(&abs_tgz, d1.path(), 0, &ArchiveLimits::default()),
+            Err(InstallError::UnsafeArchive(_))
+        ));
+
+        let hard_tgz = make_tgz(&[("package/hlink", b"", tar::EntryType::Link)]);
+        let d2 = tempdir().unwrap();
+        assert!(matches!(
+            unpack_tar_gz_safe(&hard_tgz, d2.path(), 1, &ArchiveLimits::default()),
+            Err(InstallError::UnsafeArchive(_))
+        ));
+
+        let fifo_tgz = make_tgz(&[("package/pipe", b"", tar::EntryType::Fifo)]);
+        let d3 = tempdir().unwrap();
+        assert!(matches!(
+            unpack_tar_gz_safe(&fifo_tgz, d3.path(), 1, &ArchiveLimits::default()),
+            Err(InstallError::UnsafeArchive(_))
+        ));
+
+        let two_files = make_tgz(&[
+            ("package/a.txt", b"a", tar::EntryType::Regular),
+            ("package/b.txt", b"b", tar::EntryType::Regular),
+        ]);
+        let one_file_limit = ArchiveLimits {
+            max_files: 1,
+            max_total_bytes: 1024,
+            max_single_file_bytes: 1024,
+        };
+        let d4 = tempdir().unwrap();
+        let err = unpack_tar_gz_safe(&two_files, d4.path(), 1, &one_file_limit).unwrap_err();
+        assert!(
+            matches!(&err, InstallError::UnsafeArchive(msg) if msg.contains("文件数")),
+            "期望文件数超限错误，实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn unpack_tracks_actual_stream_bytes_and_limited_reader_blocks_stripped_bomb() {
         let multi_tgz = make_tgz(&[
             ("package/a.bin", &[1u8; 6], tar::EntryType::Regular),
             ("package/b.bin", &[2u8; 6], tar::EntryType::Regular),
@@ -432,5 +539,21 @@ mod tests {
             "期望单文件超限错误，实际: {err2:?}"
         );
         assert!(!dst2.path().join("big.bin").exists());
+
+        // 构造一个单文件被 strip_components=1 跳过的 gzip 炸弹（解压后约 1.2 MiB），
+        // 验证即使未进入单文件写出分支，LimitedReader 也能按实际解压总字节硬拦截
+        let bomb_payload = vec![0u8; 1200 * 1024];
+        let stripped_bomb = make_tgz(&[("ignored-top", &bomb_payload, tar::EntryType::Regular)]);
+        let bomb_limits = ArchiveLimits {
+            max_files: 10,
+            max_total_bytes: 1024,
+            max_single_file_bytes: 1024,
+        };
+        let dst3 = tempdir().unwrap();
+        let err3 = unpack_tar_gz_safe(&stripped_bomb, dst3.path(), 1, &bomb_limits).unwrap_err();
+        assert!(
+            matches!(&err3, InstallError::UnsafeArchive(msg) if msg.contains(DECOMPRESSED_LIMIT_ERR_MSG)),
+            "期望 LimitedReader 命中解压总字节上限，实际: {err3:?}"
+        );
     }
 }
