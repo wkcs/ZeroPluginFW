@@ -23,6 +23,7 @@ pub mod registry;
 pub(crate) mod registry_svc;
 pub mod resolve;
 pub mod router;
+pub mod security;
 pub mod selector;
 pub mod slot;
 pub mod source;
