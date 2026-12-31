@@ -255,6 +255,42 @@ function unflattenOrigin(flatList) {
   return entries;
 }
 
+/**
+ * 声明式作用域资源回收器：按 LIFO 逆序执行清理函数，单条异常不阻塞后续资源回收。
+ */
+export class EffectScope {
+  #disposers = [];
+  #disposed = false;
+
+  add(disposeFn) {
+    if (typeof disposeFn !== "function") {
+      throw new TypeError("EffectScope.add 需要传入清理函数");
+    }
+    if (this.#disposed) {
+      void Promise.resolve().then(() => disposeFn());
+      return () => {};
+    }
+    this.#disposers.push(disposeFn);
+    return () => {
+      const idx = this.#disposers.indexOf(disposeFn);
+      if (idx >= 0) this.#disposers.splice(idx, 1);
+    };
+  }
+
+  async dispose() {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    const list = this.#disposers.splice(0).reverse();
+    for (const fn of list) {
+      try {
+        await fn();
+      } catch {
+        // 单条清理异常不阻塞其余资源回收
+      }
+    }
+  }
+}
+
 export class HostContext {
   constructor(conn, pluginId) {
     this.#conn = conn;
@@ -262,12 +298,20 @@ export class HostContext {
     this.#config = new Uint8Array(0);
     this.#objectTable = new ObjectTable();
     this.#boundServers = [];
+    this.#scope = new EffectScope();
+    this.#contributions = new Map();
+    this.#hooks = new Map();
+    this.#listeners = new Map();
   }
   #conn;
   #pluginId;
   #config;
   #objectTable;
   #boundServers;
+  #scope;
+  #contributions;
+  #hooks;
+  #listeners;
 
   _setConfig(bytes) {
     this.#config = bytes;
@@ -582,6 +626,80 @@ export class HostContext {
       throw err;
     }
   }
+
+  effect(disposeFn) {
+    return this.#scope.add(disposeFn);
+  }
+
+  timer(intervalMs, fn) {
+    const id = setInterval(fn, intervalMs);
+    return this.effect(() => clearInterval(id));
+  }
+
+  contribute(point, descriptor, handler) {
+    const entry = { point, descriptor, handler };
+    const list = this.#contributions.get(point) ?? [];
+    list.push(entry);
+    this.#contributions.set(point, list);
+    return this.effect(() => {
+      const cur = this.#contributions.get(point);
+      if (!cur) return;
+      const idx = cur.indexOf(entry);
+      if (idx >= 0) cur.splice(idx, 1);
+    });
+  }
+
+  listContributions(point) {
+    return [...(this.#contributions.get(point) ?? [])];
+  }
+
+  hook(point, opts, handler) {
+    const fn = typeof opts === "function" ? opts : handler;
+    const priority = typeof opts === "object" && opts?.priority !== undefined ? Number(opts.priority) : 100;
+    const entry = { priority, fn };
+    const list = this.#hooks.get(point) ?? [];
+    list.push(entry);
+    list.sort((a, b) => a.priority - b.priority);
+    this.#hooks.set(point, list);
+    return this.effect(() => {
+      const cur = this.#hooks.get(point);
+      if (!cur) return;
+      const idx = cur.indexOf(entry);
+      if (idx >= 0) cur.splice(idx, 1);
+    });
+  }
+
+  async runWaterfall(point, initial) {
+    const list = [...(this.#hooks.get(point) ?? [])];
+    let acc = initial;
+    for (const item of list) {
+      acc = await item.fn(acc);
+    }
+    return acc;
+  }
+
+  on(topic, handler) {
+    const list = this.#listeners.get(topic) ?? [];
+    list.push(handler);
+    this.#listeners.set(topic, list);
+    return this.effect(() => {
+      const cur = this.#listeners.get(topic);
+      if (!cur) return;
+      const idx = cur.indexOf(handler);
+      if (idx >= 0) cur.splice(idx, 1);
+    });
+  }
+
+  async emitEvent(topic, payload) {
+    const list = [...(this.#listeners.get(topic) ?? [])];
+    for (const fn of list) {
+      await fn(payload);
+    }
+  }
+
+  async disposeEffects() {
+    await this.#scope.dispose();
+  }
 }
 
 /**
@@ -689,6 +807,7 @@ export async function runPluginSession({
       if (typeof fn === "function") {
         await fn.call(userInstance, ctx);
       }
+      await ctx.disposeEffects();
       return {};
     }
 

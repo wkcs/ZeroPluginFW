@@ -193,6 +193,11 @@ export declare class PendingStream<T, E> {
   ready(): Promise<WitResult<AsyncIterable<T>, E>>;
 }
 
+export declare class EffectScope {
+  add(disposeFn: () => void | Promise<void>): () => void;
+  dispose(): Promise<void>;
+}
+
 export declare class HostContext {
   pluginId(): string;
   config(): Uint8Array;
@@ -225,6 +230,27 @@ export declare class HostContext {
     codec?: number,
     opts?: InvokeOpts,
   ): Promise<unknown>;
+  effect(disposeFn: () => void | Promise<void>): () => void;
+  timer(intervalMs: number, fn: () => void): () => void;
+  contribute(
+    point: string,
+    descriptor: Record<string, unknown>,
+    handler: (...args: any[]) => unknown,
+  ): () => void;
+  listContributions(point: string): Array<{
+    point: string;
+    descriptor: Record<string, unknown>;
+    handler: (...args: any[]) => unknown;
+  }>;
+  hook<T = unknown>(
+    point: string,
+    opts: { priority?: number } | ((payload: T) => T | Promise<T>),
+    handler?: (payload: T) => T | Promise<T>,
+  ): () => void;
+  runWaterfall<T = unknown>(point: string, initial: T): Promise<T>;
+  on<T = unknown>(topic: string, handler: (payload: T) => void | Promise<void>): () => void;
+  emitEvent<T = unknown>(topic: string, payload: T): Promise<void>;
+  disposeEffects(): Promise<void>;
 }
 
 export interface PluginInstanceHooks {
