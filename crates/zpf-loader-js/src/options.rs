@@ -42,7 +42,11 @@ pub struct JsLoaderConfig {
 pub fn strip_windows_verbatim_prefix(path: &std::path::Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"))
+        {
             return PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         return PathBuf::from(rest);
@@ -570,6 +574,23 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\unc\srv\share\b.mjs")),
             PathBuf::from(r"\\srv\share\b.mjs")
+        );
+        // 含中文一级目录（盘符后紧跟多字节 UTF-8 字符）绝不得在字节下标 4 处触发 panic
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(
+                r"\\?\D:\工作\ZeroFlow\index.mjs"
+            )),
+            PathBuf::from(r"D:\工作\ZeroFlow\index.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\C:\中.mjs")),
+            PathBuf::from(r"C:\中.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(
+                r"\\?\unc\服务器\共享\插件.mjs"
+            )),
+            PathBuf::from(r"\\服务器\共享\插件.mjs")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(std::path::Path::new("/usr/local/sdk/index.mjs")),
