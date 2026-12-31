@@ -125,3 +125,165 @@ test("runPluginSession 在 PLUGIN_STOP 执行用户 stop() 后自动调用 ctx.d
   await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
   await sessionTask;
 });
+
+test("提前调用 timer/on/contribute/hook 取消句柄会立即清理且 disposeEffects 不重复执行", async () => {
+  const fakeConn = { request: async () => ({}) };
+  const ctx = new HostContext(fakeConn, "npm:@demo/cancel@1.0.0");
+
+  let customDisposed = 0;
+  const cancelCustom = ctx.effect(() => {
+    customDisposed += 1;
+  });
+
+  let ticks = 0;
+  const stopTimer = ctx.timer(30, () => {
+    ticks += 1;
+  });
+
+  let events = 0;
+  const offEvent = ctx.on("ev", () => {
+    events += 1;
+  });
+
+  const offContrib = ctx.contribute("tool", { name: "x" }, () => 1);
+  const offHook = ctx.hook("pipe", (x) => `${x}!`);
+
+  assert.equal(ctx.listContributions("tool").length, 1);
+  assert.equal(await ctx.runWaterfall("pipe", "a"), "a!");
+  await ctx.emitEvent("ev", {});
+  assert.equal(events, 1);
+
+  // 立即调用取消句柄：应当立刻生效且幂等
+  cancelCustom();
+  cancelCustom();
+  assert.equal(customDisposed, 1);
+
+  stopTimer();
+  const ticksAtStop = ticks;
+  offEvent();
+  offContrib();
+  offHook();
+
+  assert.equal(ctx.listContributions("tool").length, 0);
+  assert.equal(await ctx.runWaterfall("pipe", "a"), "a");
+  await ctx.emitEvent("ev", {});
+  assert.equal(events, 1);
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(ticks, ticksAtStop);
+
+  // disposeEffects 不应重复执行已被提前取消的清理函数
+  await ctx.disposeEffects();
+  assert.equal(customDisposed, 1);
+});
+
+test("已销毁 EffectScope 上 add 抛错或返回 rejected Promise 不引发未捕获 Rejection", async () => {
+  const scope = new EffectScope();
+  await scope.dispose();
+
+  let unhandled = false;
+  const onUnhandled = () => {
+    unhandled = true;
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let syncCalled = false;
+    let asyncCalled = false;
+    const cancel1 = scope.add(() => {
+      syncCalled = true;
+      throw new Error("late");
+    });
+    const cancel2 = scope.add(async () => {
+      asyncCalled = true;
+      throw new Error("late-async");
+    });
+    cancel1();
+    cancel2();
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(syncCalled, true);
+    assert.equal(asyncCalled, true);
+    assert.equal(unhandled, false);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("PLUGIN_STOP 中用户 stop() 抛错时仍会触发 disposeEffects() 兜底清理", async () => {
+  const c2s = new TransformStream();
+  const s2c = new TransformStream();
+  let disposed = false;
+  let capturedCtx = null;
+
+  const plugin = definePlugin({
+    init(ctx) {
+      capturedCtx = ctx;
+      ctx.effect(() => {
+        disposed = true;
+      });
+      ctx.contribute("tool", { name: "cleanup-check" }, () => "ok");
+      return {
+        stop() {
+          throw new Error("user stop failed");
+        },
+      };
+    },
+  });
+
+  const hostConn = new ZppConnection(c2s.readable, s2c.writable, {
+    codec: "msgpack",
+    isChild: false,
+    initialCredit: 4,
+  });
+
+  hostConn.requestHandler = async (method, params) => {
+    if (method === ZppMethod.ZPP_HELLO) {
+      return {
+        protocol_version: 1,
+        codec: "msgpack",
+        max_frame_size: 1024 * 1024,
+        initial_credit: 4,
+        plugin_id: params.plugin_id,
+        worker_threads: 1,
+      };
+    }
+    return {};
+  };
+
+  const sessionTask = runPluginSession({
+    readable: s2c.readable,
+    writable: c2s.writable,
+    pluginId: "npm:@demo/stop-throws@1.0.0",
+    pluginDef: plugin,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  await hostConn.request(ZppMethod.PLUGIN_INIT, { config: new Uint8Array(0) });
+  await assert.rejects(() => hostConn.request(ZppMethod.PLUGIN_STOP, {}), /user stop failed/);
+  assert.equal(disposed, true);
+  assert.equal(capturedCtx.listContributions("tool").length, 0);
+
+  await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+  await sessionTask;
+});
+
+test("timer/contribute/hook/on 入参校验与 hook 非法 priority 按 100 处理", async () => {
+  const fakeConn = { request: async () => ({}) };
+  const ctx = new HostContext(fakeConn, "npm:@demo/validation@1.0.0");
+
+  assert.throws(() => ctx.timer(50, "not-fn"), TypeError);
+  assert.throws(() => ctx.contribute("tool", { name: "x" }, null), TypeError);
+  assert.throws(() => ctx.hook("pipe", { priority: 10 }), TypeError);
+  assert.throws(() => ctx.hook("pipe", "not-fn"), TypeError);
+  assert.throws(() => ctx.on("topic", 123), TypeError);
+
+  ctx.hook("pipe", { priority: 50 }, (s) => `${s}->50`);
+  ctx.hook("pipe", { priority: Number.NaN }, (s) => `${s}->nan100`);
+  ctx.hook("pipe", { priority: "bad" }, (s) => `${s}->bad100`);
+  ctx.hook("pipe", { priority: 150 }, (s) => `${s}->150`);
+
+  const res = await ctx.runWaterfall("pipe", "start");
+  assert.equal(res, "start->50->nan100->bad100->150");
+  await ctx.disposeEffects();
+});
+

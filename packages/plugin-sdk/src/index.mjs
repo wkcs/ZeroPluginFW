@@ -262,21 +262,40 @@ export class EffectScope {
   #disposers = [];
   #disposed = false;
 
+  /**
+   * 登记一条清理函数，返回幂等取消句柄；调用句柄时会立即执行该清理并移出作用域。
+   * @param {() => void | Promise<void>} disposeFn
+   * @returns {() => void}
+   */
   add(disposeFn) {
     if (typeof disposeFn !== "function") {
       throw new TypeError("EffectScope.add 需要传入清理函数");
     }
     if (this.#disposed) {
-      void Promise.resolve().then(() => disposeFn());
+      void Promise.resolve().then(() => disposeFn()).catch(() => {});
       return () => {};
     }
     this.#disposers.push(disposeFn);
     return () => {
+      if (this.#disposed) return;
       const idx = this.#disposers.indexOf(disposeFn);
-      if (idx >= 0) this.#disposers.splice(idx, 1);
+      if (idx < 0) return;
+      this.#disposers.splice(idx, 1);
+      try {
+        const ret = disposeFn();
+        if (ret && typeof ret.then === "function") {
+          void Promise.resolve(ret).catch(() => {});
+        }
+      } catch {
+        // 单项取消时捕获同步异常，避免中断调用方流程
+      }
     };
   }
 
+  /**
+   * 按 LIFO 逆序执行作用域内所有清理函数（幂等，单条异常不阻塞后续清理）。
+   * @returns {Promise<void>}
+   */
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
@@ -627,16 +646,40 @@ export class HostContext {
     }
   }
 
+  /**
+   * 向当前插件会话的作用域登记一条副作用清理函数，返回幂等取消句柄。
+   * @param {() => void | Promise<void>} disposeFn
+   * @returns {() => void}
+   */
   effect(disposeFn) {
     return this.#scope.add(disposeFn);
   }
 
+  /**
+   * 注册随插件作用域自动回收的周期定时器，返回幂等取消句柄。
+   * @param {number} intervalMs
+   * @param {() => void} fn
+   * @returns {() => void}
+   */
   timer(intervalMs, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("HostContext.timer 需要传入回调函数");
+    }
     const id = setInterval(fn, intervalMs);
     return this.effect(() => clearInterval(id));
   }
 
+  /**
+   * 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。
+   * @param {string} point
+   * @param {Record<string, unknown>} descriptor
+   * @param {(...args: any[]) => unknown} handler
+   * @returns {() => void}
+   */
   contribute(point, descriptor, handler) {
+    if (typeof handler !== "function") {
+      throw new TypeError("HostContext.contribute 需要传入处理函数");
+    }
     const entry = { point, descriptor, handler };
     const list = this.#contributions.get(point) ?? [];
     list.push(entry);
@@ -646,16 +689,36 @@ export class HostContext {
       if (!cur) return;
       const idx = cur.indexOf(entry);
       if (idx >= 0) cur.splice(idx, 1);
+      if (cur.length === 0) this.#contributions.delete(point);
     });
   }
 
+  /**
+   * 查询指定扩展点当前已注册的贡献条目快照。
+   * @param {string} point
+   */
   listContributions(point) {
     return [...(this.#contributions.get(point) ?? [])];
   }
 
+  /**
+   * 向指定流水线钩子点注册拦截处理器（按 priority 升序执行，默认 100）。
+   * @template T
+   * @param {string} point
+   * @param {{ priority?: number } | ((payload: T) => T | Promise<T>)} opts
+   * @param {(payload: T) => T | Promise<T>} [handler]
+   * @returns {() => void}
+   */
   hook(point, opts, handler) {
     const fn = typeof opts === "function" ? opts : handler;
-    const priority = typeof opts === "object" && opts?.priority !== undefined ? Number(opts.priority) : 100;
+    if (typeof fn !== "function") {
+      throw new TypeError("HostContext.hook 需要传入处理函数");
+    }
+    const raw =
+      typeof opts === "object" && opts !== null && opts.priority !== undefined
+        ? Number(opts.priority)
+        : 100;
+    const priority = Number.isFinite(raw) ? raw : 100;
     const entry = { priority, fn };
     const list = this.#hooks.get(point) ?? [];
     list.push(entry);
@@ -666,9 +729,17 @@ export class HostContext {
       if (!cur) return;
       const idx = cur.indexOf(entry);
       if (idx >= 0) cur.splice(idx, 1);
+      if (cur.length === 0) this.#hooks.delete(point);
     });
   }
 
+  /**
+   * 按优先级顺序串行执行指定钩子点的瀑布流转换。
+   * @template T
+   * @param {string} point
+   * @param {T} initial
+   * @returns {Promise<T>}
+   */
   async runWaterfall(point, initial) {
     const list = [...(this.#hooks.get(point) ?? [])];
     let acc = initial;
@@ -678,7 +749,17 @@ export class HostContext {
     return acc;
   }
 
+  /**
+   * 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。
+   * @template T
+   * @param {string} topic
+   * @param {(payload: T) => void | Promise<void>} handler
+   * @returns {() => void}
+   */
   on(topic, handler) {
+    if (typeof handler !== "function") {
+      throw new TypeError("HostContext.on 需要传入事件处理函数");
+    }
     const list = this.#listeners.get(topic) ?? [];
     list.push(handler);
     this.#listeners.set(topic, list);
@@ -687,9 +768,17 @@ export class HostContext {
       if (!cur) return;
       const idx = cur.indexOf(handler);
       if (idx >= 0) cur.splice(idx, 1);
+      if (cur.length === 0) this.#listeners.delete(topic);
     });
   }
 
+  /**
+   * 向指定主题的当前订阅者依次派发本地事件。
+   * @template T
+   * @param {string} topic
+   * @param {T} payload
+   * @returns {Promise<void>}
+   */
   async emitEvent(topic, payload) {
     const list = [...(this.#listeners.get(topic) ?? [])];
     for (const fn of list) {
@@ -697,6 +786,10 @@ export class HostContext {
     }
   }
 
+  /**
+   * 释放当前插件上下文登记的所有副作用（幂等）。
+   * @returns {Promise<void>}
+   */
   async disposeEffects() {
     await this.#scope.dispose();
   }
@@ -782,7 +875,8 @@ export async function runPluginSession({
   };
 
   conn.shutdownHandler = async () => {
-    // 宿主会在 stop 后发 zpp/shutdown
+    // 宿主会在 stop 后发 zpp/shutdown，此处兜底清理未经过 stop 的副作用
+    await ctx.disposeEffects();
   };
 
   conn.requestHandler = async (method, params, signal) => {
@@ -804,10 +898,13 @@ export async function runPluginSession({
 
     if (method === ZppMethod.PLUGIN_STOP) {
       const fn = userInstance?.stop ?? pluginDef.stop;
-      if (typeof fn === "function") {
-        await fn.call(userInstance, ctx);
+      try {
+        if (typeof fn === "function") {
+          await fn.call(userInstance, ctx);
+        }
+      } finally {
+        await ctx.disposeEffects();
       }
-      await ctx.disposeEffects();
       return {};
     }
 
@@ -948,5 +1045,9 @@ export async function runPluginSession({
     initialCredit: Number(helloRes.initial_credit ?? conn.initialCredit),
   });
 
-  await conn.closedPromise;
+  try {
+    await conn.closedPromise;
+  } finally {
+    await ctx.disposeEffects();
+  }
 }

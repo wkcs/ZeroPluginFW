@@ -194,7 +194,9 @@ export declare class PendingStream<T, E> {
 }
 
 export declare class EffectScope {
+  /** 登记清理函数，返回幂等取消句柄；立即取消时会触发该清理。 */
   add(disposeFn: () => void | Promise<void>): () => void;
+  /** 按 LIFO 逆序执行作用域内全部清理函数（幂等）。 */
   dispose(): Promise<void>;
 }
 
@@ -230,26 +232,36 @@ export declare class HostContext {
     codec?: number,
     opts?: InvokeOpts,
   ): Promise<unknown>;
+  /** 向当前插件作用域登记一条副作用清理函数，返回幂等取消句柄。 */
   effect(disposeFn: () => void | Promise<void>): () => void;
+  /** 注册随插件作用域自动回收的周期定时器，返回幂等取消句柄。 */
   timer(intervalMs: number, fn: () => void): () => void;
+  /** 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。 */
   contribute(
     point: string,
     descriptor: Record<string, unknown>,
     handler: (...args: any[]) => unknown,
   ): () => void;
+  /** 查询指定扩展点当前已注册的贡献条目快照。 */
   listContributions(point: string): Array<{
     point: string;
     descriptor: Record<string, unknown>;
     handler: (...args: any[]) => unknown;
   }>;
+  /** 向指定流水线钩子点注册拦截处理器（默认优先级 100）。 */
+  hook<T = unknown>(point: string, handler: (payload: T) => T | Promise<T>): () => void;
   hook<T = unknown>(
     point: string,
-    opts: { priority?: number } | ((payload: T) => T | Promise<T>),
-    handler?: (payload: T) => T | Promise<T>,
+    opts: { priority?: number },
+    handler: (payload: T) => T | Promise<T>,
   ): () => void;
+  /** 按优先级顺序串行执行指定钩子点的瀑布流转换。 */
   runWaterfall<T = unknown>(point: string, initial: T): Promise<T>;
+  /** 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。 */
   on<T = unknown>(topic: string, handler: (payload: T) => void | Promise<void>): () => void;
+  /** 向指定主题的当前订阅者依次派发本地事件。 */
   emitEvent<T = unknown>(topic: string, payload: T): Promise<void>;
+  /** 释放当前插件上下文登记的所有副作用（幂等）。 */
   disposeEffects(): Promise<void>;
 }
 
