@@ -179,6 +179,244 @@ impl fmt::Display for PluginId {
     }
 }
 
+/// 校验来源中的 registry 别名或简单标识段（仅允许字母、数字、`-`、`_`）。
+fn validate_simple_token(raw: &str, label: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err(format!("{label} 不能为空"));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("{label} `{raw}` 只能包含字母、数字、连字符或下划线"));
+    }
+    Ok(())
+}
+
+/// 校验 npm 包名（支持 `@scope/name` 或普通包名，拒绝路径穿越）。
+fn validate_npm_package(pkg: &str) -> Result<(), String> {
+    if pkg.is_empty() || pkg.contains("..") || pkg.contains('\\') {
+        return Err(format!("无效的 npm 包名 `{pkg}`"));
+    }
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let Some((scope, name)) = rest.split_once('/') else {
+            return Err(format!("scoped npm 包名 `{pkg}` 必须形如 `@scope/name`"));
+        };
+        if name.contains('/') {
+            return Err(format!("npm 包名 `{pkg}` 包含多余的 `/`"));
+        }
+        validate_simple_token(scope, "npm scope")?;
+        validate_npm_bare_name(name)
+    } else if pkg.contains('/') {
+        Err(format!("无 scope 的 npm 包名 `{pkg}` 不能包含 `/`"))
+    } else {
+        validate_npm_bare_name(pkg)
+    }
+}
+
+fn validate_npm_bare_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("npm 包名不能为空".into());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("npm 包名 `{name}` 包含非法字符"));
+    }
+    Ok(())
+}
+
+/// 校验 Cargo crate 名（允许字母、数字、`-`、`_`）。
+fn validate_cargo_crate(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Cargo crate 名不能为空".into());
+    }
+    let first = name.as_bytes()[0];
+    if !first.is_ascii_alphabetic() && first != b'_' {
+        return Err(format!("Cargo crate 名 `{name}` 必须以字母或下划线开头"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("Cargo crate 名 `{name}` 包含非法字符"));
+    }
+    Ok(())
+}
+
+/// v2 统一插件来源身份（支持多源生态，同时保持 `ed25519:` 签名发布者兼容）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PluginOrigin {
+    Ed25519 { fingerprint: String },
+    Npm { registry: Option<String>, package: String },
+    Cargo { registry: Option<String>, crate_name: String },
+    GitHub { owner: String, repo: String },
+    Local { id: String },
+}
+
+impl PluginOrigin {
+    /// 解析统一来源标识字符串，例如 `ed25519:...`、`npm:@scope/pkg`、`npm+corp:@team/pkg`、`cargo:foo`、`github:owner/repo`、`local:dev`。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let Some((scheme, value)) = trimmed.split_once(':') else {
+            return Err(format!("插件来源 `{raw}` 缺少命名空间前缀 `:`"));
+        };
+        if scheme == "ed25519" {
+            validate_publisher(trimmed)?;
+            return Ok(Self::Ed25519 {
+                fingerprint: trimmed.to_string(),
+            });
+        }
+        if scheme == "npm" {
+            validate_npm_package(value)?;
+            return Ok(Self::Npm {
+                registry: None,
+                package: value.to_string(),
+            });
+        }
+        if let Some(reg) = scheme.strip_prefix("npm+") {
+            validate_simple_token(reg, "npm registry 别名")?;
+            validate_npm_package(value)?;
+            return Ok(Self::Npm {
+                registry: Some(reg.to_string()),
+                package: value.to_string(),
+            });
+        }
+        if scheme == "cargo" {
+            validate_cargo_crate(value)?;
+            return Ok(Self::Cargo {
+                registry: None,
+                crate_name: value.to_string(),
+            });
+        }
+        if let Some(reg) = scheme.strip_prefix("cargo+") {
+            validate_simple_token(reg, "Cargo registry 别名")?;
+            validate_cargo_crate(value)?;
+            return Ok(Self::Cargo {
+                registry: Some(reg.to_string()),
+                crate_name: value.to_string(),
+            });
+        }
+        if scheme == "github" {
+            let Some((owner, repo)) = value.split_once('/') else {
+                return Err(format!("GitHub 来源 `{raw}` 必须形如 `github:<owner>/<repo>`"));
+            };
+            if repo.contains('/') {
+                return Err(format!("GitHub 来源 `{raw}` 不能包含多余的 `/`"));
+            }
+            validate_simple_token(owner, "GitHub owner")?;
+            if repo.is_empty()
+                || !repo
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(format!("GitHub repo 名 `{repo}` 包含非法字符"));
+            }
+            return Ok(Self::GitHub {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+            });
+        }
+        if scheme == "local" {
+            validate_simple_token(value, "本地来源 ID")?;
+            return Ok(Self::Local {
+                id: value.to_string(),
+            });
+        }
+        Err(format!("不支持的插件来源命名空间 `{scheme}`"))
+    }
+
+    /// 判断该来源是否携带密码学签名身份。
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Self::Ed25519 { .. })
+    }
+
+    /// 生成用于日志与界面展示的短标签。
+    pub fn short_tag(&self) -> String {
+        match self {
+            Self::Ed25519 { fingerprint } => short_fingerprint(fingerprint).to_string(),
+            Self::Npm { registry, .. } => match registry {
+                Some(r) => format!("npm+{r}"),
+                None => "npm".into(),
+            },
+            Self::Cargo { registry, .. } => match registry {
+                Some(r) => format!("cargo+{r}"),
+                None => "cargo".into(),
+            },
+            Self::GitHub { owner, .. } => format!("gh:{owner}"),
+            Self::Local { .. } => "local".into(),
+        }
+    }
+}
+
+impl fmt::Display for PluginOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ed25519 { fingerprint } => write!(f, "{fingerprint}"),
+            Self::Npm {
+                registry: Some(r),
+                package,
+            } => write!(f, "npm+{r}:{package}"),
+            Self::Npm {
+                registry: None,
+                package,
+            } => write!(f, "npm:{package}"),
+            Self::Cargo {
+                registry: Some(r),
+                crate_name,
+            } => write!(f, "cargo+{r}:{crate_name}"),
+            Self::Cargo {
+                registry: None,
+                crate_name,
+            } => write!(f, "cargo:{crate_name}"),
+            Self::GitHub { owner, repo } => write!(f, "github:{owner}/{repo}"),
+            Self::Local { id } => write!(f, "local:{id}"),
+        }
+    }
+}
+
+/// 校验 v2 插件来源字符串。
+pub fn validate_origin(raw: &str) -> Result<(), String> {
+    PluginOrigin::parse(raw).map(|_| ())
+}
+
+/// v2 插件逻辑名校验：兼容传统点分名、npm `@scope/pkg`、Cargo `zf_plugin_foo` 与 GitHub `owner/repo`。
+pub fn validate_plugin_name_v2(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("插件名不能为空".into());
+    }
+    if name.len() > MAX_PLUGIN_NAME_LEN {
+        return Err(format!("插件名长度不能超过 {MAX_PLUGIN_NAME_LEN} 个字符"));
+    }
+    if name.contains("..") || name.contains('\\') || name.contains(' ') {
+        return Err(format!("插件名 `{name}` 包含非法序列或空白"));
+    }
+    if validate_plugin_name(name).is_ok() || validate_npm_package(name).is_ok() {
+        return Ok(());
+    }
+    if let Some((owner, repo)) = name.split_once('/') {
+        if !repo.contains('/')
+            && validate_simple_token(owner, "命名空间").is_ok()
+            && !repo.is_empty()
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Ok(());
+        }
+    }
+    if validate_cargo_crate(name).is_ok() {
+        return Ok(());
+    }
+    Err(format!("插件名 `{name}` 不符合 v2 生态命名规范"))
+}
+
+/// 将任意合法 v2 插件名转换为可安全用于目录名或 URL 协议段的确定性 slug。
+pub fn slugify_plugin_name(name: &str) -> String {
+    name.trim_start_matches('@').replace('/', "__")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +515,85 @@ mod tests {
             publisher: format!("ed25519:{KEY}"),
         };
         assert_eq!(id.to_string(), "zero.llm.openai@0.3.0#7q3kx2ab");
+    }
+
+    #[test]
+    fn plugin_origin_parses_all_supported_namespaces() {
+        let ed = PluginOrigin::parse(&format!("ed25519:{KEY}")).unwrap();
+        assert!(ed.is_signed());
+        assert_eq!(ed.to_string(), format!("ed25519:{KEY}"));
+        assert_eq!(ed.short_tag(), "7q3kx2ab");
+
+        let npm = PluginOrigin::parse("npm:@community/zf-jira").unwrap();
+        assert!(!npm.is_signed());
+        assert_eq!(
+            npm,
+            PluginOrigin::Npm {
+                registry: None,
+                package: "@community/zf-jira".into(),
+            }
+        );
+        assert_eq!(npm.to_string(), "npm:@community/zf-jira");
+
+        let npm_corp = PluginOrigin::parse("npm+corp:@team/tool").unwrap();
+        assert_eq!(
+            npm_corp,
+            PluginOrigin::Npm {
+                registry: Some("corp".into()),
+                package: "@team/tool".into(),
+            }
+        );
+        assert_eq!(npm_corp.to_string(), "npm+corp:@team/tool");
+
+        let cargo = PluginOrigin::parse("cargo:zf-plugin-feishu").unwrap();
+        assert_eq!(cargo.to_string(), "cargo:zf-plugin-feishu");
+
+        let cargo_corp = PluginOrigin::parse("cargo+corp:internal_checker").unwrap();
+        assert_eq!(
+            cargo_corp,
+            PluginOrigin::Cargo {
+                registry: Some("corp".into()),
+                crate_name: "internal_checker".into(),
+            }
+        );
+
+        let gh = PluginOrigin::parse("github:alice/zf-plugin-pr").unwrap();
+        assert_eq!(gh.to_string(), "github:alice/zf-plugin-pr");
+
+        let local = PluginOrigin::parse("local:my-dev-plugin").unwrap();
+        assert_eq!(local.to_string(), "local:my-dev-plugin");
+    }
+
+    #[test]
+    fn plugin_origin_rejects_malformed_inputs() {
+        assert!(PluginOrigin::parse("").is_err());
+        assert!(PluginOrigin::parse("unknown:foo").is_err());
+        assert!(PluginOrigin::parse("npm:").is_err());
+        assert!(PluginOrigin::parse("npm:../evil").is_err());
+        assert!(PluginOrigin::parse("cargo:").is_err());
+        assert!(PluginOrigin::parse("cargo+bad/reg:foo").is_err());
+        assert!(PluginOrigin::parse("github:only-owner").is_err());
+        assert!(PluginOrigin::parse("github:a/b/c").is_err());
+        assert!(PluginOrigin::parse("local:../escape").is_err());
+        assert!(PluginOrigin::parse("ed25519:short").is_err());
+    }
+
+    #[test]
+    fn plugin_name_v2_accepts_ecosystem_names_and_slugifies_safely() {
+        assert!(validate_plugin_name_v2("zero.llm.openai").is_ok());
+        assert!(validate_plugin_name_v2("@community/zf-jira").is_ok());
+        assert!(validate_plugin_name_v2("zf_plugin_feishu").is_ok());
+        assert!(validate_plugin_name_v2("alice/zf-plugin-pr").is_ok());
+        assert!(validate_plugin_name_v2("my-plugin-1").is_ok());
+
+        assert!(validate_plugin_name_v2("").is_err());
+        assert!(validate_plugin_name_v2("../escape").is_err());
+        assert!(validate_plugin_name_v2("a\\b").is_err());
+        assert!(validate_plugin_name_v2("bad name").is_err());
+        assert!(validate_plugin_name_v2(&"a".repeat(129)).is_err());
+
+        assert_eq!(slugify_plugin_name("@community/zf-jira"), "community__zf-jira");
+        assert_eq!(slugify_plugin_name("zf_plugin_feishu"), "zf_plugin_feishu");
+        assert_eq!(slugify_plugin_name("alice/zf-plugin-pr"), "alice__zf-plugin-pr");
     }
 }
