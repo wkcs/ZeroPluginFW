@@ -72,6 +72,24 @@ impl EmbeddedKernelBuilder {
         self
     }
 
+    /// 登记单个宿主预置契约包名，使 `schema = 1` 与 `schema = 2` 插件在同一命名空间（`publisher = ""`）互通。
+    pub fn host_contract_package(mut self, pkg: impl Into<String>) -> Self {
+        self.kernel_config.host_contract_packages.insert(pkg.into());
+        self
+    }
+
+    /// 批量登记宿主预置契约包名。
+    pub fn host_contract_packages<I, S>(mut self, pkgs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.kernel_config
+            .host_contract_packages
+            .extend(pkgs.into_iter().map(Into::into));
+        self
+    }
+
     pub fn declare_extension_point(
         mut self,
         name: impl Into<String>,
@@ -447,6 +465,284 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::PermissionDenied, "{name}");
         }
+
+        ek.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_unifies_host_contract_packages_across_schema_v1_and_v2() {
+        use crate::manifest::Manifest;
+        use crate::testutil::{fp, fp2, registers, MockFactory, MockInstance};
+
+        let ek = EmbeddedKernel::builder()
+            .host_contract_package("demo.iface")
+            .host_contract_packages(["demo.extra"])
+            .build()
+            .await
+            .unwrap();
+
+        // schema = 1 提供者：带 publisher 与 [contracts]，同时提供宿主预置契约包与普通契约包
+        let p1_manifest = Manifest::parse(
+            &format!(
+                r#"schema = 1
+[plugin]
+name = "prov.v1"
+version = "1.0.0"
+publisher = "{pub1}"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"demo.iface" = "^1"
+"plain.iface" = "^1"
+
+[[provides]]
+interface = "demo.iface/svc@1.0.0"
+
+[[provides]]
+interface = "plain.iface/svc@1.0.0"
+"#,
+                pub1 = fp()
+            ),
+            "prov_v1.toml",
+        )
+        .unwrap();
+        let p1_factory = Arc::new(
+            MockFactory::new(MockInstance::new("prov.v1")).with_init(Arc::new(|host| {
+                host.register("demo.iface/svc@1.0.0", &[])?;
+                host.register("plain.iface/svc@1.0.0", &[])?;
+                Ok(())
+            })),
+        );
+
+        // schema = 2 提供者：无 publisher、无 [contracts]，提供相同的两个接口
+        let p2_manifest = Manifest::parse(
+            r#"schema = 2
+[plugin]
+name = "prov.v2"
+version = "1.0.0"
+origin = "npm:@ok/prov-v2"
+
+[runtime]
+loader = "native"
+
+[[provides]]
+interface = "demo.iface/svc@1.0.0"
+
+[[provides]]
+interface = "plain.iface/svc@1.0.0"
+"#,
+            "prov_v2.toml",
+        )
+        .unwrap();
+        let p2_factory = Arc::new(
+            MockFactory::new(MockInstance::new("prov.v2")).with_init(Arc::new(|host| {
+                host.register("demo.iface/svc@1.0.0", &[])?;
+                host.register("plain.iface/svc@1.0.0", &[])?;
+                Ok(())
+            })),
+        );
+
+        // schema = 1 调用方：声明 demo.iface（未指定 publisher，默认自身 fp()）和 plain.iface（指定 fp()）
+        let c1_manifest = Manifest::parse(
+            &format!(
+                r#"schema = 1
+[plugin]
+name = "cons.v1"
+version = "1.0.0"
+publisher = "{pub1}"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"demo.iface" = "^1"
+"plain.iface" = "^1"
+
+[[requires]]
+interface = "demo.iface/svc@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "plain.iface/svc@^1.0"
+cardinality = "many"
+when = "lazy"
+"#,
+                pub1 = fp()
+            ),
+            "cons_v1.toml",
+        )
+        .unwrap();
+        let c1_factory = Arc::new(MockFactory::new(MockInstance::new("cons.v1")));
+
+        // schema = 2 调用方：无 [contracts]
+        let c2_manifest = Manifest::parse(
+            r#"schema = 2
+[plugin]
+name = "cons.v2"
+version = "1.0.0"
+origin = "npm:@ok/cons-v2"
+
+[runtime]
+loader = "native"
+
+[[requires]]
+interface = "demo.iface/svc@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "plain.iface/svc@^1.0"
+cardinality = "many"
+when = "lazy"
+"#,
+            "cons_v2.toml",
+        )
+        .unwrap();
+        let c2_factory = Arc::new(MockFactory::new(MockInstance::new("cons.v2")));
+
+        // 另一个 publisher 的 schema = 1 调用方，验证普通契约包仍按 publisher 隔离
+        let c_other_manifest = Manifest::parse(
+            &format!(
+                r#"schema = 1
+[plugin]
+name = "cons.other"
+version = "1.0.0"
+publisher = "{pub2}"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"demo.iface" = "^1"
+"plain.iface" = "^1"
+
+[[requires]]
+interface = "demo.iface/svc@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "plain.iface/svc@^1.0"
+cardinality = "many"
+when = "lazy"
+"#,
+                pub2 = fp2()
+            ),
+            "cons_other.toml",
+        )
+        .unwrap();
+        let c_other_factory = Arc::new(MockFactory::new(MockInstance::new("cons.other")));
+
+        // 额外的宿主预置契约包：启动期必需依赖 `when = "start"` 也应跨 schema 满足
+        let extra_prov_manifest = Manifest::parse(
+            r#"schema = 2
+[plugin]
+name = "extra.prov"
+version = "1.0.0"
+origin = "npm:@ok/extra-prov"
+
+[runtime]
+loader = "native"
+
+[[provides]]
+interface = "demo.extra/svc@1.0.0"
+"#,
+            "extra_prov.toml",
+        )
+        .unwrap();
+        let extra_prov_factory = Arc::new(
+            MockFactory::new(MockInstance::new("extra.prov")).with_init(registers("demo.extra/svc@1.0.0")),
+        );
+        let extra_cons_manifest = Manifest::parse(
+            &format!(
+                r#"schema = 1
+[plugin]
+name = "extra.cons"
+version = "1.0.0"
+publisher = "{pub1}"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"demo.extra" = "^1"
+
+[[requires]]
+interface = "demo.extra/svc@^1.0"
+when = "start"
+"#,
+                pub1 = fp()
+            ),
+            "extra_cons.toml",
+        )
+        .unwrap();
+        let extra_cons_factory = Arc::new(MockFactory::new(MockInstance::new("extra.cons")));
+
+        ek.kernel()
+            .install_spec(PluginSpec::new(p1_manifest, p1_factory))
+            .await
+            .unwrap();
+        ek.kernel()
+            .install_spec(PluginSpec::new(p2_manifest, p2_factory))
+            .await
+            .unwrap();
+        ek.kernel()
+            .install_spec(PluginSpec::new(c1_manifest, c1_factory.clone()))
+            .await
+            .unwrap();
+        ek.kernel()
+            .install_spec(PluginSpec::new(c2_manifest, c2_factory.clone()))
+            .await
+            .unwrap();
+        ek.kernel()
+            .install_spec(PluginSpec::new(c_other_manifest, c_other_factory.clone()))
+            .await
+            .unwrap();
+        ek.kernel()
+            .install_spec(PluginSpec::new(extra_prov_manifest, extra_prov_factory))
+            .await
+            .unwrap();
+        ek.kernel()
+            .install_spec(PluginSpec::new(extra_cons_manifest, extra_cons_factory))
+            .await
+            .unwrap();
+
+        // 宿主预置契约包：schema = 1、schema = 2 以及另一发布者都能同时看到 v1 与 v2 两个提供者
+        for host in [c1_factory.host(), c2_factory.host(), c_other_factory.host()] {
+            let entries = host
+                .lookup_all("demo.iface/svc@^1.0", None)
+                .unwrap()
+                .members();
+            assert_eq!(entries.len(), 2, "demo.iface 应同时查到 schema=1 与 schema=2 提供者");
+            assert!(entries.iter().all(|e| e.key.publisher.is_empty()));
+        }
+
+        // 未列入 host_contract_packages 的普通契约包仍严格按 publisher 隔离
+        let plain_v1 = c1_factory
+            .host()
+            .lookup_all("plain.iface/svc@^1.0", None)
+            .unwrap()
+            .members();
+        assert_eq!(plain_v1.len(), 1);
+        assert_eq!(plain_v1[0].key.publisher, fp());
+
+        let plain_v2 = c2_factory
+            .host()
+            .lookup_all("plain.iface/svc@^1.0", None)
+            .unwrap()
+            .members();
+        assert_eq!(plain_v2.len(), 1);
+        assert!(plain_v2[0].key.publisher.is_empty());
+
+        let plain_other = c_other_factory
+            .host()
+            .lookup_all("plain.iface/svc@^1.0", None)
+            .unwrap()
+            .members();
+        assert_eq!(plain_other.len(), 0);
 
         ek.shutdown().await.unwrap();
     }

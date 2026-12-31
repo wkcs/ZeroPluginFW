@@ -185,6 +185,8 @@ pub struct KernelConfig {
     pub limits: StreamLimits,
     /// 插件实例默认并发、一元载荷与默认 deadline 限额（可被 `PluginSpec::limits` 按插件覆盖）
     pub plugin_limits: PluginLimits,
+    /// 宿主预置的公共契约包名集合；ACL 校验通过后将这些包的 `publisher` 归一化为空串，使 `schema = 1` 与 `schema = 2` 插件共享同一命名空间。
+    pub host_contract_packages: BTreeSet<String>,
 }
 
 impl Default for KernelConfig {
@@ -195,6 +197,7 @@ impl Default for KernelConfig {
             callback_timeout: Duration::from_secs(30),
             limits: StreamLimits::default(),
             plugin_limits: PluginLimits::default(),
+            host_contract_packages: BTreeSet::new(),
         }
     }
 }
@@ -320,6 +323,7 @@ impl KernelBuilder {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (audit_events, _) = broadcast::channel(EVENT_CAPACITY);
         router.set_audit_sender(audit_events.clone());
+        let host_contract_packages = Arc::new(self.config.host_contract_packages.clone());
         let inner = Arc::new(Inner {
             cfg: self.config,
             registry,
@@ -328,6 +332,7 @@ impl KernelBuilder {
             loaders,
             ext,
             host_requires: Arc::new(self.host_requires),
+            host_contract_packages,
             synthetic_manifest,
             host_instance_id: InstanceId::next(),
             kernel_instance_id: InstanceId::next(),
@@ -491,6 +496,7 @@ pub(crate) struct Inner {
     loaders: Arc<LoaderTable>,
     ext: Arc<ExtRegistry>,
     host_requires: Arc<Vec<(String, InterfaceReq)>>,
+    host_contract_packages: Arc<BTreeSet<String>>,
     synthetic_manifest: Arc<Manifest>,
     host_instance_id: InstanceId,
     kernel_instance_id: InstanceId,
@@ -603,6 +609,7 @@ impl Kernel {
             self.inner.router.clone(),
         )
         .with_host_requires(self.inner.host_requires.clone())
+        .with_host_contract_packages(self.inner.host_contract_packages.clone())
         .with_kernel_permissions(KernelPermissions::default())
         .with_contracts(self.inner.contracts.clone())
         .with_loaders(self.inner.loaders.clone())
@@ -624,6 +631,7 @@ impl Kernel {
             self.inner.router.clone(),
         )
         .into_kernel_internal()
+        .with_host_contract_packages(self.inner.host_contract_packages.clone())
         .with_contracts(self.inner.contracts.clone())
         .with_loaders(self.inner.loaders.clone())
     }
@@ -740,6 +748,7 @@ impl Inner {
                 self.router.clone(),
             )
             .with_host_requires(self.host_requires.clone())
+            .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
             return Ok((ctx, false));
@@ -755,6 +764,7 @@ impl Inner {
                 self.router.clone(),
             )
             .into_kernel_internal()
+            .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
             return Ok((ctx, true));
@@ -779,6 +789,7 @@ impl Inner {
                 self.registry.clone(),
                 self.router.clone(),
             )
+            .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
             return Ok((ctx, node.kernel_perms.kernel_manage));
@@ -1385,7 +1396,10 @@ impl Inner {
                     .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e))?;
                 let selector = Selector::parse(r.selector.as_deref().unwrap_or(""))
                     .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e))?;
-                let publisher = acl::resolve_lookup_publisher(m, &req)?;
+                let mut publisher = acl::resolve_lookup_publisher(m, &req)?;
+                if self.cfg.host_contract_packages.contains(&req.package) {
+                    publisher.clear();
+                }
                 let mut available = self
                     .registry
                     .lookup_all(&crate::registry::Query {
@@ -2111,6 +2125,7 @@ impl Inner {
                 self.registry.clone(),
                 self.router.clone(),
             )
+            .with_host_contract_packages(self.host_contract_packages.clone())
             .with_kernel_permissions(n.kernel_perms)
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
@@ -2244,6 +2259,7 @@ impl Inner {
                 self.registry.clone(),
                 self.router.clone(),
             )
+            .with_host_contract_packages(self.host_contract_packages.clone())
             .with_permissions_override(n.pending_grants.lock().unwrap().clone())
             .with_kernel_permissions(n.kernel_perms)
             .with_contracts(self.contracts.clone())
@@ -2981,6 +2997,7 @@ impl Inner {
             self.registry.clone(),
             self.router.clone(),
         )
+        .with_host_contract_packages(self.host_contract_packages.clone())
         .with_permissions_override(n.pending_grants.lock().unwrap().clone())
         .with_kernel_permissions(n.kernel_perms)
         .with_contracts(self.contracts.clone())

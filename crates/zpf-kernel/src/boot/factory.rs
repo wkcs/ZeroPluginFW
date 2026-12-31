@@ -15,7 +15,7 @@ use crate::security::{SecurityPolicy, TrustLevel};
 
 pub struct PluginFactoryBuilder;
 
-/// 将隔离运行时入口解析为插件根目录内已存在的普通文件，并固化为绝对路径。
+/// 将隔离运行时入口解析为插件根目录内已存在的普通文件，并固化为真实规范路径（防止符号链接逃逸）。
 fn resolve_entry_path(plugin_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
     let entry = manifest
         .runtime
@@ -55,12 +55,29 @@ fn resolve_entry_path(plugin_dir: &Path, manifest: &Manifest) -> Result<PathBuf>
             ));
         }
     }
-    std::path::absolute(&path).map_err(|e| {
+    let canon_root = std::fs::canonicalize(plugin_dir).map_err(|e| {
         ZpfError::new(
             ErrorCode::InvalidArgument,
-            format!("无法确定产物 {} 的绝对路径: {e}", path.display()),
+            format!("无法规范化插件根目录 {}: {e}", plugin_dir.display()),
         )
-    })
+    })?;
+    let canon_path = std::fs::canonicalize(&path).map_err(|e| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("无法规范化产物路径 {}: {e}", path.display()),
+        )
+    })?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "产物真实路径 {} 超出插件根目录 {}",
+                canon_path.display(),
+                canon_root.display()
+            ),
+        ));
+    }
+    Ok(canon_path)
 }
 
 /// 校验并过滤 `[runtime.<kind>]` 选项表，序列化为 TOML 字节：
@@ -382,6 +399,49 @@ app_mode = "development"
         let resolved = resolve_entry_path(dir.path(), &loaded.manifest).unwrap();
         assert!(resolved.is_absolute(), "入口路径必须是绝对路径: {resolved:?}");
         assert!(resolved.ends_with("sub/index.js"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_entry_path_returns_canonical_path_for_symlink_dir() {
+        let base = tempdir().unwrap();
+        let real_dir = base.path().join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let entry = real_dir.join("index.js");
+        fs::write(&entry, "export default {}").unwrap();
+        fs::write(
+            real_dir.join("package.json"),
+            r#"{"name":"@ok/sym","version":"0.1.0","main":"./index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        let link_dir = base.path().join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let loaded = load_manifest_from_dir(&link_dir, &ManifestLoadOptions::default()).unwrap();
+        let resolved = resolve_entry_path(&link_dir, &loaded.manifest).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&entry).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_entry_path_rejects_symlink_escaping_plugin_dir() {
+        let outside = tempdir().unwrap();
+        let outside_entry = outside.path().join("evil.js");
+        fs::write(&outside_entry, "export default {}").unwrap();
+
+        let plugin_dir = tempdir().unwrap();
+        fs::write(
+            plugin_dir.path().join("package.json"),
+            r#"{"name":"@bad/esc","version":"0.1.0","main":"./index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_entry, plugin_dir.path().join("index.js")).unwrap();
+
+        let loaded =
+            load_manifest_from_dir(plugin_dir.path(), &ManifestLoadOptions::default()).unwrap();
+        let err = resolve_entry_path(plugin_dir.path(), &loaded.manifest)
+            .expect_err("指向插件目录外部的符号链接必须被拒绝");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! `HostCtx` 在内核一侧完成 ACL 检查（注册、查找），再委托给注册表和路由。
 //! 计划 C 的 `NativeInstance` 会用它构造 C ABI 的 `ZHostApi`；纯 Rust 插件直接使用它。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -48,6 +48,8 @@ pub struct HostCtx {
     /// 当此 `HostCtx` 来自嵌入式宿主 `Kernel::host_context()` 时，记录 `[host].requires` 声明列表。
     host_requires: Option<Arc<Vec<(String, InterfaceReq)>>>,
     is_kernel_internal: bool,
+    /// 宿主预置的公共契约包名集合（ACL 校验通过后归一化 `publisher = ""`，使 schema v1/v2 互通）。
+    host_contract_packages: Arc<BTreeSet<String>>,
     /// 若该插件在运行期调用过 `lifecycle.update-grants`，在下次 `load`（重启或懒激活）时用新权限覆盖启动期静态权限。
     permissions_override: Option<Bytes>,
     registry: Arc<Registry>,
@@ -68,6 +70,7 @@ impl HostCtx {
             manifest,
             host_requires: None,
             is_kernel_internal: false,
+            host_contract_packages: Arc::new(BTreeSet::new()),
             permissions_override: None,
             registry,
             router,
@@ -117,6 +120,12 @@ impl HostCtx {
         self
     }
 
+    /// 指定宿主预置契约包集合（用于跨 schema v1/v2 统一命名空间）。
+    pub(crate) fn with_host_contract_packages(mut self, pkgs: Arc<BTreeSet<String>>) -> Self {
+        self.host_contract_packages = pkgs;
+        self
+    }
+
     /// 指定注册时用来校验契约指纹的 [`ContractRegistry`]；不调用则不校验。
     pub(crate) fn with_contracts(mut self, contracts: Arc<dyn ContractRegistry>) -> Self {
         self.contracts = contracts;
@@ -163,7 +172,10 @@ impl HostCtx {
     pub fn register(&self, interface: &str, attrs: &[(&str, &str)]) -> Result<RegistrationId> {
         let id = InterfaceId::parse(interface).map_err(invalid_argument)?;
         acl::check_register(&self.manifest, &id)?;
-        let owner_pub = acl::resolve_interface_owner_publisher(&self.manifest, &id)?;
+        let mut owner_pub = acl::resolve_interface_owner_publisher(&self.manifest, &id)?;
+        if self.host_contract_packages.contains(&id.package) {
+            owner_pub.clear();
+        }
         let mut merged: BTreeMap<String, String> = self
             .manifest
             .provides
@@ -323,7 +335,12 @@ impl HostCtx {
             Some(hr) => acl::resolve_host_lookup_publisher(hr, &req),
             None => acl::resolve_lookup_publisher(&self.manifest, &req),
         };
-        pub_res.is_ok_and(|p| p == entry.key.publisher)
+        pub_res.is_ok_and(|mut p| {
+            if self.host_contract_packages.contains(&entry.interface.package) {
+                p.clear();
+            }
+            p == entry.key.publisher
+        })
     }
 
     pub(crate) fn emit_audit(&self, ev: crate::kernel::AuditEvent) {
@@ -342,7 +359,7 @@ impl HostCtx {
                 self.is_kernel_internal,
             ),
         };
-        let publisher = match pub_res {
+        let mut publisher = match pub_res {
             Ok(p) => p,
             Err(err) => {
                 if err.code == ErrorCode::PermissionDenied {
@@ -351,6 +368,9 @@ impl HostCtx {
                 return Err(err);
             }
         };
+        if self.host_contract_packages.contains(&req.package) {
+            publisher.clear();
+        }
         Ok(Query {
             publisher,
             req,
