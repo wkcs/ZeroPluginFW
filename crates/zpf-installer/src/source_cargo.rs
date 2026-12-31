@@ -205,9 +205,11 @@ fn validate_cargo_crate_name(crate_name: &str) -> Result<()> {
         .map_err(InstallError::InvalidSpec)
 }
 
-/// 校验 `{target}` 占位符值：非空且不含 `/`、`\`、`?`、`#`、空白或控制字符。
+/// 校验 `{target}` 占位符值：非空、不为 `.`、不含 `..` 且不含 `/`、`\`、`?`、`#`、空白或控制字符。
 fn validate_host_target(target: &str) -> Result<()> {
     if target.is_empty()
+        || target == "."
+        || target.contains("..")
         || target.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#')
         })
@@ -244,8 +246,14 @@ pub fn sparse_index_rel_path(crate_name: &str) -> String {
 /// 若 `Cargo.toml` 无法读取或解析失败，按 fail-closed 原则置位 `has_manifest_error`；
 /// 同时识别 `[lib].proc-macro` 与 `[lib].proc_macro` 别名及非空 `[build-dependencies]`。
 pub fn inspect_cargo_build_risk(crate_dir: &Path) -> CargoBuildRisk {
+    let (has_build_rs, build_rs_err) = match fs::symlink_metadata(crate_dir.join("build.rs")) {
+        Ok(_) => (true, false),
+        Err(e) if e.kind() == ErrorKind::NotFound => (false, false),
+        Err(_) => (false, true),
+    };
     let mut risk = CargoBuildRisk {
-        has_build_rs: crate_dir.join("build.rs").symlink_metadata().is_ok(),
+        has_build_rs,
+        has_manifest_error: build_rs_err,
         ..Default::default()
     };
     let raw = match fs::read_to_string(crate_dir.join("Cargo.toml")) {
@@ -427,24 +435,31 @@ fn check_no_forbidden_cargo_in_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 使用 `symlink_metadata` 拒绝源码目录（及其至 `temp_dir` 边界内的祖先目录）存在 `.cargo` 软链或 `config(.toml)`。
-fn reject_forbidden_cargo_configs(crate_dir: &Path) -> Result<()> {
+/// 校验闭区间 `[crate_dir, boundary]` 内的目录均不含 `.cargo` 软链或 `config(.toml)`。
+fn reject_forbidden_cargo_configs_with_boundary(crate_dir: &Path, boundary: &Path) -> Result<()> {
     check_no_forbidden_cargo_in_dir(crate_dir)?;
 
-    let temp_root = std::env::temp_dir();
-    let temp_boundary = fs::canonicalize(&temp_root).unwrap_or(temp_root);
+    let boundary_canon = fs::canonicalize(boundary).unwrap_or_else(|_| boundary.to_path_buf());
     let crate_canon = fs::canonicalize(crate_dir).unwrap_or_else(|_| crate_dir.to_path_buf());
-    if crate_canon.starts_with(&temp_boundary) {
+    if crate_canon.starts_with(&boundary_canon) {
         let mut cursor = crate_canon.parent();
         while let Some(ancestor) = cursor {
-            if ancestor == temp_boundary || !ancestor.starts_with(&temp_boundary) {
+            if !ancestor.starts_with(&boundary_canon) {
                 break;
             }
             check_no_forbidden_cargo_in_dir(ancestor)?;
+            if ancestor == boundary_canon {
+                break;
+            }
             cursor = ancestor.parent();
         }
     }
     Ok(())
+}
+
+/// 使用 `symlink_metadata` 拒绝源码目录（及其至 `temp_dir` 闭区间边界内的祖先目录）存在 `.cargo` 软链或 `config(.toml)`。
+fn reject_forbidden_cargo_configs(crate_dir: &Path) -> Result<()> {
+    reject_forbidden_cargo_configs_with_boundary(crate_dir, &std::env::temp_dir())
 }
 
 fn select_index_version(ndjson: &str, req_raw: Option<&str>) -> Result<(Version, String)> {
@@ -1399,6 +1414,11 @@ loader = "wasm"
             reject_forbidden_cargo_configs(&inner),
             Err(InstallError::UnsafeArchive(_))
         ));
+        // boundary 自身含 .cargo/config.toml 时也必须被拒绝（闭区间 [crate_dir, boundary]）
+        assert!(matches!(
+            reject_forbidden_cargo_configs_with_boundary(&inner, outer.path()),
+            Err(InstallError::UnsafeArchive(_))
+        ));
     }
 
     #[tokio::test]
@@ -1626,7 +1646,7 @@ prebuilt_url = "https://releases.example.com/{name}/{target}.zpk"
             "https://static.crates.io/crates/zf-tgt/zf-tgt-0.1.0.crate".into(),
             tgz,
         );
-        for bad_target in ["", "a/b", "a\\b", "a?x=1", "a#frag", "a b", "a\nb"] {
+        for bad_target in ["", ".", "..", "foo..bar", "a/b", "a\\b", "a?x=1", "a#frag", "a b", "a\nb"] {
             let http = MockHttp::new(map.clone());
             let req = Arc::clone(&http.requested);
             let cfg = CargoSourceConfig {
