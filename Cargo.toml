@@ -20,6 +20,7 @@ members = [
     "crates/zpf-contract-kernel",
     "crates/zpf-dynamic",
     "crates/zpf-kernel",
+    "crates/zpf-installer",
     "crates/zpf-loader-exec",
     "crates/zpf-loader-js",
     "crates/zpf-loader-proc",
@@ -59,8 +60,10 @@ bytes = "1"
 chacha20poly1305 = "0.10"
 ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 half = "2"
+hex = "0.4"
 humantime-serde = "1"
 libc = "0.2"
 libloading = "0.8"
@@ -91,6 +94,7 @@ zpf-abi = { path = "crates/zpf-abi" }
 zpf-codec = { path = "crates/zpf-codec", default-features = false }
 zpf-contract = { path = "crates/zpf-contract" }
 zpf-dynamic = { path = "crates/zpf-dynamic" }
+zpf-installer = { path = "crates/zpf-installer" }
 zpf-loader-exec = { path = "crates/zpf-loader-exec" }
 zpf-loader-js = { path = "crates/zpf-loader-js" }
 zpf-loader-proc = { path = "crates/zpf-loader-proc" }
