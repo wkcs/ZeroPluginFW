@@ -34,7 +34,7 @@ mod imp {
     use crate::engine::{JsEngineKind, ResolvedEngine};
     use crate::options::JsRuntimeOptions;
     use crate::sandbox_args::{
-        canonical_or_self, infer_sdk_root, path_to_file_url, serialize_extra_modules_env,
+        build_deno_import_map_arg, infer_sdk_root, serialize_extra_modules_env,
     };
 
     #[derive(Serialize)]
@@ -154,22 +154,7 @@ mod imp {
                 cmd.arg("run").arg("--no-install").arg("--no-env-file");
             }
             JsEngineKind::Deno => {
-                let sdk_index = canonical_or_self(&sdk_root.join("src/index.mjs"));
-                let mut imports = serde_json::Map::new();
-                imports.insert(
-                    "@zpf/plugin-sdk".to_string(),
-                    serde_json::Value::String(path_to_file_url(&sdk_index)),
-                );
-                for (specifier, entry) in extra_modules {
-                    if specifier != "@zpf/plugin-sdk" {
-                        let canon_entry = canonical_or_self(entry);
-                        imports.insert(
-                            specifier.clone(),
-                            serde_json::Value::String(path_to_file_url(&canon_entry)),
-                        );
-                    }
-                }
-                let import_map = serde_json::json!({ "imports": imports });
+                let import_map_arg = build_deno_import_map_arg(&sdk_root, extra_modules);
                 // 注意：共享进程组内多个插件的数据目录通常位于同一父目录下，此处以 plugin_data.parent()
                 // 作为同组共享可写目录边界，因此仅限显式配置 host_group 的互信插件合池使用。
                 let plugin_data = env_policy.plugin_data();
@@ -185,7 +170,7 @@ mod imp {
                 cmd.arg("run")
                     .arg("--no-prompt")
                     .arg("--cached-only")
-                    .arg(format!("--import-map=data:application/json,{import_map}"))
+                    .arg(import_map_arg)
                     .arg(format!("--v8-flags=--max-old-space-size={mem_mib}"))
                     .arg("--allow-read")
                     .arg(format!("--allow-write={allow_write}"))

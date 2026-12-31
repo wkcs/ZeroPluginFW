@@ -30,8 +30,24 @@ pub struct JsLoaderConfig {
     #[serde(default)]
     pub production: bool,
     /// 宿主受控注入的额外虚拟 ESM 模块映射（模块名 -> 本地入口文件路径，例如 `"@zeroflow/plugin-sdk" -> ".../src/index.mjs"`）。
+    ///
+    /// 注意：宿主应将额外虚拟模块置于独立目录中，避免将敏感父目录一并暴露给插件只读白名单。
     #[serde(default)]
     pub extra_modules: BTreeMap<String, PathBuf>,
+}
+
+/// 剥离 Windows `std::fs::canonicalize` 产生的 verbatim 路径前缀：
+/// - `\\?\UNC\host\share...`（大小写不敏感）-> `\\host\share...`
+/// - `\\?\C:\...` -> `C:\...`
+pub fn strip_windows_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 impl JsLoaderConfig {
@@ -171,7 +187,7 @@ pub(crate) fn resolve_extra_modules_with_env(
                 format!("extra_modules 模块 `{specifier}` 的入口文件路径不能为空"),
             ));
         }
-        let canon = std::fs::canonicalize(&raw_path).map_err(|e| {
+        let canon = strip_windows_verbatim_prefix(&std::fs::canonicalize(&raw_path).map_err(|e| {
             ProcLoadError::new(
                 status::INVALID_ARGUMENT,
                 format!(
@@ -179,7 +195,7 @@ pub(crate) fn resolve_extra_modules_with_env(
                     raw_path.display()
                 ),
             )
-        })?;
+        })?);
         if !canon.is_file() {
             return Err(ProcLoadError::new(
                 status::INVALID_ARGUMENT,
@@ -539,5 +555,25 @@ mod tests {
             .insert("@zeroflow/is-dir".to_string(), sdk_dir.clone());
         let err = resolve_extra_modules_with_env(&dir_cfg, None).unwrap_err();
         assert_eq!(err.status, status::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\C:\foo\bar.mjs")),
+            PathBuf::from(r"C:\foo\bar.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\UNC\srv\share\a.mjs")),
+            PathBuf::from(r"\\srv\share\a.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\unc\srv\share\b.mjs")),
+            PathBuf::from(r"\\srv\share\b.mjs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new("/usr/local/sdk/index.mjs")),
+            PathBuf::from("/usr/local/sdk/index.mjs")
+        );
     }
 }

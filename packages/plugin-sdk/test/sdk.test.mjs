@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable, Writable } from "node:stream";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   BORROW_FLAG,
   Codec,
@@ -429,4 +435,214 @@ test("HostContext.lookupLiveSet (version / snapshot / watch) 与 waitHandleInval
   await hostConn.request(ZppMethod.PLUGIN_STOP, {});
   await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
   await sessionTask;
+});
+
+const HOST_SCRIPT_PATH = fileURLToPath(new URL("../bin/zpf-js-host.mjs", import.meta.url));
+
+/**
+ * 以单插件 stdio 模式拉起 zpf-js-host.mjs 并捕获首帧 zpp/hello（含 load_error）及完整退出码。
+ */
+async function spawnJsHostAndCaptureHello(binary, args, env) {
+  const child = spawn(binary, args, {
+    env: { ...process.env, ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  const hostConn = new ZppConnection(Readable.toWeb(child.stdout), Writable.toWeb(child.stdin), {
+    codec: "msgpack",
+    isChild: false,
+    initialCredit: 4,
+  });
+
+  let helloParams = null;
+  let resolveHello;
+  const helloPromise = new Promise((r) => {
+    resolveHello = r;
+  });
+
+  hostConn.requestHandler = async (method, params) => {
+    if (method === ZppMethod.ZPP_HELLO) {
+      helloParams = params;
+      resolveHello(params);
+      return {
+        protocol_version: 1,
+        codec: "msgpack",
+        max_frame_size: 1024 * 1024,
+        initial_credit: 4,
+        plugin_id: params.plugin_id,
+        worker_threads: 1,
+      };
+    }
+    return {};
+  };
+
+  const exitPromise = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`等待 zpf-js-host zpp/hello 超时（5s），stderr=${stderr}`));
+    }, 5000);
+  });
+
+  let outcome;
+  try {
+    outcome = await Promise.race([
+      helloPromise.then((p) => ({ kind: "hello", params: p })),
+      exitPromise.then((ex) => ({ kind: "exited", ...ex })),
+      timeoutPromise,
+    ]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  if (outcome.kind === "hello" && !outcome.params.load_error) {
+    return { child, hostConn, helloParams, exitPromise, getStderr: () => stderr };
+  }
+  const exit = await exitPromise;
+  return { child, hostConn, helloParams, exit, getStderr: () => stderr };
+}
+
+test("zpf-js-host 单插件 stdio：非法 extra_modules fail-closed 且经 zpp/hello 结构化回报 load_error", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zpf-host-err-"));
+  try {
+    const entry = path.join(tmpDir, "plugin.mjs");
+    fs.writeFileSync(entry, "export default { init() { return {}; } };\n");
+    const dummyMod = path.join(tmpDir, "dummy.mjs");
+    fs.writeFileSync(dummyMod, "export const x = 1;\n");
+
+    // 尝试覆写 @zpf/plugin-sdk 必须 fail-closed 拒绝，并通过 zpp/hello.load_error 结构化回报给宿主
+    const res = await spawnJsHostAndCaptureHello(
+      process.execPath,
+      [HOST_SCRIPT_PATH, "--plugin-id", "test.bad@0.1.0#local", "--entry", entry],
+      {
+        ZPF_JS_EXTRA_MODULES: JSON.stringify({ "@zpf/plugin-sdk": dummyMod }),
+        ZPF_JS_NET_ALLOW: "",
+      },
+    );
+
+    assert.ok(res.helloParams, `应收到结构化 zpp/hello 而非直接裸崩溃退出，stderr=${res.getStderr()}`);
+    assert.ok(res.helloParams.load_error, "非法 extra_modules 必须携带 load_error");
+    assert.equal(res.helloParams.load_error.code, ErrorCode.INVALID_ARGUMENT);
+    assert.match(res.helloParams.load_error.message, /@zpf\/plugin-sdk|非法/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("zpf-js-host Bun 1.3：extra_modules 顶层受 fetch 守卫约束、stdout 帧不被污染且支持互依赖模块", async (t) => {
+  const probe = spawnSync("bun", ["--version"], { encoding: "utf8" });
+  if (probe.status !== 0) {
+    t.skip("本机未安装 bun，跳过 Bun 启动时序与虚拟模块专项测试");
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zpf-bun-extra-"));
+  try {
+    // 场景 1：extra_modules 顶层同时打印 console.log 并调用未授权 fetch，必须先重定向 stdout 再受 fetch 守卫拦截并经 zpp/hello 回报
+    const blockedMod = path.join(tmpDir, "blocked_fetch.mjs");
+    fs.writeFileSync(
+      blockedMod,
+      'console.log("top-level-noise-must-go-stderr");\nawait fetch("http://127.0.0.1:1/blocked");\nexport const ok = true;\n',
+    );
+    const dummyEntry = path.join(tmpDir, "dummy_plugin.mjs");
+    fs.writeFileSync(dummyEntry, 'import { definePlugin } from "@zpf/plugin-sdk";\nexport default definePlugin({ init() { return {}; } });\n');
+
+    const resBlocked = await spawnJsHostAndCaptureHello(
+      "bun",
+      [
+        "run",
+        "--no-install",
+        "--no-env-file",
+        HOST_SCRIPT_PATH,
+        "--plugin-id",
+        "test.bun-guard@0.1.0#local",
+        "--entry",
+        dummyEntry,
+      ],
+      {
+        ZPF_JS_EXTRA_MODULES: JSON.stringify({ "@extra/blocked": blockedMod }),
+        ZPF_JS_NET_ALLOW: "",
+      },
+    );
+
+    assert.ok(
+      resBlocked.helloParams,
+      `Bun 下虚拟模块顶层 console.log 与抛错不得破坏 ZPP stdout 帧通道，stderr=${resBlocked.getStderr()}`,
+    );
+    assert.ok(resBlocked.helloParams.load_error, "未授权 fetch 必须产生结构化 load_error");
+    assert.equal(resBlocked.helloParams.load_error.code, ErrorCode.PERMISSION_DENIED);
+    assert.match(resBlocked.helloParams.load_error.message, /网络访问未获授权/);
+    assert.match(resBlocked.getStderr(), /top-level-noise-must-go-stderr/);
+
+    // 场景 2：两个互相引用的 extra_modules（@extra/derived import @extra/base）在 Bun 下按序即时注册成功
+    const baseMod = path.join(tmpDir, "base.mjs");
+    fs.writeFileSync(baseMod, 'export const BASE_TAG = "from-base";\n');
+    const derivedMod = path.join(tmpDir, "derived.mjs");
+    fs.writeFileSync(
+      derivedMod,
+      'import { BASE_TAG } from "@extra/base";\nexport const COMBINED = `${BASE_TAG}+derived`;\n',
+    );
+    const chainEntry = path.join(tmpDir, "chain_plugin.mjs");
+    fs.writeFileSync(
+      chainEntry,
+      [
+        'import { Codec, definePlugin, encodeCborValue } from "@zpf/plugin-sdk";',
+        'import { COMBINED } from "@extra/derived";',
+        "export default definePlugin({",
+        "  init() {",
+        "    return {",
+        "      invoke() {",
+        '        return { payload: encodeCborValue({ k: "string" }, COMBINED), codec: Codec.CBOR };',
+        "      },",
+        "    };",
+        "  },",
+        "});",
+      ].join("\n"),
+    );
+
+    const resChain = await spawnJsHostAndCaptureHello(
+      "bun",
+      [
+        "run",
+        "--no-install",
+        "--no-env-file",
+        HOST_SCRIPT_PATH,
+        "--plugin-id",
+        "test.bun-chain@0.1.0#local",
+        "--entry",
+        chainEntry,
+      ],
+      {
+        ZPF_JS_EXTRA_MODULES: JSON.stringify({
+          "@extra/base": baseMod,
+          "@extra/derived": derivedMod,
+        }),
+        ZPF_JS_NET_ALLOW: "",
+      },
+    );
+    assert.ok(resChain.helloParams && !resChain.helloParams.load_error, `stderr=${resChain.getStderr()}`);
+    await resChain.hostConn.request(ZppMethod.PLUGIN_INIT, { config: new Uint8Array(0) });
+    const inv = await resChain.hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+      call_id: 1n,
+      object_id: 0n,
+      method: "ping",
+      payload: new Uint8Array(0),
+      codec: Codec.CBOR,
+      handles: [],
+      meta: { caller: "host@0.1.0#core", origin: [], headers: [] },
+    });
+    assert.equal(decodeCborValue({ k: "string" }, inv.payload), "from-base+derived");
+    await resChain.hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+    await resChain.exitPromise;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

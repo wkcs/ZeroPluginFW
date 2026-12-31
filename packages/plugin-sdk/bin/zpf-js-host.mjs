@@ -50,8 +50,20 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stripWindowsVerbatimPrefix(rawPath) {
+  if (typeof rawPath !== "string") return rawPath;
+  if (rawPath.startsWith("\\\\?\\")) {
+    const rest = rawPath.slice(4);
+    if (rest.slice(0, 4).toUpperCase() === "UNC\\") {
+      return "\\\\" + rest.slice(4);
+    }
+    return rest;
+  }
+  return rawPath;
+}
+
 /**
- * 解析宿主受控注入的 `ZPF_JS_EXTRA_MODULES` 映射为安全 `Map<specifier, { filePath, fileUrl }>`（防原型污染）。
+ * 解析宿主受控注入的 `ZPF_JS_EXTRA_MODULES` 映射为安全 `Map<specifier, { filePath, fileUrl }>`（防原型污染，fail-closed）。
  */
 function parseExtraModules(raw) {
   const map = new Map();
@@ -77,12 +89,13 @@ function parseExtraModules(raw) {
   }
   for (const [specifier, rawPath] of Object.entries(parsed)) {
     if (!isValidExtraModuleSpecifier(specifier)) {
-      continue;
+      throw ZpfError.invalidArgument(`ZPF_JS_EXTRA_MODULES 包含非法模块名: ${specifier}`);
     }
     if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
-      continue;
+      throw ZpfError.invalidArgument(`ZPF_JS_EXTRA_MODULES 模块 ${specifier} 路径必须是非空字符串`);
     }
-    const filePath = path.resolve(rawPath);
+    const cleanPath = stripWindowsVerbatimPrefix(rawPath);
+    const filePath = path.resolve(cleanPath);
     const fileUrl = pathToFileURL(filePath).href;
     map.set(specifier, { filePath, fileUrl });
   }
@@ -122,26 +135,22 @@ async function initModuleResolvers() {
       },
     });
 
-    if (extraModules.size > 0) {
-      // 先在 @zpf/plugin-sdk 注册就绪后异步预加载宿主注入模块，再以同步 object loader 暴露给插件，避免 Bun 同步加载时机问题
-      const loadedExtras = new Map();
-      for (const [specifier, entry] of extraModules.entries()) {
-        const ns = await import(entry.fileUrl);
-        loadedExtras.set(specifier, { entry, ns });
-      }
+    // 逐个加载 extraModules 后立即注册对应的 Bun.plugin，允许后续虚拟模块引用先前已注册的虚拟模块
+    let idx = 0;
+    for (const [specifier, entry] of extraModules.entries()) {
+      const ns = await import(entry.fileUrl);
+      const pluginName = `zpf-extra-module-${idx++}`;
       globalThis.Bun.plugin({
-        name: "zpf-extra-modules-resolver",
+        name: pluginName,
         setup(build) {
-          for (const [specifier, { entry, ns }] of loadedExtras.entries()) {
-            if (typeof build.module === "function") {
-              build.module(specifier, () => ({
-                exports: ns,
-                loader: "object",
-              }));
-            } else {
-              const filter = new RegExp(`^${escapeRegExp(specifier)}$`);
-              build.onResolve({ filter }, () => ({ path: entry.filePath }));
-            }
+          if (typeof build.module === "function") {
+            build.module(specifier, () => ({
+              exports: ns,
+              loader: "object",
+            }));
+          } else {
+            const filter = new RegExp(`^${escapeRegExp(specifier)}$`);
+            build.onResolve({ filter }, () => ({ path: entry.filePath }));
           }
         },
       });
@@ -274,17 +283,28 @@ async function importPluginEntry(entryPath) {
   return def;
 }
 
-async function launchSinglePlugin({ pluginId, entry, socket, codec }) {
-  const streams = socket ? await connectUdsStreams(socket) : getStdioStreams();
+async function launchSinglePlugin({
+  pluginId,
+  entry,
+  socket,
+  codec,
+  stdioStreams = null,
+  preLoadError = null,
+}) {
+  const streams = socket
+    ? await connectUdsStreams(socket)
+    : stdioStreams ?? getStdioStreams();
   let pluginDef = null;
-  let loadError = null;
-  try {
-    pluginDef = await importPluginEntry(entry);
-  } catch (err) {
-    loadError =
-      err instanceof ZpfError
-        ? err
-        : ZpfError.pluginFault(`加载 JS 插件 ${entry} 失败: ${err?.message ?? String(err)}`);
+  let loadError = preLoadError;
+  if (!loadError) {
+    try {
+      pluginDef = await importPluginEntry(entry);
+    } catch (err) {
+      loadError =
+        err instanceof ZpfError
+          ? err
+          : ZpfError.pluginFault(`加载 JS 插件 ${entry} 失败: ${err?.message ?? String(err)}`);
+    }
   }
 
   await runPluginSession({
@@ -352,11 +372,13 @@ async function runHostGroupDaemon({ groupControl, codec }) {
 }
 
 async function main() {
-  await initModuleResolvers();
+  // 1. 最先解析启动参数并安装 fetch 守卫，确保后续任何虚拟模块预加载均处于网络白名单约束之下
   const args = parseArgs(process.argv.slice(2));
   installFetchGuard(args.netAllowRaw);
 
   if (args.groupControl) {
+    redirectConsoleToStderr();
+    await initModuleResolvers();
     await runHostGroupDaemon(args);
     process.exit(0);
   }
@@ -366,7 +388,23 @@ async function main() {
     process.exit(2);
   }
 
-  await launchSinglePlugin(args);
+  // 2. 单插件 stdio 模式必须在加载任何虚拟模块前保存原始 stdout 并重定向 console 到 stderr，防止污染 ZPP 帧通道
+  const stdioStreams = args.socket ? null : getStdioStreams();
+  let preLoadError = null;
+  try {
+    await initModuleResolvers();
+  } catch (err) {
+    preLoadError =
+      err instanceof ZpfError
+        ? err
+        : ZpfError.pluginFault(`初始化虚拟模块解析器失败: ${err?.message ?? String(err)}`);
+  }
+
+  await launchSinglePlugin({
+    ...args,
+    stdioStreams,
+    preLoadError,
+  });
   process.exit(0);
 }
 

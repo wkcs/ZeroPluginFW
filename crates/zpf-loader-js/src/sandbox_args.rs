@@ -10,7 +10,7 @@ use zpf_loader_proc::options::ProcTransport;
 use zpf_zpp::ZppCodec;
 
 use crate::engine::{JsEngineKind, ResolvedEngine};
-use crate::options::JsRuntimeOptions;
+use crate::options::{strip_windows_verbatim_prefix, JsRuntimeOptions};
 
 /// 默认社区共享常驻进程组名称（预留给未来支持启动期全组路径白名单与 Node `--permission` 的自动合池模式）。
 pub const DEFAULT_COMMUNITY_HOST_GROUP: &str = "zpf-community-shared";
@@ -43,17 +43,25 @@ pub fn infer_plugin_package_root(entry_path: &Path) -> PathBuf {
 }
 
 /// 推导额外虚拟模块入口所属的只读包根目录：
-/// 若 `entry_path` 父目录名为 `src` / `dist` / `lib` / `bin` 且祖父目录存在 `package.json`，返回祖父目录；
-/// 否则返回 `entry_path` 所在父目录。
+/// - 若 `entry_path` 父目录名为 `src` / `dist` / `lib` / `bin` 且非根祖父目录存在 `package.json`，返回祖父目录；
+/// - 若 `entry_path` 的父目录为文件系统根目录（如 `/` 或 `C:\`），仅返回 `entry_path` 自身以防放行整个根目录；
+/// - 否则返回 `entry_path` 所在父目录。
+///
+/// 注意：宿主配置 `extra_modules` 时须将虚拟模块置于独立目录中。
 pub fn infer_module_package_root(entry_path: &Path) -> PathBuf {
-    let parent = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(parent) = entry_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return entry_path.to_path_buf();
+    };
+    if parent.parent().is_none() {
+        return entry_path.to_path_buf();
+    }
     let is_sub_layout = matches!(
         parent.file_name().and_then(|s| s.to_str()),
         Some("src" | "dist" | "lib" | "bin")
     );
     if is_sub_layout {
         if let Some(grandparent) = parent.parent() {
-            if grandparent.join("package.json").is_file() {
+            if grandparent.parent().is_some() && grandparent.join("package.json").is_file() {
                 return grandparent.to_path_buf();
             }
         }
@@ -70,17 +78,122 @@ pub fn infer_sdk_root(js_host_script: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-pub(crate) fn path_to_file_url(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw.starts_with('/') {
-        format!("file://{raw}")
-    } else {
-        format!("file:///{}", raw.replace('\\', "/"))
+fn percent_encode_file_path_str(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if is_safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
+    out
+}
+
+pub(crate) fn path_to_file_url(path: &Path) -> String {
+    let cleaned = strip_windows_verbatim_prefix(path);
+    let raw = cleaned.to_string_lossy();
+    if raw.starts_with('/') {
+        return format!("file://{}", percent_encode_file_path_str(&raw));
+    }
+    if let Some(unc_rest) = raw.strip_prefix(r"\\") {
+        let slashed = unc_rest.replace('\\', "/");
+        if let Some((host, tail)) = slashed.split_once('/') {
+            return format!(
+                "file://{host}/{}",
+                percent_encode_file_path_str(tail)
+            );
+        }
+        return format!("file://{slashed}");
+    }
+    let slashed = raw.replace('\\', "/");
+    format!("file:///{}", percent_encode_file_path_str(&slashed))
+}
+
+fn encode_base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = (u32::from(bytes[i]) << 16)
+            | (u32::from(bytes[i + 1]) << 8)
+            | u32::from(bytes[i + 2]);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = u32::from(bytes[i]) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// 构造 Deno `--import-map=data:application/json;base64,...` 参数，彻底避免 `#` / `?` / 空格截断 `data:` URL。
+pub(crate) fn build_deno_import_map_arg(
+    sdk_root: &Path,
+    extra_modules: &BTreeMap<String, PathBuf>,
+) -> String {
+    let sdk_index = canonical_or_self(&sdk_root.join("src/index.mjs"));
+    let mut imports = serde_json::Map::new();
+    imports.insert(
+        "@zpf/plugin-sdk".to_string(),
+        serde_json::Value::String(path_to_file_url(&sdk_index)),
+    );
+    for (specifier, entry) in extra_modules {
+        if specifier != "@zpf/plugin-sdk" && !specifier.starts_with("@zpf/plugin-sdk/") {
+            let canon_entry = canonical_or_self(entry);
+            imports.insert(
+                specifier.clone(),
+                serde_json::Value::String(path_to_file_url(&canon_entry)),
+            );
+        }
+    }
+    let import_map = serde_json::json!({ "imports": imports });
+    let json_bytes = serde_json::to_vec(&import_map).unwrap_or_default();
+    let b64 = encode_base64_std(&json_bytes);
+    format!("--import-map=data:application/json;base64,{b64}")
 }
 
 pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let raw = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(&raw)
 }
 
 /// 将 `extra_modules` 序列化为规范化 JSON 文本（供 `ZPF_JS_EXTRA_MODULES` 环境变量透传）。
@@ -105,8 +218,14 @@ fn collect_unique_paths(items: impl IntoIterator<Item = PathBuf>) -> Vec<String>
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for p in items {
-        // 同时登记字面路径与 canonical 路径，避免 /tmp 符号链接（如 macOS /private/tmp）导致引擎误拒
-        for cand in [p.clone(), canonical_or_self(&p)] {
+        let raw_canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        // 同时登记字面路径、去 verbatim 路径及原始 canonical 路径，兼容 macOS /private/tmp 与 Windows \\?\ 前缀
+        for cand in [
+            p.clone(),
+            strip_windows_verbatim_prefix(&p),
+            raw_canon.clone(),
+            strip_windows_verbatim_prefix(&raw_canon),
+        ] {
             let s = cand.to_string_lossy().into_owned();
             if !s.is_empty() && seen.insert(s.clone()) {
                 out.push(s);
@@ -198,24 +317,9 @@ pub fn build_single_plugin_args(
             args.push(OsString::from("run"));
             args.push(OsString::from("--no-prompt"));
             args.push(OsString::from("--cached-only"));
-            let sdk_index = canonical_or_self(&sdk_root.join("src/index.mjs"));
-            let mut imports = serde_json::Map::new();
-            imports.insert(
-                "@zpf/plugin-sdk".to_string(),
-                serde_json::Value::String(path_to_file_url(&sdk_index)),
-            );
-            for (specifier, entry) in extra_modules {
-                if specifier != "@zpf/plugin-sdk" {
-                    let canon_entry = canonical_or_self(entry);
-                    imports.insert(
-                        specifier.clone(),
-                        serde_json::Value::String(path_to_file_url(&canon_entry)),
-                    );
-                }
-            }
-            let import_map = serde_json::json!({ "imports": imports });
-            args.push(OsString::from(format!(
-                "--import-map=data:application/json,{import_map}"
+            args.push(OsString::from(build_deno_import_map_arg(
+                &sdk_root,
+                extra_modules,
             )));
             args.push(OsString::from(format!(
                 "--v8-flags=--max-old-space-size={mem_mib}"
@@ -309,6 +413,35 @@ pub fn build_single_plugin_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_base64_for_test(b64: &str) -> Vec<u8> {
+        const LUT: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let val = |ch: u8| -> u8 {
+            LUT.iter()
+                .position(|&c| c == ch)
+                .expect("测试 base64 字符非法") as u8
+        };
+        let bytes = b64.as_bytes();
+        assert_eq!(bytes.len() % 4, 0, "测试 base64 长度须为 4 的倍数");
+        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+        let mut i = 0;
+        while i < bytes.len() {
+            let a = val(bytes[i]);
+            let b = val(bytes[i + 1]);
+            out.push((a << 2) | (b >> 4));
+            if bytes[i + 2] != b'=' {
+                let c = val(bytes[i + 2]);
+                out.push((b << 4) | (c >> 2));
+                if bytes[i + 3] != b'=' {
+                    let d = val(bytes[i + 3]);
+                    out.push((c << 6) | d);
+                }
+            }
+            i += 4;
+        }
+        out
+    }
 
     #[test]
     fn deno_and_node_args_enforce_permissions_and_loopback_inspect() {
@@ -660,11 +793,12 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let import_map_raw = deno_strs
+        let import_map_b64 = deno_strs
             .iter()
-            .find_map(|s| s.strip_prefix("--import-map=data:application/json,"))
-            .expect("Deno 应包含 --import-map");
-        let import_map: serde_json::Value = serde_json::from_str(import_map_raw).unwrap();
+            .find_map(|s| s.strip_prefix("--import-map=data:application/json;base64,"))
+            .expect("Deno 应包含 base64 编码的 --import-map");
+        let import_map: serde_json::Value =
+            serde_json::from_slice(&decode_base64_for_test(import_map_b64)).unwrap();
         assert!(import_map["imports"]["@zpf/plugin-sdk"].is_string());
         assert_eq!(
             import_map["imports"]["@zeroflow/plugin-sdk"],
@@ -705,5 +839,79 @@ mod tests {
             &extra_modules,
         );
         assert!(bun_env.iter().any(|(k, _)| k == "ZPF_JS_EXTRA_MODULES"));
+    }
+
+    #[test]
+    fn encodes_special_chars_in_file_url_base64_import_map_and_guards_fs_root() {
+        // 1. 含空格 / # / ? / % / 非 ASCII 字符以及模拟 Windows verbatim 路径的 RFC 3986 percent-encoding
+        assert_eq!(
+            path_to_file_url(Path::new("/tmp/my dir/a#1?v=2%ok/插件.mjs")),
+            "file:///tmp/my%20dir/a%231%3Fv=2%25ok/%E6%8F%92%E4%BB%B6.mjs"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\C:\Users\Alice Smith\sdk#1\index.mjs")),
+            "file:///C:/Users/Alice%20Smith/sdk%231/index.mjs"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\UNC\srv\share\a b?c.mjs")),
+            "file://srv/share/a%20b%3Fc.mjs"
+        );
+
+        // 2. 文件系统根目录兜底：直接位于 / 下的入口文件不得放行整个根目录 /
+        assert_eq!(
+            infer_module_package_root(Path::new("/root_mod.mjs")),
+            PathBuf::from("/root_mod.mjs")
+        );
+
+        // 3. Deno --import-map 使用 data:application/json;base64,... 且能无损往返解码含 #/?/空格 路径
+        let tmp = tempfile::tempdir().unwrap();
+        let weird_dir = tmp.path().join("sdk with space #1?q=2");
+        std::fs::create_dir_all(&weird_dir).unwrap();
+        let weird_entry = weird_dir.join("index.mjs");
+        std::fs::write(&weird_entry, "export const ok = 1;\n").unwrap();
+        let canon_weird = std::fs::canonicalize(&weird_entry).unwrap();
+
+        let plugin_entry = tmp.path().join("plug/index.mjs");
+        std::fs::create_dir_all(plugin_entry.parent().unwrap()).unwrap();
+        std::fs::write(&plugin_entry, "export default {};\n").unwrap();
+        let policy = EnvPolicy::from_permissions(b"", &plugin_entry).unwrap();
+        let opts = JsRuntimeOptions::default();
+
+        let mut extra_modules = BTreeMap::new();
+        extra_modules.insert("@demo/special".to_string(), canon_weird.clone());
+        // 防御性校验：即使绕过 options 传入 @zpf/plugin-sdk/sub 也不得写入 import-map
+        extra_modules.insert("@zpf/plugin-sdk/sub".to_string(), canon_weird.clone());
+
+        let deno_engine = ResolvedEngine {
+            kind: JsEngineKind::Deno,
+            binary: PathBuf::from("/usr/bin/deno"),
+            version: Version::new(2, 1, 0),
+        };
+        let (deno_args, _) = build_single_plugin_args(
+            &deno_engine,
+            Path::new("/sdk/bin/zpf-js-host.mjs"),
+            &plugin_entry,
+            "test.js@1.0.0#local",
+            &policy,
+            &opts,
+            ZppCodec::Msgpack,
+            &extra_modules,
+        );
+        let deno_strs: Vec<String> = deno_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let b64 = deno_strs
+            .iter()
+            .find_map(|s| s.strip_prefix("--import-map=data:application/json;base64,"))
+            .expect("Deno 必须使用 data:application/json;base64,... 格式");
+        assert!(!b64.contains('#') && !b64.contains('?') && !b64.contains(' '));
+        let decoded_bytes = decode_base64_for_test(b64);
+        let import_map: serde_json::Value = serde_json::from_slice(&decoded_bytes).unwrap();
+        assert_eq!(
+            import_map["imports"]["@demo/special"],
+            serde_json::json!(path_to_file_url(&canon_weird))
+        );
+        assert!(import_map["imports"].get("@zpf/plugin-sdk/sub").is_none());
     }
 }
