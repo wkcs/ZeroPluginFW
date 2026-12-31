@@ -33,11 +33,13 @@ pub struct EmbeddedKernelBuilder {
 }
 
 impl EmbeddedKernelBuilder {
+    /// 记录宿主数据目录元信息（仅保存在 `EmbeddedKernel::data_dir`，不会自动创建或读取目录）。
     pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(dir.into());
         self
     }
 
+    /// 记录宿主插件目录元信息（仅保存在 `EmbeddedKernel::plugins_dir`，不会自动创建或扫描目录）。
     pub fn plugins_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.plugins_dir = Some(dir.into());
         self
@@ -100,13 +102,17 @@ impl EmbeddedKernelBuilder {
             kb = kb.contracts(c);
         }
         let mut core_names = BTreeSet::new();
+        let mut protected_names = BTreeSet::new();
         for sp in self.loader_plugins {
             let spec = PluginSpec::static_native(sp)?;
+            protected_names.insert(spec.manifest.plugin.name.clone());
             kb = kb.plugin(spec);
         }
         for sp in self.core_plugins {
             let spec = PluginSpec::static_native(sp)?;
-            core_names.insert(spec.manifest.plugin.name.clone());
+            let name = spec.manifest.plugin.name.clone();
+            core_names.insert(name.clone());
+            protected_names.insert(name);
             kb = kb.plugin(spec);
         }
         let kernel = kb.build().map_err(|e| {
@@ -136,11 +142,17 @@ impl EmbeddedKernelBuilder {
             policy_warnings: self.policy_warnings,
             manifest_options: self.manifest_options,
             core_names,
+            protected_names,
         })
     }
 }
 
 /// 面向 ZeroFlow 等嵌入式应用的 ZPF v2 高层宿主门面。
+///
+/// 注意：
+/// - `data_dir` 与 `plugins_dir` 仅作为宿主元信息保存，本门面不会自动创建或扫描对应目录；
+/// - 静态注册的核心插件（`static_core_plugin`）与加载器插件（`with_loader_plugin`）均受保护，
+///   禁止被 [`Self::install_dir`] 覆盖或被 [`Self::unload_plugin`] 卸载。
 pub struct EmbeddedKernel {
     kernel: Kernel,
     data_dir: Option<PathBuf>,
@@ -149,6 +161,7 @@ pub struct EmbeddedKernel {
     policy_warnings: Vec<String>,
     manifest_options: ManifestLoadOptions,
     core_names: BTreeSet<String>,
+    protected_names: BTreeSet<String>,
 }
 
 impl EmbeddedKernel {
@@ -184,7 +197,16 @@ impl EmbeddedKernel {
         self.core_names.contains(name)
     }
 
+    pub fn is_protected_plugin(&self, name: &str) -> bool {
+        self.protected_names.contains(name)
+    }
+
     /// 从任意遵循三轨清单规范的本地目录动态安装并启动插件（受 `SecurityPolicy` 硬约束）。
+    ///
+    /// 安全约定：
+    /// - `trust` 须由调用方完成 Ed25519 验签或信任分级判定后传入，本方法不会自行验签；
+    /// - `effective_perms` 仅透传给隔离加载器（`DeferredLoaderFactory`），不会授予任何内核级权限；
+    /// - `data_dir` / `plugins_dir` 仅保存元信息，不参与此处的目录拼接或自动创建。
     pub async fn install_dir(
         &self,
         plugin_dir: &Path,
@@ -194,16 +216,18 @@ impl EmbeddedKernel {
     ) -> Result<String> {
         let loaded = load_manifest_from_dir(plugin_dir, &self.manifest_options)
             .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e.to_string()))?;
-        if self.core_names.contains(&loaded.manifest.plugin.name) {
+        let name = loaded.manifest.plugin.name.clone();
+        if self.protected_names.contains(&name) {
+            let role = if self.core_names.contains(&name) {
+                "核心必须插件"
+            } else {
+                "静态加载器插件"
+            };
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
-                format!(
-                    "核心必须插件 `{}` 不允许被动态安装覆盖",
-                    loaded.manifest.plugin.name
-                ),
+                format!("{role} `{name}` 不允许被动态安装覆盖"),
             ));
         }
-        let name = loaded.manifest.plugin.name.clone();
         let factory = PluginFactoryBuilder::from_manifest(
             plugin_dir,
             &loaded.manifest,
@@ -217,12 +241,17 @@ impl EmbeddedKernel {
         Ok(name)
     }
 
-    /// 安全卸载非核心插件（核心插件硬性拒绝）。
+    /// 安全卸载非受保护插件（静态核心插件与静态加载器插件均硬性拒绝）。
     pub async fn unload_plugin(&self, name: &str) -> Result<()> {
-        if self.core_names.contains(name) {
+        if self.protected_names.contains(name) {
+            let role = if self.core_names.contains(name) {
+                "核心必须插件"
+            } else {
+                "静态加载器插件"
+            };
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
-                format!("核心必须插件 `{name}` 禁止卸载"),
+                format!("{role} `{name}` 禁止卸载"),
             ));
         }
         self.kernel.unload(name, UnloadPolicy::Block).await
@@ -239,8 +268,28 @@ mod tests {
     use super::*;
     use crate::ext::HookMode;
     use crate::security::SecurityMode;
+    use crate::testutil::manifest_toml;
     use std::fs;
     use tempfile::tempdir;
+    use zpf_abi::{status, ZHostApi, ZInstance, ZPluginEntry, ABI_MAJOR, ABI_MINOR};
+
+    unsafe extern "C" fn dummy_create(_host: *const ZHostApi, _out: *mut ZInstance) -> u32 {
+        status::INTERNAL
+    }
+
+    fn leak_static_plugin(name: &str) -> &'static StaticPlugin {
+        let manifest = manifest_toml(name, "1.0.0", "");
+        Box::leak(Box::new(StaticPlugin {
+            manifest: Box::leak(manifest.into_boxed_str()),
+            entry: ZPluginEntry {
+                size: std::mem::size_of::<ZPluginEntry>(),
+                abi_major: ABI_MAJOR,
+                abi_minor: ABI_MINOR,
+                _pad: 0,
+                create: dummy_create,
+            },
+        }))
+    }
 
     #[tokio::test]
     async fn embedded_kernel_declares_ext_points_and_enforces_strict_policy() {
@@ -317,6 +366,53 @@ mod tests {
 
         assert_eq!(ek.policy().mode, SecurityMode::Permissive);
         assert!(ek.policy_warnings().is_empty());
+
+        ek.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_protects_both_core_and_loader_static_plugins() {
+        let tmp = tempdir().unwrap();
+        let core_sp = leak_static_plugin("zf.core.demo");
+        let loader_sp = leak_static_plugin("zf.loader.demo");
+
+        let ek = EmbeddedKernel::builder()
+            .static_core_plugin(core_sp)
+            .with_loader_plugin(loader_sp)
+            .build()
+            .await
+            .unwrap();
+
+        assert!(ek.is_core_plugin("zf.core.demo"));
+        assert!(!ek.is_core_plugin("zf.loader.demo"));
+        assert!(ek.is_protected_plugin("zf.core.demo"));
+        assert!(ek.is_protected_plugin("zf.loader.demo"));
+
+        // 禁止卸载核心插件与加载器插件
+        for name in ["zf.core.demo", "zf.loader.demo"] {
+            let err = ek.unload_plugin(name).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "{name}");
+        }
+
+        // 禁止通过 install_dir 覆盖核心插件与加载器插件
+        for name in ["zf.core.demo", "zf.loader.demo"] {
+            let plug_dir = tmp.path().join(name);
+            fs::create_dir_all(&plug_dir).unwrap();
+            fs::write(
+                plug_dir.join("package.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"2.0.0","main":"index.js","zpf":{{"loader":"js"}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(plug_dir.join("index.js"), "export default {}").unwrap();
+
+            let err = ek
+                .install_dir(&plug_dir, TrustLevel::Community, Bytes::new(), Bytes::new())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "{name}");
+        }
 
         ek.shutdown().await.unwrap();
     }
