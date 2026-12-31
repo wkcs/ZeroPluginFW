@@ -448,6 +448,11 @@ fn build_command_from_spec(spec: &CustomCommandSpec, env_policy: &EnvPolicy) -> 
         .envs(spec.extra_env.iter().cloned())
         .current_dir(env_policy.plugin_data())
         .args(&spec.args);
+    #[cfg(windows)]
+    {
+        // Release 版桌面端无控制台，禁止子进程弹出黑色命令行窗口
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd
 }
 

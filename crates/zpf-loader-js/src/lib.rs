@@ -1,6 +1,6 @@
 //! `zpf.loader.js` 官方 JS/TS 加载器插件（03 章第 5 节、ADR-009、ADR-010）。
 //!
-//! 在 `init` 阶段登记 `kind = js`，按 `["deno>=2", "node>=20"]` 顺序发现本地引擎，
+//! 在 `init` 阶段登记 `kind = js`，按 `["bun>=1", "deno>=2", "node>=22"]` 顺序发现本地引擎，
 //! 映射生效权限与 `[debug] inspect = true`（强制回环且生产环境拒绝），并通过 ZPP 协议承载插件。
 
 pub mod engine;
@@ -24,7 +24,7 @@ use zpf_zpp::ZppCodec;
 
 use crate::engine::{resolve_js_engine, resolve_js_host_script};
 use crate::options::{JsLoaderConfig, JsRuntimeOptions};
-use crate::sandbox_args::build_single_plugin_args;
+use crate::sandbox_args::{build_single_plugin_args, resolve_effective_host_group};
 
 pub use zpf_loader_proc::{child_pid_for_data_dir, child_pid_for_plugin};
 
@@ -107,8 +107,10 @@ async fn open_js_instance(
     }
 
     let proc_opts = js_opts.to_proc_options();
-    let strategy = if !js_opts.host_group.is_empty() {
+    let effective_group = resolve_effective_host_group(&js_opts, &env_policy);
+    let strategy = if cfg!(unix) && !effective_group.is_empty() {
         group::mount_in_group(
+            &effective_group,
             &engine,
             &js_host_script,
             entry_path,

@@ -127,6 +127,11 @@ mod imp {
         let sdk_root = infer_sdk_root(js_host_script);
 
         let mut cmd = Command::new(&engine.binary);
+        #[cfg(windows)]
+        {
+            // Release 版桌面端无控制台，禁止子进程弹出黑色命令行窗口
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.env_clear()
             .envs(env_policy.filtered_env())
             .env("ZPF_ZPP_CODEC", wire_codec.as_str())
@@ -137,6 +142,9 @@ mod imp {
             .stderr(Stdio::piped());
 
         match engine.kind {
+            JsEngineKind::Bun => {
+                cmd.arg("run");
+            }
             JsEngineKind::Deno => {
                 let sdk_index = std::fs::canonicalize(sdk_root.join("src/index.mjs"))
                     .unwrap_or_else(|_| sdk_root.join("src/index.mjs"));
@@ -220,6 +228,7 @@ mod imp {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn mount_in_group(
+        effective_group: &str,
         engine: &ResolvedEngine,
         js_host_script: &Path,
         entry_path: &Path,
@@ -230,7 +239,7 @@ mod imp {
         host: HostSlot,
     ) -> Result<SpawnStrategy, ProcLoadError> {
         let run_dir = env_policy.uds_run_dir();
-        let key = (run_dir.clone(), options.host_group.clone());
+        let key = (run_dir.clone(), effective_group.to_owned());
         let cell = cell_for(&key);
 
         let mut guard = cell.lock().await;
@@ -398,7 +407,9 @@ mod imp {
 pub use imp::mount_in_group;
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 pub async fn mount_in_group(
+    _effective_group: &str,
     _engine: &crate::engine::ResolvedEngine,
     _js_host_script: &std::path::Path,
     _entry_path: &std::path::Path,

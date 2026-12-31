@@ -17,6 +17,8 @@ const MAX_MAX_FRAME_SIZE: u64 = 256 * 1024 * 1024;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JsLoaderConfig {
+    /// 显式指定 Bun 可执行文件路径（不联网下载）。
+    pub bun_bin: Option<PathBuf>,
     /// 显式指定 Deno 可执行文件路径（不联网下载）。
     pub deno_bin: Option<PathBuf>,
     /// 显式指定 Node 可执行文件路径（不联网下载）。
@@ -103,7 +105,7 @@ fn parse_size_str(raw: &str) -> Result<u64, String> {
 /// 解析校验后的单插件 `[runtime.js]` 选项。
 #[derive(Debug, Clone)]
 pub struct JsRuntimeOptions {
-    /// 按优先级排列的引擎版本要求，默认 `["deno>=2", "node>=20"]`（ADR-009）。
+    /// 按优先级排列的引擎版本要求，默认 `["bun>=1", "deno>=2", "node>=22"]`。
     pub engines: Vec<String>,
     /// 非空时同组插件共享同一个 JS 守护进程。
     pub host_group: String,
@@ -122,7 +124,11 @@ pub struct JsRuntimeOptions {
 impl Default for JsRuntimeOptions {
     fn default() -> Self {
         Self {
-            engines: vec!["deno>=2".to_string(), "node>=20".to_string()],
+            engines: vec![
+                "bun>=1".to_string(),
+                "deno>=2".to_string(),
+                "node>=22".to_string(),
+            ],
             host_group: String::new(),
             memory_limit: DEFAULT_MEMORY_LIMIT,
             transport: ProcTransport::Stdio,
@@ -264,5 +270,18 @@ impl JsRuntimeOptions {
             handshake_timeout: self.handshake_timeout,
             max_frame_size: self.max_frame_size,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bun_bin_and_uses_v2_default_engines() {
+        let cfg = JsLoaderConfig::parse(br#"bun_bin = "/usr/local/bin/bun""#).unwrap();
+        assert_eq!(cfg.bun_bin, Some(PathBuf::from("/usr/local/bin/bun")));
+        let opts = JsRuntimeOptions::default();
+        assert_eq!(opts.engines, vec!["bun>=1", "deno>=2", "node>=22"]);
     }
 }

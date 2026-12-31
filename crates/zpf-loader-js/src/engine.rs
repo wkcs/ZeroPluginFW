@@ -1,7 +1,9 @@
-//! 本地 JS 引擎（Deno >= 2 / Node >= 20）发现、版本校验与 `zpf-js-host.mjs` 定位。
+//! 本地 JS 引擎（Bun >= 1 / Deno >= 2 / Node >= 22）发现、版本校验与 `zpf-js-host.mjs` 定位。
 //!
 //! 严守 03 章第 5.2 节与 ADR-009：只从加载器 `config` 或宿主 `PATH` 中定位引擎，**绝不联网下载**。
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,6 +15,7 @@ use crate::options::JsLoaderConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JsEngineKind {
+    Bun,
     Deno,
     Node,
 }
@@ -20,6 +23,7 @@ pub enum JsEngineKind {
 impl JsEngineKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Bun => "bun",
             Self::Deno => "deno",
             Self::Node => "node",
         }
@@ -33,17 +37,19 @@ pub struct ResolvedEngine {
     pub version: Version,
 }
 
-/// 解析形如 `"deno>=2"`、`"node>=20"`、`"deno@^2.1"` 的引擎规格字符串。
+/// 解析形如 `"bun>=1"`、`"deno>=2"`、`"node>=22"`、`"deno@^2.1"` 的引擎规格字符串。
 pub fn parse_engine_spec(spec: &str) -> Result<(JsEngineKind, VersionReq), ProcLoadError> {
     let s = spec.trim();
-    let (name, raw_req) = if let Some(rest) = s.strip_prefix("deno") {
+    let (name, raw_req) = if let Some(rest) = s.strip_prefix("bun") {
+        (JsEngineKind::Bun, rest.trim())
+    } else if let Some(rest) = s.strip_prefix("deno") {
         (JsEngineKind::Deno, rest.trim())
     } else if let Some(rest) = s.strip_prefix("node") {
         (JsEngineKind::Node, rest.trim())
     } else {
         return Err(ProcLoadError::new(
             status::INCOMPATIBLE,
-            format!("不支持的 JS 引擎 `{s}`（官方仅支持 deno 与 node，见 ADR-009）"),
+            format!("不支持的 JS 引擎 `{s}`（官方支持 bun、deno 与 node）"),
         ));
     };
 
@@ -64,7 +70,7 @@ pub fn parse_engine_spec(spec: &str) -> Result<(JsEngineKind, VersionReq), ProcL
     Ok((name, req))
 }
 
-/// 从 `deno --version` 或 `node --version` 的输出文本中提取 `semver::Version`。
+/// 从 `bun --version`、`deno --version` 或 `node --version` 的输出文本中提取 `semver::Version`。
 pub fn extract_semver_from_output(kind: JsEngineKind, stdout: &str) -> Option<Version> {
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -77,7 +83,7 @@ pub fn extract_semver_from_output(kind: JsEngineKind, stdout: &str) -> Option<Ve
                     }
                 }
             }
-            JsEngineKind::Node => {
+            JsEngineKind::Bun | JsEngineKind::Node => {
                 let token = trimmed.split_whitespace().next()?;
                 let raw = token.strip_prefix('v').unwrap_or(token);
                 if let Ok(v) = Version::parse(raw) {
@@ -102,8 +108,14 @@ fn find_in_path(bin_name: &str) -> Option<PathBuf> {
 }
 
 fn probe_engine_binary(kind: JsEngineKind, bin: &Path) -> Result<Version, String> {
-    let out = Command::new(bin)
-        .arg("--version")
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        // Release 版桌面端无控制台，禁止子进程弹出黑色命令行窗口
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("无法执行 `{}` --version: {e}", bin.display()))?;
     if !out.status.success() {
@@ -123,7 +135,7 @@ fn probe_engine_binary(kind: JsEngineKind, bin: &Path) -> Result<Version, String
     })
 }
 
-/// 按 `specs` 顺序（默认 `["deno>=2", "node>=20"]`）选择宿主上第一个可用且版本匹配的 JS 引擎。
+/// 按 `specs` 顺序（默认 `["bun>=1", "deno>=2", "node>=22"]`）选择宿主上第一个可用且版本匹配的 JS 引擎。
 pub fn resolve_js_engine(
     specs: &[String],
     loader_cfg: &JsLoaderConfig,
@@ -132,6 +144,7 @@ pub fn resolve_js_engine(
     for spec in specs {
         let (kind, req) = parse_engine_spec(spec)?;
         let candidate = match kind {
+            JsEngineKind::Bun => loader_cfg.bun_bin.clone().or_else(|| find_in_path("bun")),
             JsEngineKind::Deno => loader_cfg.deno_bin.clone().or_else(|| find_in_path("deno")),
             JsEngineKind::Node => loader_cfg.node_bin.clone().or_else(|| find_in_path("node")),
         };
@@ -220,6 +233,10 @@ mod tests {
         let nv = extract_semver_from_output(JsEngineKind::Node, "v22.23.5\n").unwrap();
         assert!(r2.matches(&nv));
 
-        assert!(parse_engine_spec("bun>=1").is_err());
+        let (k3, r3) = parse_engine_spec("bun>=1").unwrap();
+        assert_eq!(k3, JsEngineKind::Bun);
+        let bv = extract_semver_from_output(JsEngineKind::Bun, "1.2.4\n").unwrap();
+        assert!(r3.matches(&bv));
+        assert!(parse_engine_spec("unknown>=1").is_err());
     }
 }
