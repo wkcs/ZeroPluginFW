@@ -2,6 +2,8 @@
 
 pub mod archive;
 pub mod error;
+pub mod http;
+pub mod lockfile;
 pub mod spec;
 pub mod staging;
 
