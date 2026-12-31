@@ -17,6 +17,7 @@ pub mod kernel;
 pub(crate) mod lifecycle_svc;
 pub mod loader;
 pub mod manifest;
+pub mod manifest_loader;
 pub mod native;
 pub mod profile;
 pub mod registry;

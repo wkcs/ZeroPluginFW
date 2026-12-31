@@ -15,11 +15,13 @@ use serde::{Deserialize, Deserializer};
 
 use crate::error::{parse_toml, ConfigError, ErrorCode, ZpfError};
 use crate::ids::{
-    validate_plugin_name, validate_publisher, InterfaceId, InterfaceReq, PluginId, PUBLISHER_PREFIX,
+    validate_origin, validate_plugin_name, validate_plugin_name_v2, validate_publisher,
+    InterfaceId, InterfaceReq, PluginId, PUBLISHER_PREFIX,
 };
 use crate::selector::Selector;
 
 pub const SUPPORTED_SCHEMA: u32 = 1;
+pub const SUPPORTED_SCHEMA_V2: u32 = 2;
 /// 允许写成 `[runtime.<loader>]` 透传段的加载器名（`native` 有固定字段，另行解析）。
 pub const PASSTHROUGH_LOADERS: [&str; 4] = ["wasm", "js", "proc", "exec"];
 /// 内核伪插件的包名，元契约 `zpf.kernel/*` 总是可以被声明使用。
@@ -46,6 +48,34 @@ pub struct Manifest {
     #[serde(default)]
     pub permissions: toml::Table,
     pub config: Option<ConfigSection>,
+    #[serde(default)]
+    pub contributes: Option<toml::Value>,
+    #[serde(default)]
+    pub bundle: Option<BundleSection>,
+}
+
+/// 套件清单中的成员插件引用。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundlePluginRef {
+    pub source: String,
+    #[serde(default = "default_bundle_enabled")]
+    pub enabled: bool,
+}
+
+fn default_bundle_enabled() -> bool {
+    true
+}
+
+/// 套件清单段（`[bundle]`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleSection {
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub plugins: Vec<BundlePluginRef>,
+    #[serde(default)]
+    pub assets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,7 +83,10 @@ pub struct Manifest {
 pub struct PluginSection {
     pub name: String,
     pub version: Version,
+    #[serde(default)]
     pub publisher: String,
+    pub origin: Option<String>,
+    pub display_name: Option<String>,
     pub description: Option<String>,
     pub license: Option<String>,
     #[serde(default)]
@@ -318,10 +351,15 @@ impl Manifest {
     }
 
     pub fn identity(&self) -> PluginId {
+        let publisher = if self.plugin.publisher.is_empty() {
+            self.plugin.origin.clone().unwrap_or_default()
+        } else {
+            self.plugin.publisher.clone()
+        };
         PluginId {
             name: self.plugin.name.clone(),
             version: self.plugin.version.clone(),
-            publisher: self.plugin.publisher.clone(),
+            publisher,
         }
     }
 
@@ -341,18 +379,37 @@ impl Manifest {
     pub fn validate(&self, file: &str) -> Result<(), ConfigError> {
         let err = |field: &str, message: String| ConfigError::new(file, field, message);
 
-        if self.schema != SUPPORTED_SCHEMA {
+        if self.schema != SUPPORTED_SCHEMA && self.schema != SUPPORTED_SCHEMA_V2 {
             return Err(err(
                 "schema",
                 format!(
-                    "不支持的清单版本 {}，内核支持 {}",
-                    self.schema, SUPPORTED_SCHEMA
+                    "不支持的清单版本 {}，内核支持 {} 或 {}",
+                    self.schema, SUPPORTED_SCHEMA, SUPPORTED_SCHEMA_V2
                 ),
             ));
         }
         self.check_runtime_tables(file)?;
-        validate_plugin_name(&self.plugin.name).map_err(|m| err("plugin.name", m))?;
-        validate_publisher(&self.plugin.publisher).map_err(|m| err("plugin.publisher", m))?;
+        if self.schema == SUPPORTED_SCHEMA_V2 {
+            validate_plugin_name_v2(&self.plugin.name).map_err(|m| err("plugin.name", m))?;
+            if let Some(origin) = &self.plugin.origin {
+                validate_origin(origin).map_err(|m| err("plugin.origin", m))?;
+                if !self.plugin.publisher.is_empty() {
+                    validate_publisher(&self.plugin.publisher)
+                        .map_err(|m| err("plugin.publisher", m))?;
+                }
+            } else if !self.plugin.publisher.is_empty() {
+                validate_publisher(&self.plugin.publisher)
+                    .map_err(|m| err("plugin.publisher", m))?;
+            } else {
+                return Err(err(
+                    "plugin.origin",
+                    "schema = 2 清单必须指定 plugin.origin 或 plugin.publisher".into(),
+                ));
+            }
+        } else {
+            validate_plugin_name(&self.plugin.name).map_err(|m| err("plugin.name", m))?;
+            validate_publisher(&self.plugin.publisher).map_err(|m| err("plugin.publisher", m))?;
+        }
         for (alias, key) in &self.publishers {
             validate_publisher(key).map_err(|m| err(&format!("publishers.{alias}"), m))?;
         }
@@ -362,7 +419,12 @@ impl Manifest {
             ("dependencies", &self.dependencies),
         ] {
             for (name, spec) in deps {
-                validate_plugin_name(name).map_err(|m| err(&format!("{table}.{name}"), m))?;
+                let name_res = if self.schema == SUPPORTED_SCHEMA_V2 {
+                    validate_plugin_name_v2(name)
+                } else {
+                    validate_plugin_name(name)
+                };
+                name_res.map_err(|m| err(&format!("{table}.{name}"), m))?;
                 if let Some(p) = spec.publisher() {
                     self.check_publisher_ref(p)
                         .map_err(|m| err(&format!("{table}.{name}.publisher"), m))?;
@@ -382,14 +444,18 @@ impl Manifest {
         for (i, p) in self.provides.iter().enumerate() {
             let field = format!("provides[{i}].interface");
             let id = p.id().map_err(|m| err(&field, m))?;
-            self.check_package(&id.package)
-                .map_err(|m| err(&field, m))?;
+            if self.schema == SUPPORTED_SCHEMA {
+                self.check_package(&id.package)
+                    .map_err(|m| err(&field, m))?;
+            }
         }
         for (i, r) in self.requires.iter().enumerate() {
             let field = format!("requires[{i}].interface");
             let req = r.req().map_err(|m| err(&field, m))?;
-            self.check_package(&req.package)
-                .map_err(|m| err(&field, m))?;
+            if self.schema == SUPPORTED_SCHEMA {
+                self.check_package(&req.package)
+                    .map_err(|m| err(&field, m))?;
+            }
             if let Some(selector) = &r.selector {
                 Selector::parse(selector)
                     .map_err(|m| err(&format!("requires[{i}].selector"), m))?;
@@ -668,7 +734,7 @@ when = "lazy"
 
     #[test]
     fn rule1_rejects_unsupported_schema() {
-        let text = manifest_toml("zero.agent", "1.0.0", "").replace("schema = 1", "schema = 2");
+        let text = manifest_toml("zero.agent", "1.0.0", "").replace("schema = 1", "schema = 3");
         let err = Manifest::parse(&text, "zpf.toml").unwrap_err();
         assert_eq!(err.field, "schema");
     }
