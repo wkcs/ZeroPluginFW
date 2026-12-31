@@ -29,7 +29,7 @@ pub struct EmbeddedKernelBuilder {
     ext_points: Vec<(String, Option<serde_json::Value>)>,
     hook_points: Vec<(String, HookMode)>,
     core_plugins: Vec<&'static StaticPlugin>,
-    loader_plugins: Vec<&'static StaticPlugin>,
+    loader_plugins: Vec<(&'static StaticPlugin, Option<Bytes>)>,
 }
 
 impl EmbeddedKernelBuilder {
@@ -110,7 +110,17 @@ impl EmbeddedKernelBuilder {
     }
 
     pub fn with_loader_plugin(mut self, plugin: &'static StaticPlugin) -> Self {
-        self.loader_plugins.push(plugin);
+        self.loader_plugins.push((plugin, None));
+        self
+    }
+
+    /// 注册静态嵌入加载器插件并注入专属初始化配置（每个 EmbeddedKernel 实例独立隔离，不污染全局环境变量）。
+    pub fn with_loader_plugin_config(
+        mut self,
+        plugin: &'static StaticPlugin,
+        config: impl Into<Bytes>,
+    ) -> Self {
+        self.loader_plugins.push((plugin, Some(config.into())));
         self
     }
 
@@ -121,8 +131,13 @@ impl EmbeddedKernelBuilder {
         }
         let mut core_names = BTreeSet::new();
         let mut protected_names = BTreeSet::new();
-        for sp in self.loader_plugins {
-            let spec = PluginSpec::static_native(sp)?;
+        for (sp, cfg) in self.loader_plugins {
+            let mut spec = PluginSpec::static_native(sp)?;
+            if let Some(cfg) = cfg {
+                if !cfg.is_empty() {
+                    spec = spec.with_config(cfg);
+                }
+            }
             protected_names.insert(spec.manifest.plugin.name.clone());
             kb = kb.plugin(spec);
         }
@@ -745,5 +760,140 @@ when = "start"
         assert_eq!(plain_other.len(), 0);
 
         ek.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_passes_isolated_config_to_loader_plugin() {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+        use zpf_abi::{ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZResult, ZStreamParams};
+
+        static CAPTURED_CONFIGS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn capture_init(
+            _this: *mut c_void,
+            mut config: ZBytes,
+            done: ZCompletion,
+        ) {
+            let slice = unsafe { config.as_slice() }.to_vec();
+            CAPTURED_CONFIGS.lock().unwrap().push(slice);
+            unsafe { config.release() };
+            unsafe { (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, 0)) };
+        }
+
+        unsafe extern "C" fn noop_lifecycle(_this: *mut c_void, done: ZCompletion) {
+            unsafe { (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, 0)) };
+        }
+
+        unsafe extern "C" fn noop_invoke(_this: *mut c_void, mut call: ZCall, done: ZCompletion) {
+            unsafe {
+                call.payload.release();
+                call.caller.release();
+                call.origin.release();
+                call.traceparent.release();
+                call.headers.release();
+                call.handles.release();
+                (done.complete)(
+                    done.ctx,
+                    ZResult::err(status::INVALID_ARGUMENT, false, ZBytes::EMPTY),
+                );
+            }
+        }
+
+        unsafe extern "C" fn noop_cancel(_this: *mut c_void, _call_id: u64) {}
+
+        unsafe extern "C" fn noop_stream_open(
+            _this: *mut c_void,
+            mut call: ZCall,
+            _sid: u64,
+            _params: ZStreamParams,
+            done: ZCompletion,
+        ) {
+            unsafe {
+                call.payload.release();
+                call.caller.release();
+                call.origin.release();
+                call.traceparent.release();
+                call.headers.release();
+                call.handles.release();
+                (done.complete)(
+                    done.ctx,
+                    ZResult::err(status::INVALID_ARGUMENT, false, ZBytes::EMPTY),
+                );
+            }
+        }
+
+        unsafe extern "C" fn noop_stream_frame(_this: *mut c_void, _sid: u64, mut frame: ZFrame) {
+            unsafe { frame.data.release() };
+        }
+
+        unsafe extern "C" fn noop_stream_grant(_this: *mut c_void, _sid: u64, _credit: u32) {}
+
+        unsafe extern "C" fn noop_destroy(_this: *mut c_void) {}
+
+        static CAPTURE_VTABLE: ZInstanceVTable = ZInstanceVTable {
+            size: std::mem::size_of::<ZInstanceVTable>(),
+            init: capture_init,
+            start: noop_lifecycle,
+            stop: noop_lifecycle,
+            invoke: noop_invoke,
+            cancel: noop_cancel,
+            stream_open: noop_stream_open,
+            stream_frame: noop_stream_frame,
+            stream_grant: noop_stream_grant,
+            destroy: noop_destroy,
+            update_grants: None,
+        };
+
+        unsafe extern "C" fn capture_create(_host: *const ZHostApi, out: *mut ZInstance) -> u32 {
+            unsafe {
+                out.write(ZInstance {
+                    this: std::ptr::null_mut(),
+                    vtable: &CAPTURE_VTABLE,
+                });
+            }
+            status::OK
+        }
+
+        let loader_manifest = manifest_toml("zf.loader.capture", "1.0.0", "");
+        let loader_sp: &'static StaticPlugin = Box::leak(Box::new(StaticPlugin {
+            manifest: Box::leak(loader_manifest.into_boxed_str()),
+            entry: ZPluginEntry {
+                size: std::mem::size_of::<ZPluginEntry>(),
+                abi_major: ABI_MAJOR,
+                abi_minor: ABI_MINOR,
+                _pad: 0,
+                create: capture_create,
+            },
+        }));
+
+        CAPTURED_CONFIGS.lock().unwrap().clear();
+
+        let cfg_a = "[extra_modules]\n\"@demo/a\" = \"/tmp/a.mjs\"\n";
+        let cfg_b = "[extra_modules]\n\"@demo/b\" = \"/tmp/b.mjs\"\n";
+
+        let ek_a = EmbeddedKernel::builder()
+            .with_loader_plugin_config(loader_sp, cfg_a)
+            .build()
+            .await
+            .unwrap();
+        let ek_b = EmbeddedKernel::builder()
+            .with_loader_plugin_config(loader_sp, cfg_b)
+            .build()
+            .await
+            .unwrap();
+
+        assert!(ek_a.is_protected_plugin("zf.loader.capture"));
+        assert!(!ek_a.is_core_plugin("zf.loader.capture"));
+        let err = ek_a.unload_plugin("zf.loader.capture").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        let captured = CAPTURED_CONFIGS.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0], cfg_a.as_bytes());
+        assert_eq!(captured[1], cfg_b.as_bytes());
+
+        ek_a.shutdown().await.unwrap();
+        ek_b.shutdown().await.unwrap();
     }
 }

@@ -9,7 +9,7 @@
 
 #[cfg(unix)]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +33,9 @@ mod imp {
 
     use crate::engine::{JsEngineKind, ResolvedEngine};
     use crate::options::JsRuntimeOptions;
-    use crate::sandbox_args::infer_sdk_root;
+    use crate::sandbox_args::{
+        canonical_or_self, infer_sdk_root, path_to_file_url, serialize_extra_modules_env,
+    };
 
     #[derive(Serialize)]
     struct MountCommand<'a> {
@@ -92,9 +94,9 @@ mod imp {
         }
     }
 
-    /// 守护进程合池键：`(run_dir, effective_group, engine_kind, sorted_net)`，
-    /// 确保不同引擎类型或不同网络白名单的插件绝不会静默混入同一守护进程。
-    type GroupKey = (PathBuf, String, String, Vec<String>);
+    /// 守护进程合池键：`(run_dir, effective_group, engine_kind, sorted_net, sorted_extra_modules)`，
+    /// 确保不同引擎类型、不同网络白名单或不同虚拟模块映射的插件绝不会静默混入同一守护进程。
+    type GroupKey = (PathBuf, String, String, Vec<String>, Vec<(String, PathBuf)>);
     type GroupCell = Arc<AsyncMutex<Option<GroupDaemon>>>;
 
     fn group_table() -> &'static Mutex<HashMap<GroupKey, GroupCell>> {
@@ -112,12 +114,14 @@ mod imp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_group_daemon(
         engine: &ResolvedEngine,
         js_host_script: &Path,
         env_policy: &EnvPolicy,
         options: &JsRuntimeOptions,
         wire_codec: ZppCodec,
+        extra_modules: &BTreeMap<String, PathBuf>,
         host: HostSlot,
     ) -> Result<GroupDaemon, ProcLoadError> {
         let run_dir = env_policy.uds_run_dir();
@@ -140,6 +144,9 @@ mod imp {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(extra_modules_json) = serialize_extra_modules_env(extra_modules) {
+            cmd.env("ZPF_JS_EXTRA_MODULES", extra_modules_json);
+        }
 
         match engine.kind {
             JsEngineKind::Bun => {
@@ -147,13 +154,22 @@ mod imp {
                 cmd.arg("run").arg("--no-install").arg("--no-env-file");
             }
             JsEngineKind::Deno => {
-                let sdk_index = std::fs::canonicalize(sdk_root.join("src/index.mjs"))
-                    .unwrap_or_else(|_| sdk_root.join("src/index.mjs"));
-                let import_map = serde_json::json!({
-                    "imports": {
-                        "@zpf/plugin-sdk": format!("file://{}", sdk_index.display()),
+                let sdk_index = canonical_or_self(&sdk_root.join("src/index.mjs"));
+                let mut imports = serde_json::Map::new();
+                imports.insert(
+                    "@zpf/plugin-sdk".to_string(),
+                    serde_json::Value::String(path_to_file_url(&sdk_index)),
+                );
+                for (specifier, entry) in extra_modules {
+                    if specifier != "@zpf/plugin-sdk" {
+                        let canon_entry = canonical_or_self(entry);
+                        imports.insert(
+                            specifier.clone(),
+                            serde_json::Value::String(path_to_file_url(&canon_entry)),
+                        );
                     }
-                });
+                }
+                let import_map = serde_json::json!({ "imports": imports });
                 // 注意：共享进程组内多个插件的数据目录通常位于同一父目录下，此处以 plugin_data.parent()
                 // 作为同组共享可写目录边界，因此仅限显式配置 host_group 的互信插件合池使用。
                 let plugin_data = env_policy.plugin_data();
@@ -173,7 +189,7 @@ mod imp {
                     .arg(format!("--v8-flags=--max-old-space-size={mem_mib}"))
                     .arg("--allow-read")
                     .arg(format!("--allow-write={allow_write}"))
-                    .arg("--allow-env=ZPF_ZPP_CODEC,ZPF_JS_NET_ALLOW");
+                    .arg("--allow-env=ZPF_ZPP_CODEC,ZPF_JS_NET_ALLOW,ZPF_JS_EXTRA_MODULES");
                 if !env_policy.net().is_empty() {
                     cmd.arg(format!("--allow-net={}", env_policy.net().join(",")));
                 }
@@ -249,17 +265,23 @@ mod imp {
         env_policy: &EnvPolicy,
         options: &JsRuntimeOptions,
         wire_codec: ZppCodec,
+        extra_modules: &BTreeMap<String, PathBuf>,
         host: HostSlot,
     ) -> Result<SpawnStrategy, ProcLoadError> {
         let run_dir = env_policy.uds_run_dir();
         let mut sorted_net: Vec<String> = env_policy.net().to_vec();
         sorted_net.sort();
         sorted_net.dedup();
+        let sorted_extra_modules: Vec<(String, PathBuf)> = extra_modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let key = (
             run_dir.clone(),
             effective_group.to_owned(),
             engine.kind.as_str().to_string(),
             sorted_net,
+            sorted_extra_modules,
         );
         let cell = cell_for(&key);
 
@@ -278,6 +300,7 @@ mod imp {
                 env_policy,
                 options,
                 wire_codec,
+                extra_modules,
                 host,
             )
             .await?;
@@ -440,6 +463,7 @@ pub async fn mount_in_group(
     _env_policy: &zpf_loader_proc::env_policy::EnvPolicy,
     _options: &crate::options::JsRuntimeOptions,
     _wire_codec: zpf_zpp::ZppCodec,
+    _extra_modules: &std::collections::BTreeMap<String, std::path::PathBuf>,
     _host: zpf_loader_proc::host_bridge::HostSlot,
 ) -> Result<zpf_loader_proc::adapter::SpawnStrategy, zpf_loader_proc::options::ProcLoadError> {
     Err(zpf_loader_proc::options::ProcLoadError::new(

@@ -1,6 +1,6 @@
 //! 将生效权限映射为 Deno `--allow-*`、Node 22+ `--permission` 与 Bun 启动参数（03 章第 5.3–5.4 节）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,25 @@ pub fn infer_plugin_package_root(entry_path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// 推导额外虚拟模块入口所属的只读包根目录：
+/// 若 `entry_path` 父目录名为 `src` / `dist` / `lib` / `bin` 且祖父目录存在 `package.json`，返回祖父目录；
+/// 否则返回 `entry_path` 所在父目录。
+pub fn infer_module_package_root(entry_path: &Path) -> PathBuf {
+    let parent = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    let is_sub_layout = matches!(
+        parent.file_name().and_then(|s| s.to_str()),
+        Some("src" | "dist" | "lib" | "bin")
+    );
+    if is_sub_layout {
+        if let Some(grandparent) = parent.parent() {
+            if grandparent.join("package.json").is_file() {
+                return grandparent.to_path_buf();
+            }
+        }
+    }
+    parent.to_path_buf()
+}
+
 /// 定位 `@zpf/plugin-sdk` 根目录（`zpf-js-host.mjs` 位于 `<sdk_root>/bin/zpf-js-host.mjs`）。
 pub fn infer_sdk_root(js_host_script: &Path) -> PathBuf {
     js_host_script
@@ -51,7 +70,7 @@ pub fn infer_sdk_root(js_host_script: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-fn path_to_file_url(path: &Path) -> String {
+pub(crate) fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with('/') {
         format!("file://{raw}")
@@ -60,8 +79,26 @@ fn path_to_file_url(path: &Path) -> String {
     }
 }
 
-fn canonical_or_self(path: &Path) -> PathBuf {
+pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 将 `extra_modules` 序列化为规范化 JSON 文本（供 `ZPF_JS_EXTRA_MODULES` 环境变量透传）。
+pub(crate) fn serialize_extra_modules_env(
+    extra_modules: &BTreeMap<String, PathBuf>,
+) -> Option<String> {
+    if extra_modules.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::with_capacity(extra_modules.len());
+    for (specifier, path) in extra_modules {
+        let canon = canonical_or_self(path);
+        map.insert(
+            specifier.clone(),
+            serde_json::Value::String(canon.to_string_lossy().into_owned()),
+        );
+    }
+    serde_json::to_string(&serde_json::Value::Object(map)).ok()
 }
 
 fn collect_unique_paths(items: impl IntoIterator<Item = PathBuf>) -> Vec<String> {
@@ -80,6 +117,7 @@ fn collect_unique_paths(items: impl IntoIterator<Item = PathBuf>) -> Vec<String>
 }
 
 /// 为单插件子进程构造引擎参数列表与额外受控环境变量。
+#[allow(clippy::too_many_arguments)]
 pub fn build_single_plugin_args(
     engine: &ResolvedEngine,
     js_host_script: &Path,
@@ -88,6 +126,7 @@ pub fn build_single_plugin_args(
     env_policy: &EnvPolicy,
     options: &JsRuntimeOptions,
     wire_codec: ZppCodec,
+    extra_modules: &BTreeMap<String, PathBuf>,
 ) -> (Vec<OsString>, Vec<(String, OsString)>) {
     let pkg_root = infer_plugin_package_root(entry_path);
     let sdk_root = infer_sdk_root(js_host_script);
@@ -100,6 +139,10 @@ pub fn build_single_plugin_args(
         env_policy.plugin_data().to_path_buf(),
         engine.binary.clone(),
     ];
+    for mod_entry in extra_modules.values() {
+        read_paths.push(mod_entry.clone());
+        read_paths.push(infer_module_package_root(mod_entry));
+    }
     if node_modules_dir.is_dir() {
         read_paths.push(node_modules_dir);
     }
@@ -129,6 +172,12 @@ pub fn build_single_plugin_args(
         "ZPF_ZPP_CODEC".to_string(),
         OsString::from(wire_codec.as_str()),
     )];
+    if let Some(extra_modules_json) = serialize_extra_modules_env(extra_modules) {
+        extra_env.push((
+            "ZPF_JS_EXTRA_MODULES".to_string(),
+            OsString::from(extra_modules_json),
+        ));
+    }
 
     match engine.kind {
         JsEngineKind::Bun => {
@@ -150,11 +199,21 @@ pub fn build_single_plugin_args(
             args.push(OsString::from("--no-prompt"));
             args.push(OsString::from("--cached-only"));
             let sdk_index = canonical_or_self(&sdk_root.join("src/index.mjs"));
-            let import_map = serde_json::json!({
-                "imports": {
-                    "@zpf/plugin-sdk": path_to_file_url(&sdk_index),
+            let mut imports = serde_json::Map::new();
+            imports.insert(
+                "@zpf/plugin-sdk".to_string(),
+                serde_json::Value::String(path_to_file_url(&sdk_index)),
+            );
+            for (specifier, entry) in extra_modules {
+                if specifier != "@zpf/plugin-sdk" {
+                    let canon_entry = canonical_or_self(entry);
+                    imports.insert(
+                        specifier.clone(),
+                        serde_json::Value::String(path_to_file_url(&canon_entry)),
+                    );
                 }
-            });
+            }
+            let import_map = serde_json::json!({ "imports": imports });
             args.push(OsString::from(format!(
                 "--import-map=data:application/json,{import_map}"
             )));
@@ -183,7 +242,11 @@ pub fn build_single_plugin_args(
                     env_policy.net().join(",")
                 )));
             }
-            let mut env_keys = vec!["ZPF_ZPP_CODEC".to_string(), "ZPF_JS_NET_ALLOW".to_string()];
+            let mut env_keys = vec![
+                "ZPF_ZPP_CODEC".to_string(),
+                "ZPF_JS_NET_ALLOW".to_string(),
+                "ZPF_JS_EXTRA_MODULES".to_string(),
+            ];
             env_keys.extend_from_slice(env_policy.allowed_env_keys());
             args.push(OsString::from(format!(
                 "--allow-env={}",
@@ -267,6 +330,7 @@ mod tests {
             binary: PathBuf::from("/usr/bin/deno"),
             version: Version::new(2, 1, 0),
         };
+        let empty_modules = BTreeMap::new();
         let (deno_args, _) = build_single_plugin_args(
             &deno_engine,
             Path::new("/sdk/bin/zpf-js-host.mjs"),
@@ -275,6 +339,7 @@ mod tests {
             &policy,
             &opts,
             ZppCodec::Msgpack,
+            &empty_modules,
         );
         let deno_strs: Vec<String> = deno_args
             .iter()
@@ -299,6 +364,7 @@ mod tests {
             &policy,
             &opts,
             ZppCodec::Msgpack,
+            &empty_modules,
         );
         let node_strs: Vec<String> = node_args
             .iter()
@@ -380,6 +446,7 @@ mod tests {
             ""
         );
 
+        let empty_modules = BTreeMap::new();
         let bun_engine = ResolvedEngine {
             kind: JsEngineKind::Bun,
             binary: PathBuf::from("/usr/local/bin/bun"),
@@ -393,6 +460,7 @@ mod tests {
             &low_policy,
             &opts,
             ZppCodec::Msgpack,
+            &empty_modules,
         );
         let strs: Vec<String> = bun_args
             .iter()
@@ -418,6 +486,7 @@ mod tests {
             &low_policy,
             &opts,
             ZppCodec::Msgpack,
+            &empty_modules,
         );
         let deno_strs: Vec<String> = deno_args
             .iter()
@@ -442,6 +511,7 @@ mod tests {
             &low_policy,
             &opts,
             ZppCodec::Msgpack,
+            &empty_modules,
         );
         let node_strs: Vec<String> = node_args
             .iter()
@@ -472,6 +542,7 @@ mod tests {
             binary: PathBuf::from("/usr/bin/deno"),
             version: Version::new(2, 1, 0),
         };
+        let empty_modules = BTreeMap::new();
         let (deno_args, _) = build_single_plugin_args(
             &deno_engine,
             Path::new("/sdk/bin/zpf-js-host.mjs"),
@@ -480,6 +551,7 @@ mod tests {
             &policy,
             &opts,
             ZppCodec::Msgpack,
+            &empty_modules,
         );
         let deno_strs: Vec<String> = deno_args
             .iter()
@@ -497,5 +569,141 @@ mod tests {
             .into_owned();
         assert!(entries.contains(&link_str.as_str()));
         assert!(entries.contains(&real_str.as_str()));
+    }
+
+    #[test]
+    fn infers_module_package_root_and_injects_extra_modules_for_all_engines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_root = tmp.path().join("zeroflow-plugin-sdk");
+        let src_dir = pkg_root.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(pkg_root.join("package.json"), r#"{"name":"@zeroflow/plugin-sdk"}"#)
+            .unwrap();
+        let sdk_entry = src_dir.join("index.mjs");
+        std::fs::write(&sdk_entry, "export const x = 1;\n").unwrap();
+        let canon_entry = std::fs::canonicalize(&sdk_entry).unwrap();
+        let canon_pkg_root = std::fs::canonicalize(&pkg_root).unwrap();
+
+        // src/ 下且祖父目录含 package.json 时应推导为包根
+        assert_eq!(infer_module_package_root(&canon_entry), canon_pkg_root);
+
+        // 无 package.json 的独立脚本目录应退回父目录
+        let standalone_dir = tmp.path().join("standalone/src");
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+        let standalone_entry = standalone_dir.join("mod.mjs");
+        std::fs::write(&standalone_entry, "export default 1;\n").unwrap();
+        assert_eq!(infer_module_package_root(&standalone_entry), standalone_dir);
+
+        let plugin_entry = tmp.path().join("plug/index.mjs");
+        std::fs::create_dir_all(plugin_entry.parent().unwrap()).unwrap();
+        std::fs::write(&plugin_entry, "export default {};\n").unwrap();
+        let policy = EnvPolicy::from_permissions(b"", &plugin_entry).unwrap();
+        let opts = JsRuntimeOptions::default();
+
+        let mut extra_modules = std::collections::BTreeMap::new();
+        extra_modules.insert("@zeroflow/plugin-sdk".to_string(), canon_entry.clone());
+
+        // 1. Node：--allow-fs-read 包含入口与包根，extra_env 注入 ZPF_JS_EXTRA_MODULES
+        let node_engine = ResolvedEngine {
+            kind: JsEngineKind::Node,
+            binary: PathBuf::from("/usr/bin/node"),
+            version: Version::new(23, 11, 0),
+        };
+        let (node_args, node_env) = build_single_plugin_args(
+            &node_engine,
+            Path::new("/sdk/bin/zpf-js-host.mjs"),
+            &plugin_entry,
+            "test.js@1.0.0#local",
+            &policy,
+            &opts,
+            ZppCodec::Msgpack,
+            &extra_modules,
+        );
+        let node_strs: Vec<String> = node_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(node_strs
+            .iter()
+            .any(|s| s == &format!("--allow-fs-read={}", canon_entry.display())));
+        assert!(node_strs
+            .iter()
+            .any(|s| s == &format!("--allow-fs-read={}", canon_pkg_root.display())));
+        let node_extra_env = node_env
+            .iter()
+            .find(|(k, _)| k == "ZPF_JS_EXTRA_MODULES")
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .expect("Node 应注入 ZPF_JS_EXTRA_MODULES");
+        let parsed_env: serde_json::Value = serde_json::from_str(&node_extra_env).unwrap();
+        assert_eq!(
+            parsed_env["@zeroflow/plugin-sdk"],
+            serde_json::json!(canon_entry.to_string_lossy())
+        );
+
+        // 2. Deno：--import-map 含 @zpf/plugin-sdk 与 @zeroflow/plugin-sdk，--allow-read 含包根，--allow-env 含 ZPF_JS_EXTRA_MODULES
+        let deno_engine = ResolvedEngine {
+            kind: JsEngineKind::Deno,
+            binary: PathBuf::from("/usr/bin/deno"),
+            version: Version::new(2, 1, 0),
+        };
+        let (deno_args, deno_env) = build_single_plugin_args(
+            &deno_engine,
+            Path::new("/sdk/bin/zpf-js-host.mjs"),
+            &plugin_entry,
+            "test.js@1.0.0#local",
+            &policy,
+            &opts,
+            ZppCodec::Msgpack,
+            &extra_modules,
+        );
+        let deno_strs: Vec<String> = deno_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let import_map_raw = deno_strs
+            .iter()
+            .find_map(|s| s.strip_prefix("--import-map=data:application/json,"))
+            .expect("Deno 应包含 --import-map");
+        let import_map: serde_json::Value = serde_json::from_str(import_map_raw).unwrap();
+        assert!(import_map["imports"]["@zpf/plugin-sdk"].is_string());
+        assert_eq!(
+            import_map["imports"]["@zeroflow/plugin-sdk"],
+            serde_json::json!(path_to_file_url(&canon_entry))
+        );
+        let deno_allow_read = deno_strs
+            .iter()
+            .find_map(|s| s.strip_prefix("--allow-read="))
+            .expect("Deno 应包含 --allow-read");
+        assert!(deno_allow_read
+            .split(',')
+            .any(|p| p == canon_pkg_root.to_string_lossy()));
+        let deno_allow_env = deno_strs
+            .iter()
+            .find_map(|s| s.strip_prefix("--allow-env="))
+            .expect("Deno 应包含 --allow-env");
+        assert!(deno_allow_env
+            .split(',')
+            .any(|k| k == "ZPF_JS_EXTRA_MODULES"));
+        assert!(deno_env
+            .iter()
+            .any(|(k, _)| k == "ZPF_JS_EXTRA_MODULES"));
+
+        // 3. Bun：同样注入 ZPF_JS_EXTRA_MODULES
+        let bun_engine = ResolvedEngine {
+            kind: JsEngineKind::Bun,
+            binary: PathBuf::from("/usr/local/bin/bun"),
+            version: Version::new(1, 3, 6),
+        };
+        let (_, bun_env) = build_single_plugin_args(
+            &bun_engine,
+            Path::new("/sdk/bin/zpf-js-host.mjs"),
+            &plugin_entry,
+            "test.js@1.0.0#local",
+            &policy,
+            &opts,
+            ZppCodec::Msgpack,
+            &extra_modules,
+        );
+        assert!(bun_env.iter().any(|(k, _)| k == "ZPF_JS_EXTRA_MODULES"));
     }
 }

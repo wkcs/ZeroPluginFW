@@ -1,5 +1,6 @@
 //! `zpf.loader.js` 加载器配置与 `[runtime.js]` 插件选项解析校验。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,6 +29,9 @@ pub struct JsLoaderConfig {
     /// 是否强制处于生产环境（生产环境下拒绝开启 `--inspect`）。
     #[serde(default)]
     pub production: bool,
+    /// 宿主受控注入的额外虚拟 ESM 模块映射（模块名 -> 本地入口文件路径，例如 `"@zeroflow/plugin-sdk" -> ".../src/index.mjs"`）。
+    #[serde(default)]
+    pub extra_modules: BTreeMap<String, PathBuf>,
 }
 
 impl JsLoaderConfig {
@@ -38,6 +42,157 @@ impl JsLoaderConfig {
         let text = std::str::from_utf8(raw).map_err(|_| "加载器配置不是合法 UTF-8".to_string())?;
         toml::from_str(text).map_err(|e| format!("解析 zpf.loader.js 配置失败: {e}"))
     }
+}
+
+fn is_valid_package_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if seg.contains("..") {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn validate_extra_module_specifier(specifier: &str) -> Result<(), String> {
+    if specifier.is_empty()
+        || specifier.trim() != specifier
+        || specifier.chars().any(char::is_whitespace)
+        || specifier.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "extra_modules 模块名 `{specifier}` 不能为空或包含空白/控制字符"
+        ));
+    }
+    if specifier == "@zpf/plugin-sdk" || specifier.starts_with("@zpf/plugin-sdk/") {
+        return Err("extra_modules 禁止覆写受保护底座模块 `@zpf/plugin-sdk`".to_string());
+    }
+    if matches!(specifier, "__proto__" | "constructor" | "prototype") {
+        return Err(format!(
+            "extra_modules 模块名 `{specifier}` 命中受保护 JS 属性名，已拒绝"
+        ));
+    }
+    if specifier.starts_with('.')
+        || specifier.starts_with('/')
+        || specifier.starts_with("file:")
+        || specifier.starts_with("http:")
+        || specifier.starts_with("https:")
+        || specifier.starts_with("node:")
+        || specifier.contains(':')
+        || specifier.contains('\\')
+    {
+        return Err(format!(
+            "extra_modules 模块名 `{specifier}` 非法（仅允许合法裸包名或 @scope/name）"
+        ));
+    }
+    if let Some(rest) = specifier.strip_prefix('@') {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 2
+            || !is_valid_package_segment(parts[0])
+            || !is_valid_package_segment(parts[1])
+        {
+            return Err(format!(
+                "extra_modules 模块名 `{specifier}` 不是合法的 @scope/name 格式"
+            ));
+        }
+        return Ok(());
+    }
+    if specifier.contains('@') || specifier.contains('/') || !is_valid_package_segment(specifier) {
+        return Err(format!(
+            "extra_modules 模块名 `{specifier}` 不是合法的裸包名"
+        ));
+    }
+    Ok(())
+}
+
+/// 归并环境变量 `ZPF_JS_EXTRA_MODULES` 与加载器配置 `loader_cfg.extra_modules`，并对模块名与文件路径执行 fail-closed 强校验。
+pub fn resolve_extra_modules(
+    loader_cfg: &JsLoaderConfig,
+) -> Result<BTreeMap<String, PathBuf>, ProcLoadError> {
+    match std::env::var("ZPF_JS_EXTRA_MODULES") {
+        Ok(raw) => resolve_extra_modules_with_env(loader_cfg, Some(&raw)),
+        Err(std::env::VarError::NotPresent) => resolve_extra_modules_with_env(loader_cfg, None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ProcLoadError::new(
+            status::INVALID_ARGUMENT,
+            "环境变量 ZPF_JS_EXTRA_MODULES 不是合法 UTF-8",
+        )),
+    }
+}
+
+pub(crate) fn resolve_extra_modules_with_env(
+    loader_cfg: &JsLoaderConfig,
+    env_raw: Option<&str>,
+) -> Result<BTreeMap<String, PathBuf>, ProcLoadError> {
+    let mut merged: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    if let Some(raw) = env_raw {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    format!("解析环境变量 ZPF_JS_EXTRA_MODULES JSON 失败: {e}"),
+                )
+            })?;
+            let Some(obj) = parsed.as_object() else {
+                return Err(ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    "环境变量 ZPF_JS_EXTRA_MODULES 必须是 JSON 对象",
+                ));
+            };
+            for (k, v) in obj {
+                let Some(path_str) = v.as_str() else {
+                    return Err(ProcLoadError::new(
+                        status::INVALID_ARGUMENT,
+                        format!("环境变量 ZPF_JS_EXTRA_MODULES 键 `{k}` 的路径值必须是字符串"),
+                    ));
+                };
+                merged.insert(k.clone(), PathBuf::from(path_str));
+            }
+        }
+    }
+
+    // loader_cfg 同名键优先覆盖环境变量
+    for (k, v) in &loader_cfg.extra_modules {
+        merged.insert(k.clone(), v.clone());
+    }
+
+    let mut resolved = BTreeMap::new();
+    for (specifier, raw_path) in merged {
+        validate_extra_module_specifier(&specifier)
+            .map_err(|msg| ProcLoadError::new(status::INVALID_ARGUMENT, msg))?;
+        if raw_path.as_os_str().is_empty() {
+            return Err(ProcLoadError::new(
+                status::INVALID_ARGUMENT,
+                format!("extra_modules 模块 `{specifier}` 的入口文件路径不能为空"),
+            ));
+        }
+        let canon = std::fs::canonicalize(&raw_path).map_err(|e| {
+            ProcLoadError::new(
+                status::INVALID_ARGUMENT,
+                format!(
+                    "extra_modules 模块 `{specifier}` 入口文件 `{}` 不存在或无法规范化: {e}",
+                    raw_path.display()
+                ),
+            )
+        })?;
+        if !canon.is_file() {
+            return Err(ProcLoadError::new(
+                status::INVALID_ARGUMENT,
+                format!(
+                    "extra_modules 模块 `{specifier}` 入口路径 `{}` 必须是普通文件",
+                    canon.display()
+                ),
+            ));
+        }
+        resolved.insert(specifier, canon);
+    }
+
+    Ok(resolved)
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,5 +439,105 @@ mod tests {
         assert_eq!(cfg.bun_bin, Some(PathBuf::from("/usr/local/bin/bun")));
         let opts = JsRuntimeOptions::default();
         assert_eq!(opts.engines, vec!["deno>=2", "node>=22", "bun>=1"]);
+    }
+
+    #[test]
+    fn parses_and_validates_extra_modules_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sdk_dir = tmp.path().join("sdk/src");
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+        let sdk_entry = sdk_dir.join("index.mjs");
+        std::fs::write(&sdk_entry, "export const ok = true;\n").unwrap();
+        let env_entry = tmp.path().join("env_mod.mjs");
+        std::fs::write(&env_entry, "export const fromEnv = true;\n").unwrap();
+        let override_entry = tmp.path().join("override_mod.mjs");
+        std::fs::write(&override_entry, "export const fromCfg = true;\n").unwrap();
+
+        let toml_cfg = format!(
+            "[extra_modules]\n\"@zeroflow/plugin-sdk\" = {:?}\n\"shared-mod\" = {:?}\n",
+            sdk_entry.to_string_lossy(),
+            override_entry.to_string_lossy()
+        );
+        let cfg = JsLoaderConfig::parse(toml_cfg.as_bytes()).unwrap();
+        assert_eq!(cfg.extra_modules.len(), 2);
+
+        let env_json = serde_json::json!({
+            "env-only": env_entry.to_string_lossy(),
+            "shared-mod": env_entry.to_string_lossy(),
+        })
+        .to_string();
+
+        let resolved = resolve_extra_modules_with_env(&cfg, Some(&env_json)).unwrap();
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(
+            resolved.get("@zeroflow/plugin-sdk"),
+            Some(&std::fs::canonicalize(&sdk_entry).unwrap())
+        );
+        assert_eq!(
+            resolved.get("env-only"),
+            Some(&std::fs::canonicalize(&env_entry).unwrap())
+        );
+        // loader_cfg 同名键优先覆盖环境变量
+        assert_eq!(
+            resolved.get("shared-mod"),
+            Some(&std::fs::canonicalize(&override_entry).unwrap())
+        );
+
+        // 非法环境变量 JSON 必须拒绝
+        let err = resolve_extra_modules_with_env(&JsLoaderConfig::default(), Some("{not-json"))
+            .unwrap_err();
+        assert_eq!(err.status, status::INVALID_ARGUMENT);
+
+        // 禁止覆写 @zpf/plugin-sdk 与非法 specifier
+        for bad_spec in [
+            "",
+            " ",
+            "foo bar",
+            "foo\nbar",
+            "@zpf/plugin-sdk",
+            "@zpf/plugin-sdk/sub",
+            "./local.mjs",
+            "../escape.mjs",
+            "/abs/path.mjs",
+            "file:///tmp/a.mjs",
+            "http://example.com/a.mjs",
+            "https://example.com/a.mjs",
+            "node:fs",
+            "__proto__",
+            "constructor",
+            "prototype",
+            "@scope",
+            "@scope/",
+            "@scope/a/b",
+            "a..b",
+        ] {
+            let mut bad_cfg = JsLoaderConfig::default();
+            bad_cfg
+                .extra_modules
+                .insert(bad_spec.to_string(), sdk_entry.clone());
+            let err = resolve_extra_modules_with_env(&bad_cfg, None).unwrap_err();
+            assert_eq!(
+                err.status,
+                status::INVALID_ARGUMENT,
+                "应拒绝非法 specifier: {bad_spec:?}"
+            );
+        }
+
+        // 不存在的文件必须 fail-closed 拒绝
+        let mut missing_cfg = JsLoaderConfig::default();
+        missing_cfg.extra_modules.insert(
+            "@zeroflow/missing".to_string(),
+            tmp.path().join("does_not_exist.mjs"),
+        );
+        let err = resolve_extra_modules_with_env(&missing_cfg, None).unwrap_err();
+        assert_eq!(err.status, status::INVALID_ARGUMENT);
+
+        // 目录而非普通文件必须 fail-closed 拒绝
+        let mut dir_cfg = JsLoaderConfig::default();
+        dir_cfg
+            .extra_modules
+            .insert("@zeroflow/is-dir".to_string(), sdk_dir.clone());
+        let err = resolve_extra_modules_with_env(&dir_cfg, None).unwrap_err();
+        assert_eq!(err.status, status::INVALID_ARGUMENT);
     }
 }

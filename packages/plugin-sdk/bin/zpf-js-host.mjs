@@ -19,31 +19,134 @@ import * as sdkNamespace from "../src/index.mjs";
 const { runPluginSession, ZpfError } = sdkNamespace;
 
 const SDK_ENTRY_URL = new URL("../src/index.mjs", import.meta.url).href;
-if (typeof Module.registerHooks === "function") {
-  Module.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === "@zpf/plugin-sdk") {
-        return { url: SDK_ENTRY_URL, shortCircuit: true };
+
+function isValidExtraModuleSpecifier(spec) {
+  if (typeof spec !== "string" || spec.length === 0 || spec.trim() !== spec) {
+    return false;
+  }
+  if (spec === "@zpf/plugin-sdk" || spec.startsWith("@zpf/plugin-sdk/")) {
+    return false;
+  }
+  if (spec === "__proto__" || spec === "constructor" || spec === "prototype") {
+    return false;
+  }
+  if (
+    spec.startsWith(".") ||
+    spec.startsWith("/") ||
+    spec.startsWith("file:") ||
+    spec.startsWith("http:") ||
+    spec.startsWith("https:") ||
+    spec.startsWith("node:")
+  ) {
+    return false;
+  }
+  return (
+    /^(?:@[A-Za-z0-9][A-Za-z0-9._-]*\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/.test(spec) &&
+    !spec.includes("..")
+  );
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 解析宿主受控注入的 `ZPF_JS_EXTRA_MODULES` 映射为安全 `Map<specifier, { filePath, fileUrl }>`（防原型污染）。
+ */
+function parseExtraModules(raw) {
+  const map = new Map();
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return map;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw ZpfError.invalidArgument(
+      `解析 ZPF_JS_EXTRA_MODULES 失败: ${err?.message ?? String(err)}`,
+    );
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    (Object.getPrototypeOf(parsed) !== Object.prototype &&
+      Object.getPrototypeOf(parsed) !== null)
+  ) {
+    throw ZpfError.invalidArgument("ZPF_JS_EXTRA_MODULES 必须是纯 JSON 对象");
+  }
+  for (const [specifier, rawPath] of Object.entries(parsed)) {
+    if (!isValidExtraModuleSpecifier(specifier)) {
+      continue;
+    }
+    if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+      continue;
+    }
+    const filePath = path.resolve(rawPath);
+    const fileUrl = pathToFileURL(filePath).href;
+    map.set(specifier, { filePath, fileUrl });
+  }
+  return map;
+}
+
+async function initModuleResolvers() {
+  const extraModules = parseExtraModules(process.env.ZPF_JS_EXTRA_MODULES);
+
+  if (typeof Module.registerHooks === "function") {
+    Module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === "@zpf/plugin-sdk") {
+          return { url: SDK_ENTRY_URL, shortCircuit: true };
+        }
+        const extra = extraModules.get(specifier);
+        if (extra) {
+          return { url: extra.fileUrl, shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+  } else if (typeof globalThis.Bun?.plugin === "function") {
+    // Bun 1.3+ 动态 import() 下 onResolve 无法拦截裸包名（会触发自动安装扫描），优先使用 build.module 注册虚拟模块
+    const sdkEntryPath = fileURLToPath(SDK_ENTRY_URL);
+    globalThis.Bun.plugin({
+      name: "zpf-plugin-sdk-resolver",
+      setup(build) {
+        if (typeof build.module === "function") {
+          build.module("@zpf/plugin-sdk", () => ({
+            exports: sdkNamespace,
+            loader: "object",
+          }));
+        } else {
+          build.onResolve({ filter: /^@zpf\/plugin-sdk$/ }, () => ({ path: sdkEntryPath }));
+        }
+      },
+    });
+
+    if (extraModules.size > 0) {
+      // 先在 @zpf/plugin-sdk 注册就绪后异步预加载宿主注入模块，再以同步 object loader 暴露给插件，避免 Bun 同步加载时机问题
+      const loadedExtras = new Map();
+      for (const [specifier, entry] of extraModules.entries()) {
+        const ns = await import(entry.fileUrl);
+        loadedExtras.set(specifier, { entry, ns });
       }
-      return nextResolve(specifier, context);
-    },
-  });
-} else if (typeof globalThis.Bun?.plugin === "function") {
-  // Bun 1.3+ 动态 import() 下 onResolve 无法拦截裸包名（会触发自动安装扫描），优先使用 build.module 注册虚拟模块
-  const sdkEntryPath = fileURLToPath(SDK_ENTRY_URL);
-  globalThis.Bun.plugin({
-    name: "zpf-plugin-sdk-resolver",
-    setup(build) {
-      if (typeof build.module === "function") {
-        build.module("@zpf/plugin-sdk", () => ({
-          exports: sdkNamespace,
-          loader: "object",
-        }));
-      } else {
-        build.onResolve({ filter: /^@zpf\/plugin-sdk$/ }, () => ({ path: sdkEntryPath }));
-      }
-    },
-  });
+      globalThis.Bun.plugin({
+        name: "zpf-extra-modules-resolver",
+        setup(build) {
+          for (const [specifier, { entry, ns }] of loadedExtras.entries()) {
+            if (typeof build.module === "function") {
+              build.module(specifier, () => ({
+                exports: ns,
+                loader: "object",
+              }));
+            } else {
+              const filter = new RegExp(`^${escapeRegExp(specifier)}$`);
+              build.onResolve({ filter }, () => ({ path: entry.filePath }));
+            }
+          }
+        },
+      });
+    }
+  }
 }
 
 function parseArgs(argv) {
@@ -249,6 +352,7 @@ async function runHostGroupDaemon({ groupControl, codec }) {
 }
 
 async function main() {
+  await initModuleResolvers();
   const args = parseArgs(process.argv.slice(2));
   installFetchGuard(args.netAllowRaw);
 

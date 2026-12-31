@@ -23,7 +23,7 @@ use zpf_sdk::prelude::*;
 use zpf_zpp::ZppCodec;
 
 use crate::engine::{resolve_js_engine, resolve_js_host_script, JsEngineKind};
-use crate::options::{JsLoaderConfig, JsRuntimeOptions};
+use crate::options::{resolve_extra_modules, JsLoaderConfig, JsRuntimeOptions};
 use crate::sandbox_args::{build_single_plugin_args, resolve_effective_host_group};
 
 pub use zpf_loader_proc::{child_pid_for_data_dir, child_pid_for_plugin};
@@ -85,6 +85,7 @@ async fn open_js_instance(
     host: HostSlot,
 ) -> std::result::Result<ProcAdapter, ProcLoadError> {
     let js_opts = JsRuntimeOptions::parse(options_raw, loader_cfg)?;
+    let extra_modules = resolve_extra_modules(loader_cfg)?;
     let env_policy = EnvPolicy::from_permissions(permissions, entry_path)?;
     let engine = resolve_js_engine(&js_opts.engines, loader_cfg)?;
     let js_host_script = resolve_js_host_script(loader_cfg)?;
@@ -127,6 +128,7 @@ async fn open_js_instance(
             &env_policy,
             &js_opts,
             wire_codec,
+            &extra_modules,
             host,
         )
         .await?
@@ -139,6 +141,7 @@ async fn open_js_instance(
             &env_policy,
             &js_opts,
             wire_codec,
+            &extra_modules,
         );
         SpawnStrategy::Command(CustomCommandSpec {
             program: engine.binary,
