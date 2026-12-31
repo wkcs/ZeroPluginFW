@@ -4,6 +4,7 @@ pub mod archive;
 pub mod error;
 pub mod http;
 pub mod lockfile;
+pub mod source_cargo;
 pub mod source_npm;
 pub mod spec;
 pub mod staging;

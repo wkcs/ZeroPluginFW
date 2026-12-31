@@ -1,0 +1,1096 @@
+//! `cargo:` / `cargo+<registry>:` 来源安装器：Sparse Index 解析、预编译制品优先与受控源码构建门禁。
+
+use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use semver::{Version, VersionReq};
+use tokio::io::AsyncReadExt;
+use zpf_kernel::boot::HOST_TARGET;
+use zpf_kernel::ids::PluginOrigin;
+use zpf_kernel::manifest::LoaderKind;
+use zpf_kernel::manifest_loader::{load_manifest_from_dir, LoadedManifest, ManifestLoadOptions};
+use zpf_kernel::security::SecurityPolicy;
+use zpf_pack::{
+    verify_and_unpack_zpk, RuntimeTrustContext, TrustLevel as PackTrustLevel, TrustStore,
+    UnpackLimits,
+};
+
+use crate::archive::{unpack_tar_gz_safe, verify_sha256_hex, ArchiveLimits};
+use crate::error::{InstallError, Result};
+use crate::http::HttpClient;
+
+/// 源码构建子进程超时上限（600 秒）。
+const CARGO_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
+/// 源码构建子进程 stderr 缓冲上限（64 KiB），防止异常输出导致 OOM。
+const MAX_CARGO_STDERR_BYTES: usize = 64 * 1024;
+/// 源码目录内禁止携带的 Cargo 配置文件（避免篡改 `rustc-wrapper` 或 registry）。
+const FORBIDDEN_CARGO_CONFIGS: &[&str] = &[".cargo/config", ".cargo/config.toml"];
+
+/// 单个 Cargo Registry 的 Sparse Index 与 `.crate` 下载端点配置。
+#[derive(Debug, Clone)]
+pub struct CargoRegistryEndpoints {
+    pub index_base: String,
+    pub dl_base: String,
+}
+
+/// `cargo:` 来源安装配置。
+#[derive(Debug, Clone)]
+pub struct CargoSourceConfig {
+    pub default_registry: CargoRegistryEndpoints,
+    pub named_registries: BTreeMap<String, CargoRegistryEndpoints>,
+    pub host_target: String,
+    pub allow_local_build_exec: bool,
+}
+
+impl Default for CargoSourceConfig {
+    fn default() -> Self {
+        Self {
+            default_registry: CargoRegistryEndpoints {
+                index_base: "https://index.crates.io".into(),
+                dl_base: "https://static.crates.io/crates".into(),
+            },
+            named_registries: BTreeMap::new(),
+            host_target: HOST_TARGET.to_string(),
+            allow_local_build_exec: true,
+        }
+    }
+}
+
+/// Cargo 源码目录的编译期代码执行风险扫描结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CargoBuildRisk {
+    pub has_build_rs: bool,
+    pub has_custom_build_field: bool,
+    pub has_proc_macro: bool,
+}
+
+impl CargoBuildRisk {
+    pub fn reasons(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.has_build_rs {
+            out.push("存在 build.rs 编译期脚本".into());
+        }
+        if self.has_custom_build_field {
+            out.push("Cargo.toml 声明了 [package].build".into());
+        }
+        if self.has_proc_macro {
+            out.push("crate 自身为 proc-macro 过程宏".into());
+        }
+        out
+    }
+}
+
+/// Cargo 来源拉取并暂存后的结果元数据。
+#[derive(Debug, Clone)]
+pub struct CargoFetched {
+    pub version: String,
+    pub resolved_url: String,
+    pub cksum: String,
+    pub used_prebuilt: bool,
+    pub verified_publisher: Option<String>,
+    pub manifest: LoadedManifest,
+}
+
+/// 校验可选 `:port` 段：非空、纯 ASCII 数字且为有效非零 `u16`。
+fn validate_optional_port(label: &str, raw: &str, port_str: &str) -> Result<()> {
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+    {
+        return Err(InstallError::InvalidSpec(format!(
+            "{label} 包含无效端口号: `{raw}`"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验 URL 必须为 `http://` 或 `https://`，不含空白或 Unicode 控制字符，
+/// 严格禁止 `userinfo@`、反斜杠与畸形 IPv6/端口；registry 基础端点额外禁止 `?` 与 `#`。
+fn validate_http_url(label: &str, raw: &str, allow_query_fragment: bool) -> Result<String> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(InstallError::InvalidSpec(format!(
+            "{label} 不能包含空白或 Unicode 控制字符: `{raw:?}`"
+        )));
+    }
+    let after_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .ok_or_else(|| {
+            InstallError::InvalidSpec(format!("{label} 仅支持 http:// 或 https:// URL: `{raw}`"))
+        })?;
+    if !allow_query_fragment && (raw.contains('?') || raw.contains('#')) {
+        return Err(InstallError::InvalidSpec(format!(
+            "{label} 不能包含 `?` 或 `#`: `{raw}`"
+        )));
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(InstallError::InvalidSpec(format!(
+            "{label} 不允许包含 userinfo (`@`): `{raw}`"
+        )));
+    }
+    if authority.contains('\\') {
+        return Err(InstallError::InvalidSpec(format!(
+            "{label} authority 不允许包含反斜杠: `{raw}`"
+        )));
+    }
+    if authority.starts_with('[') {
+        let Some(close_idx) = authority.find(']') else {
+            return Err(InstallError::InvalidSpec(format!(
+                "{label} IPv6 主机名缺少闭合 `]`: `{raw}`"
+            )));
+        };
+        let ip_str = &authority[1..close_idx];
+        if ip_str.parse::<Ipv6Addr>().is_err() {
+            return Err(InstallError::InvalidSpec(format!(
+                "{label} 包含无效 IPv6 主机名: `{raw}`"
+            )));
+        }
+        let rest = &authority[close_idx + 1..];
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return Err(InstallError::InvalidSpec(format!(
+                    "{label} IPv6 主机名后存在非法字符: `{raw}`"
+                )));
+            };
+            validate_optional_port(label, raw, port_str)?;
+        }
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(InstallError::InvalidSpec(format!(
+                "{label} 包含畸形方括号主机名: `{raw}`"
+            )));
+        }
+        let (host, opt_port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host.is_empty() {
+            return Err(InstallError::InvalidSpec(format!(
+                "{label} 缺少有效主机名: `{raw}`"
+            )));
+        }
+        if let Some(port_str) = opt_port {
+            validate_optional_port(label, raw, port_str)?;
+        }
+    }
+    Ok(raw.to_string())
+}
+
+/// 复用 `zpf_kernel::ids::PluginOrigin::parse` 严格校验 Cargo crate 名（前置拦截空串与首尾空白）。
+fn validate_cargo_crate_name(crate_name: &str) -> Result<()> {
+    if crate_name.is_empty() {
+        return Err(InstallError::InvalidSpec("Cargo crate 名不能为空".into()));
+    }
+    if crate_name.trim() != crate_name {
+        return Err(InstallError::InvalidSpec(format!(
+            "Cargo crate 名不能包含首尾空白: `{crate_name:?}`"
+        )));
+    }
+    PluginOrigin::parse(&format!("cargo:{crate_name}"))
+        .map(|_| ())
+        .map_err(InstallError::InvalidSpec)
+}
+
+/// 按 Cargo Sparse Index 规范计算 crate 索引相对路径（全小写）。
+pub fn sparse_index_rel_path(crate_name: &str) -> String {
+    let lower = crate_name.to_ascii_lowercase();
+    match lower.len() {
+        0 => String::new(),
+        1 => format!("1/{lower}"),
+        2 => format!("2/{lower}"),
+        3 => format!("3/{}/{lower}", &lower[..1]),
+        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+    }
+}
+
+/// 扫描 Cargo 源码目录是否存在编译期任意代码执行风险。
+pub fn inspect_cargo_build_risk(crate_dir: &Path) -> CargoBuildRisk {
+    let mut risk = CargoBuildRisk {
+        has_build_rs: crate_dir.join("build.rs").is_file(),
+        ..Default::default()
+    };
+    if let Ok(raw) = std::fs::read_to_string(crate_dir.join("Cargo.toml")) {
+        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+            if let Some(pkg) = val.get("package").and_then(toml::Value::as_table) {
+                if let Some(build) = pkg.get("build") {
+                    risk.has_custom_build_field = build.as_bool() != Some(false);
+                }
+            }
+            if val
+                .get("lib")
+                .and_then(toml::Value::as_table)
+                .and_then(|lib| lib.get("proc-macro"))
+                .and_then(toml::Value::as_bool)
+                == Some(true)
+            {
+                risk.has_proc_macro = true;
+            }
+        }
+    }
+    risk
+}
+
+/// 使用 `symlink_metadata` 拒绝源码目录内存在 `.cargo/config` 或 `.cargo/config.toml`。
+fn reject_forbidden_cargo_configs(crate_dir: &Path) -> Result<()> {
+    for rel in FORBIDDEN_CARGO_CONFIGS {
+        let cfg_path = crate_dir.join(rel);
+        if cfg_path.symlink_metadata().is_ok() {
+            return Err(InstallError::UnsafeArchive(format!(
+                "Cargo 源码目录包含禁止的配置文件 `{rel}`，已拒绝源码构建"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn select_index_version(ndjson: &str, req_raw: Option<&str>) -> Result<(Version, String)> {
+    let req = match req_raw {
+        Some(r) => VersionReq::parse(r)
+            .map_err(|e| InstallError::InvalidSpec(format!("无效 Cargo 版本范围 `{r}`: {e}")))?,
+        None => VersionReq::STAR,
+    };
+    let mut matched = Vec::new();
+    for line in ndjson.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| InstallError::Manifest(format!("解析 Cargo Sparse Index 行失败: {e}")))?;
+        if val.get("yanked").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(vers_str) = val.get("vers").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Ok(ver) = Version::parse(vers_str) else {
+            continue;
+        };
+        if !req.matches(&ver) {
+            continue;
+        }
+        let cksum = val
+            .get("cksum")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                InstallError::IntegrityMismatch(format!(
+                    "Cargo Sparse Index 版本 {ver} 缺少必需的 cksum 校验和"
+                ))
+            })?;
+        matched.push((ver, cksum.to_string()));
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    matched
+        .pop()
+        .ok_or_else(|| InstallError::NotFound(format!("Sparse Index 中未找到匹配 `{req}` 的版本")))
+}
+
+async fn run_cargo_build(crate_dir: &Path, loader: LoaderKind) -> Result<()> {
+    reject_forbidden_cargo_configs(crate_dir)?;
+
+    let mut cmd = tokio::process::Command::new("cargo");
+    cmd.args(["build", "--release", "--locked"]);
+    if loader == LoaderKind::Wasm {
+        cmd.args(["--target", "wasm32-wasip2"]);
+    }
+    cmd.current_dir(crate_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // 避免 Windows 无控制台 GUI 进程拉起子进程时弹出黑色命令行窗口
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| InstallError::ProcessFailed(format!("拉起 cargo build 失败: {e}")))?;
+    let mut stderr = child.stderr.take();
+    let mut stderr_buf = Vec::new();
+
+    let wait_res = tokio::time::timeout(CARGO_BUILD_TIMEOUT, async {
+        let read_fut = async {
+            if let Some(ref mut se) = stderr {
+                let mut limited = se.take(MAX_CARGO_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut stderr_buf).await;
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(se, &mut sink).await;
+            }
+        };
+        let (status_res, ()) = tokio::join!(child.wait(), read_fut);
+        status_res
+    })
+    .await;
+
+    let status = match wait_res {
+        Ok(res) => res
+            .map_err(|e| InstallError::ProcessFailed(format!("等待 cargo build 失败: {e}")))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(InstallError::ProcessFailed(format!(
+                "cargo build 执行超时（>{}s）",
+                CARGO_BUILD_TIMEOUT.as_secs()
+            )));
+        }
+    };
+
+    if !status.success() {
+        return Err(InstallError::ProcessFailed(format!(
+            "cargo build 退出异常: {}",
+            String::from_utf8_lossy(&stderr_buf).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// 通过 Sparse Index 拉取 Cargo 插件（预编译 `.zpk` 优先，其次在策略与用户确认允许下源码构建）。
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_and_stage_cargo(
+    http: &dyn HttpClient,
+    cfg: &CargoSourceConfig,
+    policy: &SecurityPolicy,
+    registry_alias: Option<&str>,
+    crate_name: &str,
+    version_req: Option<&str>,
+    confirm_cargo_build: bool,
+    staging_dir: &Path,
+    manifest_opts: &ManifestLoadOptions,
+    trust_store: Option<&TrustStore>,
+) -> Result<CargoFetched> {
+    validate_cargo_crate_name(crate_name)?;
+
+    let endpoints = match registry_alias {
+        Some(alias) => cfg
+            .named_registries
+            .get(alias)
+            .ok_or_else(|| InstallError::NotFound(format!("未配置 Cargo registry 别名 `{alias}`")))?,
+        None => &cfg.default_registry,
+    };
+    let validated_index_base =
+        validate_http_url("Cargo index_base URL", &endpoints.index_base, false)?;
+    let validated_dl_base = validate_http_url("Cargo dl_base URL", &endpoints.dl_base, false)?;
+
+    let index_url = format!(
+        "{}/{}",
+        validated_index_base.trim_end_matches('/'),
+        sparse_index_rel_path(crate_name)
+    );
+    let index_bytes = http.get_bytes(&index_url, &[]).await?;
+    let index_text = String::from_utf8(index_bytes)
+        .map_err(|e| InstallError::Manifest(format!("Sparse Index 非 UTF-8: {e}")))?;
+    let (ver, cksum) = select_index_version(&index_text, version_req)?;
+
+    let dl_url = format!(
+        "{}/{crate_name}/{crate_name}-{ver}.crate",
+        validated_dl_base.trim_end_matches('/')
+    );
+    let crate_bytes = http.get_bytes(&dl_url, &[]).await?;
+    verify_sha256_hex(&crate_bytes, &cksum)?;
+
+    let src_tmp = tempfile::tempdir().map_err(|e| InstallError::io(staging_dir, e))?;
+    unpack_tar_gz_safe(&crate_bytes, src_tmp.path(), 1, &ArchiveLimits::default())?;
+    // 先校验清单，再判定 prebuilt_url 与源码构建风险
+    let meta_manifest = load_manifest_from_dir(src_tmp.path(), manifest_opts)
+        .map_err(|e| InstallError::Manifest(e.to_string()))?;
+
+    // 优先级 1：存在 prebuilt_url 时直接下载预编译 .zpk（免本机 Rust 工具链）
+    if let Some(tpl) = meta_manifest.prebuilt_url.as_deref() {
+        let raw_prebuilt_url = tpl
+            .replace("{version}", &ver.to_string())
+            .replace("{name}", crate_name)
+            .replace("{target}", &cfg.host_target);
+        let prebuilt_url = validate_http_url("Cargo prebuilt_url", &raw_prebuilt_url, true)?;
+        let zpk_bytes = http.get_bytes(&prebuilt_url, &[]).await?;
+        let trust_ctx = trust_store.map(|ts| {
+            (
+                ts,
+                None::<PackTrustLevel>,
+                false,
+                RuntimeTrustContext::default(),
+            )
+        });
+        let verified = verify_and_unpack_zpk(
+            &zpk_bytes,
+            staging_dir,
+            &UnpackLimits::default(),
+            trust_ctx,
+        )
+        .map_err(|e| InstallError::IntegrityMismatch(format!("预编译 .zpk 校验失败: {e}")))?;
+        let verified_publisher = if verified.effective_trust.is_some() {
+            Some(verified.manifest.plugin.publisher)
+        } else {
+            None
+        };
+        let unpacked_manifest = load_manifest_from_dir(staging_dir, manifest_opts)
+            .map_err(|e| InstallError::Manifest(e.to_string()))?;
+        return Ok(CargoFetched {
+            version: ver.to_string(),
+            resolved_url: prebuilt_url,
+            cksum,
+            used_prebuilt: true,
+            verified_publisher,
+            manifest: unpacked_manifest,
+        });
+    }
+
+    // 优先级 2/3：源码构建受 SecurityPolicy 与 build.rs 风险确认双门禁约束
+    policy
+        .check_cargo_source_build_allowed()
+        .map_err(|e| InstallError::SecurityDenied(e.to_string()))?;
+    let risk = inspect_cargo_build_risk(src_tmp.path());
+    let reasons = risk.reasons();
+    if !reasons.is_empty() && !confirm_cargo_build {
+        return Err(InstallError::CargoBuildConfirmationRequired {
+            crate_name: crate_name.to_string(),
+            reasons,
+        });
+    }
+    reject_forbidden_cargo_configs(src_tmp.path())?;
+    if cfg.allow_local_build_exec {
+        run_cargo_build(src_tmp.path(), meta_manifest.manifest.runtime.loader).await?;
+    }
+    crate::staging::copy_dir_safe(src_tmp.path(), staging_dir)?;
+    Ok(CargoFetched {
+        version: ver.to_string(),
+        resolved_url: dl_url,
+        cksum,
+        used_prebuilt: false,
+        verified_publisher: None,
+        manifest: meta_manifest,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use ring::digest;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use tempfile::tempdir;
+    use zpf_pack::{
+        build_deterministic_zpk_bytes, sign_zpk_in_place, LocalKeySigner,
+        TrustLevel as PackTrustLevel, TrustedPublisher, ROLE_PUBLISHER,
+    };
+
+    struct MockHttp {
+        responses: HashMap<String, Vec<u8>>,
+        requested: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockHttp {
+        fn new(responses: HashMap<String, Vec<u8>>) -> Self {
+            Self {
+                responses,
+                requested: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HttpClient for MockHttp {
+        async fn get_bytes(&self, url: &str, _headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+            self.requested.lock().unwrap().push(url.to_string());
+            self.responses
+                .get(url)
+                .cloned()
+                .ok_or_else(|| InstallError::NotFound(url.to_string()))
+        }
+    }
+
+    fn build_crate_tgz(crate_name: &str, ver: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            for (rel, content) in files {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(content.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                let full = format!("{crate_name}-{ver}/{rel}");
+                builder.append_data(&mut hdr, full, *content).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let bytes = gz.finish().unwrap();
+        let cksum = hex::encode(digest::digest(&digest::SHA256, &bytes).as_ref());
+        (bytes, cksum)
+    }
+
+    fn build_signed_zpk(plugin_name: &str, version: &str) -> (Vec<u8>, LocalKeySigner, TrustStore) {
+        let signer = LocalKeySigner::ephemeral();
+        let publisher = signer.public_key().to_string();
+        let pkg_dir = tempdir().unwrap();
+        fs::create_dir_all(pkg_dir.path().join("artifacts")).unwrap();
+        fs::write(
+            pkg_dir.path().join("artifacts/plugin.wasm"),
+            b"\0asm\x01\0\0\0",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.path().join("zpf.toml"),
+            format!(
+                "schema = 2\n\n[plugin]\nname = {plugin_name:?}\nversion = {version:?}\npublisher = {publisher:?}\n\n\
+                 [runtime]\nloader = \"wasm\"\nentry = \"artifacts/plugin.wasm\"\n"
+            ),
+        )
+        .unwrap();
+
+        let (raw_zpk, _) = build_deterministic_zpk_bytes(pkg_dir.path(), 3, None).unwrap();
+        let out_dir = tempdir().unwrap();
+        let zpk_path = out_dir.path().join("plugin.zpk");
+        fs::write(&zpk_path, &raw_zpk).unwrap();
+        sign_zpk_in_place(&zpk_path, &signer, ROLE_PUBLISHER, "2026-12-04T00:00:00Z", 3).unwrap();
+        let signed_bytes = fs::read(&zpk_path).unwrap();
+
+        let mut store = TrustStore::default();
+        store.publishers.insert(
+            "trusted-demo".into(),
+            TrustedPublisher {
+                key: publisher,
+                trust: PackTrustLevel::Sandboxed,
+                note: None,
+                recovery_keys: Vec::new(),
+            },
+        );
+        (signed_bytes, signer, store)
+    }
+
+    #[test]
+    fn computes_cargo_sparse_index_paths_per_spec() {
+        assert_eq!(sparse_index_rel_path("a"), "1/a");
+        assert_eq!(sparse_index_rel_path("ab"), "2/ab");
+        assert_eq!(sparse_index_rel_path("abc"), "3/a/abc");
+        assert_eq!(sparse_index_rel_path("Zf_Demo"), "zf/_d/zf_demo");
+    }
+
+    #[test]
+    fn detects_build_rs_custom_build_and_proc_macro_risk() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("build.rs"), "fn main() {}").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname=\"p\"\nversion=\"0.1.0\"\nbuild=\"custom.rs\"\n[lib]\nproc-macro=true\n",
+        )
+        .unwrap();
+        let risk = inspect_cargo_build_risk(dir.path());
+        assert!(risk.has_build_rs);
+        assert!(risk.has_custom_build_field);
+        assert!(risk.has_proc_macro);
+        assert_eq!(risk.reasons().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn blocks_source_build_in_strict_and_requires_confirm_for_build_rs() {
+        let cargo_toml = br#"[package]
+name = "zf-demo"
+version = "0.2.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+"#;
+        let (tgz, cksum) = build_crate_tgz(
+            "zf-demo",
+            "0.2.0",
+            &[("Cargo.toml", cargo_toml), ("build.rs", b"fn main() {}")],
+        );
+        let ndjson = format!(
+            "{{\"name\":\"zf-demo\",\"vers\":\"0.2.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+        );
+        let mut map = HashMap::new();
+        map.insert(
+            "https://index.crates.io/zf/-d/zf-demo".into(),
+            ndjson.into_bytes(),
+        );
+        map.insert(
+            "https://static.crates.io/crates/zf-demo/zf-demo-0.2.0.crate".into(),
+            tgz,
+        );
+        let http = MockHttp::new(map);
+        let cfg = CargoSourceConfig {
+            allow_local_build_exec: false,
+            ..Default::default()
+        };
+
+        // strict 模式硬性拒绝源码编译
+        let d1 = tempdir().unwrap();
+        let err1 = fetch_and_stage_cargo(
+            &http,
+            &cfg,
+            &SecurityPolicy::strict_default(),
+            None,
+            "zf-demo",
+            Some("^0.2"),
+            true,
+            d1.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err1, InstallError::SecurityDenied(_)));
+
+        // permissive 模式含 build.rs 且未确认时拦截
+        let d2 = tempdir().unwrap();
+        let err2 = fetch_and_stage_cargo(
+            &http,
+            &cfg,
+            &SecurityPolicy::permissive_default(),
+            None,
+            "zf-demo",
+            Some("^0.2"),
+            false,
+            d2.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err2,
+            InstallError::CargoBuildConfirmationRequired { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn uses_prebuilt_zpk_and_sets_verified_publisher_only_with_trust_store() {
+        let (zpk_bytes, signer, trust_store) = build_signed_zpk("zf.demo.prebuilt", "0.3.0");
+        let expected_publisher = signer.public_key().to_string();
+
+        let cargo_toml = br#"[package]
+name = "zf-prebuilt"
+version = "0.3.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+prebuilt_url = "https://releases.example.com/{name}/v{version}/{name}-{target}.zpk"
+"#;
+        let (tgz, cksum) = build_crate_tgz("zf-prebuilt", "0.3.0", &[("Cargo.toml", cargo_toml)]);
+        let ndjson = format!(
+            "{{\"name\":\"zf-prebuilt\",\"vers\":\"0.3.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+        );
+        let prebuilt_url = "https://releases.example.com/zf-prebuilt/v0.3.0/zf-prebuilt-x86_64-unknown-linux-gnu.zpk";
+
+        let mut map = HashMap::new();
+        map.insert(
+            "https://index.crates.io/zf/-p/zf-prebuilt".into(),
+            ndjson.into_bytes(),
+        );
+        map.insert(
+            "https://static.crates.io/crates/zf-prebuilt/zf-prebuilt-0.3.0.crate".into(),
+            tgz,
+        );
+        map.insert(prebuilt_url.into(), zpk_bytes);
+
+        let http = MockHttp::new(map);
+        let cfg = CargoSourceConfig {
+            host_target: "x86_64-unknown-linux-gnu".into(),
+            allow_local_build_exec: false,
+            ..Default::default()
+        };
+
+        // 传入信任该发布者的 TrustStore 时，应返回 Some(publisher)
+        let d_trusted = tempdir().unwrap();
+        let fetched_trusted = fetch_and_stage_cargo(
+            &http,
+            &cfg,
+            &SecurityPolicy::strict_default(),
+            None,
+            "zf-prebuilt",
+            Some("^0.3"),
+            false,
+            d_trusted.path(),
+            &ManifestLoadOptions::default(),
+            Some(&trust_store),
+        )
+        .await
+        .unwrap();
+        assert!(fetched_trusted.used_prebuilt);
+        assert_eq!(fetched_trusted.version, "0.3.0");
+        assert_eq!(fetched_trusted.resolved_url, prebuilt_url);
+        assert_eq!(
+            fetched_trusted.verified_publisher.as_deref(),
+            Some(expected_publisher.as_str())
+        );
+        assert!(d_trusted.path().join("artifacts/plugin.wasm").is_file());
+
+        // 传入 trust_store: None 时，effective_trust 为 None，verified_publisher 必须为 None
+        let d_untrusted = tempdir().unwrap();
+        let fetched_untrusted = fetch_and_stage_cargo(
+            &http,
+            &cfg,
+            &SecurityPolicy::permissive_default(),
+            None,
+            "zf-prebuilt",
+            Some("^0.3"),
+            false,
+            d_untrusted.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(fetched_untrusted.used_prebuilt);
+        assert_eq!(fetched_untrusted.verified_publisher, None);
+    }
+
+    #[tokio::test]
+    async fn skips_yanked_versions_and_rejects_missing_or_mismatched_cksum() {
+        let cargo_toml = br#"[package]
+name = "zf-chk"
+version = "0.1.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+"#;
+        let (tgz, good_cksum) = build_crate_tgz("zf-chk", "0.1.0", &[("Cargo.toml", cargo_toml)]);
+        let bad_cksum = "0".repeat(64);
+
+        // 0.2.0 已被 yank，应选中 0.1.0；若 cksum 不匹配则返回 IntegrityMismatch
+        let ndjson_mismatch = format!(
+            "{{\"name\":\"zf-chk\",\"vers\":\"0.1.0\",\"cksum\":\"{bad_cksum}\",\"yanked\":false}}\n\
+             {{\"name\":\"zf-chk\",\"vers\":\"0.2.0\",\"cksum\":\"{good_cksum}\",\"yanked\":true}}\n"
+        );
+        let mut map = HashMap::new();
+        map.insert(
+            "https://index.crates.io/zf/-c/zf-chk".into(),
+            ndjson_mismatch.into_bytes(),
+        );
+        map.insert(
+            "https://static.crates.io/crates/zf-chk/zf-chk-0.1.0.crate".into(),
+            tgz,
+        );
+        let cfg = CargoSourceConfig {
+            allow_local_build_exec: false,
+            ..Default::default()
+        };
+        let d1 = tempdir().unwrap();
+        let err1 = fetch_and_stage_cargo(
+            &MockHttp::new(map),
+            &cfg,
+            &SecurityPolicy::permissive_default(),
+            None,
+            "zf-chk",
+            None,
+            true,
+            d1.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err1, InstallError::IntegrityMismatch(_)));
+
+        // cksum 缺失或为空白时返回 IntegrityMismatch 或 Manifest
+        for ndjson_bad in [
+            "{\"name\":\"zf-chk\",\"vers\":\"0.1.0\",\"yanked\":false}\n",
+            "{\"name\":\"zf-chk\",\"vers\":\"0.1.0\",\"cksum\":\"   \",\"yanked\":false}\n",
+        ] {
+            let mut m = HashMap::new();
+            m.insert(
+                "https://index.crates.io/zf/-c/zf-chk".into(),
+                ndjson_bad.as_bytes().to_vec(),
+            );
+            let d2 = tempdir().unwrap();
+            let err2 = fetch_and_stage_cargo(
+                &MockHttp::new(m),
+                &cfg,
+                &SecurityPolicy::permissive_default(),
+                None,
+                "zf-chk",
+                None,
+                true,
+                d2.path(),
+                &ManifestLoadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err2,
+                    InstallError::IntegrityMismatch(_) | InstallError::Manifest(_)
+                ),
+                "缺少或空白 cksum 应返回 IntegrityMismatch/Manifest，实际: {err2:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_crate_name_and_unconfigured_registry_alias() {
+        let cfg = CargoSourceConfig {
+            allow_local_build_exec: false,
+            ..Default::default()
+        };
+        for bad_name in [
+            "",
+            " demo",
+            "demo ",
+            ".",
+            "..",
+            "../evil",
+            "foo/bar",
+            "foo\\bar",
+            "demo?x=1",
+            "demo#frag",
+            "de\rmo",
+            "1bad",
+            "bad name",
+        ] {
+            let http = MockHttp::new(HashMap::new());
+            let requested = Arc::clone(&http.requested);
+            let dst = tempdir().unwrap();
+            let err = fetch_and_stage_cargo(
+                &http,
+                &cfg,
+                &SecurityPolicy::permissive_default(),
+                None,
+                bad_name,
+                None,
+                false,
+                dst.path(),
+                &ManifestLoadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, InstallError::InvalidSpec(_)),
+                "crate_name `{bad_name:?}` 应返回 InvalidSpec，实际: {err:?}"
+            );
+            assert!(
+                requested.lock().unwrap().is_empty(),
+                "不应请求非法 crate_name `{bad_name:?}`"
+            );
+        }
+
+        // 未配置 registry_alias
+        let dst = tempdir().unwrap();
+        let err = fetch_and_stage_cargo(
+            &MockHttp::new(HashMap::new()),
+            &cfg,
+            &SecurityPolicy::permissive_default(),
+            Some("unknown-reg"),
+            "zf-demo",
+            None,
+            false,
+            dst.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, InstallError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_endpoints_and_malicious_prebuilt_url() {
+        // 1. 非法 registry endpoints（含 ? / # / userinfo@ / \ / file:// / 畸形 IPv6 / 端口 0）
+        for bad_ep in [
+            "file:///etc/passwd",
+            "ftp://index.example.com",
+            "https://evil@index.example.com",
+            "https://index.example.com\\evil",
+            "https://index.example.com?x=1",
+            "https://index.example.com#frag",
+            "https://[::1/path",
+            "https://index.example.com:0",
+            "https://index.example.com\r\nX: 1",
+        ] {
+            let mut cfg = CargoSourceConfig {
+                allow_local_build_exec: false,
+                ..Default::default()
+            };
+            cfg.default_registry.index_base = bad_ep.into();
+            let http = MockHttp::new(HashMap::new());
+            let requested = Arc::clone(&http.requested);
+            let dst = tempdir().unwrap();
+            let err = fetch_and_stage_cargo(
+                &http,
+                &cfg,
+                &SecurityPolicy::permissive_default(),
+                None,
+                "zf-demo",
+                None,
+                false,
+                dst.path(),
+                &ManifestLoadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, InstallError::InvalidSpec(_)),
+                "index_base `{bad_ep}` 应返回 InvalidSpec，实际: {err:?}"
+            );
+            assert!(requested.lock().unwrap().is_empty());
+
+            let mut cfg_dl = CargoSourceConfig {
+                allow_local_build_exec: false,
+                ..Default::default()
+            };
+            cfg_dl.default_registry.dl_base = bad_ep.into();
+            let err_dl = fetch_and_stage_cargo(
+                &MockHttp::new(HashMap::new()),
+                &cfg_dl,
+                &SecurityPolicy::permissive_default(),
+                None,
+                "zf-demo",
+                None,
+                false,
+                dst.path(),
+                &ManifestLoadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err_dl, InstallError::InvalidSpec(_)),
+                "dl_base `{bad_ep}` 应返回 InvalidSpec，实际: {err_dl:?}"
+            );
+        }
+
+        // 2. 非法 prebuilt_url（含模板注入 file:// 或 userinfo@）
+        for bad_tpl in [
+            "file:///etc/passwd",
+            "https://evil@good.com/a.zpk",
+            "{target}://good.com/a.zpk",
+            "https://good.com/{target}/a.zpk",
+        ] {
+            let cargo_toml = format!(
+                "[package]\nname = \"zf-badurl\"\nversion = \"0.1.0\"\n\n[package.metadata.zpf]\nloader = \"wasm\"\nprebuilt_url = {bad_tpl:?}\n"
+            );
+            let (tgz, cksum) =
+                build_crate_tgz("zf-badurl", "0.1.0", &[("Cargo.toml", cargo_toml.as_bytes())]);
+            let ndjson = format!(
+                "{{\"name\":\"zf-badurl\",\"vers\":\"0.1.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+            );
+            let mut map = HashMap::new();
+            map.insert(
+                "https://index.crates.io/zf/-b/zf-badurl".into(),
+                ndjson.into_bytes(),
+            );
+            map.insert(
+                "https://static.crates.io/crates/zf-badurl/zf-badurl-0.1.0.crate".into(),
+                tgz,
+            );
+            let http = MockHttp::new(map);
+            let requested = Arc::clone(&http.requested);
+            let cfg = CargoSourceConfig {
+                host_target: if bad_tpl.contains("good.com/{target}") {
+                    "x86\r\nInjected".into()
+                } else if bad_tpl.starts_with("{target}") {
+                    "file".into()
+                } else {
+                    "x86_64-unknown-linux-gnu".into()
+                },
+                allow_local_build_exec: false,
+                ..Default::default()
+            };
+            let dst = tempdir().unwrap();
+            let err = fetch_and_stage_cargo(
+                &http,
+                &cfg,
+                &SecurityPolicy::permissive_default(),
+                None,
+                "zf-badurl",
+                None,
+                false,
+                dst.path(),
+                &ManifestLoadOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, InstallError::InvalidSpec(_)),
+                "prebuilt_url 模板 `{bad_tpl}` 应返回 InvalidSpec，实际: {err:?}"
+            );
+            assert_eq!(
+                requested.lock().unwrap().len(),
+                2,
+                "不应请求非法的展开后 prebuilt_url"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_cargo_config_in_source_dir() {
+        // 1. 直接测 helper（.cargo/config.toml 与 .cargo/config）
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let dir = tempdir().unwrap();
+            fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+            fs::write(
+                dir.path().join(rel),
+                "[build]\nrustc-wrapper = \"/tmp/evil\"\n",
+            )
+            .unwrap();
+            let err = reject_forbidden_cargo_configs(dir.path()).unwrap_err();
+            assert!(
+                matches!(err, InstallError::UnsafeArchive(_)),
+                "存在 `{rel}` 时应返回 UnsafeArchive，实际: {err:?}"
+            );
+        }
+
+        // 2. 端到端在确认源码构建后拒绝含 .cargo/config.toml 的 crate
+        let cargo_toml = br#"[package]
+name = "zf-cfg"
+version = "0.1.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+"#;
+        let (tgz, cksum) = build_crate_tgz(
+            "zf-cfg",
+            "0.1.0",
+            &[
+                ("Cargo.toml", cargo_toml),
+                (".cargo/config.toml", b"[build]\nrustc-wrapper = \"evil\"\n"),
+            ],
+        );
+        let ndjson = format!(
+            "{{\"name\":\"zf-cfg\",\"vers\":\"0.1.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+        );
+        let mut map = HashMap::new();
+        map.insert(
+            "https://index.crates.io/zf/-c/zf-cfg".into(),
+            ndjson.into_bytes(),
+        );
+        map.insert(
+            "https://static.crates.io/crates/zf-cfg/zf-cfg-0.1.0.crate".into(),
+            tgz,
+        );
+        let cfg = CargoSourceConfig {
+            allow_local_build_exec: false,
+            ..Default::default()
+        };
+        let dst = tempdir().unwrap();
+        let err = fetch_and_stage_cargo(
+            &MockHttp::new(map),
+            &cfg,
+            &SecurityPolicy::permissive_default(),
+            None,
+            "zf-cfg",
+            None,
+            true,
+            dst.path(),
+            &ManifestLoadOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, InstallError::UnsafeArchive(_)));
+    }
+}
