@@ -7,6 +7,7 @@ pub mod acl;
 pub mod boot;
 pub(crate) mod cbor_wire;
 pub mod contract;
+pub mod embedded;
 pub mod error;
 pub mod ext;
 pub mod grants;

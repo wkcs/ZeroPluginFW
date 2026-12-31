@@ -19,7 +19,7 @@ use crate::manifest::LifecycleOptions;
 use crate::native::{adopt_instance, owned_bytes, prepare_guest, reclaim_guest, NativeInstance};
 
 /// 把清单里的 `[runtime.lifecycle]` 与 `[runtime.<kind>]` 交给加载器 `load`。
-pub(crate) struct DeferredLoaderFactory {
+pub struct DeferredLoaderFactory {
     kind: &'static str,
     path: PathBuf,
     config: Bytes,
@@ -31,7 +31,7 @@ pub(crate) struct DeferredLoaderFactory {
 }
 
 impl DeferredLoaderFactory {
-    pub(crate) fn new(
+    pub fn new(
         kind: &'static str,
         path: PathBuf,
         config: Bytes,
