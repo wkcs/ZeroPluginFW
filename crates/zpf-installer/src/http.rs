@@ -1,5 +1,6 @@
 //! 轻量出站 HTTP(S) 客户端抽象（零常驻监听端口，严守 ADR-010）。
 
+use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,6 +13,8 @@ const MAX_REDIRECTS: usize = 5;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// 响应体与原始 HTTP 响应的硬上限（128 MiB），防止无限响应导致 OOM。
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+/// curl stderr 缓冲上限（64 KiB），防止异常子进程输出无限增长。
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 /// 可注入的出站 HTTP 客户端抽象（便于离线 Mock 测试）。
 #[async_trait]
@@ -28,18 +31,37 @@ enum HttpOutcome {
     Redirect(String),
 }
 
-/// 校验请求头键值，拒绝空键以及包含 `\r`/`\n`/`\0` 的输入以防 CRLF 注入。
+/// RFC 7230 `tchar` 字符判定（严格拦截 `@`、`:`、空白及所有控制字符）。
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// 校验请求头键值：名称须为 RFC 7230 token，值禁止任何 ASCII 控制字符，防止 CRLF/头注入。
 fn validate_headers(headers: &[(&str, &str)]) -> Result<()> {
     for (k, v) in headers {
-        if k.is_empty()
-            || k.bytes()
-                .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b':' | b' ' | b'\t'))
-        {
+        if k.is_empty() || !k.bytes().all(is_http_token_byte) {
             return Err(InstallError::Network(format!(
                 "非法 HTTP 请求头名称（可能存在 CRLF 注入）: `{k:?}`"
             )));
         }
-        if v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(InstallError::Network(format!(
                 "非法 HTTP 请求头值（可能存在 CRLF 注入）: `{k}`"
             )));
@@ -66,7 +88,7 @@ fn resolve_relative_url(base_url: &str, loc: &str) -> String {
     }
 }
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
+fn decode_chunked_with_limit(body: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < body.len() {
@@ -77,20 +99,27 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| InstallError::Network(format!("无效 chunk 长度 `{hex_part}`")))?;
-        cursor += rel_crlf + 2;
+        cursor = cursor
+            .checked_add(rel_crlf)
+            .and_then(|c| c.checked_add(2))
+            .ok_or_else(|| InstallError::Network("chunked 响应偏移溢出".into()))?;
         if size == 0 {
             break;
         }
-        if cursor + size > body.len() {
+        let Some(end) = cursor.checked_add(size).filter(|&end| end <= body.len()) else {
             return Err(InstallError::Network("chunked 响应数据被截断".into()));
-        }
-        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+        };
+        if out
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > max_bytes)
+        {
             return Err(InstallError::Network(format!(
-                "HTTP 响应超过大小上限 {MAX_RESPONSE_BYTES} 字节"
+                "HTTP 响应超过大小上限 {max_bytes} 字节"
             )));
         }
-        out.extend_from_slice(&body[cursor..cursor + size]);
-        cursor += size;
+        out.extend_from_slice(&body[cursor..end]);
+        cursor = end;
         if body[cursor..].starts_with(b"\r\n") {
             cursor += 2;
         }
@@ -98,7 +127,11 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn http11_get(url: &str, headers: &[(&str, &str)]) -> Result<HttpOutcome> {
+async fn http11_get_with_limit(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<HttpOutcome> {
     validate_headers(headers)?;
     let rest = url
         .strip_prefix("http://")
@@ -108,12 +141,8 @@ async fn http11_get(url: &str, headers: &[(&str, &str)]) -> Result<HttpOutcome> 
         None => (rest, "/"),
     };
     if authority.is_empty()
-        || authority
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' '))
-        || path
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' '))
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
         return Err(InstallError::Network(format!("无效 http URL: {url}")));
     }
@@ -140,14 +169,14 @@ async fn http11_get(url: &str, headers: &[(&str, &str)]) -> Result<HttpOutcome> 
         .map_err(|e| InstallError::Network(format!("发送请求失败: {e}")))?;
 
     let mut raw = Vec::new();
-    let limit = (MAX_RESPONSE_BYTES as u64).saturating_add(1);
+    let limit = (max_bytes as u64).saturating_add(1);
     tokio::time::timeout(HTTP_TIMEOUT, stream.take(limit).read_to_end(&mut raw))
         .await
         .map_err(|_| InstallError::Network(format!("读取响应超时: {url}")))?
         .map_err(|e| InstallError::Network(format!("读取响应失败: {e}")))?;
-    if raw.len() > MAX_RESPONSE_BYTES {
+    if raw.len() > max_bytes {
         return Err(InstallError::Network(format!(
-            "HTTP 响应超过大小上限 {MAX_RESPONSE_BYTES} 字节: {url}"
+            "HTTP 响应超过大小上限 {max_bytes} 字节: {url}"
         )));
     }
 
@@ -191,7 +220,7 @@ async fn http11_get(url: &str, headers: &[(&str, &str)]) -> Result<HttpOutcome> 
         return Err(InstallError::Network(format!("HTTP {code}: {url}")));
     }
     let body = if is_chunked {
-        decode_chunked(body_raw)?
+        decode_chunked_with_limit(body_raw, max_bytes)?
     } else {
         body_raw.to_vec()
     };
@@ -211,7 +240,11 @@ fn parse_curl_status_marker(stdout: &[u8]) -> (Vec<u8>, Option<u16>) {
     (stdout[..pos].to_vec(), code)
 }
 
-async fn curl_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+async fn curl_get_with_limit(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     validate_headers(headers)?;
     let mut cmd = tokio::process::Command::new("curl");
     cmd.arg("-fsSL")
@@ -220,7 +253,11 @@ async fn curl_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
         .arg("--max-time")
         .arg(HTTP_TIMEOUT.as_secs().to_string())
         .arg("-w")
-        .arg("\n%{http_code}");
+        .arg("\n%{http_code}")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
@@ -230,48 +267,105 @@ async fn curl_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
         // Release 版桌面端无控制台，禁止子进程弹出黑色命令行窗口
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| InstallError::Network(format!("调用 curl 请求 `{url}` 失败: {e}")))?;
-    let (body, status_code) = parse_curl_status_marker(&out.stdout);
-    if !out.status.success() {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| InstallError::Network("无法获取 curl stdout".into()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| InstallError::Network("无法获取 curl stderr".into()))?;
+
+    // 异步排空 stderr（最多保留 MAX_STDERR_BYTES），避免管道缓冲写满死锁。
+    let stderr_task = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if kept.len() < MAX_STDERR_BYTES {
+                let remain = MAX_STDERR_BYTES - kept.len();
+                kept.extend_from_slice(&buf[..n.min(remain)]);
+            }
+        }
+        kept
+    });
+
+    // `-w "\n%{http_code}"` 最多追加 4 字节状态尾标，先按 max_bytes + 5 流式硬截断。
+    let marker_overhead = 4usize;
+    let max_with_marker = max_bytes.saturating_add(marker_overhead);
+    let stream_limit = (max_with_marker as u64).saturating_add(1);
+    let mut raw_stdout = Vec::new();
+    let read_res = (&mut stdout)
+        .take(stream_limit)
+        .read_to_end(&mut raw_stdout)
+        .await;
+    if let Err(e) = read_res {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stderr_task.abort();
+        return Err(InstallError::Network(format!("读取 curl 响应失败: {e}")));
+    }
+    if raw_stdout.len() > max_with_marker {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stderr_task.abort();
+        return Err(InstallError::Network(format!(
+            "HTTP 响应超过大小上限 {max_bytes} 字节: {url}"
+        )));
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| InstallError::Network(format!("等待 curl 退出失败: {e}")))?;
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+
+    let (body, status_code) = parse_curl_status_marker(&raw_stdout);
+    if !status.success() {
         if status_code == Some(404) {
             return Err(InstallError::NotFound(url.to_string()));
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
         if let Some(code) = status_code.filter(|&c| c > 0) {
             return Err(InstallError::Network(format!(
                 "curl 下载 `{url}` 失败 (HTTP {code}): {}",
-                stderr.trim()
+                stderr_text.trim()
             )));
         }
         return Err(InstallError::Network(format!(
             "curl 下载 `{url}` 失败: {}",
-            stderr.trim()
+            stderr_text.trim()
         )));
     }
-    if body.len() > MAX_RESPONSE_BYTES {
+    if body.len() > max_bytes {
         return Err(InstallError::Network(format!(
-            "HTTP 响应超过大小上限 {MAX_RESPONSE_BYTES} 字节: {url}"
+            "HTTP 响应超过大小上限 {max_bytes} 字节: {url}"
         )));
     }
     Ok(body)
 }
 
-#[async_trait]
-impl HttpClient for DefaultHttpClient {
-    async fn get_bytes(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+impl DefaultHttpClient {
+    async fn get_bytes_with_limit(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         validate_headers(headers)?;
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
             if current.starts_with("http://") {
-                match http11_get(&current, headers).await? {
+                match http11_get_with_limit(&current, headers, max_bytes).await? {
                     HttpOutcome::Body(body) => return Ok(body),
                     HttpOutcome::Redirect(loc) => current = resolve_relative_url(&current, &loc),
                 }
             } else if current.starts_with("https://") {
-                return curl_get(&current, headers).await;
+                return curl_get_with_limit(&current, headers, max_bytes).await;
             } else {
                 return Err(InstallError::Network(format!(
                     "不支持的 URL 协议: `{current}`"
@@ -281,6 +375,14 @@ impl HttpClient for DefaultHttpClient {
         Err(InstallError::Network(format!(
             "重定向次数超过上限: `{url}`"
         )))
+    }
+}
+
+#[async_trait]
+impl HttpClient for DefaultHttpClient {
+    async fn get_bytes(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+        self.get_bytes_with_limit(url, headers, MAX_RESPONSE_BYTES)
+            .await
     }
 }
 
@@ -342,8 +444,11 @@ mod tests {
         for bad in [
             ("X-Test", "ok\r\nX-Evil: 1"),
             ("X-Test\r\nX-Evil", "1"),
+            ("@Evil", "1"),
             ("X-Test", "bad\nvalue"),
             ("X-Test", "bad\0value"),
+            ("X-Test", "bad\x07value"),
+            ("X-Test", "bad\x7fvalue"),
             ("", "value"),
         ] {
             let err = client.get_bytes(&url, &[bad]).await.unwrap_err();
@@ -353,6 +458,17 @@ mod tests {
             );
         }
         srv.abort();
+    }
+
+    #[test]
+    fn decode_chunked_rejects_integer_overflow_without_panic() {
+        let err =
+            decode_chunked_with_limit(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n", 1024).unwrap_err();
+        assert!(matches!(err, InstallError::Network(_)));
+
+        let max_hex = format!("{:x}\r\n0\r\n\r\n", usize::MAX);
+        let err = decode_chunked_with_limit(max_hex.as_bytes(), 1024).unwrap_err();
+        assert!(matches!(err, InstallError::Network(_)));
     }
 
     #[tokio::test]
@@ -365,7 +481,7 @@ mod tests {
             let _ = sock.read(&mut buf).await;
             let header = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
             let _ = sock.write_all(header).await;
-            let chunk = vec![b'a'; 64 * 1024];
+            let chunk = vec![b'a'; 16 * 1024];
             loop {
                 if sock.write_all(&chunk).await.is_err() {
                     break;
@@ -375,7 +491,7 @@ mod tests {
 
         let client = DefaultHttpClient;
         let err = client
-            .get_bytes(&format!("http://{addr}/huge"), &[])
+            .get_bytes_with_limit(&format!("http://{addr}/huge"), &[], 64 * 1024)
             .await
             .unwrap_err();
         assert!(
