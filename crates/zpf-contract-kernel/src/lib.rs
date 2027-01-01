@@ -35,6 +35,9 @@ const MAX_DIFF_ITEMS: usize = 5;
 /// 内置内核元契约 `zpf:kernel@1.0.0` 的 WIT 源文本（含 `registry`、`lifecycle`、`loader`、`source`，ADR-016）。
 pub const KERNEL_CONTRACT_WIT: &str = include_str!("../contracts/kernel.wit");
 
+/// 内置内核元契约 `zpf:kernel@2.0.0` 的 WIT 源文本（含 `scope`、`ext`、`hook-handler`，ADR-022）。
+pub const KERNEL_CONTRACT_V2_WIT: &str = include_str!("../contracts/kernel-v2.wit");
+
 /// 目录里某个包的某个版本。
 struct PackageEntry {
     /// WIT 形式的包名，`ns:name`（不含版本）。
@@ -136,20 +139,25 @@ impl DirContractRegistry {
         }
     }
 
-    /// 预载内置内核元契约 `zpf:kernel@1.0.0`（若目录中已提供同版本则保留目录文件）。
+    /// 预载内置内核元契约 `zpf:kernel@1.0.0` 与 `zpf:kernel@2.0.0`（若目录中已提供同版本则保留目录文件）。
     pub fn with_builtin_kernel(mut self) -> Self {
-        let contract = zpf_contract::parse_str("builtin:kernel.wit", KERNEL_CONTRACT_WIT)
-            .expect("内置 kernel.wit 必须合法");
-        for package in &contract.packages {
-            let key = kernel_package_name(&package.name);
-            let versions = self.packages.entry(key).or_default();
-            if versions.iter().all(|p| p.version != package.version) {
-                versions.push(PackageEntry {
-                    wit_name: package.name.clone(),
-                    version: package.version.clone(),
-                    file: PathBuf::from("<builtin:zpf:kernel@1.0.0>"),
-                    contract: contract.clone(),
-                });
+        for (source, wit_text) in [
+            ("<builtin:zpf:kernel@1.0.0>", KERNEL_CONTRACT_WIT),
+            ("<builtin:zpf:kernel@2.0.0>", KERNEL_CONTRACT_V2_WIT),
+        ] {
+            let contract = zpf_contract::parse_str(source, wit_text)
+                .unwrap_or_else(|e| panic!("内置 {source} 必须合法: {e}"));
+            for package in &contract.packages {
+                let key = kernel_package_name(&package.name);
+                let versions = self.packages.entry(key).or_default();
+                if versions.iter().all(|p| p.version != package.version) {
+                    versions.push(PackageEntry {
+                        wit_name: package.name.clone(),
+                        version: package.version.clone(),
+                        file: PathBuf::from(source),
+                        contract: contract.clone(),
+                    });
+                }
             }
         }
         self
@@ -823,6 +831,36 @@ mod tests {
                     tree_json: Some(exp_b.to_canonical_json()),
                 }
             ),
+            ContractVerdict::Identical
+        );
+    }
+
+    #[test]
+    fn builtin_kernel_preloads_v1_and_v2_contracts() {
+        let registry = DirContractRegistry::empty().with_builtin_kernel();
+        let v2 = zpf_contract::parse_str("builtin:kernel-v2.wit", KERNEL_CONTRACT_V2_WIT)
+            .expect("内置 kernel-v2.wit 必须合法");
+        for iface in ["scope", "ext", "hook-handler"] {
+            let expanded = v2.expand_interface("zpf:kernel", iface).unwrap();
+            let prov = ProviderContract {
+                fingerprint: expanded.fingerprint(),
+                tree_json: Some(expanded.to_canonical_json()),
+            };
+            assert_eq!(
+                registry.check(&id(&format!("zpf.kernel/{iface}@2.0.0")), &prov),
+                ContractVerdict::Identical,
+                "内置接口 zpf.kernel/{iface}@2.0.0 校验应一致"
+            );
+        }
+        // 确认 v1 契约不受影响
+        let v1 = zpf_contract::parse_str("builtin:kernel.wit", KERNEL_CONTRACT_WIT).unwrap();
+        let reg_v1 = v1.expand_interface("zpf:kernel", "registry").unwrap();
+        let prov_v1 = ProviderContract {
+            fingerprint: reg_v1.fingerprint(),
+            tree_json: Some(reg_v1.to_canonical_json()),
+        };
+        assert_eq!(
+            registry.check(&id("zpf.kernel/registry@1.0.0"), &prov_v1),
             ContractVerdict::Identical
         );
     }

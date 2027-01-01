@@ -45,6 +45,7 @@
 | [ADR-018](ADR-018-大载荷与流句柄评估.md) | 大载荷传输、一元载荷上限与流数据帧句柄评估 | 已决定 | 拍板 | M3.5 |
 | [ADR-019](ADR-019-多源身份与严格宽松双安全模式.md) | 多源身份与严格/宽松双安全模式（含 npm/Cargo 安全红线） | 已决定 | 拍板 | v2 M1/M2 |
 | [ADR-020](ADR-020-双轨扩展模型与内核EffectScope.md) | 双轨扩展模型、内核 EffectScope 与 ADR-009 修订 | 已决定 | 拍板 | v2 M1 |
+| [ADR-022](ADR-022-跨运行时HookBus与层级EffectScope.md) | 跨运行时 HookBus、层级 EffectScope 与事件总线统一（修订 ADR-020） | 已决定 | 拍板 | v2 M3 |
 
 ## 4. 模板
 

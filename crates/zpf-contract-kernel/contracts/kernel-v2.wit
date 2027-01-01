@@ -1,0 +1,168 @@
+/// zpf 内核内置元契约 v2（ADR-022：跨运行时异步 HookBus 与层级 EffectScope）。
+package zpf:kernel@2.0.0;
+
+interface types {
+  record kernel-error {
+    code: u32,
+    message: string,
+    details: option<list<u8>>,
+    retryable: bool,
+  }
+
+  record key-value {
+    key: string,
+    value: string,
+  }
+}
+
+interface scope {
+  use types.{kernel-error};
+
+  /// 层级效应作用域（owner-only 不可转移句柄）。
+  /// 丢弃句柄触发 `$release` 时，内核按 LIFO 递归撤销本作用域与全部子作用域关联的注册项。
+  resource scope {
+    /// 创建嵌套子作用域。
+    child: func(label: string) -> own<scope>;
+    /// 查询全局唯一作用域 ID。
+    id: func() -> u64;
+    /// 查询作用域标签。
+    label: func() -> string;
+    /// 将本实例已注册的能力 registration-id 绑定到当前作用域，作用域释放时自动 unregister。
+    bind-registration: func(registration: u64) -> result<_, kernel-error>;
+  }
+
+  /// 在调用者实例根作用域下创建一个受管子作用域。
+  root: func(label: option<string>) -> own<scope>;
+}
+
+interface ext {
+  use types.{kernel-error, key-value};
+  use scope.{scope};
+
+  enum hook-mode {
+    observe,
+    transform,
+    gate,
+    collect,
+  }
+
+  enum fail-policy {
+    open,
+    closed,
+  }
+
+  record hook-point {
+    id: string,
+    mode: hook-mode,
+    payload-type: string,
+    matcher-field: option<string>,
+    timeout-ms: option<u64>,
+    fail: fail-policy,
+    aliases: list<string>,
+    doc: string,
+  }
+
+  record subscription {
+    point: string,
+    handler: string,
+    matcher: option<string>,
+    filter: list<key-value>,
+    priority: s32,
+    timeout-ms: option<u64>,
+  }
+
+  record subscription-info {
+    id: u64,
+    subscriber: string,
+    sub: subscription,
+    dormant: bool,
+  }
+
+  record contribution-info {
+    id: u64,
+    owner: string,
+    point: string,
+    descriptor: list<u8>,
+  }
+
+  record fire-context {
+    attrs: list<key-value>,
+    await-observers: bool,
+  }
+
+  enum decision {
+    allow,
+    ask,
+    defer,
+    deny,
+  }
+
+  record decision-outcome {
+    kind: decision,
+    reason: option<string>,
+  }
+
+  record hook-outcome {
+    decision: option<decision-outcome>,
+    replace: option<list<u8>>,
+    patch: option<string>,
+    updated-input: option<list<u8>>,
+    context: list<list<u8>>,
+    halt: option<string>,
+    message: option<string>,
+  }
+
+  /// @open
+  variant ext-event {
+    point-declared(hook-point),
+    point-removed(string),
+    subscribed(tuple<u64, string>),
+    unsubscribed(u64),
+    contributed(tuple<u64, string>),
+    withdrawn(u64),
+  }
+
+  declare-point: func(p: hook-point, s: option<borrow<scope>>) -> result<_, kernel-error>;
+  subscribe: func(sub: subscription, s: option<borrow<scope>>) -> result<u64, kernel-error>;
+  unsubscribe: func(id: u64) -> result<_, kernel-error>;
+
+  /// 触发指定 Hook 点（按模式调度并合并结果）。
+  /// @timeout(none)
+  fire: func(point: string, payload: list<u8>, ctx: fire-context) -> result<hook-outcome, kernel-error>;
+
+  declare-extension-point: func(
+    id: string,
+    schema: option<string>,
+    doc: string,
+    s: option<borrow<scope>>,
+  ) -> result<_, kernel-error>;
+
+  contribute: func(
+    point: string,
+    descriptor: list<u8>,
+    s: option<borrow<scope>>,
+  ) -> result<u64, kernel-error>;
+
+  withdraw: func(id: u64) -> result<_, kernel-error>;
+
+  list-points: func(prefix: option<string>) -> list<hook-point>;
+  list-subscriptions: func(point: string) -> list<subscription-info>;
+  list-contributions: func(point: string) -> list<contribution-info>;
+
+  /// @timeout(none)
+  watch: func(prefix: option<string>) -> stream<ext-event>;
+}
+
+/// Hook 订阅者实现的回调接口；方法名固定为 `zpf-hook-handle` 以避免与业务 `handle` 冲突。
+interface hook-handler {
+  use types.{kernel-error};
+  use ext.{fire-context, hook-outcome};
+
+  /// @timeout(none)
+  zpf-hook-handle: func(
+    point: string,
+    handler: string,
+    payload: list<u8>,
+    ctx: fire-context,
+  ) -> result<hook-outcome, kernel-error>;
+}
