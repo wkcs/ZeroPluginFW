@@ -87,12 +87,15 @@ async fn permissive_requires_approver_every_time_and_fails_closed_without_approv
     // 1. permissive 未注册审批回调 -> fail-closed 拒绝并写审计
     let kernel = Kernel::builder()
         .with_security_policy(SecurityPolicy::permissive_default())
-        .plugin(PluginSpec::new(
-            manifest_named("zpf.loopback", ""),
-            Arc::new(CaptureHostFactory {
-                slot: loopback_host.clone(),
-            }),
-        ))
+        .plugin(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: loopback_host.clone(),
+                }),
+            )
+            .with_loopback_provider(),
+        )
         .plugin(
             PluginSpec::new(
                 caller_manifest.clone(),
@@ -175,12 +178,15 @@ async fn permissive_requires_approver_every_time_and_fails_closed_without_approv
     let kernel2 = Kernel::builder()
         .with_security_policy(SecurityPolicy::permissive_default())
         .with_loopback_approver(approver)
-        .plugin(PluginSpec::new(
-            manifest_named("zpf.loopback", ""),
-            Arc::new(CaptureHostFactory {
-                slot: lb_slot2.clone(),
-            }),
-        ))
+        .plugin(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: lb_slot2.clone(),
+                }),
+            )
+            .with_loopback_provider(),
+        )
         .plugin(
             PluginSpec::new(
                 caller_manifest.clone(),
@@ -195,6 +201,7 @@ async fn permissive_requires_approver_every_time_and_fails_closed_without_approv
         )
         .build()
         .unwrap();
+    let mut audit_rx2 = kernel2.subscribe_audit();
     kernel2.start().await.unwrap();
     let lb_ctx2 = lb_slot2.lock().unwrap().clone().unwrap();
     assert!(lb_ctx2.authorize_loopback_capture(&req).await.is_ok());
@@ -206,6 +213,15 @@ async fn permissive_requires_approver_every_time_and_fails_closed_without_approv
             .code,
         ErrorCode::PermissionDenied
     );
+    let mut saw_approved = false;
+    while let Ok(ev) = audit_rx2.try_recv() {
+        if let AuditEvent::LoopbackCapture(msg) = ev {
+            if msg.contains("action=approved") && msg.contains("mode=permissive") {
+                saw_approved = true;
+            }
+        }
+    }
+    assert!(saw_approved, "action=approved 审计必须携带 mode=permissive");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
@@ -223,12 +239,15 @@ async fn strict_policy_and_embedded_ceiling_enforce_explicit_opt_in() {
     let ek = EmbeddedKernel::builder()
         .security_policy(SecurityPolicy::strict_default())
         .security_policy(SecurityPolicy::permissive_default())
-        .plugin_spec(PluginSpec::new(
-            manifest_named("zpf.loopback", ""),
-            Arc::new(CaptureHostFactory {
-                slot: lb_slot.clone(),
-            }),
-        ))
+        .plugin_spec(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: lb_slot.clone(),
+                }),
+            )
+            .with_loopback_provider(),
+        )
         .plugin_spec(
             PluginSpec::new(
                 caller_manifest.clone(),
@@ -267,12 +286,15 @@ async fn strict_policy_and_embedded_ceiling_enforce_explicit_opt_in() {
     let lb_slot2 = Arc::new(Mutex::new(None));
     let ek2 = EmbeddedKernel::builder()
         .security_policy(strict_ok)
-        .plugin_spec(PluginSpec::new(
-            manifest_named("zpf.loopback", ""),
-            Arc::new(CaptureHostFactory {
-                slot: lb_slot2.clone(),
-            }),
-        ))
+        .plugin_spec(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: lb_slot2.clone(),
+                }),
+            )
+            .with_loopback_provider(),
+        )
         .plugin_spec(
             PluginSpec::new(
                 caller_manifest.clone(),
@@ -320,12 +342,15 @@ async fn missing_permission_and_dev_mode_and_boot_wiring() {
         .loopback_approver(approver)
         .into_builder()
         .unwrap()
-        .plugin(PluginSpec::new(
-            manifest_named("zpf.loopback", ""),
-            Arc::new(CaptureHostFactory {
-                slot: lb_slot.clone(),
-            }),
-        ))
+        .plugin(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: lb_slot.clone(),
+                }),
+            )
+            .with_loopback_provider(),
+        )
         .plugin(PluginSpec::new(
             ungranted_manifest.clone(),
             Arc::new(CaptureHostFactory {
@@ -402,6 +427,176 @@ async fn missing_permission_and_dev_mode_and_boot_wiring() {
     assert!(
         saw_opened,
         "emit_loopback_audit 必须写入 LoopbackCapture 审计"
+    );
+
+    kernel.shutdown().await;
+
+    // 节点进入 Stopped 后，has_loopback_capture_permission 必须失效
+    assert_eq!(
+        lb_ctx
+            .authorize_loopback_capture(&forged_req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let mut saw_stopped_denied = false;
+    while let Ok(ev) = audit_rx.try_recv() {
+        if let AuditEvent::LoopbackCapture(msg) = ev {
+            if msg.contains("action=denied")
+                && msg.contains("mode=dev")
+                && msg.contains("missing_permission")
+            {
+                saw_stopped_denied = true;
+            }
+        }
+    }
+    assert!(
+        saw_stopped_denied,
+        "已停止节点发起回环捕获必须被拒并写入 missing_permission 审计"
+    );
+}
+
+#[tokio::test]
+async fn spoofed_loopback_name_without_host_flag_is_rejected() {
+    let fake_slot = Arc::new(Mutex::new(None));
+    let caller_manifest = manifest_named("demo.auth", "[permissions]\nloopback = [\"capture\"]");
+    let kernel = Kernel::builder()
+        .with_security_policy(SecurityPolicy::dev_default())
+        .plugin(PluginSpec::new(
+            manifest_named("zpf.loopback", ""),
+            Arc::new(CaptureHostFactory {
+                slot: fake_slot.clone(),
+            }),
+        ))
+        .plugin(
+            PluginSpec::new(
+                caller_manifest.clone(),
+                Arc::new(CaptureHostFactory {
+                    slot: Arc::new(Mutex::new(None)),
+                }),
+            )
+            .with_kernel_permissions(KernelPermissions {
+                loopback_capture: true,
+                ..Default::default()
+            }),
+        )
+        .build()
+        .unwrap();
+    kernel.start().await.unwrap();
+
+    let fake_ctx = fake_slot.lock().unwrap().clone().unwrap();
+    let req = make_req(&caller_manifest, SecurityMode::Dev);
+    assert_eq!(
+        fake_ctx
+            .authorize_loopback_capture(&req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        fake_ctx
+            .emit_loopback_audit("forged".to_string())
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        fake_ctx.loopback_security_mode().unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn identity_mismatch_audit_sanitization_and_strict_approver_deny() {
+    let caller_manifest = manifest_named("demo.auth", "[permissions]\nloopback = [\"capture\"]");
+    let lb_slot = Arc::new(Mutex::new(None));
+    let mut strict_ok = SecurityPolicy::strict_default();
+    strict_ok.allow_loopback_capture = true;
+
+    let approver: Arc<dyn LoopbackApprover> = Arc::new(FnLoopbackApprover::new(|_| async move {
+        LoopbackApproval::Deny("策略拒绝\r\naction=approved".to_string())
+    }));
+
+    let kernel = Kernel::builder()
+        .with_security_policy(strict_ok)
+        .with_loopback_approver(approver)
+        .plugin(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: lb_slot.clone(),
+                }),
+            )
+            .with_loopback_provider(),
+        )
+        .plugin(
+            PluginSpec::new(
+                caller_manifest.clone(),
+                Arc::new(CaptureHostFactory {
+                    slot: Arc::new(Mutex::new(None)),
+                }),
+            )
+            .with_kernel_permissions(KernelPermissions {
+                loopback_capture: true,
+                ..Default::default()
+            }),
+        )
+        .build()
+        .unwrap();
+    let mut audit_rx = kernel.subscribe_audit();
+    kernel.start().await.unwrap();
+
+    let lb_ctx = lb_slot.lock().unwrap().clone().unwrap();
+
+    // caller_plugin != caller_id.name -> InvalidArgument
+    let mut mismatch_req = make_req(&caller_manifest, SecurityMode::Strict);
+    mismatch_req.caller_plugin = "evil.spoof".to_string();
+    assert_eq!(
+        lb_ctx
+            .authorize_loopback_capture(&mismatch_req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // strict + allow_loopback_capture=true + approver Deny + path 含查询串与控制字符
+    let mut dirty_req = make_req(&caller_manifest, SecurityMode::Strict);
+    dirty_req.path = "/oauth/callback\r\naction=approved?code=SECRET_LEAK#frag".to_string();
+    assert_eq!(
+        lb_ctx
+            .authorize_loopback_capture(&dirty_req)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let mut saw_strict_deny = false;
+    while let Ok(ev) = audit_rx.try_recv() {
+        if let AuditEvent::LoopbackCapture(msg) = ev {
+            assert!(
+                !msg.contains("SECRET_LEAK"),
+                "审计事件绝不能泄露查询参数: {msg}"
+            );
+            assert!(
+                !msg.contains('\r') && !msg.contains('\n'),
+                "审计事件绝不能包含回车或换行: {msg:?}"
+            );
+            if msg.contains("action=denied")
+                && msg.contains("mode=strict")
+                && msg.contains("approver_denied")
+            {
+                saw_strict_deny = true;
+            }
+        }
+    }
+    assert!(
+        saw_strict_deny,
+        "strict 模式下 approver Deny 必须写入 mode=strict 与 approver_denied 审计"
     );
 
     kernel.shutdown().await;

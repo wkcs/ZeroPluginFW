@@ -48,6 +48,8 @@ pub struct HostCtx {
     /// 当此 `HostCtx` 来自嵌入式宿主 `Kernel::host_context()` 时，记录 `[host].requires` 声明列表。
     host_requires: Option<Arc<Vec<(String, InterfaceReq)>>>,
     is_kernel_internal: bool,
+    /// 仅当宿主显式标记为官方 `zpf.loopback` 宿主侧提供者且包名匹配时置为 `true`（防第三方同名伪造）。
+    is_loopback_provider: bool,
     /// 宿主预置的公共契约包名集合（ACL 校验通过后归一化 `publisher = ""`，使 schema v1/v2 互通）。
     host_contract_packages: Arc<BTreeSet<String>>,
     /// 若该插件在运行期调用过 `lifecycle.update-grants`，在下次 `load`（重启或懒激活）时用新权限覆盖启动期静态权限。
@@ -71,6 +73,7 @@ impl HostCtx {
             manifest,
             host_requires: None,
             is_kernel_internal: false,
+            is_loopback_provider: false,
             host_contract_packages: Arc::new(BTreeSet::new()),
             permissions_override: None,
             registry,
@@ -142,12 +145,18 @@ impl HostCtx {
         self
     }
 
+    /// 标记当前上下文是否来自受信任宿主显式注册的官方 `zpf.loopback` 提供者。
+    pub(crate) fn with_loopback_provider(mut self, enabled: bool) -> Self {
+        self.is_loopback_provider = enabled;
+        self
+    }
+
     fn ensure_loopback_provider(&self) -> Result<&Arc<crate::loopback::LoopbackController>> {
-        if !self.is_kernel_internal && self.manifest.plugin.name != acl::LOOPBACK_PACKAGE {
+        if !self.is_kernel_internal && !self.is_loopback_provider {
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
                 format!(
-                    "插件 `{}` 无权调用宿主侧回环门禁或写入回环审计（仅限 `{}`）",
+                    "插件 `{}` 无权调用宿主侧回环门禁或写入回环审计（仅限受信任宿主标记的 `{}`）",
                     self.manifest.plugin.name,
                     acl::LOOPBACK_PACKAGE
                 ),

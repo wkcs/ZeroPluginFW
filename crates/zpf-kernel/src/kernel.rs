@@ -141,6 +141,8 @@ pub struct PluginSpec {
     pub limits: Option<PluginLimits>,
     /// 内核级生效权限（`kernel.manage`、`host.stdio`、`host.tty`、`hooks.*`）
     pub kernel_perms: KernelPermissions,
+    /// 仅由受信任宿主代码为官方 `zpf.loopback` 宿主侧插件置位，外部动态加载不会自动启用。
+    pub(crate) is_loopback_provider: bool,
 }
 
 impl PluginSpec {
@@ -151,6 +153,7 @@ impl PluginSpec {
             factory: Some(factory),
             limits: None,
             kernel_perms: KernelPermissions::default(),
+            is_loopback_provider: false,
         }
     }
 
@@ -162,6 +165,7 @@ impl PluginSpec {
             factory: None,
             limits: None,
             kernel_perms: KernelPermissions::default(),
+            is_loopback_provider: false,
         }
     }
 
@@ -177,6 +181,16 @@ impl PluginSpec {
 
     pub fn with_kernel_permissions(mut self, perms: KernelPermissions) -> Self {
         self.kernel_perms = perms;
+        self
+    }
+
+    /// 宿主专用：标记该插件为受信任的官方 `zpf.loopback` 宿主侧提供者（ADR-021）。
+    ///
+    /// 外部动态加载或普通插件即使在清单中声明 `name = "zpf.loopback"` 也不会获得该标记；
+    /// 内核仅在 `is_loopback_provider && manifest.plugin.name == "zpf.loopback"` 同时成立时，
+    /// 才允许其 `HostCtx` 调用回环门禁、读取生效安全模式或写入回环审计。
+    pub fn with_loopback_provider(mut self) -> Self {
+        self.is_loopback_provider = true;
         self
     }
 }
@@ -538,6 +552,7 @@ pub(crate) struct Node {
     factory: Option<Arc<dyn PluginFactory>>,
     limits: PluginLimits,
     kernel_perms: KernelPermissions,
+    is_loopback_provider: bool,
     pending_grants: Mutex<Option<Bytes>>,
     runtime: Mutex<NodeRuntime>,
 }
@@ -551,6 +566,7 @@ impl Node {
             factory: spec.factory,
             limits: spec.limits.unwrap_or(default_limits),
             kernel_perms: spec.kernel_perms,
+            is_loopback_provider: spec.is_loopback_provider,
             pending_grants: Mutex::new(None),
             runtime: Mutex::new(NodeRuntime {
                 instance_id: InstanceId::next(),
@@ -849,8 +865,13 @@ impl Inner {
             return true;
         }
         self.nodes_snapshot().into_iter().any(|node| {
+            let rt = node.runtime.lock().unwrap();
+            let state = rt.machine.state();
+            // `PluginState` 无 `Starting` 变体，此处以 `Initialized | Active` 覆盖启动中与活跃态，
+            // 排除 `Discovered` / `Resolved` / `Loaded` / `Stopping` / `Stopped` / `Unloaded` / `Failed`。
             node.manifest.identity() == *caller
-                && !node.runtime.lock().unwrap().retired
+                && !rt.retired
+                && matches!(state, PluginState::Initialized | PluginState::Active)
                 && node.kernel_perms.loopback_capture
         })
     }
@@ -1003,7 +1024,10 @@ impl Inner {
             .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone())
-            .with_loopback_controller(self.loopback_controller());
+            .with_loopback_controller(self.loopback_controller())
+            .with_loopback_provider(
+                node.is_loopback_provider && node.manifest.plugin.name == acl::LOOPBACK_PACKAGE,
+            );
             return Ok((ctx, node.kernel_perms.kernel_manage));
         }
         Err(ZpfError::new(
@@ -2371,7 +2395,10 @@ impl Inner {
             .with_kernel_permissions(n.kernel_perms.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone())
-            .with_loopback_controller(self.loopback_controller());
+            .with_loopback_controller(self.loopback_controller())
+            .with_loopback_provider(
+                n.is_loopback_provider && n.manifest.plugin.name == acl::LOOPBACK_PACKAGE,
+            );
             let created = self
                 .run_callback("装入", async {
                     instance = Some(factory.create(host).await?);
@@ -2507,7 +2534,10 @@ impl Inner {
             .with_kernel_permissions(n.kernel_perms.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone())
-            .with_loopback_controller(self.loopback_controller());
+            .with_loopback_controller(self.loopback_controller())
+            .with_loopback_provider(
+                n.is_loopback_provider && n.manifest.plugin.name == acl::LOOPBACK_PACKAGE,
+            );
 
             let created = self
                 .run_callback("装入", async {
@@ -3352,7 +3382,10 @@ impl Inner {
         .with_kernel_permissions(n.kernel_perms.clone())
         .with_contracts(self.contracts.clone())
         .with_loaders(self.loaders.clone())
-        .with_loopback_controller(self.loopback_controller());
+        .with_loopback_controller(self.loopback_controller())
+        .with_loopback_provider(
+            n.is_loopback_provider && n.manifest.plugin.name == acl::LOOPBACK_PACKAGE,
+        );
 
         let mut real_opt: Option<Arc<dyn Instance>> = None;
         if let Err(reason) = self
