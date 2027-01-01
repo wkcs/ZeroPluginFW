@@ -358,7 +358,9 @@ fn validate_hook_point_id(id: &str) -> Result<(), String> {
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
     {
-        return Err(format!("hook point `{id}` 只能包含小写字母、数字、`_`、`.`、`-`"));
+        return Err(format!(
+            "hook point `{id}` 只能包含小写字母、数字、`_`、`.`、`-`"
+        ));
     }
     if id.split('.').any(str::is_empty) {
         return Err(format!("hook point `{id}` 不能包含空段"));
@@ -1486,7 +1488,8 @@ settings = "./settings.schema.json"
         assert!(m
             .contributes
             .iter()
-            .any(|c| c.point == "settings" && c.descriptor.as_str() == Some("./settings.schema.json")));
+            .any(|c| c.point == "settings"
+                && c.descriptor.as_str() == Some("./settings.schema.json")));
         assert!(m.contributes.iter().any(|c| c.point == "demo.rule"
             && c.descriptor.get("name").and_then(toml::Value::as_str) == Some("no-rm-rf")));
 
@@ -1536,7 +1539,10 @@ loader = "native"
                 "[[hooks]]\npoint = \"demo.ev\"\nhandler = \"on-ev\"",
                 "hooks",
             ),
-            ("[[extension_points]]\nid = \"demo.slot\"", "extension_points"),
+            (
+                "[[extension_points]]\nid = \"demo.slot\"",
+                "extension_points",
+            ),
             (
                 "[[contributes]]\npoint = \"demo.slot\"\ndescriptor = { k = \"v\" }",
                 "contributes",
@@ -1564,7 +1570,9 @@ handler = "on-ev"
         assert_eq!(lazy_hook.runtime.lifecycle.activation, ActivationMode::Lazy);
 
         // hook_points.id 非法字符、空段、通配符
-        for bad_id in ["", "Demo.ev", "demo..ev", ".demo", "demo.", "demo.*", "demo:ev"] {
+        for bad_id in [
+            "", "Demo.ev", "demo..ev", ".demo", "demo.", "demo.*", "demo:ev",
+        ] {
             let text = base(&format!(
                 "[[hook_points]]\nid = \"{bad_id}\"\nmode = \"observe\""
             ));
@@ -1574,18 +1582,14 @@ handler = "on-ev"
 
         // aliases 不可为空，不可与 id 重复
         let err = Manifest::parse(
-            &base(
-                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\" \"]",
-            ),
+            &base("[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\" \"]"),
             "zpf.toml",
         )
         .unwrap_err();
         assert_eq!(err.field, "hook_points[0].aliases[0]");
 
         let err = Manifest::parse(
-            &base(
-                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"demo.ev\"]",
-            ),
+            &base("[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"demo.ev\"]"),
             "zpf.toml",
         )
         .unwrap_err();
@@ -1606,8 +1610,8 @@ handler = "on-ev"
         .unwrap_err();
         assert_eq!(err.field, "hooks[0].handler");
 
-        let err = Manifest::parse(&base("[[extension_points]]\nid = \"\""), "zpf.toml")
-            .unwrap_err();
+        let err =
+            Manifest::parse(&base("[[extension_points]]\nid = \"\""), "zpf.toml").unwrap_err();
         assert_eq!(err.field, "extension_points[0].id");
 
         let err = Manifest::parse(

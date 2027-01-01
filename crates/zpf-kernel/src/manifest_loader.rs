@@ -1016,8 +1016,8 @@ loader = "js"
             r#"{"name":"demo-bad-alias","version":"1.0.0","zpf":"invalid"}"#,
         )
         .unwrap();
-        let err =
-            load_manifest_from_dir(dir_non_obj.path(), &ManifestLoadOptions::default()).unwrap_err();
+        let err = load_manifest_from_dir(dir_non_obj.path(), &ManifestLoadOptions::default())
+            .unwrap_err();
         assert_eq!(err.field, "zpf");
 
         let dir_bad_loader = tempdir().unwrap();
