@@ -39,11 +39,11 @@ const SINGLE_CONN_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DEFAULT_SUCCESS_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>授权完成</title></head><body><h1>授权完成</h1><p>回环回调已接收，可以关闭此页面并返回应用。</p></body></html>";
 
-/// 校验并返回允许绑定的回环 IP：仅允许 `"127.0.0.1"`（默认）或 `"::1"`。
+/// 校验并返回允许绑定的回环 IP：仅精确匹配 `"127.0.0.1"`（默认）或 `"::1"`。
 pub fn validate_bind_host(bind_host: Option<&str>) -> std::result::Result<IpAddr, String> {
     let raw = match bind_host {
         None => return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        Some(s) => s.trim(),
+        Some(s) => s,
     };
     match raw {
         "127.0.0.1" => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -68,8 +68,11 @@ pub fn validate_path(path: &str) -> std::result::Result<&str, String> {
     if path.contains('?') || path.contains('#') {
         return Err("回调路径不得包含 `?` 或 `#`".to_string());
     }
-    if path.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
-        return Err("回调路径不得包含空白、控制字符或反斜杠".to_string());
+    if path
+        .bytes()
+        .any(|b| !b.is_ascii() || b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err("回调路径不得包含非 ASCII、空白、控制字符或反斜杠".to_string());
     }
     if path.split('/').any(|seg| seg == "..") {
         return Err("回调路径不得包含 `..` 路径穿越段".to_string());
@@ -430,9 +433,14 @@ async fn handle_single_connection(
     audit_cb: &AuditCallback,
 ) -> CaptureOutcome {
     if !peer_addr.ip().is_loopback() {
-        let _ =
-            write_http_error_response(&mut stream, "403 Forbidden", "Non-loopback peer rejected")
-                .await;
+        let _ = write_http_error_response(
+            &mut stream,
+            "403 Forbidden",
+            "Non-loopback peer rejected",
+            cancel,
+            remaining_write_budget(deadline),
+        )
+        .await;
         audit_cb(format!(
             "action=rejected caller={safe_caller} mode={safe_mode} bind={} port={} path={expected_path} reason=non_loopback_peer",
             local_addr.ip(),
@@ -456,7 +464,14 @@ async fn handle_single_connection(
         res = tokio::time::timeout(read_budget, read_http_head(&mut stream)) => match res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err((status, audit_reason, http_body, internal_msg))) => {
-                let _ = write_http_error_response(&mut stream, status, http_body).await;
+                let _ = write_http_error_response(
+                    &mut stream,
+                    status,
+                    http_body,
+                    cancel,
+                    remaining_write_budget(deadline),
+                )
+                .await;
                 audit_cb(format!(
                     "action=rejected caller={safe_caller} mode={safe_mode} bind={} port={} path={expected_path} reason={audit_reason}",
                     local_addr.ip(),
@@ -469,6 +484,8 @@ async fn handle_single_connection(
                     &mut stream,
                     "408 Request Timeout",
                     "Request timeout",
+                    cancel,
+                    remaining_write_budget(deadline),
                 )
                 .await;
                 audit_cb(format!(
@@ -488,6 +505,8 @@ async fn handle_single_connection(
                 "200 OK",
                 "text/html; charset=utf-8",
                 success_html,
+                cancel,
+                remaining_write_budget(deadline),
             )
             .await;
             let keys = format_audit_query_keys(&query_pairs);
@@ -500,7 +519,14 @@ async fn handle_single_connection(
             CaptureOutcome::Captured(query_pairs)
         }
         Err((status, audit_reason, http_body, internal_msg)) => {
-            let _ = write_http_error_response(&mut stream, status, http_body).await;
+            let _ = write_http_error_response(
+                &mut stream,
+                status,
+                http_body,
+                cancel,
+                remaining_write_budget(deadline),
+            )
+            .await;
             audit_cb(format!(
                 "action=rejected caller={safe_caller} mode={safe_mode} bind={} port={} path={expected_path} reason={audit_reason}",
                 local_addr.ip(),
@@ -684,12 +710,29 @@ fn is_expected_loopback_host_header(host_val: &str, local_addr: SocketAddr) -> b
     }
 }
 
+/// 计算当前剩余的 HTTP 响应写出预算，严禁超出单连接读超时上限与会话截止时间。
+fn remaining_write_budget(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(SINGLE_CONN_READ_TIMEOUT)
+}
+
 async fn write_http_error_response(
     stream: &mut TcpStream,
     status: &str,
     body: &str,
+    cancel: &CancellationToken,
+    write_budget: Duration,
 ) -> std::io::Result<()> {
-    write_http_response(stream, status, "text/plain; charset=utf-8", body).await
+    write_http_response(
+        stream,
+        status,
+        "text/plain; charset=utf-8",
+        body,
+        cancel,
+        write_budget,
+    )
+    .await
 }
 
 async fn write_http_response(
@@ -697,6 +740,8 @@ async fn write_http_response(
     status: &str,
     content_type: &str,
     body: &str,
+    cancel: &CancellationToken,
+    write_budget: Duration,
 ) -> std::io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {status}\r\n\
@@ -712,8 +757,37 @@ async fn write_http_response(
          {body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.shutdown().await
+    // 会话已取消或预算已耗尽时直接短路，避免向已过期连接继续发起写出系统调用
+    if cancel.is_cancelled() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "回环 HTTP 响应写出被取消",
+        ));
+    }
+    if write_budget.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "回环 HTTP 响应写出超时",
+        ));
+    }
+    // 对响应写回与 shutdown 施加取消与超时保护，防止慢读/零窗口客户端挂死槽位
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "回环 HTTP 响应写出被取消",
+        )),
+        res = tokio::time::timeout(write_budget, async {
+            stream.write_all(resp.as_bytes()).await?;
+            stream.shutdown().await
+        }) => match res {
+            Ok(io_res) => io_res,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "回环 HTTP 响应写出超时",
+            )),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +811,37 @@ mod tests {
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
+    /// 轮询等待目标回环地址关闭并返回 `ConnectionRefused`，避免固定时长 `sleep`。
+    async fn wait_until_port_closed(addr: SocketAddr, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if matches!(
+                TcpStream::connect(addr).await,
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused
+            ) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// 轮询等待给定条件成立，用于替换单测中不稳定的固定 `sleep`。
+    async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[test]
     fn bind_host_path_timeout_and_query_validation() {
         assert_eq!(
@@ -756,6 +861,9 @@ mod tests {
             "::",
             "localhost",
             "127.0.0.2",
+            " 127.0.0.1 ",
+            "127.0.0.1 ",
+            " ::1",
             "192.168.1.1",
             "8.8.8.8",
             "127.0.0.1:8080",
@@ -776,6 +884,11 @@ mod tests {
             "/a\r\nHost: evil",
             "/a b",
             "/a\\b",
+            "/a\u{0085}b",
+            "/a\u{2028}b",
+            "/a\u{2029}b",
+            "/a\u{00A0}b",
+            "/a\u{3000}b",
             too_long_path.as_str(),
         ] {
             assert!(validate_path(bad_path).is_err(), "应拒绝路径 `{bad_path}`");
@@ -1116,10 +1229,9 @@ mod tests {
             .await
             .unwrap_err()
             .contains("closed"));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            TcpStream::connect(cancel_addr).await.unwrap_err().kind(),
-            ErrorKind::ConnectionRefused
+        assert!(
+            wait_until_port_closed(cancel_addr, Duration::from_secs(2)).await,
+            "主动取消后监听端口必须关闭"
         );
         let cancel_logs = cancel_audits.lock().unwrap().clone();
         assert!(
@@ -1217,10 +1329,21 @@ mod tests {
 
         // 不显式调用 cancel()，直接丢弃会话句柄应自动触发取消并释放端口与槽位
         drop(session);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(
-            TcpStream::connect(addr).await.unwrap_err().kind(),
-            ErrorKind::ConnectionRefused
+        assert!(
+            wait_until_port_closed(addr, Duration::from_secs(2)).await,
+            "丢弃会话后监听端口必须关闭"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                active.load(Ordering::Acquire) == 0
+                    && audits
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.contains("action=closed"))
+            })
+            .await,
+            "丢弃会话后必须归还槽位并写入 action=closed 审计"
         );
         assert_eq!(active.load(Ordering::Acquire), 0);
         let logs = audits.lock().unwrap().clone();
@@ -1333,5 +1456,71 @@ mod tests {
                 "未找到预期审计 reason={expected_reason}: {logs:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn write_http_response_respects_cancel_and_timeout_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (mut server, _) = accepted;
+
+        // 1. 已取消令牌下，write_http_response 与 write_http_error_response 必须立即返回 Interrupted
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_http_response(
+                &mut server,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "<html>OK</html>",
+                &cancelled,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("已取消时 write_http_response 不得阻塞")
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+
+        let err_resp = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_http_error_response(
+                &mut server,
+                "408 Request Timeout",
+                "Request timeout",
+                &cancelled,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("已取消时 write_http_error_response 不得阻塞")
+        .unwrap_err();
+        assert_eq!(err_resp.kind(), ErrorKind::Interrupted);
+
+        // 2. 零超时预算下，必须立即返回 TimedOut
+        let active_cancel = CancellationToken::new();
+        let timeout_err = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_http_response(
+                &mut server,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                "timeout-check",
+                &active_cancel,
+                Duration::ZERO,
+            ),
+        )
+        .await
+        .expect("零写出预算下不得阻塞")
+        .unwrap_err();
+        assert_eq!(timeout_err.kind(), ErrorKind::TimedOut);
+
+        // 保持 client 存活防止提前收到 EPIPE
+        let _ = client.peer_addr();
+        drop(server);
+        drop(client);
     }
 }

@@ -190,11 +190,17 @@ impl EmbeddedKernelBuilder {
         if let Some(c) = self.contracts {
             kb = kb.contracts(c);
         }
+        let mut core_names = BTreeSet::new();
+        let mut loopback_names = BTreeSet::new();
+        let mut protected_names = BTreeSet::new();
         for spec in self.extra_specs {
+            if spec.is_loopback_provider {
+                let name = spec.manifest.plugin.name.clone();
+                loopback_names.insert(name.clone());
+                protected_names.insert(name);
+            }
             kb = kb.plugin(spec);
         }
-        let mut core_names = BTreeSet::new();
-        let mut protected_names = BTreeSet::new();
         for (sp, cfg) in self.loader_plugins {
             let mut spec = PluginSpec::static_native(sp)?;
             if let Some(cfg) = cfg {
@@ -268,6 +274,7 @@ impl EmbeddedKernelBuilder {
             policy_warnings: self.policy_warnings,
             manifest_options: self.manifest_options,
             core_names,
+            loopback_names,
             protected_names,
         })
     }
@@ -277,8 +284,9 @@ impl EmbeddedKernelBuilder {
 ///
 /// 注意：
 /// - `data_dir` 与 `plugins_dir` 仅作为宿主元信息保存，本门面不会自动创建或扫描对应目录；
-/// - 静态注册的核心插件（`static_core_plugin`）与加载器插件（`with_loader_plugin`）均受保护，
-///   禁止被 [`Self::install_dir`] 覆盖或被 [`Self::unload_plugin`] 卸载。
+/// - 静态注册的核心插件（`static_core_plugin`）、加载器插件（`with_loader_plugin`）及通过
+///   [`EmbeddedKernelBuilder::plugin_spec`] 注入的宿主侧安全核心插件（`is_loopback_provider`）
+///   均受保护，禁止被 [`Self::install_dir`] 覆盖或被 [`Self::unload_plugin`] 卸载。
 pub struct EmbeddedKernel {
     kernel: Kernel,
     data_dir: Option<PathBuf>,
@@ -287,6 +295,7 @@ pub struct EmbeddedKernel {
     policy_warnings: Vec<String>,
     manifest_options: ManifestLoadOptions,
     core_names: BTreeSet<String>,
+    loopback_names: BTreeSet<String>,
     protected_names: BTreeSet<String>,
 }
 
@@ -331,6 +340,16 @@ impl EmbeddedKernel {
         self.protected_names.contains(name)
     }
 
+    fn protected_role(&self, name: &str) -> &'static str {
+        if self.core_names.contains(name) {
+            "核心必须插件"
+        } else if self.loopback_names.contains(name) {
+            "宿主侧安全核心插件"
+        } else {
+            "静态加载器插件"
+        }
+    }
+
     /// 从任意遵循三轨清单规范的本地目录动态安装并启动插件（受 `SecurityPolicy` 硬约束）。
     ///
     /// 安全约定：
@@ -358,7 +377,7 @@ impl EmbeddedKernel {
     }
 
     /// 从本地目录动态安装并启动插件，同时按 `declared ∩ kernel_grants` 注入内核级生效权限
-    /// （`hooks.*`、`kernel.manage`、`host.tty`、`host.stdio`）。
+    /// （`hooks.*`、`kernel.manage`、`host.tty`、`host.stdio`、`loopback.capture`）。
     pub async fn install_dir_with_kernel_grants(
         &self,
         plugin_dir: &Path,
@@ -371,11 +390,7 @@ impl EmbeddedKernel {
             .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e.to_string()))?;
         let name = loaded.manifest.plugin.name.clone();
         if self.protected_names.contains(&name) {
-            let role = if self.core_names.contains(&name) {
-                "核心必须插件"
-            } else {
-                "静态加载器插件"
-            };
+            let role = self.protected_role(&name);
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
                 format!("{role} `{name}` 不允许被动态安装覆盖"),
@@ -397,14 +412,10 @@ impl EmbeddedKernel {
         Ok(name)
     }
 
-    /// 安全卸载非受保护插件（静态核心插件与静态加载器插件均硬性拒绝）。
+    /// 安全卸载非受保护插件（静态核心插件、静态加载器插件与宿主侧安全核心插件均硬性拒绝）。
     pub async fn unload_plugin(&self, name: &str) -> Result<()> {
         if self.protected_names.contains(name) {
-            let role = if self.core_names.contains(name) {
-                "核心必须插件"
-            } else {
-                "静态加载器插件"
-            };
+            let role = self.protected_role(name);
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
                 format!("{role} `{name}` 禁止卸载"),

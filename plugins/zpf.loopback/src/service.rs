@@ -262,15 +262,22 @@ impl LoopbackInstance {
             bind_host: bind_ip.to_string(),
             path: path.clone(),
             timeout_ms,
-            // 内核控制器仍会强制覆写为真实模式，此处仅按 mode_label 填入一致初值
+            // 内核控制器仍会强制覆写为真实模式，此处仅按 mode_label 填入一致初值；未知标签 fail-closed
             security_mode: match mode_label {
                 "strict" => SecurityMode::Strict,
+                "permissive" => SecurityMode::Permissive,
                 "dev" => SecurityMode::Dev,
-                _ => SecurityMode::Permissive,
+                _ => {
+                    return Err(ZpfError::new(
+                        ErrorCode::Internal,
+                        format!("未知的安全模式标签 `{mode_label}`"),
+                    ));
+                }
             },
         };
         self.host.authorize_loopback_capture(&approval_req).await?;
 
+        // 有意先完成安全门禁鉴权再占用并发槽位，防止未批准调用方探测活跃会话并发配额。
         let Some(slot_guard) =
             ActiveSlotGuard::try_acquire(&self.active_count, cfg.max_active_captures)
         else {
@@ -718,6 +725,49 @@ interface = "demo.caller/api@1.0.0"
         out
     }
 
+    /// 轮询等待目标回环地址关闭并返回 `ConnectionRefused`，避免固定时长 `sleep`。
+    async fn wait_until_port_closed(addr: SocketAddr, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if matches!(
+                TcpStream::connect(addr).await,
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused
+            ) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// 轮询收集 `LoopbackCapture` 审计事件直到谓词成立或超时。
+    async fn collect_loopback_audits_until(
+        rx: &mut tokio::sync::broadcast::Receiver<AuditEvent>,
+        timeout: Duration,
+        predicate: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            out.extend(drain_loopback_audits(rx));
+            if predicate(&out) {
+                return out;
+            }
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                return out;
+            };
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(AuditEvent::LoopbackCapture(detail))) => out.push(detail),
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return out,
+            }
+        }
+    }
+
     fn encode_open(req: CaptureRequest) -> Bytes {
         Bytes::from(to_vec(&TestOpenArgs { req }).unwrap())
     }
@@ -908,8 +958,17 @@ interface = "demo.caller/api@1.0.0"
         // 释放匿名句柄后确保审计携带 mode=permissive 且不含敏感值
         host.release(zpf_kernel::host::ServiceRef(cap_handle))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let audits = drain_loopback_audits(&mut audit_rx);
+        let audits = collect_loopback_audits_until(&mut audit_rx, Duration::from_secs(2), |logs| {
+            logs.iter()
+                .any(|m| m.contains("action=approved") && m.contains("mode=permissive"))
+                && logs
+                    .iter()
+                    .any(|m| m.contains("action=opened") && m.contains("mode=permissive"))
+                && logs
+                    .iter()
+                    .any(|m| m.contains("action=captured") && m.contains("mode=permissive"))
+        })
+        .await;
         assert!(
             audits
                 .iter()
@@ -988,10 +1047,9 @@ interface = "demo.caller/api@1.0.0"
         // 释放匿名能力对象后触发 $release，监听必须立即关闭且槽位可复用
         host.release(zpf_kernel::host::ServiceRef(cap_handle))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(
-            TcpStream::connect(addr).await.unwrap_err().kind(),
-            ErrorKind::ConnectionRefused
+        assert!(
+            wait_until_port_closed(addr, Duration::from_secs(2)).await,
+            "释放句柄后监听端口必须关闭"
         );
 
         let reopen_rep = host
@@ -1014,9 +1072,15 @@ interface = "demo.caller/api@1.0.0"
         assert_eq!(reopen_rep.handles.len(), 1);
         host.release(zpf_kernel::host::ServiceRef(reopen_rep.handles[0]))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let audits = drain_loopback_audits(&mut audit_rx);
+        let audits = collect_loopback_audits_until(&mut audit_rx, Duration::from_secs(2), |logs| {
+            logs.iter().any(|m| {
+                m.contains("action=closed")
+                    && m.contains("mode=permissive")
+                    && m.contains("path=/oauth/release")
+            })
+        })
+        .await;
         assert!(
             audits.iter().any(|m| m.contains("action=closed")
                 && m.contains("mode=permissive")
@@ -1195,10 +1259,9 @@ interface = "demo.caller/api@1.0.0"
         // 不显式 release 直接 shutdown，stop() 必须清理所有活跃会话并关闭监听端口
         host.release(caller).unwrap();
         kernel.shutdown().await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(
-            TcpStream::connect(addr).await.unwrap_err().kind(),
-            ErrorKind::ConnectionRefused
+        assert!(
+            wait_until_port_closed(addr, Duration::from_secs(2)).await,
+            "kernel.shutdown() 后监听端口必须关闭"
         );
     }
 }

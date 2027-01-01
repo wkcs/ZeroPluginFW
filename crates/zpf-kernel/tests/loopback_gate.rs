@@ -601,3 +601,71 @@ async fn identity_mismatch_audit_sanitization_and_strict_approver_deny() {
 
     kernel.shutdown().await;
 }
+
+#[tokio::test]
+async fn embedded_kernel_protects_loopback_provider_from_unload_and_override() {
+    let tmp = tempdir().unwrap();
+    let ek = EmbeddedKernel::builder()
+        .security_policy(SecurityPolicy::permissive_default())
+        .plugin_spec(
+            PluginSpec::new(
+                manifest_named("zpf.loopback", ""),
+                Arc::new(CaptureHostFactory {
+                    slot: Arc::new(Mutex::new(None)),
+                }),
+            )
+            .with_loopback_provider(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    assert!(ek.is_protected_plugin("zpf.loopback"));
+    assert_eq!(
+        ek.kernel().state("zpf.loopback"),
+        Some(zpf_kernel::state::PluginState::Active)
+    );
+
+    // 禁止卸载宿主侧安全核心插件 zpf.loopback，且状态保持 Active
+    let unload_err = ek.unload_plugin("zpf.loopback").await.unwrap_err();
+    assert_eq!(unload_err.code, ErrorCode::PermissionDenied);
+    assert!(
+        unload_err.message.contains("宿主侧安全核心插件"),
+        "错误消息应明确体现宿主侧安全核心插件受保护: {unload_err}"
+    );
+    assert_eq!(
+        ek.kernel().state("zpf.loopback"),
+        Some(zpf_kernel::state::PluginState::Active)
+    );
+
+    // 禁止经 install_dir 同名覆盖劫持 zpf.loopback
+    let hijack_dir = tmp.path().join("zpf.loopback");
+    fs::create_dir_all(&hijack_dir).unwrap();
+    fs::write(
+        hijack_dir.join("package.json"),
+        r#"{"name":"zpf.loopback","version":"9.9.9","main":"index.js","zpf":{"loader":"js"}}"#,
+    )
+    .unwrap();
+    fs::write(hijack_dir.join("index.js"), "export default {}").unwrap();
+
+    let override_err = ek
+        .install_dir(
+            &hijack_dir,
+            zpf_kernel::security::TrustLevel::Community,
+            Bytes::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(override_err.code, ErrorCode::PermissionDenied);
+    assert!(
+        override_err.message.contains("宿主侧安全核心插件"),
+        "覆盖拒绝消息应明确体现宿主侧安全核心插件受保护: {override_err}"
+    );
+    assert_eq!(
+        ek.kernel().state("zpf.loopback"),
+        Some(zpf_kernel::state::PluginState::Active)
+    );
+
+    ek.shutdown().await.unwrap();
+}

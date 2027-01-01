@@ -78,6 +78,9 @@ pub struct PolicyExemption {
 }
 
 /// 内核生效安全策略。
+///
+/// 注意：外部 TOML 反序列化必须通过 [`SecurityPolicy::parse_toml`]，
+/// 以确保 `allow_loopback_capture` 与模式不变量按 `mode` 正确推导和钳制。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityPolicy {
@@ -168,8 +171,9 @@ impl SecurityPolicy {
         let raw_table: toml::Table =
             toml::from_str(raw).map_err(|e| format!("解析 SecurityPolicy TOML 失败: {e}"))?;
         let explicit_loopback = raw_table.contains_key("allow_loopback_capture");
-        let mut policy: Self =
-            toml::from_str(raw).map_err(|e| format!("解析 SecurityPolicy TOML 失败: {e}"))?;
+        let mut policy: Self = raw_table
+            .try_into()
+            .map_err(|e| format!("解析 SecurityPolicy TOML 失败: {e}"))?;
         if !explicit_loopback {
             policy.allow_loopback_capture = policy.mode != SecurityMode::Strict;
         }

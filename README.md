@@ -11,7 +11,7 @@
 
 ## 核心特性
 
-- **极简微内核与零端口面**：`zpf-kernel` 保持最小依赖闭包（不含 Wasm 引擎、HTTP 客户端或求解器），框架与内置通信默认**不监听任何 TCP/UDP 网络端口**（[ADR-010](docs/adr/ADR-010-网络监听权限.md)），跨进程通信全部基于本地 Unix Domain Socket 或单实例 Windows Named Pipe。
+- **极简微内核与零端口面**：`zpf-kernel` 保持最小依赖闭包（不含 Wasm 引擎、HTTP 客户端或求解器），框架与内置通信默认**不监听任何 TCP/UDP 网络端口**（[ADR-010](docs/adr/ADR-010-网络监听权限.md)）；唯一例外是受内核权限、安全策略与宿主审批管控的官方 `zpf.loopback` 一次性回环回调捕获（[ADR-021](docs/adr/ADR-021-一次性回环回调捕获.md)），跨进程通信全部基于本地 Unix Domain Socket 或单实例 Windows Named Pipe。
 - **WIT 强类型契约与平滑演进**：以 WebAssembly Interface Types（WIT）定义领域接口，编译期自动生成 Rust 与 TypeScript 双端强类型绑定（含 `own<T>` / `borrow<T>` 资源句柄与五种流式 RPC 形态），原生支持 `@open` 开放变体（[ADR-015](docs/adr/ADR-015-开放变体.md)）与 `@timeout` 方法级超时，确保 AI 供应商协议高频扩展时旧插件无需重编即可向前兼容。
 - **五种运行时加载器按需混布**：同一套契约下可透明混用不同语言与隔离强度的插件，消费者对提供者的运行形态完全无感：
   - `native`：进程内 C ABI（`zpf-abi`）零拷贝/微秒级调用，支持静态链接单二进制分发或动态库装入；
@@ -54,7 +54,7 @@ flowchart TB
     end
 
     subgraph Ecosystem["官方基础插件 & 业务插件生态"]
-        CorePlugins["zpf.log / zpf.config / zpf.source.http / zpf.source.git"]
+        CorePlugins["zpf.log / zpf.config / zpf.source.http / zpf.source.git / zpf.loopback"]
         BizPlugins["领域插件 (如 examples/zero-agent 全插件化 AI Coding Agent)"]
     end
 
@@ -92,7 +92,7 @@ ZeroPluginFW/
 │   └── zpf-conformance/       # 跨加载器行为一致性套件、双 rustc ABI 测试与性能基准
 ├── packages/
 │   └── plugin-sdk/            # `@zpf/plugin-sdk`（零外部依赖 JS/TS SDK 与 zpf-js-host）
-├── plugins/                   # 官方基础与包来源插件（zpf.log / config / source.http / source.git）
+├── plugins/                   # 官方基础、包来源与受控回环插件（zpf.log / config / source.http / source.git / loopback）
 ├── examples/
 │   └── zero-agent/            # 独立 Cargo 工作区：全插件化 AI Coding Agent 完整示例（12 个插件/契约包）
 └── docs/

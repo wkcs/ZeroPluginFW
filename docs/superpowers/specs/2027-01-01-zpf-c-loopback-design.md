@@ -67,7 +67,7 @@ interface redirect {
 - **绑定白名单**：仅精确匹配 `"127.0.0.1"` 或 `"::1"`，端口固定为 `0`；绑定后再次断言 `local_addr.ip() == bind_ip && local_addr.ip().is_loopback() && local_addr.port() != 0`；
 - **路径校验**：非空、以 `/` 开头、长度 ≤ 256、不含 `?` / `#` / `..` / `\` / 空白 / 控制字符；入站请求的 request-target 路径部分须与 `req.path` 精确匹配；
 - **超时与并发上限**：`0 < timeout-ms <= min(cfg.max_timeout_ms, 600_000)`；同时活跃监听数默认上限 `8`；
-- **严格一次性与非法首连即终止**：`listener.accept()` 返回首个连接后立刻 `drop(listener)` 释放端口；同一 `capture` 句柄第二次 `wait()` 返回错误。首个 TCP 连接若为非法请求（如非 `GET`、路径不匹配、Host 不匹配、超时或超长），立即返回对应 HTTP 4xx、写入 `action=rejected` 并终止本次捕获会话（不重试等待后续连接）；
+- **严格一次性与非法首连即终止**：`listener.accept()` 返回首个连接后立刻 `drop(listener)` 释放端口；同一 `capture` 句柄第二次 `wait()` 返回错误。首个 TCP 连接若为非超时非法请求（如非 `GET`、路径不匹配、Host 不匹配或超长），立即返回对应 HTTP 4xx、写入 `action=rejected` 并终止本次捕获会话；若为首连读头超时，则返回 `408 Request Timeout`、写入 `action=timeout ... reason=header_read_timeout` 并终止本次捕获会话（均不重试等待后续连接）；
 - **防 DNS Rebinding 与防 DoS**：核验 `peer_addr.ip().is_loopback()`；单 `Host` 头须精确匹配已绑定回环地址与端口（绑定 `127.0.0.1` 时仅接受 `Host: 127.0.0.1:<bound_port>`，绑定 `::1` 时仅接受 `Host: [::1]:<bound_port>`，不允许省略端口，亦不允许跨地址族匹配）；仅允许 `GET`、请求头上限 `16 KiB`、单连接读超时 `5 s`；
 - **查询串解码与载荷上限**：`query` 按 `application/x-www-form-urlencoded`（`%XX` 与 `+`）解码，保留重复键与无值键（值置为空串）；限制查询参数条数上限（默认 `64` 条）与 `success-html` 长度上限（默认 `64 KiB`）；
 - **响应安全头**：固定下发 `Content-Type: text/html; charset=utf-8`、`Cache-Control: no-store`、`Pragma: no-cache`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`、`Connection: close`。
