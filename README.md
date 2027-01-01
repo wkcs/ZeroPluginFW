@@ -83,9 +83,10 @@ ZeroPluginFW/
 │   ├── zpf-zpp/               # ZPP 跨进程多路复用帧协议（UDS / Windows Named Pipe）
 │   ├── zpf-plugin-host/       # 原生进程外插件托管宿主可执行程序
 │   ├── zpf-loader-wasm/       # Wasmtime 组件加载器（含 .cwasm AOT 缓存与能力收窄）
-│   ├── zpf-loader-proc/       # 进程隔离加载器（含 Linux/macOS/Windows OS 沙箱）
+│   ├── zpf-loader-proc/       # 进程隔离加载器（三平台 OS 沙箱由 zpf-sandbox 提供）
 │   ├── zpf-loader-js/         # JavaScript/TypeScript 加载器（Deno 优先，支持 Node）
 │   ├── zpf-loader-exec/       # 跨语言通用可执行文件加载器
+│   ├── zpf-sandbox/           # 三平台 OS 进程沙箱库（Linux Landlock+Seccomp / macOS sandbox-exec / Windows AppContainer+Job Object）
 │   ├── zpf-pack/              # .zpk 确定性打包、防御性解包、Ed25519 签名、TrustStore 与 CAS
 │   ├── zpf-plan/              # PubGrub/CDCL 版本求解器、能力环检查、zpf.lock 与分层配置
 │   ├── zpf-cli/               # `zpf` 命令行工具（run/dev/bindgen/call/pack/sign/lock/...）

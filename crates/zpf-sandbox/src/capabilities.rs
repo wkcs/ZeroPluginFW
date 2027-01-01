@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::error::SandboxError;
 use crate::profile::{
-    NetworkPolicy, ProxyEndpoint, SandboxFallbackPolicy, SandboxMode, SandboxProfile,
+    NetworkPolicy, ProcessPolicy, ProxyEndpoint, SandboxFallbackPolicy, SandboxMode, SandboxProfile,
 };
 
 /// 当前宿主平台的操作系统沙箱能力探测结果。
@@ -76,6 +76,12 @@ impl SandboxCapabilities {
         }
         if !self.process_spawn_enforced {
             missing.push("process.spawn".to_string());
+        }
+        // Windows Job Object 仅能通过 ActiveProcessLimit=1 实现禁止派生，无法按可执行文件白名单过滤。
+        if self.platform == "windows"
+            && matches!(&profile.process_policy, ProcessPolicy::AllowList(bins) if !bins.is_empty())
+        {
+            missing.push("process.spawn(白名单)".to_string());
         }
 
         let mut is_windows_net_coarse_allow = false;
@@ -174,6 +180,18 @@ impl FallbackAudit {
     /// - `subject`：被沙箱化的主体标识（如插件 ID 或程序名）。
     pub fn format_message(&self, prefix: &str, subject: &str) -> String {
         let missing_desc = self.degraded.join(", ");
+        if prefix.is_empty() || prefix == "sandbox" {
+            return match self.kind {
+                FallbackAuditKind::WindowsNetCoarseAllow => format!(
+                    "windows-sandbox-net-coarse-allow subject={subject} platform=windows degraded=[{missing_desc}] partial_enforced={}",
+                    self.partial_enforced
+                ),
+                FallbackAuditKind::CapabilityDegraded => format!(
+                    "sandbox-fallback subject={subject} platform={} degraded=[{missing_desc}] partial_enforced={}",
+                    self.platform, self.partial_enforced
+                ),
+            };
+        }
         match self.kind {
             FallbackAuditKind::WindowsNetCoarseAllow => format!(
                 "windows-{prefix}-net-coarse-allow plugin={subject} platform=windows degraded=[{missing_desc}] partial_enforced={}",
@@ -277,7 +295,7 @@ pub fn probe_uncached() -> SandboxCapabilities {
             net_loopback_enforced: false,
             net_port_enforced: false,
             proxy_uds_enforced: false,
-            resource_limits_enforced: cfg!(unix),
+            resource_limits_enforced: false,
             landlock_abi: 0,
             seccomp_available: false,
             macos_sandbox_exec: None,
@@ -429,6 +447,11 @@ mod tests {
         assert!(audit
             .format_message("proc", "demo.plug")
             .contains("net(按端口)"));
+        let default_msg = audit.format_message("sandbox", "demo.plug");
+        assert!(default_msg.starts_with("sandbox-fallback subject=demo.plug "));
+        assert!(!default_msg.contains("sandbox-sandbox-fallback"));
+        let empty_prefix_msg = audit.format_message("", "demo.plug");
+        assert!(empty_prefix_msg.starts_with("sandbox-fallback subject=demo.plug "));
 
         // 4. Strict 模式与 FallbackPolicy::Deny 均拒绝
         let mut strict_net = net_profile.clone();
@@ -462,10 +485,62 @@ mod tests {
         assert!(audit
             .format_message("proc", "demo.win")
             .contains("windows-proc-net-coarse-allow"));
+        let default_msg = audit.format_message("sandbox", "demo.win");
+        assert!(default_msg.starts_with("windows-sandbox-net-coarse-allow subject=demo.win "));
+        assert!(!default_msg.contains("windows-sandbox-net-coarse-allow plugin="));
+        let empty_prefix_msg = audit.format_message("", "demo.win");
+        assert!(empty_prefix_msg.starts_with("windows-sandbox-net-coarse-allow subject=demo.win "));
 
         let mut strict_net = net_profile;
         strict_net.mode = SandboxMode::Strict;
         assert!(evaluate_plan(&caps, &strict_net, "demo.win").is_err());
+    }
+
+    #[test]
+    fn windows_non_empty_allowlist_is_rejected_in_strict_and_degraded_in_auto() {
+        let caps = windows_full_caps();
+        let allowlist_profile = SandboxProfile::builder()
+            .process_policy(ProcessPolicy::AllowList(vec![PathBuf::from(
+                r"C:\Windows\System32\cmd.exe",
+            )]))
+            .build();
+
+        // Auto + WarnAndFallback：保留部分强制并产出 CapabilityDegraded 审计
+        let dec = evaluate_plan(&caps, &allowlist_profile, "demo.win").unwrap();
+        assert!(dec.apply_os_sandbox);
+        let audit = dec.fallback_audit.unwrap();
+        assert_eq!(audit.kind, FallbackAuditKind::CapabilityDegraded);
+        assert_eq!(audit.degraded, vec!["process.spawn(白名单)".to_string()]);
+        assert!(audit.partial_enforced);
+
+        // Strict 模式与 FallbackPolicy::Deny 均明确拒绝
+        let mut strict = allowlist_profile.clone();
+        strict.mode = SandboxMode::Strict;
+        match evaluate_plan(&caps, &strict, "demo.win").unwrap_err() {
+            SandboxError::PolicyRejected {
+                platform, missing, ..
+            } => {
+                assert_eq!(platform, "windows");
+                assert_eq!(missing, vec!["process.spawn(白名单)".to_string()]);
+            }
+            other => panic!("预期 PolicyRejected，实际: {other:?}"),
+        }
+
+        let mut deny = allowlist_profile;
+        deny.fallback = SandboxFallbackPolicy::Deny;
+        assert!(matches!(
+            evaluate_plan(&caps, &deny, "demo.win"),
+            Err(SandboxError::PolicyRejected { .. })
+        ));
+
+        // 空 AllowList 等价 Deny（ActiveProcessLimit=1），仍保持 100% 强制
+        let empty_allowlist = SandboxProfile::builder()
+            .process_policy(ProcessPolicy::AllowList(vec![]))
+            .mode(SandboxMode::Strict)
+            .build();
+        let empty_dec = evaluate_plan(&caps, &empty_allowlist, "demo.win").unwrap();
+        assert!(empty_dec.apply_os_sandbox);
+        assert!(empty_dec.fallback_audit.is_none());
     }
 
     #[test]

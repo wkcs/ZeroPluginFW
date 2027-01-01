@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::SandboxError;
-use crate::profile::{NetworkPolicy, ProcessPolicy, ProxyEndpoint, SandboxProfile};
+use crate::profile::{
+    validate_no_control_chars, NetworkPolicy, ProcessPolicy, ProxyEndpoint, SandboxProfile,
+};
 
 /// Windows AppContainer 出站客户端网络 Well-Known Capability SID（`internetClient`）。
 pub const WIN_CAP_INTERNET_CLIENT: &str = "S-1-15-3-1";
@@ -84,6 +86,7 @@ pub fn generate_windows_sandbox_plan(
 ) -> Result<WindowsSandboxPlan, SandboxError> {
     profile.validate()?;
     let label = profile.sandbox_id.as_deref().unwrap_or(subject);
+    validate_no_control_chars(label, "subject")?;
     let anchor = program_paths
         .first()
         .or_else(|| profile.exec_paths.first())
@@ -380,5 +383,13 @@ mod tests {
             ),
             Err(SandboxError::InvalidProfile(_))
         ));
+
+        // 含控制字符的 subject 回退值也必须被拒绝，防止审计换行注入
+        for bad_subject in ["demo\ninjected", "demo\rinjected", "demo\0injected", ""] {
+            assert!(matches!(
+                generate_windows_sandbox_plan(bad_subject, &prog, &clean),
+                Err(SandboxError::InvalidProfile(_))
+            ));
+        }
     }
 }

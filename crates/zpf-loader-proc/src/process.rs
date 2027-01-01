@@ -35,6 +35,8 @@ pub struct CustomCommandSpec {
     pub uds_flag: &'static str,
     pub log_prefix: &'static str,
     pub sandbox_profile: Option<Box<SandboxProfile>>,
+    /// Linux 沙箱施加时机：`zpf-plugin-host` 使用 `ChildSelfApply`，`exec`/`js` 等通用子进程使用 `PreExec`。
+    pub linux_timing: LinuxApplyTiming,
 }
 
 enum ChildHandle {
@@ -275,7 +277,41 @@ pub(crate) fn plugin_host_command_spec(
         uds_flag: "--uds",
         log_prefix: "proc",
         sandbox_profile: sandbox_profile.cloned().map(Box::new),
+        linux_timing: LinuxApplyTiming::ChildSelfApply,
     })
+}
+
+fn should_allow_uds_socket(is_macos: bool, is_linux: bool, linux_timing: LinuxApplyTiming) -> bool {
+    is_macos || (is_linux && linux_timing == LinuxApplyTiming::PreExec)
+}
+
+/// 将 `env_policy` 的工作目录与环境变量白名单回填进沙箱策略，并按平台与施加时机放行单文件 UDS。
+fn effective_sandbox_profile(
+    sb_profile: &SandboxProfile,
+    env_policy: &EnvPolicy,
+    uds_sock_path: Option<&Path>,
+    linux_timing: LinuxApplyTiming,
+) -> SandboxProfile {
+    let mut profile = sb_profile.clone();
+    if profile.working_dir.is_none() {
+        profile.working_dir = Some(env_policy.plugin_data().to_path_buf());
+    }
+    for key in env_policy.allowed_env_keys() {
+        if !profile.env_whitelist.iter().any(|k| k == key) {
+            profile.env_whitelist.push(key.clone());
+        }
+    }
+    if let Some(sock_path) = uds_sock_path {
+        if should_allow_uds_socket(
+            cfg!(target_os = "macos"),
+            cfg!(target_os = "linux"),
+            linux_timing,
+        ) && !profile.unix_socket_paths.iter().any(|p| p == sock_path)
+        {
+            profile.unix_socket_paths.push(sock_path.to_path_buf());
+        }
+    }
+    profile
 }
 
 /// 按通用命令行描述启动独立子进程并建立底层 ZPP `Connection`（尚未完成 `zpp/hello` 协商）。
@@ -292,15 +328,17 @@ pub async fn spawn_custom_process<H: RpcHandler>(
     match options.transport {
         ProcTransport::Stdio => {
             if let Some(sb_profile) = spec.sandbox_profile.as_deref() {
+                let effective_profile =
+                    effective_sandbox_profile(sb_profile, env_policy, None, spec.linux_timing);
                 let sb_cmd = SandboxCommand::new(&spec.program)
                     .args(spec.args.iter().cloned())
                     .envs(spec.extra_env.iter().cloned())
                     .stdin(StdioMode::Piped)
                     .stdout(StdioMode::Piped)
                     .stderr(StdioMode::Piped)
-                    // Linux 下由 zpf-plugin-host 预连传输后自装（拦截 execve），macOS/Windows 在 spawn 期直接生效
-                    .linux_timing(LinuxApplyTiming::ChildSelfApply);
-                let mut child = zpf_sandbox::spawn(&sb_cmd, sb_profile).await?;
+                    // Linux 沙箱施加时机由调用方在 spec.linux_timing 中显式指定；macOS/Windows 在 spawn 期直接生效
+                    .linux_timing(spec.linux_timing);
+                let mut child = zpf_sandbox::spawn(&sb_cmd, &effective_profile).await?;
                 let pid = child.pid();
                 let stdin = child.take_stdin().expect("piped stdin");
                 let stdout = child.take_stdout().expect("piped stdout");
@@ -361,12 +399,14 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                 effective.args.push(sock_path.as_os_str().to_owned());
 
                 let (mut child, pid) = if let Some(sb_profile) = effective.sandbox_profile.take() {
-                    // macOS sandbox-exec 在子进程启动前生效，需精确放行本次单文件 UDS 连接；
-                    // Linux zpf-plugin-host 在预连 UDS 后才自装沙箱，无需向插件暴露 `$DATA/run/`。
-                    #[cfg(target_os = "macos")]
-                    let mut sb_profile = sb_profile;
-                    #[cfg(target_os = "macos")]
-                    sb_profile.unix_socket_paths.push(sock_path.clone());
+                    // macOS sandbox-exec 或 Linux PreExec 都在子进程连接前生效，需精确放行本次单文件 UDS；
+                    // Linux ChildSelfApply 由 zpf-plugin-host 预连 UDS 后才自装沙箱，无需向插件暴露套接字目录。
+                    let effective_profile = effective_sandbox_profile(
+                        &sb_profile,
+                        env_policy,
+                        Some(&sock_path),
+                        effective.linux_timing,
+                    );
 
                     let sb_cmd = SandboxCommand::new(&effective.program)
                         .args(effective.args.iter().cloned())
@@ -374,11 +414,11 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                         .stdin(StdioMode::Null)
                         .stdout(StdioMode::Piped)
                         .stderr(StdioMode::Piped)
-                        .linux_timing(LinuxApplyTiming::ChildSelfApply);
+                        .linux_timing(effective.linux_timing);
                     #[cfg(windows)]
                     let sb_cmd = sb_cmd.windows_grant_kernel_handle(server.raw_handle());
 
-                    let mut sbx_child = zpf_sandbox::spawn(&sb_cmd, &sb_profile).await?;
+                    let mut sbx_child = zpf_sandbox::spawn(&sb_cmd, &effective_profile).await?;
                     let pid = sbx_child.pid();
                     if let Some(stdout) = sbx_child.take_stdout() {
                         spawn_stream_logger(stdout, host_slot.clone(), spec.log_prefix, "stdout");
@@ -507,4 +547,106 @@ pub fn spawn_stream_logger<R: AsyncRead + Unpin + Send + 'static>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_host_command_spec_sets_child_self_apply() {
+        let spec = plugin_host_command_spec(
+            Path::new("/bin/zpf-plugin-host"),
+            Path::new("/plugins/libdemo.so"),
+            "demo.plugin",
+            2,
+            &ProcOptions::default(),
+            ZppCodec::Msgpack,
+            None,
+        )
+        .unwrap();
+        assert_eq!(spec.linux_timing, LinuxApplyTiming::ChildSelfApply);
+        assert_eq!(spec.uds_flag, "--uds");
+        assert_eq!(spec.log_prefix, "proc");
+    }
+
+    #[test]
+    fn should_allow_uds_socket_matches_platform_and_timing() {
+        assert!(should_allow_uds_socket(
+            true,
+            false,
+            LinuxApplyTiming::PreExec
+        ));
+        assert!(should_allow_uds_socket(
+            true,
+            false,
+            LinuxApplyTiming::ChildSelfApply
+        ));
+        assert!(should_allow_uds_socket(
+            false,
+            true,
+            LinuxApplyTiming::PreExec
+        ));
+        assert!(!should_allow_uds_socket(
+            false,
+            true,
+            LinuxApplyTiming::ChildSelfApply
+        ));
+        assert!(!should_allow_uds_socket(
+            false,
+            false,
+            LinuxApplyTiming::PreExec
+        ));
+    }
+
+    #[test]
+    fn effective_sandbox_profile_backfills_env_policy_and_preserves_explicit_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_data = tmp.path().join("plugins").join("demo.plug");
+        let explicit_dir = tmp.path().join("explicit-cwd");
+        let sock = tmp.path().join("run").join("zpp-1.sock");
+        let perms = format!(
+            "\"fs.write\" = [\"{}\"]\nenv = [\"KEEP_A\", \"ADD_B\", \"KEEP_A\"]\n",
+            plugin_data.display()
+        );
+        let env_policy = EnvPolicy::from_permissions_with_base(
+            perms.as_bytes(),
+            Path::new("/plugins/libdemo.so"),
+            tmp.path(),
+        )
+        .unwrap();
+
+        let empty_sb = SandboxProfile::builder().env_whitelist(["KEEP_A"]).build();
+        let filled = effective_sandbox_profile(
+            &empty_sb,
+            &env_policy,
+            Some(&sock),
+            LinuxApplyTiming::PreExec,
+        );
+        assert_eq!(filled.working_dir.as_deref(), Some(plugin_data.as_path()));
+        assert_eq!(filled.env_whitelist, vec!["KEEP_A", "ADD_B"]);
+        let expect_uds = should_allow_uds_socket(
+            cfg!(target_os = "macos"),
+            cfg!(target_os = "linux"),
+            LinuxApplyTiming::PreExec,
+        );
+        assert_eq!(filled.unix_socket_paths.contains(&sock), expect_uds);
+
+        let with_dir = SandboxProfile::builder()
+            .working_dir(&explicit_dir)
+            .env_whitelist(["ONLY_X"])
+            .build();
+        let preserved = effective_sandbox_profile(
+            &with_dir,
+            &env_policy,
+            None,
+            LinuxApplyTiming::ChildSelfApply,
+        );
+        assert_eq!(
+            preserved.working_dir.as_deref(),
+            Some(explicit_dir.as_path())
+        );
+        assert_eq!(preserved.env_whitelist, vec!["ONLY_X", "KEEP_A", "ADD_B"]);
+        assert!(preserved.unix_socket_paths.is_empty());
+    }
 }

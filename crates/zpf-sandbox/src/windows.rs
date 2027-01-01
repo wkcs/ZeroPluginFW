@@ -20,7 +20,7 @@ use crate::capabilities::supports;
 use crate::child::SandboxedChild;
 use crate::command::{resolve_effective_env, SandboxCommand, StdioMode};
 use crate::error::SandboxError;
-use crate::profile::{SandboxMode, SandboxProfile};
+use crate::profile::{SandboxFallbackPolicy, SandboxMode, SandboxProfile};
 use crate::windows_plan::{generate_windows_sandbox_plan, WindowsDaclAccess, WindowsSandboxPlan};
 
 type HANDLE = *mut c_void;
@@ -1474,7 +1474,8 @@ pub(crate) async fn spawn_windows(
 ) -> Result<SandboxedChild, SandboxError> {
     let caps = supports();
     let envs = resolve_effective_env(profile, command, |k| std::env::var_os(k))?;
-    let strict_mode = profile.mode == SandboxMode::Strict;
+    let strict_mode =
+        profile.mode == SandboxMode::Strict || profile.fallback == SandboxFallbackPolicy::Deny;
 
     if apply_os_sandbox && caps.windows_appcontainer_available {
         let mut ctx = prepare_appcontainer_context(subject, program_paths, profile)?;

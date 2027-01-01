@@ -57,6 +57,18 @@ pub fn apply_to_current_process(profile: &SandboxProfile) -> Result<(), SandboxE
     }
 }
 
+fn sanitize_subject(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "command".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// 在当前平台的 OS 沙箱中异步启动任意外部命令，返回受管子进程句柄 [`SandboxedChild`]。
 pub async fn spawn(
     command: &SandboxCommand,
@@ -67,17 +79,18 @@ pub async fn spawn(
     let (primary_program, program_paths) =
         resolve_program_paths(&command.program, path_env.as_deref())?;
 
-    let subject = profile
+    let raw_subject = profile
         .sandbox_id
         .as_deref()
         .or_else(|| primary_program.file_name().and_then(|s| s.to_str()))
         .unwrap_or("command");
+    let subject = sanitize_subject(raw_subject);
 
-    let decision = evaluate_plan(supports(), profile, subject)?;
+    let decision = evaluate_plan(supports(), profile, &subject)?;
     let audit_warning = decision
         .fallback_audit
         .as_ref()
-        .map(|a| a.format_message("sandbox", subject));
+        .map(|a| a.format_message("sandbox", &subject));
     if let Some(msg) = &audit_warning {
         tracing::warn!(target: "zpf_sandbox", "[audit:dangerous-option] {msg}");
     }
@@ -113,7 +126,7 @@ pub async fn spawn(
             &primary_program,
             &program_paths,
             profile,
-            subject,
+            &subject,
             decision.apply_os_sandbox,
             audit_warning,
         )
@@ -150,5 +163,18 @@ pub async fn spawn(
             false,
             audit_warning,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_subject;
+
+    #[test]
+    fn sanitize_subject_replaces_control_chars_and_falls_back_when_blank() {
+        assert_eq!(sanitize_subject("demo.tool"), "demo.tool");
+        assert_eq!(sanitize_subject("bad\r\nname\0!\t"), "bad__name_!_");
+        assert_eq!(sanitize_subject(""), "command");
+        assert_eq!(sanitize_subject("   "), "command");
     }
 }

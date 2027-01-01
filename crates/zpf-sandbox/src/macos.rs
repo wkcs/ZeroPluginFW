@@ -75,6 +75,7 @@ fn sbpl_escape_path(path: &Path) -> Result<String, SandboxError> {
         SandboxError::InvalidProfile(format!("沙箱路径不是合法 UTF-8: {}", path.display()))
     })?;
     // SBPL 按真实路径匹配。仅展开 macOS 固定系统别名，避免跟随不可信软链。
+    // 注：未展开 /etc，若策略需访问 /etc 下文件必须显式使用真实路径 /private/etc。
     if path.starts_with("/var") || path.starts_with("/tmp") {
         return sbpl_escape_str(&format!("/private{s}"));
     }

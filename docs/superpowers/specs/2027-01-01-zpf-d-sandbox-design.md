@@ -78,7 +78,7 @@ pub struct SandboxProfile {
 
 **环境变量清理与覆盖优先级（`resolve_effective_env`）**：
 - 所有受限子进程启动前强制执行 `env_clear()`，**不隐式透传 `PATH` 等任何宿主环境变量**。
-- `validate()` 拒绝空键名、含 `=` 或任何控制字符的环境变量名，`env_vars` / `ProxyPolicy::extra_env` 中包含 NUL 字符（`\0`）的值，以及非空的空/全空白或含控制字符的 `sandbox_id`。
+- `validate()` 拒绝空键名、含 `=` 或任何控制字符的环境变量名，`env_vars` / `ProxyPolicy::extra_env` 中包含 NUL 字符（`\0`）的值，以及 `Some` 状态下为空串、全空白或含控制字符的 `sandbox_id`。
 - `resolve_effective_env(profile, command, host_lookup) -> Result<Vec<(String, OsString)>, SandboxError>` 对全部来源（`env_whitelist`、`host_lookup` 返回值、代理自动注入变量、`ProxyPolicy::extra_env`、`SandboxProfile::env_vars`、`SandboxCommand::extra_env`）统一执行键名与 NUL 校验；Windows 下按 ASCII 大小写不敏感覆盖。按以下优先级由低到高合并（后者覆盖前者）：
   1. `SandboxProfile::env_whitelist`（从 `host_lookup` 查找并拷贝的宿主变量）；
   2. `NetworkPolicy::Proxy(p)` 且 `p.inject_env == true` 时自动注入的代理环境变量（`LoopbackTcp` 注入 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`http_proxy`/`https_proxy`/`all_proxy` 及非空 `NO_PROXY`/`no_proxy`；`UnixSocket` 注入 `ZPF_SANDBOX_PROXY_SOCK`）以及 `ProxyPolicy::extra_env`；
@@ -208,7 +208,7 @@ pub fn evaluate_plan(
 ) -> Result<SandboxDecision, SandboxError>;
 ```
 
-`SandboxCapabilities` 提供 `supports_profile(&self, profile: &SandboxProfile) -> ProfileSupportReport`（对应早期草稿所称 `check_profile`）与 `all_grants_enforced(&self, has_non_empty_net: bool) -> bool`。其中 `limits.max_processes` 独立对照 `windows_job_available` 判定（Unix 下 `RLIMIT_NPROC` 按 UID 全局计数，缺失时记入 `"limits.max_processes"`）；其余 4 项资源限额对照 `resource_limits_enforced` 判定。
+`SandboxCapabilities` 提供 `supports_profile(&self, profile: &SandboxProfile) -> ProfileSupportReport`（对应早期草稿所称 `check_profile`）与 `all_grants_enforced(&self, has_non_empty_net: bool) -> bool`。其中 `limits.max_processes` 独立对照 `windows_job_available` 判定（Unix 下 `RLIMIT_NPROC` 按 UID 全局计数，缺失时记入 `"limits.max_processes"`）；其余 4 项资源限额对照 `resource_limits_enforced` 判定。在 Windows 上，Job Object 仅能通过 `ActiveProcessLimit = 1` 强制 `ProcessPolicy::Deny`（与空 `AllowList`），无法按可执行文件白名单过滤，因此非空 `ProcessPolicy::AllowList` 会在 `missing` 中如实报告 `"process.spawn(白名单)"`（`Strict` 或 `Fallback::Deny` 下拒绝启动，`Auto + WarnAndFallback` 下产出 `CapabilityDegraded` 审计）。
 
 #### 基础能力矩阵
 
@@ -244,6 +244,7 @@ pub fn evaluate_plan(
 
 > 平台差异与隔离边界说明：
 > - macOS 上 `RLIMIT_AS` 会与 dyld shared cache 虚拟地址映射冲突，因此 `max_memory_bytes` 映射至 `RLIMIT_DATA`。
+> - macOS SBPL 仅对固定系统别名 `/var` 与 `/tmp` 展开为 `/private/var`、`/private/tmp`，**未展开 `/etc`**；若需访问 `/etc` 下的文件，必须在策略中显式使用真实路径 `/private/etc`。
 > - Unix 上 `RLIMIT_NPROC` 按 UID 全局计数而非进程树计数，因此不对其设置单命令 `max_processes`，禁止子进程派生由 Seccomp / SBPL 强制执行；Windows Job Object 按 Job 精确限制 `ActiveProcessLimit`（`ProcessPolicy::Deny` 时强设为 `1`）。
 > - Linux `PreExec` 模式下 seccomp-bpf **完全不拦截 `execve`/`execveat`**（因 seccomp-bpf 无法仅放行首跳 `execve` 而拦截后续原地替换映像），受限进程由 `ProcessPolicy::Deny` 对应的 `fork`/`vfork`/`clone3`/`clone(!CLONE_THREAD)` 拦截以及 Landlock `EXECUTE` 路径白名单共同约束；而 `ChildSelfApply` 模式在子进程完成预连 UDS 后由其自装 seccomp，可完整拦截 `execve`/`execveat`。
 

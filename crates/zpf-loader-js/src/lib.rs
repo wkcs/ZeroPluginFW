@@ -151,6 +151,7 @@ async fn open_js_instance(
             uds_flag: "--socket",
             log_prefix: "js",
             sandbox_profile: None,
+            linux_timing: zpf_sandbox::LinuxApplyTiming::PreExec,
         })
     };
 

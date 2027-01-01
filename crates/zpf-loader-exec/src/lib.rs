@@ -109,6 +109,7 @@ async fn open_exec_instance(
         uds_flag: "--socket",
         log_prefix: "exec",
         sandbox_profile: None,
+        linux_timing: zpf_sandbox::LinuxApplyTiming::PreExec,
     };
 
     ProcAdapter::open_custom(
