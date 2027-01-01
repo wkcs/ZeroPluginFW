@@ -98,6 +98,10 @@ pub struct SecurityPolicy {
     pub allow_managed_js_runtime_download: bool,
     #[serde(default)]
     pub allow_js_inspect: bool,
+    /// 是否允许受授权插件通过 `zpf.loopback/redirect@1` 发起一次性回环回调捕获（ADR-021）。
+    /// `strict` 默认 `false`（须显式允许）；`permissive` / `dev` 默认 `true`（`permissive` 须经宿主审批回调）。
+    #[serde(default)]
+    pub allow_loopback_capture: bool,
     #[serde(default)]
     pub approved_js_engines: Vec<PathBuf>,
     #[serde(default)]
@@ -117,6 +121,7 @@ impl SecurityPolicy {
             require_locked: true,
             allow_managed_js_runtime_download: false,
             allow_js_inspect: false,
+            allow_loopback_capture: false,
             approved_js_engines: Vec::new(),
             exemptions: Vec::new(),
         }
@@ -134,6 +139,7 @@ impl SecurityPolicy {
             require_locked: false,
             allow_managed_js_runtime_download: true,
             allow_js_inspect: false,
+            allow_loopback_capture: true,
             approved_js_engines: Vec::new(),
             exemptions: Vec::new(),
         }
@@ -151,6 +157,7 @@ impl SecurityPolicy {
             require_locked: false,
             allow_managed_js_runtime_download: true,
             allow_js_inspect: true,
+            allow_loopback_capture: true,
             approved_js_engines: Vec::new(),
             exemptions: Vec::new(),
         }
@@ -158,8 +165,14 @@ impl SecurityPolicy {
 
     /// 从 TOML 字符串解析策略并执行模式不变量钳制。
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
+        let raw_table: toml::Table =
+            toml::from_str(raw).map_err(|e| format!("解析 SecurityPolicy TOML 失败: {e}"))?;
+        let explicit_loopback = raw_table.contains_key("allow_loopback_capture");
         let mut policy: Self =
             toml::from_str(raw).map_err(|e| format!("解析 SecurityPolicy TOML 失败: {e}"))?;
+        if !explicit_loopback {
+            policy.allow_loopback_capture = policy.mode != SecurityMode::Strict;
+        }
         if policy
             .exemptions
             .iter()
@@ -250,9 +263,7 @@ impl SecurityPolicy {
                 .cloned()
                 .collect();
             if narrowed.is_empty() {
-                warnings.push(
-                    "下层 approved_js_engines 与上层策略无交集，保留上层列表".into(),
-                );
+                warnings.push("下层 approved_js_engines 与上层策略无交集，保留上层列表".into());
                 self.approved_js_engines.clone()
             } else {
                 narrowed
@@ -279,13 +290,18 @@ impl SecurityPolicy {
             allow_managed_js_runtime_download: self.allow_managed_js_runtime_download
                 && lower.allow_managed_js_runtime_download,
             allow_js_inspect: self.allow_js_inspect && lower.allow_js_inspect,
+            allow_loopback_capture: self.allow_loopback_capture && lower.allow_loopback_capture,
             approved_js_engines,
             exemptions: self.exemptions.clone(),
         };
         merged.clamp_invariants();
 
         let tightened_flags = [
-            ("require_auditor", merged.require_auditor && !lower.require_auditor, true),
+            (
+                "require_auditor",
+                merged.require_auditor && !lower.require_auditor,
+                true,
+            ),
             (
                 "allow_unsigned_native",
                 !merged.allow_unsigned_native && lower.allow_unsigned_native,
@@ -317,6 +333,11 @@ impl SecurityPolicy {
                 !merged.allow_js_inspect && lower.allow_js_inspect,
                 false,
             ),
+            (
+                "allow_loopback_capture",
+                !merged.allow_loopback_capture && lower.allow_loopback_capture,
+                false,
+            ),
         ];
         for (name, tightened, target) in tightened_flags {
             if tightened {
@@ -328,9 +349,9 @@ impl SecurityPolicy {
     }
 
     fn has_unsigned_native_exemption(&self, origin: &str) -> bool {
-        self.exemptions.iter().any(|e| {
-            e.allow_unsigned_native && matches_prefix_boundary(origin, &e.origin_prefix)
-        })
+        self.exemptions
+            .iter()
+            .any(|e| e.allow_unsigned_native && matches_prefix_boundary(origin, &e.origin_prefix))
     }
 
     /// 校验目标信任等级与加载器组合是否被当前策略放行。
@@ -345,9 +366,7 @@ impl SecurityPolicy {
         {
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
-                format!(
-                    "strict 安全模式拒绝加载未签名插件 `{origin}`（trust={trust:?}）"
-                ),
+                format!("strict 安全模式拒绝加载未签名插件 `{origin}`（trust={trust:?}）"),
             ));
         }
         if loader == LoaderKind::Native {
@@ -467,9 +486,7 @@ mod tests {
         assert!(strict
             .check_source_allowed("npm+corp:https://npm.corp.internal/@team/a")
             .is_ok());
-        assert!(strict
-            .check_source_allowed("npm:@public/pkg")
-            .is_err());
+        assert!(strict.check_source_allowed("npm:@public/pkg").is_err());
         assert!(strict.check_cargo_source_build_allowed().is_err());
         assert!(strict
             .check_loader_allowed(TrustLevel::Community, LoaderKind::Js, "npm:@public/pkg")
@@ -585,7 +602,9 @@ mod tests {
         assert!(!merged.allow_cargo_source_build);
         assert!(merged.npm_ignore_scripts);
         assert!(warnings.iter().any(|w| w.contains("require_auditor")));
-        assert!(warnings.iter().any(|w| w.contains("allow_cargo_source_build")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("allow_cargo_source_build")));
         assert!(warnings.iter().any(|w| w.contains("npm_ignore_scripts")));
 
         // 无交集场景应保留上层列表并告警
@@ -636,7 +655,11 @@ mod tests {
             .check_loader_allowed(TrustLevel::Dev, LoaderKind::Native, "local:./my-plugin")
             .is_ok());
         assert!(dev
-            .check_loader_allowed(TrustLevel::Community, LoaderKind::Native, "npm:@evil/native")
+            .check_loader_allowed(
+                TrustLevel::Community,
+                LoaderKind::Native,
+                "npm:@evil/native"
+            )
             .is_err());
     }
 
@@ -647,5 +670,34 @@ mod tests {
         permissive.allow_cargo_source_build = false;
         let err = permissive.check_cargo_source_build_allowed().unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn loopback_capture_policy_defaults_explicit_strict_and_ceiling_tightening() {
+        assert!(!SecurityPolicy::strict_default().allow_loopback_capture);
+        assert!(SecurityPolicy::permissive_default().allow_loopback_capture);
+        assert!(SecurityPolicy::dev_default().allow_loopback_capture);
+
+        let strict_default = SecurityPolicy::parse_toml("mode = \"strict\"").unwrap();
+        assert!(!strict_default.allow_loopback_capture);
+        let strict_explicit =
+            SecurityPolicy::parse_toml("mode = \"strict\"\nallow_loopback_capture = true").unwrap();
+        assert!(strict_explicit.allow_loopback_capture);
+
+        let perm_default = SecurityPolicy::parse_toml("mode = \"permissive\"").unwrap();
+        assert!(perm_default.allow_loopback_capture);
+        let perm_disabled =
+            SecurityPolicy::parse_toml("mode = \"permissive\"\nallow_loopback_capture = false")
+                .unwrap();
+        assert!(!perm_disabled.allow_loopback_capture);
+
+        let (merged, warnings) = strict_default.merge_ceiling(&strict_explicit);
+        assert!(!merged.allow_loopback_capture);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("allow_loopback_capture")));
+
+        let (tightened, _) = perm_default.merge_ceiling(&perm_disabled);
+        assert!(!tightened.allow_loopback_capture);
     }
 }

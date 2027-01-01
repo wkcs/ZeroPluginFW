@@ -64,6 +64,7 @@ interface types {
     grants-updated(string),
     handle-transferred(string),
     dangerous-option(string),
+    loopback-capture(string),
   }
 
   enum unload-policy {

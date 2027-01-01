@@ -714,6 +714,10 @@ mod tests {
                 && lifecycle_json.contains("\"restart-required\""),
             "grant-outcome 必须包含 applied 与 restart-required: {lifecycle_json}"
         );
+        assert!(
+            lifecycle_json.contains("\"loopback-capture\""),
+            "audit-event 必须包含 loopback-capture 审计变体: {lifecycle_json}"
+        );
     }
 
     #[test]

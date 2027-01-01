@@ -101,6 +101,7 @@ pub enum AuditEvent {
     GrantsUpdated(String),
     HandleTransferred(String),
     DangerousOption(String),
+    LoopbackCapture(String),
 }
 
 /// 运行期包获取与解包钩子：允许上层宿主（如 `zpf-cli` 或示例宿主）在不破坏微内核依赖闭包的前提下，

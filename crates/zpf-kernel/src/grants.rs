@@ -180,7 +180,7 @@ fn intersect_hook_patterns(declared: &[String], granted: &[String]) -> Vec<Strin
     out
 }
 
-/// 内核自身在路由与生命周期层强制执行的权限开关（07 章第 3.2 & 4 节：无论 native 还是沙箱运行时均强制生效）。
+/// 内核自身在路由与生命周期层强制执行的权限开关（07 章第 3.2 & 4 节、ADR-021：无论 native 还是沙箱运行时均强制生效）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelPermissions {
     /// `kernel.manage`：允许调用 `zpf.kernel/lifecycle` 的管理操作。
@@ -191,16 +191,19 @@ pub struct KernelPermissions {
     pub host_tty: bool,
     /// `hooks.*`：6 维 Hook 权限集合。
     pub hooks: HookPermissions,
+    /// `loopback.capture`：允许向 `zpf.loopback/redirect@1` 申请一次性回环回调捕获（默认拒绝，ADR-021）。
+    pub loopback_capture: bool,
 }
 
 impl KernelPermissions {
-    /// 宿主与内核内部上下文使用的全权限集（注：与 ZPF-C 合并后，`loopback_capture` 须保持默认 `false`）。
+    /// 宿主与内核内部上下文使用的全权限集（`loopback_capture` 必须保持默认 `false`，守住默认拒绝边界，ADR-021）。
     pub fn full_host() -> Self {
         Self {
             kernel_manage: true,
             host_stdio: false,
             host_tty: false,
             hooks: HookPermissions::allow_all(),
+            loopback_capture: false,
         }
     }
 
@@ -210,7 +213,7 @@ impl KernelPermissions {
     }
 }
 
-fn has_named_perm(table: &toml::Table, group: &str, item: &str) -> bool {
+pub(crate) fn has_named_perm(table: &toml::Table, group: &str, item: &str) -> bool {
     if let Some(arr) = table.get(group).and_then(toml::Value::as_array) {
         if arr.iter().any(|v| v.as_str() == Some(item)) {
             return true;
@@ -263,6 +266,8 @@ pub fn compute_kernel_permissions(
             && has_named_perm(granted, "host", "stdio"),
         host_tty: has_named_perm(declared, "host", "tty") && has_named_perm(granted, "host", "tty"),
         hooks,
+        loopback_capture: has_named_perm(declared, "loopback", "capture")
+            && has_named_perm(granted, "loopback", "capture"),
     }
 }
 
@@ -901,5 +906,29 @@ mod tests {
         assert_eq!(from_decl.hooks.gate, vec!["demo.tool.>"]);
         assert_eq!(from_decl.hooks.observe, vec!["*"]);
         assert_eq!(from_decl.hooks.declare, vec!["shared.>"]);
+    }
+
+    #[test]
+    fn compute_kernel_permissions_enforces_loopback_capture_default_deny_and_three_forms() {
+        assert!(!KernelPermissions::default().loopback_capture);
+        assert!(!KernelPermissions::full_host().loopback_capture);
+        let empty = toml::Table::new();
+        assert!(!compute_kernel_permissions(&empty, &empty).loopback_capture);
+
+        let forms = [
+            r#"loopback = ["capture"]"#,
+            "[loopback]\ncapture = true",
+            r#""loopback.capture" = true"#,
+        ];
+        for decl_src in forms {
+            let decl = toml_table(decl_src);
+            assert!(!compute_kernel_permissions(&decl, &empty).loopback_capture);
+            assert!(!compute_kernel_permissions(&empty, &decl).loopback_capture);
+            assert!(KernelPermissions::from_declared(&decl).loopback_capture);
+            for grant_src in forms {
+                let grant = toml_table(grant_src);
+                assert!(compute_kernel_permissions(&decl, &grant).loopback_capture);
+            }
+        }
     }
 }

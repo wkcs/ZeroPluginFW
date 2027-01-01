@@ -7,7 +7,7 @@
 //! 3. `zpf.kernel/loader`、`zpf.kernel/source` 与 `zpf.kernel/hook-handler`：**仅限内核自身**查找与调用，任何插件或嵌入式宿主调用一律拒绝；
 //! 4. `zpf.kernel/lifecycle` 的管理操作（`install`、`unload`、`upgrade`、`restart`、`update-grants`）：
 //!    要求调用方生效权限包含 `kernel.manage`；
-//! 5. `lifecycle.update-grants`（ADR-016）：除 `kernel.manage` 外，目标不能是调用方自身、不能涉及 `kernel.*` / `host.*` / `hooks.*`、
+//! 5. `lifecycle.update-grants`（ADR-016）：除 `kernel.manage` 外，目标不能是调用方自身、不能涉及 `kernel.*` / `host.*` / `hooks.*` / `loopback.*`、
 //!    且新授权必须是目标清单 `[permissions]` 声明的子集；
 //! 6. 调用链深度上限 `MAX_CALL_DEPTH = 32`（07 章第 5 节）。
 
@@ -25,6 +25,11 @@ pub const LIFECYCLE_MGMT_METHODS: &[&str] =
 
 /// 仅允许内核自身调用的元契约接口名集合（07 章第 4 节）。
 pub const KERNEL_INTERNAL_ONLY_INTERFACES: &[&str] = &["loader", "source", "hook-handler"];
+
+/// 官方一次性回环回调捕获插件包名（ADR-021）。
+pub const LOOPBACK_PACKAGE: &str = "zpf.loopback";
+/// 官方一次性回环回调捕获接口名（ADR-021）。
+pub const LOOPBACK_INTERFACE: &str = "redirect";
 
 /// 规则 1：检查插件是否声明过要注册的接口。
 pub fn check_register(manifest: &Manifest, interface: &InterfaceId) -> Result<()> {
@@ -208,6 +213,18 @@ pub fn check_target_invocation(
             ));
         }
     }
+    if !is_kernel_internal
+        && pkg == LOOPBACK_PACKAGE
+        && iface == LOOPBACK_INTERFACE
+        && !caller_perms.loopback_capture
+    {
+        return Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "插件 `{caller_plugin_name}` 缺少生效权限 `loopback.capture`，禁止调用 `zpf.loopback/redirect.{method}`"
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -325,13 +342,15 @@ pub(crate) fn check_update_grants_with_context(
         if k == "kernel"
             || k == "host"
             || k == "hooks"
+            || k == "loopback"
             || k.starts_with("kernel.")
             || k.starts_with("host.")
             || k.starts_with("hooks.")
+            || k.starts_with("loopback.")
         {
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
-                format!("`{k}` 属于内核/宿主/Hook 级权限，只能来自应用配置，禁止在运行期通过 `update-grants` 调整"),
+                format!("`{k}` 属于内核/宿主/Hook/回环捕获级受控权限，只能来自应用配置与安全策略，禁止在运行期通过 `update-grants` 调整"),
             ));
         }
         check_grant_entry_within_declared(
@@ -933,6 +952,44 @@ interface = "zeroflow.host/context@^1.0"
                 ErrorCode::PermissionDenied,
                 "{forbidden}"
             );
+        }
+    }
+
+    #[test]
+    fn loopback_redirect_requires_loopback_capture_and_forbids_runtime_update_grants() {
+        let no_perm = KernelPermissions::default();
+        let with_loopback = KernelPermissions {
+            loopback_capture: true,
+            ..Default::default()
+        };
+        let with_manage = KernelPermissions {
+            kernel_manage: true,
+            ..Default::default()
+        };
+        let target = (LOOPBACK_PACKAGE.to_string(), LOOPBACK_INTERFACE.to_string());
+
+        let denied = check_target_invocation("demo.auth", &no_perm, false, Some(&target), "open")
+            .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PermissionDenied);
+        assert!(denied.message.contains("loopback.capture"));
+
+        assert!(
+            check_target_invocation("demo.auth", &with_loopback, false, Some(&target), "open")
+                .is_ok()
+        );
+        assert!(
+            check_target_invocation("zpf.kernel", &no_perm, true, Some(&target), "open").is_ok()
+        );
+
+        let target_m = manifest("[permissions]\nloopback = [\"capture\"]\n");
+        for forbidden in [
+            r#"loopback = ["capture"]"#,
+            r#""loopback.capture" = true"#,
+            "[loopback]\ncapture = true",
+        ] {
+            let tbl: toml::Table = toml::from_str(forbidden).unwrap();
+            let err = check_update_grants("demo.admin", &with_manage, &target_m, &tbl).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "{forbidden}");
         }
     }
 }

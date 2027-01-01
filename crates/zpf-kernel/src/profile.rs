@@ -193,6 +193,8 @@ pub struct KernelSection {
     #[serde(deserialize_with = "deserialize_deadline_setting")]
     pub default_deadline: Option<Duration>,
     pub lockfile: Option<String>,
+    /// 生产环境（`app.mode = "production"`）是否显式审批允许授予 `loopback.capture`（ADR-010 / ADR-021）。
+    pub allow_production_loopback: bool,
 }
 
 impl Default for KernelSection {
@@ -206,6 +208,7 @@ impl Default for KernelSection {
             max_open_streams: DEFAULT_MAX_OPEN_STREAMS,
             default_deadline: Some(DEFAULT_CALL_DEADLINE),
             lockfile: None,
+            allow_production_loopback: false,
         }
     }
 }
@@ -454,6 +457,16 @@ impl AppProfile {
         }
         for key in self.grants.keys() {
             parse_plugin_key(key).map_err(|m| err(&format!("grants.{key}"), m))?;
+        }
+        if self.app.mode == AppMode::Production && !self.kernel.allow_production_loopback {
+            for (plugin_key, grant_table) in &self.grants {
+                if crate::grants::has_named_perm(grant_table, "loopback", "capture") {
+                    return Err(err(
+                        &format!("grants.{plugin_key}"),
+                        "生产环境（app.mode = \"production\"）禁止授予 `loopback.capture` 权限，除非经单独审批并在 `[kernel]` 显式设置 `allow_production_loopback = true`（ADR-010 / ADR-021）".into(),
+                    ));
+                }
+            }
         }
         for (key, lim) in &self.limits {
             parse_plugin_key(key).map_err(|m| err(&format!("limits.{key}"), m))?;
@@ -1161,6 +1174,32 @@ max_frame_size = "2MiB"
             let text = profile_text(&one_publisher(), "", extra);
             let err = AppProfile::parse(&text, "zpf.app.toml").unwrap_err();
             assert_eq!(err.field, expected_field, "{err}");
+        }
+    }
+
+    #[test]
+    fn production_profile_rejects_loopback_grant_unless_explicitly_approved() {
+        let grant_forms = [
+            "[grants.\"demo.auth\"]\nloopback = [\"capture\"]\n",
+            "[grants.\"demo.auth\".loopback]\ncapture = true\n",
+            "[grants.\"demo.auth\"]\n\"loopback.capture\" = true\n",
+        ];
+        for grant_section in grant_forms {
+            let base = format!(
+                "schema = 1\n[app]\nname = \"demo\"\nmode = \"production\"\n\
+                 [publishers]\nofficial = {{ key = \"{}\" }}\n\
+                 {grant_section}",
+                crate::testutil::fp()
+            );
+            let err = AppProfile::parse(&base, "prod.toml").unwrap_err();
+            assert!(
+                err.to_string().contains("loopback.capture"),
+                "{grant_section}: {err}"
+            );
+
+            let approved = format!("{base}\n[kernel]\nallow_production_loopback = true\n");
+            let profile = AppProfile::parse(&approved, "prod.toml").expect("显式审批后应通过校验");
+            assert!(profile.kernel.allow_production_loopback);
         }
     }
 }

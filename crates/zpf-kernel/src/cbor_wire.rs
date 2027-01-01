@@ -289,6 +289,7 @@ pub(crate) fn encode_audit_event(ev: &AuditEvent) -> Bytes {
         AuditEvent::GrantsUpdated(s) => ("grants-updated", s.as_str()),
         AuditEvent::HandleTransferred(s) => ("handle-transferred", s.as_str()),
         AuditEvent::DangerousOption(s) => ("dangerous-option", s.as_str()),
+        AuditEvent::LoopbackCapture(s) => ("loopback-capture", s.as_str()),
     };
     Bytes::from(sorted_map_bytes(vec![(text_bytes(case), text_bytes(msg))]))
 }
@@ -2716,6 +2717,21 @@ mod tests {
         assert_eq!(
             decode_hook_outcome_result(&res_err_codec).unwrap(),
             Err(sample_err)
+        );
+    }
+
+    #[test]
+    fn encode_audit_event_encodes_loopback_capture_variant() {
+        let msg = "mode=strict session=abc outcome=ok";
+        let bytes = encode_audit_event(&AuditEvent::LoopbackCapture(msg.into()));
+        let expected = sorted_map_bytes(vec![(text_bytes("loopback-capture"), text_bytes(msg))]);
+        assert_eq!(bytes.as_ref(), expected.as_slice());
+        assert_eq!(
+            decode_cval(&bytes),
+            CValue::Map(vec![(
+                CValue::Text("loopback-capture".into()),
+                CValue::Text(msg.into()),
+            )])
         );
     }
 }
