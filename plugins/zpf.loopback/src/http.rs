@@ -153,9 +153,10 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 净化写入审计日志的标识符令牌（仅保留 `[A-Za-z0-9._-]`，其余替换为 `_`），防审计注入。
-fn sanitize_audit_token(s: &str) -> String {
+/// 净化写入审计日志的安全字符（仅保留 `[A-Za-z0-9._-]`，其余替换为 `_`），防审计注入。
+fn sanitize_audit_chars(s: &str, max_len: usize) -> String {
     s.chars()
+        .take(max_len)
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
                 c
@@ -166,18 +167,14 @@ fn sanitize_audit_token(s: &str) -> String {
         .collect()
 }
 
+/// 净化写入审计日志的标识符令牌。
+fn sanitize_audit_token(s: &str) -> String {
+    sanitize_audit_chars(s, usize::MAX)
+}
+
 /// 净化并截断单个查询参数键名，防止空格、`=`、`,`、CRLF 等审计注入。
 fn sanitize_audit_query_key(key: &str) -> String {
-    key.chars()
-        .take(MAX_AUDIT_QUERY_KEY_LEN)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    sanitize_audit_chars(key, MAX_AUDIT_QUERY_KEY_LEN)
 }
 
 /// 将已解析查询参数的键名列表序列化为脱敏审计字符串（严禁包含任何参数值）。
@@ -279,6 +276,12 @@ impl CaptureSession {
     }
 }
 
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// 打开一个一次性回环监听会话（在启动后台接收任务前同步发出 `action=opened` 审计与安全警示）。
 #[allow(clippy::too_many_arguments)]
 pub async fn open_capture(
@@ -346,54 +349,57 @@ pub async fn open_capture(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
     tokio::spawn(async move {
-        let _guard = slot_guard;
-        let outcome = tokio::select! {
-            biased;
-            _ = task_cancel.cancelled() => {
-                drop(listener);
-                audit_cb(format!(
-                    "action=closed caller={safe_caller} mode={safe_mode} bind={} port={} path={path} reason=released_or_stopped",
-                    local_addr.ip(),
-                    local_addr.port()
-                ));
-                CaptureOutcome::Closed("回环捕获会话已被释放或停止".to_string())
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                drop(listener);
-                audit_cb(format!(
-                    "action=timeout caller={safe_caller} mode={safe_mode} bind={} port={} path={path} timeout_ms={timeout_ms}",
-                    local_addr.ip(),
-                    local_addr.port()
-                ));
-                CaptureOutcome::Timeout
-            }
-            accepted = listener.accept() => {
-                // 收到首个连接后立即关闭监听套接字，彻底拒绝任何二次连接
-                drop(listener);
-                match accepted {
-                    Ok((stream, peer_addr)) => {
-                        handle_single_connection(
-                            stream,
-                            peer_addr,
-                            local_addr,
-                            &safe_caller,
-                            &safe_mode,
-                            &path,
-                            &html,
-                            deadline,
-                            &task_cancel,
-                            &audit_cb,
-                        )
-                        .await
-                    }
-                    Err(e) => {
-                        let reason = format!("接受回环连接失败: {e}");
-                        audit_cb(format!(
-                            "action=rejected caller={safe_caller} mode={safe_mode} bind={} port={} path={path} reason=accept_error",
-                            local_addr.ip(),
-                            local_addr.port()
-                        ));
-                        CaptureOutcome::Rejected(reason)
+        // 将槽位守卫收紧到 select 内层块，确保 listener、stream 与 slot_guard 均在 tx.send 之前确定性析构释放
+        let outcome = {
+            let _guard = slot_guard;
+            tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => {
+                    drop(listener);
+                    audit_cb(format!(
+                        "action=closed caller={safe_caller} mode={safe_mode} bind={} port={} path={path} reason=released_or_stopped",
+                        local_addr.ip(),
+                        local_addr.port()
+                    ));
+                    CaptureOutcome::Closed("回环捕获会话已被释放或停止".to_string())
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    drop(listener);
+                    audit_cb(format!(
+                        "action=timeout caller={safe_caller} mode={safe_mode} bind={} port={} path={path} timeout_ms={timeout_ms}",
+                        local_addr.ip(),
+                        local_addr.port()
+                    ));
+                    CaptureOutcome::Timeout
+                }
+                accepted = listener.accept() => {
+                    // 收到首个连接后立即关闭监听套接字，彻底拒绝任何二次连接
+                    drop(listener);
+                    match accepted {
+                        Ok((stream, peer_addr)) => {
+                            handle_single_connection(
+                                stream,
+                                peer_addr,
+                                local_addr,
+                                &safe_caller,
+                                &safe_mode,
+                                &path,
+                                &html,
+                                deadline,
+                                &task_cancel,
+                                &audit_cb,
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            let reason = format!("接受回环连接失败: {e}");
+                            audit_cb(format!(
+                                "action=rejected caller={safe_caller} mode={safe_mode} bind={} port={} path={path} reason=accept_error",
+                                local_addr.ip(),
+                                local_addr.port()
+                            ));
+                            CaptureOutcome::Rejected(reason)
+                        }
                     }
                 }
             }
@@ -559,6 +565,14 @@ fn parse_and_validate_request(
     })?;
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
+    if request_line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err((
+            "400 Bad Request",
+            "invalid_request_line",
+            "Bad request",
+            "HTTP 请求行包含非法 CR/LF 控制字符".to_string(),
+        ));
+    }
     let mut parts = request_line.split(' ');
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -585,6 +599,14 @@ fn parse_and_validate_request(
         if line.is_empty() {
             break;
         }
+        if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err((
+                "400 Bad Request",
+                "malformed_header",
+                "Bad request",
+                "HTTP 请求头包含非法 CR/LF 控制字符".to_string(),
+            ));
+        }
         let Some((name, val)) = line.split_once(':') else {
             return Err((
                 "400 Bad Request",
@@ -593,7 +615,7 @@ fn parse_and_validate_request(
                 "非法 HTTP 请求头格式".to_string(),
             ));
         };
-        if name.trim().eq_ignore_ascii_case("host") {
+        if name.eq_ignore_ascii_case("host") {
             if host_header.is_some() {
                 return Err((
                     "400 Bad Request",
@@ -602,7 +624,7 @@ fn parse_and_validate_request(
                     "存在重复的 Host 头".to_string(),
                 ));
             }
-            host_header = Some(val.trim());
+            host_header = Some(val.trim_matches([' ', '\t']));
         }
     }
     let Some(host_val) = host_header else {
@@ -619,6 +641,15 @@ fn parse_and_validate_request(
             "host_header_mismatch",
             "Host header rejected",
             "拒绝非法的 Host 头（防 DNS Rebinding）".to_string(),
+        ));
+    }
+
+    if target.contains('#') {
+        return Err((
+            "400 Bad Request",
+            "invalid_target",
+            "Bad request",
+            "请求目标不得包含 `#` 片段符".to_string(),
         ));
     }
 
@@ -959,6 +990,10 @@ mod tests {
                     && m.contains("reason=host_header_mismatch")),
                 "{logs:?}"
             );
+            assert!(
+                logs.iter().all(|m| !m.contains("evil.example")),
+                "host_header_mismatch 审计不得回显未受信任的 Host 头: {logs:?}"
+            );
         }
         assert_eq!(active.load(Ordering::Acquire), 0);
     }
@@ -1100,5 +1135,203 @@ mod tests {
             "{cancel_logs:?}"
         );
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn slot_guard_released_before_wait_once_returns_and_allows_immediate_reopen() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let guard1 = ActiveSlotGuard::try_acquire(&active, 1).unwrap();
+        assert!(
+            ActiveSlotGuard::try_acquire(&active, 1).is_none(),
+            "limit=1 时并发槽位耗尽必须拒绝再次获取"
+        );
+
+        let session1 = open_capture(
+            "demo.oauth".to_string(),
+            "strict",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "/cb".to_string(),
+            5_000,
+            None,
+            guard1,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        let addr1 = session1.local_addr();
+        let resp = send_raw_http(
+            addr1,
+            &format!(
+                "GET /cb?code=ok1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr1.port()
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert_eq!(
+            session1.wait_once().await.unwrap(),
+            vec![("code".to_string(), "ok1".to_string())]
+        );
+
+        // wait_once() 返回时槽位必须已经确定性归还，无需 sleep 即可立即重开
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        let guard2 =
+            ActiveSlotGuard::try_acquire(&active, 1).expect("wait_once 返回后应立即允许重开");
+        let session2 = open_capture(
+            "demo.oauth".to_string(),
+            "strict",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "/cb".to_string(),
+            5_000,
+            None,
+            guard2,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        session2.cancel();
+        assert!(session2.wait_once().await.unwrap_err().contains("closed"));
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_session_cancels_listener_and_records_closed_audit() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let audits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let audits_cl = audits.clone();
+        let session = open_capture(
+            "demo.oauth".to_string(),
+            "permissive",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "/cb".to_string(),
+            60_000,
+            None,
+            ActiveSlotGuard::try_acquire(&active, 1).unwrap(),
+            Arc::new(move |msg| audits_cl.lock().unwrap().push(msg)),
+        )
+        .await
+        .unwrap();
+        let addr = session.local_addr();
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        // 不显式调用 cancel()，直接丢弃会话句柄应自动触发取消并释放端口与槽位
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            TcpStream::connect(addr).await.unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        let logs = audits.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|m| m.contains("action=opened") && m.contains("mode=permissive")),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter().any(|m| m.contains("action=closed")
+                && m.contains("mode=permissive")
+                && m.contains("reason=released_or_stopped")),
+            "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_protocol_rejection_edge_cases() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let oversized_pad = "x".repeat(MAX_HTTP_HEADER_BYTES + 128);
+        let cases: Vec<(&str, &str, String)> = vec![
+            (
+                "HTTP/1.1 405 Method Not Allowed\r\n",
+                "method_not_allowed",
+                "POST /cb HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".to_string(),
+            ),
+            (
+                "HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                "header_too_large",
+                format!(
+                    "GET /cb HTTP/1.1\r\nHost: 127.0.0.1:{{port}}\r\nX-Pad: {oversized_pad}\r\n\r\n"
+                ),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "missing_host",
+                "GET /cb HTTP/1.1\r\n\r\n".to_string(),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "duplicate_host",
+                "GET /cb HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                    .to_string(),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "missing_host",
+                "GET /cb HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\n\r\n".to_string(),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "missing_host",
+                "GET /cb HTTP/1.1\r\n Host: 127.0.0.1:{port}\r\n\r\n".to_string(),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "invalid_target",
+                "GET /cb?code=1#frag HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".to_string(),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "malformed_header",
+                "GET /cb HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Bad: a\nb\r\n\r\n".to_string(),
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\n",
+                "invalid_request_line",
+                "GET /cb HTTP/1.1\nX: 1\r\nHost: 127.0.0.1:{port}\r\n\r\n".to_string(),
+            ),
+        ];
+
+        for (expected_status, expected_reason, req_template) in cases {
+            let audits = Arc::new(Mutex::new(Vec::<String>::new()));
+            let audits_cl = audits.clone();
+            let session = open_capture(
+                "demo.oauth".to_string(),
+                "strict",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "/cb".to_string(),
+                5_000,
+                None,
+                ActiveSlotGuard::try_acquire(&active, 1).unwrap(),
+                Arc::new(move |msg| audits_cl.lock().unwrap().push(msg)),
+            )
+            .await
+            .unwrap();
+            let addr = session.local_addr();
+            let req = req_template.replace("{port}", &addr.port().to_string());
+            let resp = send_raw_http(addr, &req).await.unwrap();
+            assert!(
+                resp.starts_with(expected_status),
+                "预期状态 {expected_status:?} (reason={expected_reason})，实际响应: {resp}"
+            );
+            assert!(
+                resp.contains("Content-Type: text/plain; charset=utf-8"),
+                "{resp}"
+            );
+            assert!(session.wait_once().await.is_err());
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert_eq!(
+                TcpStream::connect(addr).await.unwrap_err().kind(),
+                ErrorKind::ConnectionRefused
+            );
+            let logs = audits.lock().unwrap().clone();
+            assert!(
+                logs.iter().any(|m| m.contains("action=rejected")
+                    && m.contains("mode=strict")
+                    && m.contains("path=/cb")
+                    && m.contains(&format!("reason={expected_reason}"))),
+                "未找到预期审计 reason={expected_reason}: {logs:?}"
+            );
+        }
     }
 }
