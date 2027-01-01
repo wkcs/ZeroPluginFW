@@ -117,6 +117,9 @@ struct Binding {
     target: Target,
     /// borrow 临时条目：只能使用，不能转移，也不能放进应答；调用结束时由内核删除
     borrowed: bool,
+    /// `true` 表示句柄只能归原所有者持有（如 `zpf:kernel/scope`）：
+    /// 禁止 `Own` 转移与普通应答转出，仅允许 `Borrow` 给已登记的内核内置元服务。
+    owner_only: bool,
 }
 
 #[derive(Default)]
@@ -129,6 +132,9 @@ struct Bindings {
     slots: HashMap<InstanceId, Weak<InstanceSlot>>,
     /// 每个调用方实例的生效内核权限 `(KernelPermissions, is_kernel_internal)`。
     caller_acl: HashMap<InstanceId, (KernelPermissions, bool)>,
+    /// 内核内置元服务实例集合：允许作为 `owner_only` 句柄的 `Borrow` 接收方，
+    /// 也允许在应答中将 `owner_only` 句柄移交给调用方并保持 `owner_only = true`。
+    kernel_builtin_instances: HashSet<InstanceId>,
 }
 
 /// 匿名对象的生命周期守卫。
@@ -463,9 +469,21 @@ impl Router {
                 owner: caller.instance,
                 target: Target::Anonymous(object),
                 borrowed: false,
+                owner_only: false,
             },
         );
         Ok(handle)
+    }
+
+    /// 标记某个实例为内核内置元服务（如 `zpf.kernel/scope`、`zpf.kernel/ext`）。
+    ///
+    /// 内置元服务可接收 `owner_only` 句柄的 `Borrow`，并在应答中将 `owner_only` 句柄移交给调用方。
+    #[allow(dead_code)] // 供后续 Task 5/6 内置元服务接入使用
+    pub(crate) fn mark_kernel_builtin(&self, instance: InstanceId) {
+        let mut bindings = self.lock_bindings();
+        if !bindings.closed_owners.contains(&instance) {
+            bindings.kernel_builtin_instances.insert(instance);
+        }
     }
 
     /// 为指定槽位（例如内置 `zpf.kernel/registry`）创建一个直接归 `owner` 持有的匿名对象句柄。
@@ -487,6 +505,72 @@ impl Router {
             runtime: self.runtime.clone(),
         });
         self.insert(owner, Target::Anonymous(object))
+    }
+
+    /// 为内核内置元服务创建一个 `owner_only = true` 的匿名能力对象句柄（如 `zpf:kernel/scope`）。
+    ///
+    /// 禁止经 `Own` 转移或由非内置服务通过应答转出，仅允许 `Borrow` 给已登记的内核内置元服务。
+    #[allow(dead_code)] // 供后续 Task 5 ScopeSystemService 接入使用
+    pub(crate) fn register_owner_only_anonymous(
+        &self,
+        provider_slot: &Arc<InstanceSlot>,
+        owner: InstanceId,
+        token: u64,
+    ) -> Result<u64> {
+        if token == 0 {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                "匿名服务的 token 不能为 0",
+            ));
+        }
+        // 在锁内先检查 owner 是否已卸载，避免拒绝路径构造并丢弃 AnonGuard 触发幽灵 `$release`
+        let mut bindings = self.lock_bindings();
+        if bindings.closed_owners.contains(&owner) {
+            return Err(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"));
+        }
+        let object = Arc::new(AnonGuard {
+            slot: provider_slot.clone(),
+            token,
+            runtime: self.runtime.clone(),
+        });
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        bindings.map.insert(
+            handle,
+            Binding {
+                owner,
+                target: Target::Anonymous(object),
+                borrowed: false,
+                owner_only: true,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// 供内核内置元服务解析调用方传入的匿名句柄（如 `borrow<scope>` 临时句柄），
+    /// 并校验其归属 `callee` 且确实由 `expected_provider_slot` 签发。
+    #[allow(dead_code)] // 供后续 Task 5/6 Scope/Ext 元服务接入使用
+    pub(crate) fn resolve_borrowed_anonymous_token(
+        &self,
+        callee: InstanceId,
+        handle: u64,
+        expected_provider_slot: InstanceId,
+    ) -> Result<u64> {
+        let bindings = self.lock_bindings();
+        let Some(b) = bindings.map.get(&handle) else {
+            return Err(invalid_handle(handle));
+        };
+        if b.owner != callee {
+            return Err(invalid_handle(handle));
+        }
+        match &b.target {
+            Target::Anonymous(guard) if guard.slot.id() == expected_provider_slot => {
+                Ok(guard.token)
+            }
+            _ => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("句柄 {handle} 不是预期的内核作用域句柄"),
+            )),
+        }
     }
 
     /// 取得 `owner` 名下指定 `Sticky` 句柄或匿名能力对象句柄的提供者失效通知令牌（M-13）。
@@ -582,6 +666,7 @@ impl Router {
                 owner,
                 target,
                 borrowed: false,
+                owner_only: false,
             },
         );
         Ok(handle)
@@ -611,6 +696,7 @@ impl Router {
             bindings.closed_owners.insert(owner);
             bindings.slots.remove(&owner);
             bindings.caller_acl.remove(&owner);
+            bindings.kernel_builtin_instances.remove(&owner);
             let handles: Vec<u64> = bindings
                 .map
                 .iter()
@@ -671,6 +757,27 @@ impl Router {
                                 format!("句柄 {id} 是借来的，不能转移"),
                             ));
                         }
+                        if b.owner_only {
+                            match arg {
+                                HandleArg::Own(_) => {
+                                    return Err(ZpfError::new(
+                                        ErrorCode::PermissionDenied,
+                                        format!("句柄 {id} 为 owner-only（如作用域句柄），禁止转移所有权"),
+                                    ));
+                                }
+                                HandleArg::Borrow(_)
+                                    if !bindings.kernel_builtin_instances.contains(&callee) =>
+                                {
+                                    return Err(ZpfError::new(
+                                        ErrorCode::PermissionDenied,
+                                        format!(
+                                            "句柄 {id} 为 owner-only，仅允许借给内核内置元服务"
+                                        ),
+                                    ));
+                                }
+                                HandleArg::Borrow(_) => {}
+                            }
+                        }
                     }
                     _ => {
                         return Err(ZpfError::new(
@@ -695,7 +802,10 @@ impl Router {
                         passed.push(id);
                     }
                     HandleArg::Borrow(id) => {
-                        let target = bindings.map[&id].target.clone();
+                        let (target, owner_only) = {
+                            let src = &bindings.map[&id];
+                            (src.target.clone(), src.owner_only)
+                        };
                         let temp = self.next_handle.fetch_add(1, Ordering::Relaxed);
                         bindings.map.insert(
                             temp,
@@ -703,6 +813,7 @@ impl Router {
                                 owner: callee,
                                 target,
                                 borrowed: true,
+                                owner_only,
                             },
                         );
                         lease.temps.push(temp);
@@ -717,6 +828,7 @@ impl Router {
     /// 把应答携带的句柄从被调用方转移给调用方（编号不变）。
     ///
     /// 任何一个不归被调用方所有（或是 borrow 临时条目、或重复）→ `PluginFault`；
+    /// 非内核内置服务转出 `owner_only` 句柄 → `PermissionDenied`；
     /// 调用方或被调用方已经卸载 → `Unavailable`。出错时应答里被调用方名下的句柄全部丢弃。
     fn adopt_reply(&self, caller: &Caller, callee: &InstanceSlot, reply: Reply) -> Result<Reply> {
         if reply.handles.is_empty() {
@@ -725,6 +837,7 @@ impl Router {
         let callee_id = callee.id();
         let (outcome, dropped) = {
             let mut bindings = self.lock_bindings();
+            let is_kernel_builtin = bindings.kernel_builtin_instances.contains(&callee_id);
             let movable =
                 |b: Option<&Binding>| b.is_some_and(|b| b.owner == callee_id && !b.borrowed);
             let mut seen = HashSet::with_capacity(reply.handles.len());
@@ -743,15 +856,36 @@ impl Router {
                     ErrorCode::PluginFault,
                     format!("插件 {} 的应答携带了不属于它的句柄 {id}", callee.plugin()),
                 ))
-            } else if bindings.closed_owners.contains(&caller.instance) {
-                Some(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"))
+            } else if !is_kernel_builtin {
+                reply
+                    .handles
+                    .iter()
+                    .copied()
+                    .find(|id| bindings.map.get(id).is_some_and(|b| b.owner_only))
+                    .map(|id| {
+                        ZpfError::new(
+                            ErrorCode::PermissionDenied,
+                            format!(
+                                "插件 {} 不能通过应答转出 owner-only 句柄 {id}",
+                                callee.plugin()
+                            ),
+                        )
+                    })
             } else {
                 None
             };
+            let err = err.or_else(|| {
+                if bindings.closed_owners.contains(&caller.instance) {
+                    Some(ZpfError::new(ErrorCode::Unavailable, "调用方实例已经卸载"))
+                } else {
+                    None
+                }
+            });
             match err {
                 None => {
                     for id in &reply.handles {
                         if let Some(b) = bindings.map.get_mut(id) {
+                            // 保留原 owner_only 标志：内置服务移交后句柄仍锁定归属
                             b.owner = caller.instance;
                         }
                     }
@@ -794,6 +928,50 @@ impl Router {
         codec: Codec,
         opts: InvokeOpts,
     ) -> Result<Reply> {
+        let prepared = self
+            .prepare(caller, handle, method, payload, codec, opts, false)
+            .await?;
+        self.invoke_prepared_slot(caller, method, prepared).await
+    }
+
+    /// 直接调用指定目标槽位（供内核内置元服务如 `HookBus.fire` 回调订阅者槽位使用）。
+    ///
+    /// 与 [`Router::invoke`] 共享同一套校验、在途准入、deadline、`traceparent` 级联取消、
+    /// 载荷上限校验、`adopt_reply` 与故障上报管线；跳过绑定表查找与目标接口 ACL
+    /// （由调用方自行完成订阅权限与生命周期校验）。
+    #[allow(dead_code)] // 供后续 Task 6 HookBus.fire 接入使用
+    pub(crate) async fn invoke_slot(
+        &self,
+        caller: &Caller,
+        slot: &Arc<InstanceSlot>,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+    ) -> Result<Reply> {
+        let parent_cancel = self.validate_invoke_common(caller, method, &opts)?;
+        let guard = slot.enter()?;
+        let prepared = self.finish_prepare(
+            caller,
+            slot.clone(),
+            guard,
+            None,
+            method,
+            payload,
+            codec,
+            opts,
+            false,
+            parent_cancel,
+        )?;
+        self.invoke_prepared_slot(caller, method, prepared).await
+    }
+
+    async fn invoke_prepared_slot(
+        &self,
+        caller: &Caller,
+        method: &str,
+        prepared: Prepared,
+    ) -> Result<Reply> {
         let Prepared {
             slot,
             guard,
@@ -803,9 +981,7 @@ impl Router {
             parent_cancel,
             lease,
             object,
-        } = self
-            .prepare(caller, handle, method, payload, codec, opts, false)
-            .await?;
+        } = prepared;
         let max_payload_size = slot.limits().max_payload_size;
         let Some(instance) = slot.instance() else {
             self.reclaim_passed_own_handles(slot.id(), &call.handles, &lease.temps);
@@ -944,17 +1120,12 @@ impl Router {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn prepare(
+    fn validate_invoke_common(
         &self,
         caller: &Caller,
-        handle: u64,
         method: &str,
-        payload: Bytes,
-        codec: Codec,
-        opts: InvokeOpts,
-        is_stream: bool,
-    ) -> Result<Prepared> {
+        opts: &InvokeOpts,
+    ) -> Result<Option<CancellationToken>> {
         if method.starts_with('$') {
             return Err(ZpfError::new(
                 ErrorCode::InvalidArgument,
@@ -973,7 +1144,7 @@ impl Router {
                 "发起调用时 deadline 已经过期",
             ));
         }
-        let parent_cancel = self.lookup_parent_cancel(caller.instance, &opts);
+        let parent_cancel = self.lookup_parent_cancel(caller.instance, opts);
         if parent_cancel
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -983,6 +1154,21 @@ impl Router {
                 format!("上游调用已取消，级联取消 `{method}`"),
             ));
         }
+        Ok(parent_cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare(
+        &self,
+        caller: &Caller,
+        handle: u64,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+        is_stream: bool,
+    ) -> Result<Prepared> {
+        let parent_cancel = self.validate_invoke_common(caller, method, &opts)?;
         let Admitted {
             slot,
             guard,
@@ -997,6 +1183,34 @@ impl Router {
                 parent_cancel.as_ref(),
             )
             .await?;
+        self.finish_prepare(
+            caller,
+            slot,
+            guard,
+            object,
+            method,
+            payload,
+            codec,
+            opts,
+            is_stream,
+            parent_cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_prepare(
+        &self,
+        caller: &Caller,
+        slot: Arc<InstanceSlot>,
+        guard: InFlightGuard,
+        object: Option<Arc<AnonGuard>>,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+        is_stream: bool,
+        parent_cancel: Option<CancellationToken>,
+    ) -> Result<Prepared> {
         let now = Instant::now();
         let limits = slot.limits();
         if payload.len() > limits.max_payload_size {
@@ -3208,5 +3422,316 @@ mod tests {
             1,
             "最末端提供者收到取消信号"
         );
+    }
+
+    #[tokio::test]
+    async fn owner_only_handle_blocks_own_and_non_kernel_borrow_but_allows_kernel_borrow() {
+        let h = harness();
+        let (_mk, kernel_slot) = publish(&h, MockInstance::new("zpf.kernel"));
+        h.router.mark_kernel_builtin(kernel_slot.id());
+        let (_ma, slot_a) = publish(&h, MockInstance::new("test.a"));
+        let (_mb, slot_b) = publish(&h, MockInstance::new("test.b"));
+        let caller_a = as_caller(&slot_a);
+        let target_b = h
+            .router
+            .bind_entry(&caller_a, &member(&h, &slot_b))
+            .unwrap();
+
+        // 由内核内置服务创建归属 slot_a 的 owner-only 句柄
+        let scope_h = h
+            .router
+            .register_owner_only_anonymous(&kernel_slot, slot_a.id(), 42)
+            .unwrap();
+
+        // 1) 经 Own 传给普通插件 B 必须被拒绝
+        let err_own = h
+            .router
+            .invoke(
+                &caller_a,
+                target_b,
+                "echo",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts {
+                    handles: vec![HandleArg::Own(scope_h)],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_own.code, ErrorCode::PermissionDenied);
+
+        // 2) 经 Borrow 传给普通插件 B 必须被拒绝
+        let err_borrow_b = h
+            .router
+            .invoke(
+                &caller_a,
+                target_b,
+                "echo",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts {
+                    handles: vec![HandleArg::Borrow(scope_h)],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_borrow_b.code, ErrorCode::PermissionDenied);
+
+        // 3) 经 Borrow 传给内核内置槽位放行，且内置槽位可还原 token == 42
+        let (passed, lease) = h
+            .router
+            .pass_handles(&caller_a, kernel_slot.id(), &[HandleArg::Borrow(scope_h)])
+            .unwrap();
+        let token = h
+            .router
+            .resolve_borrowed_anonymous_token(kernel_slot.id(), passed[0], kernel_slot.id())
+            .unwrap();
+        assert_eq!(token, 42);
+
+        // 4) 借出的 owner-only 临时句柄也不能再转借给普通插件 B
+        let err_reborrow = h
+            .router
+            .pass_handles(
+                &as_caller(&kernel_slot),
+                slot_b.id(),
+                &[HandleArg::Borrow(passed[0])],
+            )
+            .err()
+            .expect("借出的 owner-only 临时句柄不得再借给普通插件");
+        assert_eq!(err_reborrow.code, ErrorCode::PermissionDenied);
+
+        // 5) 非预期签发槽位或非持有方解析必须失败
+        assert_eq!(
+            h.router
+                .resolve_borrowed_anonymous_token(kernel_slot.id(), passed[0], slot_b.id())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            h.router
+                .resolve_borrowed_anonymous_token(slot_b.id(), passed[0], kernel_slot.id())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            h.router
+                .resolve_borrowed_anonymous_token(caller_a.instance, target_b, kernel_slot.id())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn owner_only_handle_reply_transfer_is_restricted_to_kernel_builtins() {
+        let h = harness();
+        let (mk, kernel_slot) = publish(&h, MockInstance::new("zpf.kernel"));
+        h.router.mark_kernel_builtin(kernel_slot.id());
+        let (ma, slot_a) = publish(&h, MockInstance::new("test.a"));
+        let (_mb, slot_b) = publish(&h, MockInstance::new("test.b"));
+        let caller_a = as_caller(&slot_a);
+        let caller_b = as_caller(&slot_b);
+
+        // token == 0 拒绝；已卸载所有者拒绝
+        assert_eq!(
+            h.router
+                .register_owner_only_anonymous(&kernel_slot, slot_a.id(), 0)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        let closed = caller("closed");
+        h.router.release_owner(closed.instance);
+        assert_eq!(
+            h.router
+                .register_owner_only_anonymous(&kernel_slot, closed.instance, 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unavailable
+        );
+
+        // 内置服务签发 owner-only 句柄并通过应答移交给插件 A，移交后仍保持 owner-only
+        let scope_h = h
+            .router
+            .register_owner_only_anonymous(&kernel_slot, kernel_slot.id(), 99)
+            .unwrap();
+        mk.reply_handles.lock().unwrap().push(scope_h);
+        let to_kernel = h
+            .router
+            .bind_entry(&caller_a, &member(&h, &kernel_slot))
+            .unwrap();
+        let reply = call(&h, &caller_a, to_kernel, "echo", "").await.unwrap();
+        assert_eq!(reply.handles, vec![scope_h]);
+
+        // 插件 A 仍不能通过 Own 将其转给插件 B
+        let to_b = h
+            .router
+            .bind_entry(&caller_a, &member(&h, &slot_b))
+            .unwrap();
+        let err_own = call_with(&h, &caller_a, to_b, "echo", vec![HandleArg::Own(scope_h)])
+            .await
+            .unwrap_err();
+        assert_eq!(err_own.code, ErrorCode::PermissionDenied);
+
+        // 普通插件 A 试图通过应答把 owner-only 句柄转出给调用方 B 必须被拒绝
+        ma.reply_handles.lock().unwrap().push(scope_h);
+        let to_a = h
+            .router
+            .bind_entry(&caller_b, &member(&h, &slot_a))
+            .unwrap();
+        let err_reply = call(&h, &caller_b, to_a, "echo", "").await.unwrap_err();
+        assert_eq!(err_reply.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            call(&h, &caller_b, scope_h, "echo", "")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound,
+            "插件 B 不能获得 owner-only 句柄"
+        );
+        // 出错时被调用方名下的该句柄被丢弃并触发 $release
+        assert_eq!(wait_releases(&mk, 1).await, vec![99]);
+    }
+
+    #[tokio::test]
+    async fn invoke_slot_propagates_origin_depth_and_cancel() {
+        let h = harness();
+        let (_mk, caller_slot) = publish(&h, MockInstance::new("zpf.kernel"));
+        let (target_mock, target_slot) = publish(&h, MockInstance::new("test.sub"));
+        let caller_k = as_caller(&caller_slot);
+
+        // 1) 超过 MAX_CALL_DEPTH（32）必须拒绝，复用 acl::check_depth（PermissionDenied）
+        let mut deep_origin = Vec::new();
+        for i in 0..acl::MAX_CALL_DEPTH {
+            deep_origin.push(PluginId {
+                name: format!("test.p{i}"),
+                version: semver::Version::new(1, 0, 0),
+                publisher: String::new(),
+            });
+        }
+        let opts = InvokeOpts {
+            origin: deep_origin,
+            ..Default::default()
+        };
+        let err = h
+            .router
+            .invoke_slot(
+                &caller_k,
+                &target_slot,
+                "zpf-hook-handle",
+                Bytes::new(),
+                Codec::Cbor,
+                opts,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(target_mock.invoked.load(SeqCst), 0);
+
+        // 2) 正常 invoke_slot 追加 caller 到 origin 链尾并透传 traceparent/headers
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string();
+        let reply = h
+            .router
+            .invoke_slot(
+                &caller_k,
+                &target_slot,
+                "zpf-hook-handle",
+                Bytes::from_static(b"ok"),
+                Codec::Cbor,
+                InvokeOpts {
+                    origin: vec![plugin_id("test.root")],
+                    traceparent: Some(tp.clone()),
+                    headers: [("x-hook".to_string(), "1".to_string())].into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&reply), "test.sub:ok");
+        let seen = target_mock.last_call.lock().unwrap().clone().unwrap();
+        let chain: Vec<&str> = seen.meta.origin.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(chain, ["test.root", "zpf.kernel"]);
+        assert_eq!(seen.meta.traceparent, Some(tp));
+        assert_eq!(seen.meta.headers["x-hook"], "1");
+        assert_eq!(seen.codec, Codec::Cbor);
+
+        // 3) 取消与 deadline 传播：deadline、parent_cancel 与槽位取消均终止调用并释放在途数
+        let (slow_mock, slow_slot) = publish(
+            &h,
+            MockInstance::new("test.slow").with_delay(Duration::from_secs(60)),
+        );
+        let err = h
+            .router
+            .invoke_slot(
+                &caller_k,
+                &slow_slot,
+                "sleep",
+                Bytes::new(),
+                Codec::Cbor,
+                InvokeOpts {
+                    deadline: Some(Instant::now() + Duration::from_millis(30)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        assert_eq!(slow_mock.cancelled.load(SeqCst), 1);
+        assert_eq!(slow_slot.inflight(), 0);
+
+        let parent_tp = "00-11111111111111111111111111111111-2222222222222222-01".to_string();
+        let inbound_guard = h
+            .router
+            .register_inbound_scope(caller_k.instance, &parent_tp);
+        let router_slot = slow_slot.clone();
+        let parent_cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(inbound_guard);
+        });
+        let err = h
+            .router
+            .invoke_slot(
+                &caller_k,
+                &router_slot,
+                "sleep",
+                Bytes::new(),
+                Codec::Cbor,
+                InvokeOpts {
+                    traceparent: Some(parent_tp),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        parent_cancel_task.await.unwrap();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        assert_eq!(slow_mock.cancelled.load(SeqCst), 2);
+        assert_eq!(slow_slot.inflight(), 0);
+
+        let cancel_slot_ref = slow_slot.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_slot_ref.cancel_with(ZpfError::new(ErrorCode::Cancelled, "主动取消"));
+        });
+        let err = h
+            .router
+            .invoke_slot(
+                &caller_k,
+                &slow_slot,
+                "sleep",
+                Bytes::new(),
+                Codec::Cbor,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        assert_eq!(slow_mock.cancelled.load(SeqCst), 3);
+        assert_eq!(slow_slot.inflight(), 0);
     }
 }
