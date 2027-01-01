@@ -39,10 +39,10 @@ impl Plugin for HookProbeWasmPlugin {
         let own_pt = HookPointSpec::new("test.probe.wasm.own", HookMode::Observe);
         ctx.ext().declare_point(&own_pt, Some(&root_scope)).await?;
 
-        // 1. Gate 处理器（priority = 40，仅匹配 matcher = "all"）
+        // 1. Gate 处理器（priority = 40，匹配 "all|blockme"，用于同时验证正常执行与被上游 js Deny 短路）
         let mut gate_sub = SubscriptionSpec::new("test.cross.gate", "wasm-gate");
         gate_sub.priority = 40;
-        gate_sub.matcher = Some("all".into());
+        gate_sub.matcher = Some("all|blockme".into());
         let c_gate = Arc::clone(&counters);
         ctx.ext()
             .subscribe_with_fn(gate_sub, Some(&root_scope), move |_req| {

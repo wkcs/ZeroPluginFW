@@ -3,7 +3,6 @@
 import { Codec, definePlugin, ZpfError } from "@zpf/plugin-sdk";
 
 const enc = (s) => new TextEncoder().encode(String(s));
-const dec = (b) => new TextDecoder().decode(b);
 
 export default definePlugin({
   async init(ctx) {
@@ -13,7 +12,6 @@ export default definePlugin({
     let collectRootHits = 0;
     let collectTmpHits = 0;
     let obsHits = 0;
-    let sleepStarted = 0;
 
     const rootScope = await ctx.createScope("js-root");
     let childScope = await rootScope.child("tmp");
@@ -98,17 +96,6 @@ export default definePlugin({
             }
             return { payload: enc("already-dropped"), codec: Codec.RAW };
           }
-          case "sleep": {
-            const ms = Number.parseInt(dec(call.payload).trim(), 10);
-            if (!Number.isFinite(ms) || ms < 0) {
-              throw ZpfError.invalidArgument("sleep 需要非负整数毫秒数");
-            }
-            sleepStarted += 1;
-            await new Promise((resolve) => setTimeout(resolve, ms));
-            return { payload: enc("slept"), codec: Codec.RAW };
-          }
-          case "sleep-started":
-            return { payload: enc(String(sleepStarted)), codec: Codec.RAW };
           default:
             throw ZpfError.invalidArgument(`js-hook-probe 不支持方法: ${call.method}`);
         }

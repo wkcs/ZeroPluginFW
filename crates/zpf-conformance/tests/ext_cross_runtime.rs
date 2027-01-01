@@ -587,7 +587,9 @@ async fn cross_runtime_priority_order_gate_rewrite_collect_and_observe() {
         Some("v0+native")
     );
 
-    // 3. Gate（tool = "blockme"）：native(p10 Allow) -> [proc 不匹配] -> js(p30 Deny 短路)
+    // 3. Gate（tool = "blockme"）：native(p10 Allow) -> [proc 不匹配] -> js(p30 Deny 短路下游同样匹配 blockme 的 wasm(p40))
+    let wasm_gate_before_block = stat_usize(&env.stats("wasm").await, "gate");
+    assert_eq!(wasm_gate_before_block, 1);
     let gate_block = env
         .fire(
             "test.cross.gate",
@@ -609,6 +611,11 @@ async fn cross_runtime_priority_order_gate_rewrite_collect_and_observe() {
         .map(|b| String::from_utf8(b.clone()).unwrap())
         .collect();
     assert_eq!(block_ctx, vec!["gate:native", "gate:js"]);
+    assert_eq!(
+        stat_usize(&env.stats("wasm").await, "gate"),
+        wasm_gate_before_block,
+        "js(p30) 返回 Deny 后必须短路下游匹配 blockme 的 wasm(p40) 处理器"
+    );
 
     // 4. Observe（await_observers = true）：4 种运行时全部收到观测事件
     env.fire(
@@ -928,12 +935,47 @@ async fn cross_runtime_hot_unload_and_sigkill_fault_isolation_cleanup() {
                     && env
                         .ek
                         .ext()
+                        .list_subscriptions("test.cross.obs")
+                        .iter()
+                        .all(|s| s.subscriber != "test.probe.proc")
+                    && env
+                        .ek
+                        .ext()
                         .list_contributions("test.cross.ext")
                         .iter()
                         .all(|c| c.owner != "test.probe.proc")
             },
         )
         .await;
+    }
+
+    // 非 Unix 平台无 SIGKILL，显式热卸载 proc 插件并执行与 Unix 等价的全部清理断言
+    #[cfg(not(unix))]
+    {
+        env.ek
+            .unload_plugin("test.probe.proc")
+            .await
+            .expect("非 Unix 平台热卸载 test.probe.proc 失败");
+        assert!(env
+            .ek
+            .ext()
+            .list_points(Some("test.probe."))
+            .iter()
+            .all(|p| p.id != "test.probe.proc.own"));
+        for pt in ["test.cross.gate", "test.cross.collect", "test.cross.obs"] {
+            assert!(env
+                .ek
+                .ext()
+                .list_subscriptions(pt)
+                .iter()
+                .all(|s| s.subscriber != "test.probe.proc"));
+        }
+        assert!(env
+            .ek
+            .ext()
+            .list_contributions("test.cross.ext")
+            .iter()
+            .all(|c| c.owner != "test.probe.proc"));
     }
 
     // 3. 存活的 native 插件完全不受牵连，仍正常处理 Hook

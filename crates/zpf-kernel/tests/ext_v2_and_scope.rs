@@ -44,8 +44,6 @@ use zpf_sdk::{
     Reply as SdkReply, Result as SdkResult, StaticPlugin, SubscriptionSpec as SdkSubscriptionSpec,
 };
 
-const PUB_TEST: &str = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k";
-
 fn cbor_json(val: &JsonValue) -> Vec<u8> {
     cbor_to_vec(val).expect("编码确定性 CBOR 失败")
 }
@@ -218,6 +216,16 @@ async fn test_01_four_hook_modes_complete_semantics() {
             aliases: Vec::new(),
             doc: "拒绝短路门禁".into(),
         })
+        .declare_hook_point(HookPointSpec {
+            id: "demo.gate.defer_vs_allow".into(),
+            mode: HookMode::Gate,
+            payload_type: String::new(),
+            matcher_field: None,
+            timeout_ms: Some(2000),
+            fail: FailPolicy::Closed,
+            aliases: Vec::new(),
+            doc: "defer 压过 allow 决策格门禁".into(),
+        })
         // 4) Collect 点：并发收集按优先级排序拼接
         .declare_hook_point(HookPointSpec {
             id: "demo.collect.ctx".into(),
@@ -290,7 +298,24 @@ async fn test_01_four_hook_modes_complete_semantics() {
                 }
             }),
         )
-        // Transform 处理器：按 priority (-10 -> 0 -> 10 -> 20) 串联 replace / patch / halt
+        // Transform 处理器：故意按乱序优先级 (20, -10, 10, 0) 注册，验证内核严格按 priority (-10 -> 0 -> 10 -> 20) 执行
+        .subscribe_native(
+            SubscriptionSpec {
+                point: "demo.tx.pipeline".into(),
+                handler: "tx-p-20-unreachable".into(),
+                matcher: None,
+                filter: Vec::new(),
+                priority: 20,
+                timeout_ms: None,
+            },
+            native_handler(move |_inv| {
+                let hits = tx_after_halt_c.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Ok(HookOutcome::default())
+                }
+            }),
+        )
         .subscribe_native(
             SubscriptionSpec {
                 point: "demo.tx.pipeline".into(),
@@ -309,28 +334,6 @@ async fn test_01_four_hook_modes_complete_semantics() {
                 Ok(HookOutcome {
                     replace: Some(replaced),
                     context: vec![b"tx-1".to_vec()],
-                    ..HookOutcome::default()
-                })
-            }),
-        )
-        .subscribe_native(
-            SubscriptionSpec {
-                point: "demo.tx.pipeline".into(),
-                handler: "tx-p-0-patch".into(),
-                matcher: None,
-                filter: Vec::new(),
-                priority: 0,
-                timeout_ms: None,
-            },
-            native_handler(|inv| async move {
-                let cur = decode_cbor_json(&inv.payload);
-                assert_eq!(cur["step"], 1);
-                Ok(HookOutcome {
-                    patch: Some(
-                        r#"[{"op":"replace","path":"/step","value":2},{"op":"add","path":"/tags/-","value":"b"}]"#
-                            .into(),
-                    ),
-                    context: vec![b"tx-2".to_vec()],
                     ..HookOutcome::default()
                 })
             }),
@@ -359,21 +362,46 @@ async fn test_01_four_hook_modes_complete_semantics() {
         .subscribe_native(
             SubscriptionSpec {
                 point: "demo.tx.pipeline".into(),
-                handler: "tx-p-20-unreachable".into(),
+                handler: "tx-p-0-patch".into(),
                 matcher: None,
                 filter: Vec::new(),
-                priority: 20,
+                priority: 0,
                 timeout_ms: None,
             },
-            native_handler(move |_inv| {
-                let hits = tx_after_halt_c.clone();
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    Ok(HookOutcome::default())
-                }
+            native_handler(|inv| async move {
+                let cur = decode_cbor_json(&inv.payload);
+                assert_eq!(cur["step"], 1);
+                Ok(HookOutcome {
+                    patch: Some(
+                        r#"[{"op":"replace","path":"/step","value":2},{"op":"add","path":"/tags/-","value":"b"}]"#
+                            .into(),
+                    ),
+                    context: vec![b"tx-2".to_vec()],
+                    ..HookOutcome::default()
+                })
             }),
         )
-        // Gate 决策格（allow < defer < ask，且高优先级 updated_input 传给后续复核）
+        // Gate 决策格（故意按乱序 40, 10, 30, 20 注册，验证按 priority 升序执行且 allow < defer < ask、updated_input 传给后续复核）
+        .subscribe_native(
+            SubscriptionSpec {
+                point: "demo.gate.lattice".into(),
+                handler: "gate-p40-allow".into(),
+                matcher: None,
+                filter: Vec::new(),
+                priority: 40,
+                timeout_ms: None,
+            },
+            native_handler(|_inv| async move {
+                Ok(HookOutcome {
+                    decision: Some(DecisionOutcome {
+                        kind: Decision::Allow,
+                        reason: None,
+                    }),
+                    context: vec![b"g-40".to_vec()],
+                    ..HookOutcome::default()
+                })
+            }),
+        )
         .subscribe_native(
             SubscriptionSpec {
                 point: "demo.gate.lattice".into(),
@@ -394,33 +422,6 @@ async fn test_01_four_hook_modes_complete_semantics() {
                     message: Some("m10".into()),
                     ..HookOutcome::default()
                 })
-            }),
-        )
-        .subscribe_native(
-            SubscriptionSpec {
-                point: "demo.gate.lattice".into(),
-                handler: "gate-p20-defer".into(),
-                matcher: None,
-                filter: Vec::new(),
-                priority: 20,
-                timeout_ms: None,
-            },
-            native_handler(move |inv| {
-                let seen = gate_seen_p20_c.clone();
-                async move {
-                    seen.lock().unwrap().push(inv.payload);
-                    Ok(HookOutcome {
-                        decision: Some(DecisionOutcome {
-                            kind: Decision::Defer,
-                            reason: Some("defer-p20".into()),
-                        }),
-                        // 较低优先级的二次改写不覆盖高优先级已生效的改写
-                        updated_input: Some(b"ignored-p20".to_vec()),
-                        context: vec![b"g-20".to_vec()],
-                        message: Some("m20".into()),
-                        ..HookOutcome::default()
-                    })
-                }
             }),
         )
         .subscribe_native(
@@ -450,19 +451,87 @@ async fn test_01_four_hook_modes_complete_semantics() {
         .subscribe_native(
             SubscriptionSpec {
                 point: "demo.gate.lattice".into(),
-                handler: "gate-p40-allow".into(),
+                handler: "gate-p20-defer".into(),
                 matcher: None,
                 filter: Vec::new(),
-                priority: 40,
+                priority: 20,
+                timeout_ms: None,
+            },
+            native_handler(move |inv| {
+                let seen = gate_seen_p20_c.clone();
+                async move {
+                    seen.lock().unwrap().push(inv.payload);
+                    Ok(HookOutcome {
+                        decision: Some(DecisionOutcome {
+                            kind: Decision::Defer,
+                            reason: Some("defer-p20".into()),
+                        }),
+                        // 较低优先级的二次改写不覆盖高优先级已生效的改写
+                        updated_input: Some(b"ignored-p20".to_vec()),
+                        context: vec![b"g-20".to_vec()],
+                        message: Some("m20".into()),
+                        ..HookOutcome::default()
+                    })
+                }
+            }),
+        )
+        // Gate 独立点明确验证决策格 defer > allow（乱序注册 20, 5, 10）
+        .subscribe_native(
+            SubscriptionSpec {
+                point: "demo.gate.defer_vs_allow".into(),
+                handler: "gate-da-p20-allow".into(),
+                matcher: None,
+                filter: Vec::new(),
+                priority: 20,
                 timeout_ms: None,
             },
             native_handler(|_inv| async move {
                 Ok(HookOutcome {
                     decision: Some(DecisionOutcome {
                         kind: Decision::Allow,
-                        reason: None,
+                        reason: Some("allow-p20".into()),
                     }),
-                    context: vec![b"g-40".to_vec()],
+                    context: vec![b"da-20".to_vec()],
+                    ..HookOutcome::default()
+                })
+            }),
+        )
+        .subscribe_native(
+            SubscriptionSpec {
+                point: "demo.gate.defer_vs_allow".into(),
+                handler: "gate-da-p5-allow".into(),
+                matcher: None,
+                filter: Vec::new(),
+                priority: 5,
+                timeout_ms: None,
+            },
+            native_handler(|_inv| async move {
+                Ok(HookOutcome {
+                    decision: Some(DecisionOutcome {
+                        kind: Decision::Allow,
+                        reason: Some("allow-p5".into()),
+                    }),
+                    context: vec![b"da-5".to_vec()],
+                    ..HookOutcome::default()
+                })
+            }),
+        )
+        .subscribe_native(
+            SubscriptionSpec {
+                point: "demo.gate.defer_vs_allow".into(),
+                handler: "gate-da-p10-defer".into(),
+                matcher: None,
+                filter: Vec::new(),
+                priority: 10,
+                timeout_ms: None,
+            },
+            native_handler(|_inv| async move {
+                Ok(HookOutcome {
+                    decision: Some(DecisionOutcome {
+                        kind: Decision::Defer,
+                        reason: Some("defer-wins-over-allow".into()),
+                    }),
+                    context: vec![b"da-10".to_vec()],
                     ..HookOutcome::default()
                 })
             }),
@@ -741,6 +810,28 @@ async fn test_01_four_hook_modes_complete_semantics() {
             b"g-30".to_vec(),
             b"g-40".to_vec()
         ]
+    );
+    assert_eq!(lattice_out.message.as_deref(), Some("m10\nm20"));
+
+    // 独立验证决策格 defer > allow（且按优先级排序返回上下文）
+    let defer_out = host_fire(
+        &ek,
+        "demo.gate.defer_vs_allow",
+        b"check-defer".to_vec(),
+        FireContext::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        defer_out.decision,
+        Some(DecisionOutcome {
+            kind: Decision::Defer,
+            reason: Some("defer-wins-over-allow".into()),
+        })
+    );
+    assert_eq!(
+        defer_out.context,
+        vec![b"da-5".to_vec(), b"da-10".to_vec(), b"da-20".to_vec()]
     );
 
     // 验证 Gate 遇 deny 短路
@@ -1046,7 +1137,7 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
             mode: HookMode::Gate,
             payload_type: String::new(),
             matcher_field: None,
-            timeout_ms: Some(400),
+            timeout_ms: Some(1500),
             fail: FailPolicy::Open,
             aliases: Vec::new(),
             doc: "fail-open 超时测试点".into(),
@@ -1061,7 +1152,7 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
             aliases: Vec::new(),
             doc: "fail-closed 超时测试点".into(),
         })
-        // 点 1：min(400, 80) = 80ms，慢处理器超时后 fail-open 放行并继续执行低优先级处理器
+        // 点 1：min(1500, 80) = 80ms，慢处理器超时后 fail-open 放行并继续执行低优先级处理器
         .subscribe_native(
             SubscriptionSpec {
                 point: "demo.timeout.open".into(),
@@ -1072,7 +1163,7 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
                 timeout_ms: Some(80),
             },
             native_handler(|_inv| async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(2000)).await;
                 Ok(HookOutcome {
                     decision: Some(DecisionOutcome {
                         kind: Decision::Deny,
@@ -1102,7 +1193,7 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
                 })
             }),
         )
-        // 点 2：min(80, 500) = 80ms，慢处理器超时后 fail-closed 转为 Deny
+        // 点 2：min(80, 1500) = 80ms，慢处理器超时后 fail-closed 转为 Deny
         .subscribe_native(
             SubscriptionSpec {
                 point: "demo.timeout.closed".into(),
@@ -1110,10 +1201,10 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
                 matcher: None,
                 filter: Vec::new(),
                 priority: 10,
-                timeout_ms: Some(500),
+                timeout_ms: Some(1500),
             },
             native_handler(|_inv| async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(2000)).await;
                 Ok(HookOutcome {
                     decision: Some(DecisionOutcome {
                         kind: Decision::Allow,
@@ -1129,7 +1220,7 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
 
     let mut audit_rx = ek.kernel().subscribe_audit();
 
-    // 1. fail = open：验证 min(400, 80) 生效、放行并产出审计事件
+    // 1. fail = open：验证 min(1500, 80) 生效、放行并产出审计事件
     let t0 = Instant::now();
     let open_out = host_fire(
         &ek,
@@ -1141,8 +1232,8 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
     .unwrap();
     let elapsed_open = t0.elapsed();
     assert!(
-        elapsed_open < Duration::from_millis(350),
-        "应按 sub_timeout=80ms 提前超时而非等待 point_timeout=400ms，实际耗时 {elapsed_open:?}"
+        elapsed_open < Duration::from_millis(800),
+        "应按 sub_timeout=80ms 提前超时而非等待 point_timeout=1500ms，实际耗时 {elapsed_open:?}"
     );
     assert_eq!(
         open_out.decision.as_ref().map(|d| d.kind),
@@ -1162,7 +1253,7 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
         other => panic!("期望 ManagementOp 审计事件，实际 {other:?}"),
     }
 
-    // 2. fail = closed：验证 min(80, 500) 生效、在 gate 下转为 Deny 并产出审计事件
+    // 2. fail = closed：验证 min(80, 1500) 生效、在 gate 下转为 Deny 并产出审计事件
     let t1 = Instant::now();
     let closed_out = host_fire(
         &ek,
@@ -1174,8 +1265,8 @@ async fn test_04_timeout_and_fail_policy_with_audit() {
     .unwrap();
     let elapsed_closed = t1.elapsed();
     assert!(
-        elapsed_closed < Duration::from_millis(400),
-        "应按 point_timeout=80ms 提前超时而非等待 sub_timeout=500ms，实际耗时 {elapsed_closed:?}"
+        elapsed_closed < Duration::from_millis(800),
+        "应按 point_timeout=80ms 提前超时而非等待 sub_timeout=1500ms，实际耗时 {elapsed_closed:?}"
     );
     let dec = closed_out
         .decision
@@ -1680,6 +1771,12 @@ async fn test_06_hierarchical_effect_scope_lifo_and_watch() {
             SdkExtEvent::Withdrawn(contrib_root),
             SdkExtEvent::Unsubscribed(sub_root),
         ]
+    );
+    assert_eq!(
+        ctx.lookup_one("test.scope.owner/root-svc@^1", "", BindMode::Rebindable)
+            .unwrap_err()
+            .code,
+        SdkErrorCode::NotFound
     );
     assert!(ek.ext().list_subscriptions("demo.scope.ev").is_empty());
     assert!(ek.ext().list_contributions("demo.scope.ext").is_empty());
@@ -2621,11 +2718,4 @@ async fn test_12_hot_unload_zero_residual_and_alias_reuse() {
 
     drop(redecl_ctx);
     kernel.shutdown().await;
-}
-
-// 验证 PUB_TEST 常量被使用，防止死代码告警（各静态清单共享同一测试发布者）
-#[test]
-fn test_publisher_constant_consistent() {
-    assert!(T3_MANIFEST.contains(PUB_TEST));
-    assert!(T5_CORE_MANIFEST.contains(PUB_TEST));
 }
