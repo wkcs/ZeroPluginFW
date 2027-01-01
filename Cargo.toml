@@ -30,6 +30,7 @@ members = [
     "crates/zpf-pack",
     "crates/zpf-plan",
     "crates/zpf-plugin-host",
+    "crates/zpf-sandbox",
     "crates/zpf-sdk",
     "crates/zpf-sdk-macros",
     "crates/zpf-sdk-macros/tests/fixtures/default_manifest",
@@ -107,6 +108,7 @@ zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
 zpf-loopback = { path = "plugins/zpf.loopback" }
 zpf-pack = { path = "crates/zpf-pack" }
 zpf-plan = { path = "crates/zpf-plan" }
+zpf-sandbox = { path = "crates/zpf-sandbox" }
 zpf-sdk = { path = "crates/zpf-sdk" }
 zpf-sdk-macros = { path = "crates/zpf-sdk-macros" }
 zpf-sdk-wasm = { path = "crates/zpf-sdk-wasm" }

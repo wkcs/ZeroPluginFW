@@ -4419,6 +4419,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "zpf-sdk"
 version = "0.1.0"
 dependencies = [
