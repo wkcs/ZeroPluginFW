@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::Command;
@@ -20,7 +20,7 @@ use crate::capabilities::supports;
 use crate::child::SandboxedChild;
 use crate::command::{resolve_effective_env, SandboxCommand, StdioMode};
 use crate::error::SandboxError;
-use crate::profile::SandboxProfile;
+use crate::profile::{SandboxMode, SandboxProfile};
 use crate::windows_plan::{generate_windows_sandbox_plan, WindowsDaclAccess, WindowsSandboxPlan};
 
 type HANDLE = *mut c_void;
@@ -44,6 +44,7 @@ const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 const STD_INPUT_HANDLE: DWORD = (-10i32) as DWORD;
 const STD_OUTPUT_HANDLE: DWORD = (-11i32) as DWORD;
 const STD_ERROR_HANDLE: DWORD = (-12i32) as DWORD;
+const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
 
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
@@ -79,8 +80,8 @@ const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
 const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
 
 const WAIT_OBJECT_0: DWORD = 0;
+const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 const INFINITE: DWORD = 0xFFFF_FFFF;
-const STILL_ACTIVE: DWORD = 259;
 
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
@@ -221,10 +222,21 @@ extern "system" {
         cb_job_object_info_length: DWORD,
     ) -> BOOL;
     fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
+    fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> BOOL;
     fn CloseHandle(h_object: HANDLE) -> BOOL;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn GetLastError() -> DWORD;
+    fn GetCurrentProcess() -> HANDLE;
     fn GetStdHandle(n_std_handle: DWORD) -> HANDLE;
+    fn DuplicateHandle(
+        h_source_process_handle: HANDLE,
+        h_source_handle: HANDLE,
+        h_target_process_handle: HANDLE,
+        lp_target_handle: *mut HANDLE,
+        dw_desired_access: DWORD,
+        b_inherit_handle: BOOL,
+        dw_options: DWORD,
+    ) -> BOOL;
     fn InitializeProcThreadAttributeList(
         lp_attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST,
         dw_attribute_count: DWORD,
@@ -399,6 +411,8 @@ pub(crate) fn probe_windows_sandbox() -> (bool, bool) {
             if !sid.is_null() {
                 FreeSid(sid);
             }
+            // 尽力清理历史残留的探测 Profile，避免长期堆积。
+            let _ = DeleteAppContainerProfile(w_name.as_ptr());
             hr2 == 0
         } else {
             false
@@ -408,13 +422,28 @@ pub(crate) fn probe_windows_sandbox() -> (bool, bool) {
     (job_ok, appcontainer_ok)
 }
 
-/// 受管 Win32 Job Object 句柄：随 `SandboxedChild` 存活，确保进程数、内存、CPU 上限与孤儿进程强杀生效。
+/// 受管 Win32 Job Object 句柄：随 `SandboxedChild` 存活，确保进程数、内存、CPU 上限与进程树强杀生效。
 #[derive(Debug)]
 pub(crate) struct WindowsJobGuard {
     handle: HANDLE,
 }
 unsafe impl Send for WindowsJobGuard {}
 unsafe impl Sync for WindowsJobGuard {}
+
+impl WindowsJobGuard {
+    /// 强制终止绑定到该 Job Object 的整棵进程树（含所有孙子进程）。
+    pub(crate) fn terminate(&self) -> std::io::Result<()> {
+        if self.handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `self.handle` 为 `WindowsJobGuard` 持有的有效 Job Object 句柄。
+        let ok = unsafe { TerminateJobObject(self.handle, 1) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
 
 impl Drop for WindowsJobGuard {
     fn drop(&mut self) {
@@ -429,6 +458,7 @@ impl Drop for WindowsJobGuard {
 fn attach_child_to_job_object(
     plan: &WindowsSandboxPlan,
     child_handle: RawHandle,
+    strict_mode: bool,
 ) -> Result<WindowsJobGuard, SandboxError> {
     if child_handle.is_null() {
         return Err(SandboxError::Platform(
@@ -482,7 +512,7 @@ fn attach_child_to_job_object(
         let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
             ui_restrictions_class: plan.job_ui_restrictions,
         };
-        let _ = unsafe {
+        let ok_ui = unsafe {
             SetInformationJobObject(
                 guard.handle,
                 JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS,
@@ -490,6 +520,18 @@ fn attach_child_to_job_object(
                 size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as DWORD,
             )
         };
+        if ok_ui == 0 {
+            let err = unsafe { GetLastError() };
+            if strict_mode {
+                return Err(SandboxError::Platform(format!(
+                    "SetInformationJobObject(BasicUIRestrictions) 失败 (err={err})"
+                )));
+            }
+            tracing::warn!(
+                target: "zpf_sandbox",
+                "SetInformationJobObject(BasicUIRestrictions) 失败 (err={err})，已记录并继续"
+            );
+        }
     }
 
     let assigned = unsafe { AssignProcessToJobObject(guard.handle, child_handle.cast()) };
@@ -503,33 +545,52 @@ fn attach_child_to_job_object(
     Ok(guard)
 }
 
-pub(crate) struct WindowsSpawnedProcess {
-    pid: u32,
-    handle: HANDLE,
-}
-unsafe impl Send for WindowsSpawnedProcess {}
-unsafe impl Sync for WindowsSpawnedProcess {}
+/// 跨线程引用计数托管的 Win32 进程句柄，避免 `wait()` Future 被取消并 `Drop` 后提前 `CloseHandle` 引发 UAF/UB。
+struct OwnedProcessHandle(HANDLE);
 
-impl Drop for WindowsSpawnedProcess {
+// SAFETY: Win32 进程句柄可安全跨线程共享，`Arc<OwnedProcessHandle>` 保证在全部等待线程退出后才关闭句柄。
+unsafe impl Send for OwnedProcessHandle {}
+unsafe impl Sync for OwnedProcessHandle {}
+
+impl OwnedProcessHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedProcessHandle {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: 仅在最后一个 `Arc` 引用释放时调用一次 `CloseHandle`。
             unsafe {
-                CloseHandle(self.handle);
+                CloseHandle(self.0);
             }
-            self.handle = null_mut();
+            self.0 = null_mut();
         }
     }
 }
 
+pub(crate) struct WindowsSpawnedProcess {
+    pid: u32,
+    handle: Arc<OwnedProcessHandle>,
+}
+
 impl WindowsSpawnedProcess {
+    fn new(pid: u32, raw_handle: HANDLE) -> Self {
+        Self {
+            pid,
+            handle: Arc::new(OwnedProcessHandle(raw_handle)),
+        }
+    }
+
     pub(crate) fn id(&self) -> u32 {
         self.pid
     }
 
     pub(crate) async fn wait(&mut self) -> std::io::Result<u32> {
-        let raw = self.handle as usize;
+        let handle = Arc::clone(&self.handle);
         tokio::task::spawn_blocking(move || {
-            let h = raw as HANDLE;
+            let h = handle.raw();
             let wait_rc = unsafe { WaitForSingleObject(h, INFINITE) };
             if wait_rc != WAIT_OBJECT_0 {
                 return Err(std::io::Error::last_os_error());
@@ -545,13 +606,13 @@ impl WindowsSpawnedProcess {
     }
 
     pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
-        if self.handle.is_null() {
+        let h = self.handle.raw();
+        if h.is_null() {
             return Ok(());
         }
-        let ok = unsafe { TerminateProcess(self.handle, 1) };
+        let ok = unsafe { TerminateProcess(h, 1) };
         if ok == 0 {
-            let mut code: DWORD = STILL_ACTIVE;
-            if unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0 && code != STILL_ACTIVE {
+            if unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
                 return Ok(());
             }
             return Err(std::io::Error::last_os_error());
@@ -560,17 +621,20 @@ impl WindowsSpawnedProcess {
     }
 
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<u32>> {
-        if self.handle.is_null() {
+        let h = self.handle.raw();
+        if h.is_null() {
             return Ok(Some(0));
         }
-        let mut code: DWORD = STILL_ACTIVE;
-        if unsafe { GetExitCodeProcess(self.handle, &mut code) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if code == STILL_ACTIVE {
-            Ok(None)
-        } else {
-            Ok(Some(code))
+        match unsafe { WaitForSingleObject(h, 0) } {
+            WAIT_OBJECT_0 => {
+                let mut code: DWORD = 0;
+                if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(Some(code))
+            }
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(std::io::Error::last_os_error()),
         }
     }
 }
@@ -583,38 +647,28 @@ pub(crate) struct WindowsSpawnedIo {
     pub job_guard: Option<WindowsJobGuard>,
 }
 
-struct OwnedWinHandle {
-    handle: HANDLE,
-    owned: bool,
-}
+struct OwnedWinHandle(HANDLE);
+
+// SAFETY: Win32 独占内核句柄（线程/文件句柄）可安全跨线程转移所有权，析构时仅调用一次 `CloseHandle`。
+unsafe impl Send for OwnedWinHandle {}
 
 impl OwnedWinHandle {
     fn owned(handle: HANDLE) -> Self {
-        Self {
-            handle,
-            owned: true,
-        }
-    }
-
-    fn borrowed(handle: HANDLE) -> Self {
-        Self {
-            handle,
-            owned: false,
-        }
+        Self(handle)
     }
 
     fn raw(&self) -> HANDLE {
-        self.handle
+        self.0
     }
 }
 
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
-        if self.owned && !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
             unsafe {
-                CloseHandle(self.handle);
+                CloseHandle(self.0);
             }
-            self.handle = null_mut();
+            self.0 = null_mut();
         }
     }
 }
@@ -819,10 +873,33 @@ fn prepare_std_handle(
                 };
                 Ok((None, open_nul_inheritable(access)?))
             } else {
-                Ok((None, OwnedWinHandle::borrowed(h)))
+                // 通过 DuplicateHandle 生成独立且显式可继承（bInheritHandle = 1）的副本，
+                // 避免原标准句柄不可继承或与其它标准流指向同一句柄导致 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 失败。
+                let cur = unsafe { GetCurrentProcess() };
+                let mut dup: HANDLE = null_mut();
+                let ok =
+                    unsafe { DuplicateHandle(cur, h, cur, &mut dup, 0, 1, DUPLICATE_SAME_ACCESS) };
+                if ok == 0 || dup.is_null() || dup == INVALID_HANDLE_VALUE {
+                    return Err(SandboxError::Platform(format!(
+                        "DuplicateHandle(std_id={std_id}) 复制可继承标准流句柄失败 (err={})",
+                        unsafe { GetLastError() }
+                    )));
+                }
+                Ok((None, OwnedWinHandle::owned(dup)))
             }
         }
     }
+}
+
+/// 构造传给 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 的句柄列表：过滤空/无效句柄并按指针值去重。
+fn dedup_inherit_handles(candidates: &[HANDLE]) -> Vec<HANDLE> {
+    let mut unique = Vec::with_capacity(candidates.len());
+    for &h in candidates {
+        if !h.is_null() && h != INVALID_HANDLE_VALUE && !unique.contains(&h) {
+            unique.push(h);
+        }
+    }
+    unique
 }
 
 fn append_windows_arg(cmdline: &mut Vec<u16>, arg: &OsStr) {
@@ -997,6 +1074,12 @@ fn prepare_appcontainer_context(
             if rule.access == WindowsDaclAccess::ReadWriteModify {
                 return Err(e);
             }
+            tracing::debug!(
+                target: "zpf_sandbox",
+                path = %rule.path.display(),
+                error = %e,
+                "跳过只读路径 DACL 授予失败（系统目录可能已具备默认读权或不可修改）"
+            );
         }
     }
 
@@ -1170,184 +1253,205 @@ struct WindowsSpawnParams<'a> {
     stdin_mode: StdioMode,
     stdout_mode: StdioMode,
     stderr_mode: StdioMode,
-    attach_job: bool,
+    strict_mode: bool,
 }
 
-impl WindowsAppContainerContext {
-    async fn spawn_process(
-        &mut self,
-        params: &WindowsSpawnParams<'_>,
-    ) -> Result<WindowsSpawnedIo, SandboxError> {
-        let (mut process, stdin_server, stdout_server, stderr_server, job_guard) = {
-            let w_app = path_to_wide_nul(params.program);
-            let mut w_cmdline = build_windows_cmdline(params.program, params.args);
-            let w_env = build_windows_env_block(params.envs);
-            let w_cwd_buf = params.current_dir.map(strip_verbatim_drive_prefix);
-            let w_cwd_ptr = w_cwd_buf.as_ref().map_or(null(), |v| v.as_ptr());
+/// 统一以 `CREATE_SUSPENDED` 启动受限 Win32 子进程（同时支持 AppContainer+Job 与 Job-only 路径）。
+///
+/// 关键时序保证：
+/// 1. 在 `CREATE_PROCESS_LOCK` 保护下创建去重且显式可继承的 stdio 句柄列表并调用 `CreateProcessW(..., CREATE_SUSPENDED)`；
+/// 2. 释放锁后立即将挂起子进程绑定至 Job Object（彻底消除绑定前的逃逸 TOCTOU 窗口）；
+/// 3. 在 `ResumeThread` 之前对命名管道执行 `connect().await`（此时子进程挂起且必然持有客户端句柄，消除短命进程退出的 `ERROR_NO_DATA` 竞态）；
+/// 4. 全部就绪后再 `ResumeThread` 恢复执行。
+async fn spawn_suspended_win32_process(
+    params: &WindowsSpawnParams<'_>,
+    mut appcontainer: Option<&mut WindowsAppContainerContext>,
+    job_plan: Option<&WindowsSandboxPlan>,
+) -> Result<WindowsSpawnedIo, SandboxError> {
+    let (mut process, thread_guard, stdin_server, stdout_server, stderr_server, job_guard) = {
+        let w_app = path_to_wide_nul(params.program);
+        let mut w_cmdline = build_windows_cmdline(params.program, params.args);
+        let w_env = build_windows_env_block(params.envs);
+        let w_cwd_buf = params.current_dir.map(strip_verbatim_drive_prefix);
+        let w_cwd_ptr = w_cwd_buf.as_ref().map_or(null(), |v| v.as_ptr());
 
-            let sec_caps = SECURITY_CAPABILITIES {
-                app_container_sid: self.app_sid,
-                capabilities: if self.cap_attrs.is_empty() {
+        let sec_caps = appcontainer
+            .as_deref_mut()
+            .map(|ctx| SECURITY_CAPABILITIES {
+                app_container_sid: ctx.app_sid,
+                capabilities: if ctx.cap_attrs.is_empty() {
                     null_mut()
                 } else {
-                    self.cap_attrs.as_mut_ptr()
+                    ctx.cap_attrs.as_mut_ptr()
                 },
-                capability_count: self.cap_attrs.len() as DWORD,
+                capability_count: ctx.cap_attrs.len() as DWORD,
                 reserved: 0,
-            };
+            });
 
-            let (stdin_server, stdout_server, stderr_server, pi) = {
-                let _lock = CREATE_PROCESS_LOCK
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (stdin_server, stdout_server, stderr_server, pi) = {
+            let _lock = CREATE_PROCESS_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-                let (stdin_server, child_stdin) =
-                    prepare_std_handle(params.stdin_mode, true, STD_INPUT_HANDLE)?;
-                let (stdout_server, child_stdout) =
-                    prepare_std_handle(params.stdout_mode, false, STD_OUTPUT_HANDLE)?;
-                let (stderr_server, child_stderr) =
-                    prepare_std_handle(params.stderr_mode, false, STD_ERROR_HANDLE)?;
+            let (stdin_server, child_stdin) =
+                prepare_std_handle(params.stdin_mode, true, STD_INPUT_HANDLE)?;
+            let (stdout_server, child_stdout) =
+                prepare_std_handle(params.stdout_mode, false, STD_OUTPUT_HANDLE)?;
+            let (stderr_server, child_stderr) =
+                prepare_std_handle(params.stderr_mode, false, STD_ERROR_HANDLE)?;
 
-                let inherit_handles: [HANDLE; 3] =
-                    [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
+            let inherit_handles =
+                dedup_inherit_handles(&[child_stdin.raw(), child_stdout.raw(), child_stderr.raw()]);
 
-                let mut attr_list = ProcThreadAttrList::new(2)?;
+            let attr_count =
+                DWORD::from(sec_caps.is_some()) + DWORD::from(!inherit_handles.is_empty());
+            let mut attr_list = ProcThreadAttrList::new(attr_count)?;
+            if let Some(ref caps) = sec_caps {
                 unsafe {
                     attr_list.update(
                         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                        std::ptr::from_ref(&sec_caps).cast(),
+                        std::ptr::from_ref(caps).cast(),
                         size_of::<SECURITY_CAPABILITIES>(),
                     )?;
+                }
+            }
+            if !inherit_handles.is_empty() {
+                unsafe {
                     attr_list.update(
                         PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                         inherit_handles.as_ptr().cast(),
-                        size_of_val(&inherit_handles),
+                        size_of_val(inherit_handles.as_slice()),
                     )?;
                 }
-
-                let si = STARTUPINFOW {
-                    cb: size_of::<STARTUPINFOEXW>() as DWORD,
-                    lp_reserved: null_mut(),
-                    lp_desktop: null_mut(),
-                    lp_title: null_mut(),
-                    dw_x: 0,
-                    dw_y: 0,
-                    dw_x_size: 0,
-                    dw_y_size: 0,
-                    dw_x_count_chars: 0,
-                    dw_y_count_chars: 0,
-                    dw_fill_attribute: 0,
-                    dw_flags: STARTF_USESTDHANDLES,
-                    w_show_window: 0,
-                    cb_reserved2: 0,
-                    lp_reserved2: null_mut(),
-                    h_std_input: child_stdin.raw(),
-                    h_std_output: child_stdout.raw(),
-                    h_std_error: child_stderr.raw(),
-                };
-                let si_ex = STARTUPINFOEXW {
-                    startup_info: si,
-                    lp_attribute_list: attr_list.as_mut_ptr(),
-                };
-                let mut pi = PROCESS_INFORMATION {
-                    h_process: null_mut(),
-                    h_thread: null_mut(),
-                    dw_process_id: 0,
-                    dw_thread_id: 0,
-                };
-
-                let flags = EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED;
-                let ok = unsafe {
-                    CreateProcessW(
-                        w_app.as_ptr(),
-                        w_cmdline.as_mut_ptr(),
-                        null(),
-                        null(),
-                        1,
-                        flags,
-                        w_env.as_ptr().cast(),
-                        w_cwd_ptr,
-                        std::ptr::from_ref(&si_ex).cast(),
-                        &mut pi,
-                    )
-                };
-                if ok == 0 {
-                    return Err(SandboxError::Platform(format!(
-                        "CreateProcessW(`{}` AppContainer) 失败 (err={})",
-                        params.program.display(),
-                        unsafe { GetLastError() }
-                    )));
-                }
-                (stdin_server, stdout_server, stderr_server, pi)
-            };
-
-            let thread_guard = OwnedWinHandle::owned(pi.h_thread);
-            let mut process = WindowsSpawnedProcess {
-                pid: pi.dw_process_id,
-                handle: pi.h_process,
-            };
-
-            let job_guard = if params.attach_job {
-                match attach_child_to_job_object(&self.plan, pi.h_process.cast()) {
-                    Ok(g) => Some(g),
-                    Err(e) => {
-                        let _ = process.start_kill();
-                        return Err(e);
-                    }
-                }
-            } else {
-                None
-            };
-
-            let resumed = unsafe { ResumeThread(thread_guard.raw()) };
-            drop(thread_guard);
-            if resumed == u32::MAX {
-                let err = unsafe { GetLastError() };
-                let _ = process.start_kill();
-                return Err(SandboxError::Platform(format!(
-                    "ResumeThread 失败 (err={err})"
-                )));
             }
 
-            (
-                process,
-                stdin_server,
-                stdout_server,
-                stderr_server,
-                job_guard,
-            )
+            let si = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as DWORD,
+                lp_reserved: null_mut(),
+                lp_desktop: null_mut(),
+                lp_title: null_mut(),
+                dw_x: 0,
+                dw_y: 0,
+                dw_x_size: 0,
+                dw_y_size: 0,
+                dw_x_count_chars: 0,
+                dw_y_count_chars: 0,
+                dw_fill_attribute: 0,
+                dw_flags: STARTF_USESTDHANDLES,
+                w_show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: null_mut(),
+                h_std_input: child_stdin.raw(),
+                h_std_output: child_stdout.raw(),
+                h_std_error: child_stderr.raw(),
+            };
+            let si_ex = STARTUPINFOEXW {
+                startup_info: si,
+                lp_attribute_list: attr_list.as_mut_ptr(),
+            };
+            let mut pi = PROCESS_INFORMATION {
+                h_process: null_mut(),
+                h_thread: null_mut(),
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+
+            let flags = EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NO_WINDOW
+                | CREATE_SUSPENDED;
+            let ok = unsafe {
+                CreateProcessW(
+                    w_app.as_ptr(),
+                    w_cmdline.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    w_env.as_ptr().cast(),
+                    w_cwd_ptr,
+                    std::ptr::from_ref(&si_ex).cast(),
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                let mode_tag = if sec_caps.is_some() {
+                    "AppContainer"
+                } else {
+                    "JobObject"
+                };
+                return Err(SandboxError::Platform(format!(
+                    "CreateProcessW(`{}` {mode_tag}) 失败 (err={})",
+                    params.program.display(),
+                    unsafe { GetLastError() }
+                )));
+            }
+            (stdin_server, stdout_server, stderr_server, pi)
         };
 
-        if let Some(ref srv) = stdin_server {
-            srv.connect().await.map_err(|e| {
-                let _ = process.start_kill();
-                SandboxError::Platform(format!("连接 stdin 命名管道失败: {e}"))
-            })?;
-        }
-        if let Some(ref srv) = stdout_server {
-            srv.connect().await.map_err(|e| {
-                let _ = process.start_kill();
-                SandboxError::Platform(format!("连接 stdout 命名管道失败: {e}"))
-            })?;
-        }
-        if let Some(ref srv) = stderr_server {
-            srv.connect().await.map_err(|e| {
-                let _ = process.start_kill();
-                SandboxError::Platform(format!("连接 stderr 命名管道失败: {e}"))
-            })?;
-        }
+        let thread_guard = OwnedWinHandle::owned(pi.h_thread);
+        let mut process = WindowsSpawnedProcess::new(pi.dw_process_id, pi.h_process);
 
-        Ok(WindowsSpawnedIo {
+        let job_guard = if let Some(plan) = job_plan {
+            match attach_child_to_job_object(plan, pi.h_process.cast(), params.strict_mode) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    let _ = process.start_kill();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        (
             process,
-            stdin: stdin_server,
-            stdout: stdout_server,
-            stderr: stderr_server,
+            thread_guard,
+            stdin_server,
+            stdout_server,
+            stderr_server,
             job_guard,
-        })
+        )
+    };
+
+    // 必须在 ResumeThread 之前完成命名管道 connect()：此时子进程处于挂起态且必然持有客户端句柄，
+    // ConnectNamedPipe 会立即就绪，彻底消除短命子进程提前退出引发的 ERROR_NO_DATA (232) 竞态。
+    if let Some(ref srv) = stdin_server {
+        srv.connect().await.map_err(|e| {
+            let _ = process.start_kill();
+            SandboxError::Platform(format!("连接 stdin 命名管道失败: {e}"))
+        })?;
     }
+    if let Some(ref srv) = stdout_server {
+        srv.connect().await.map_err(|e| {
+            let _ = process.start_kill();
+            SandboxError::Platform(format!("连接 stdout 命名管道失败: {e}"))
+        })?;
+    }
+    if let Some(ref srv) = stderr_server {
+        srv.connect().await.map_err(|e| {
+            let _ = process.start_kill();
+            SandboxError::Platform(format!("连接 stderr 命名管道失败: {e}"))
+        })?;
+    }
+
+    let resumed = unsafe { ResumeThread(thread_guard.raw()) };
+    drop(thread_guard);
+    if resumed == u32::MAX {
+        let err = unsafe { GetLastError() };
+        let _ = process.start_kill();
+        return Err(SandboxError::Platform(format!(
+            "ResumeThread 失败 (err={err})"
+        )));
+    }
+
+    Ok(WindowsSpawnedIo {
+        process,
+        stdin: stdin_server,
+        stdout: stdout_server,
+        stderr: stderr_server,
+        job_guard,
+    })
 }
 
 fn to_stdio(mode: StdioMode) -> Stdio {
@@ -1358,7 +1462,7 @@ fn to_stdio(mode: StdioMode) -> Stdio {
     }
 }
 
-/// 在 Windows 上启动受限子进程（优先 AppContainer + Job Object；能力降级时回退 Job Object 或纯环境隔离）。
+/// 在 Windows 上启动受限子进程（优先 AppContainer + Job Object；能力降级时回退挂起态绑定 Job Object 或纯环境隔离）。
 pub(crate) async fn spawn_windows(
     command: &SandboxCommand,
     primary_program: &Path,
@@ -1370,6 +1474,7 @@ pub(crate) async fn spawn_windows(
 ) -> Result<SandboxedChild, SandboxError> {
     let caps = supports();
     let envs = resolve_effective_env(profile, command, |k| std::env::var_os(k))?;
+    let strict_mode = profile.mode == SandboxMode::Strict;
 
     if apply_os_sandbox && caps.windows_appcontainer_available {
         let mut ctx = prepare_appcontainer_context(subject, program_paths, profile)?;
@@ -1384,9 +1489,35 @@ pub(crate) async fn spawn_windows(
             stdin_mode: command.stdin,
             stdout_mode: command.stdout,
             stderr_mode: command.stderr,
-            attach_job: caps.windows_job_available,
+            strict_mode,
         };
-        let spawned = ctx.spawn_process(&spawn_params).await?;
+        let attach_job_plan = caps.windows_job_available.then(|| ctx.plan.clone());
+        let spawned =
+            spawn_suspended_win32_process(&spawn_params, Some(&mut ctx), attach_job_plan.as_ref())
+                .await?;
+        return Ok(SandboxedChild::from_windows_appcontainer(
+            spawned,
+            profile.limits.kill_on_drop,
+            true,
+            audit_warning,
+        ));
+    }
+
+    if apply_os_sandbox && caps.windows_job_available {
+        // Job-only 回退路径同样采用 CREATE_SUSPENDED -> AssignProcessToJobObject -> connect() -> ResumeThread，
+        // 彻底消除绑定前子进程逃逸 TOCTOU 窗口。
+        let plan = generate_windows_sandbox_plan(subject, program_paths, profile)?;
+        let spawn_params = WindowsSpawnParams {
+            program: primary_program,
+            args: &command.args,
+            envs: &envs,
+            current_dir: profile.working_dir.as_deref(),
+            stdin_mode: command.stdin,
+            stdout_mode: command.stdout,
+            stderr_mode: command.stderr,
+            strict_mode,
+        };
+        let spawned = spawn_suspended_win32_process(&spawn_params, None, Some(&plan)).await?;
         return Ok(SandboxedChild::from_windows_appcontainer(
             spawned,
             profile.limits.kill_on_drop,
@@ -1408,34 +1539,30 @@ pub(crate) async fn spawn_windows(
         cmd.current_dir(wd);
     }
 
-    let mut child = cmd.spawn().map_err(|source| SandboxError::SpawnFailed {
+    let child = cmd.spawn().map_err(|source| SandboxError::SpawnFailed {
         program: primary_program.to_path_buf(),
         source,
     })?;
-
-    let job_guard = if apply_os_sandbox && caps.windows_job_available {
-        let plan = generate_windows_sandbox_plan(subject, program_paths, profile)?;
-        if let Some(raw_h) = child.raw_handle() {
-            match attach_child_to_job_object(&plan, raw_h) {
-                Ok(g) => Some(g),
-                Err(e) => {
-                    let _ = child.start_kill();
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     Ok(SandboxedChild::from_tokio(
         child,
         false,
         profile.limits.kill_on_drop,
-        apply_os_sandbox && job_guard.is_some(),
+        false,
         audit_warning,
-        job_guard,
+        None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_inherit_handles_filters_invalid_and_removes_duplicates() {
+        let h1 = 0x10usize as HANDLE;
+        let h2 = 0x20usize as HANDLE;
+        let deduped = dedup_inherit_handles(&[null_mut(), h1, INVALID_HANDLE_VALUE, h2, h1]);
+        assert_eq!(deduped, vec![h1, h2]);
+    }
 }

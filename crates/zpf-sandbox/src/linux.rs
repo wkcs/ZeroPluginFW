@@ -101,9 +101,9 @@ pub(crate) fn probe_landlock_abi() -> u32 {
     let ret = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<LandlockRulesetAttr>(),
-            0usize,
-            LANDLOCK_CREATE_RULESET_VERSION,
+            std::ptr::null::<LandlockRulesetAttr>() as usize as libc::c_ulong,
+            0 as libc::c_ulong,
+            libc::c_ulong::from(LANDLOCK_CREATE_RULESET_VERSION),
         )
     };
     if ret < 0 {
@@ -422,9 +422,9 @@ impl PreparedLinuxSandbox {
         let ruleset_fd = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
-                std::ptr::from_ref(&attr),
-                attr_size,
-                0u32,
+                std::ptr::from_ref(&attr) as usize as libc::c_ulong,
+                attr_size as libc::c_ulong,
+                0 as libc::c_ulong,
             )
         };
         if ruleset_fd < 0 {
@@ -465,10 +465,10 @@ impl PreparedLinuxSandbox {
                     let rc = unsafe {
                         libc::syscall(
                             libc::SYS_landlock_add_rule,
-                            ruleset_fd,
-                            LANDLOCK_RULE_PATH_BENEATH,
-                            std::ptr::from_ref(&path_attr),
-                            0u32,
+                            libc::c_long::from(ruleset_fd),
+                            libc::c_ulong::from(LANDLOCK_RULE_PATH_BENEATH),
+                            std::ptr::from_ref(&path_attr) as usize as libc::c_ulong,
+                            0 as libc::c_ulong,
                         )
                     };
                     if rc < 0 {
@@ -493,10 +493,10 @@ impl PreparedLinuxSandbox {
                     let rc = unsafe {
                         libc::syscall(
                             libc::SYS_landlock_add_rule,
-                            ruleset_fd,
-                            LANDLOCK_RULE_NET_PORT,
-                            std::ptr::from_ref(&net_attr),
-                            0u32,
+                            libc::c_long::from(ruleset_fd),
+                            libc::c_ulong::from(LANDLOCK_RULE_NET_PORT),
+                            std::ptr::from_ref(&net_attr) as usize as libc::c_ulong,
+                            0 as libc::c_ulong,
                         )
                     };
                     if rc < 0 {
@@ -505,8 +505,13 @@ impl PreparedLinuxSandbox {
                 }
             }
 
-            let restrict_rc =
-                unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
+            let restrict_rc = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_restrict_self,
+                    libc::c_long::from(ruleset_fd),
+                    0 as libc::c_ulong,
+                )
+            };
             if restrict_rc < 0 {
                 return Err(last_errno());
             }
@@ -532,24 +537,52 @@ impl PreparedLinuxSandbox {
                 libc::SYS_seccomp,
                 SECCOMP_SET_MODE_FILTER,
                 SECCOMP_FILTER_FLAG_TSYNC,
-                std::ptr::from_ref(&prog),
+                std::ptr::from_ref(&prog) as usize as libc::c_ulong,
             )
         };
-        if rc < 0 {
-            let fallback_rc = unsafe {
-                libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
-                    std::ptr::from_ref(&prog),
-                    0,
-                    0,
-                )
-            };
-            if fallback_rc != 0 {
-                return Err(last_errno());
+        let errno = if rc < 0 { last_errno() } else { 0 };
+        match classify_seccomp_tsync_result(rc, errno) {
+            SeccompSyscallOutcome::Installed => Ok(()),
+            SeccompSyscallOutcome::FallbackPrctl => {
+                let fallback_rc = unsafe {
+                    libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                        std::ptr::from_ref(&prog) as usize as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    )
+                };
+                if fallback_rc != 0 {
+                    return Err(last_errno());
+                }
+                Ok(())
             }
+            SeccompSyscallOutcome::Failed(err) => Err(err),
         }
-        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeccompSyscallOutcome {
+    /// `seccomp(SECCOMP_SET_MODE_FILTER, TSYNC, ...)` 返回 0，过滤器已同步生效于全部线程。
+    Installed,
+    /// 内核不支持 `seccomp(2)`（`rc < 0` 且 `errno == ENOSYS`），允许回退到 `prctl(PR_SET_SECCOMP)`。
+    FallbackPrctl,
+    /// 安装失败（包含 `rc > 0` 的多线程 `TSYNC` 冲突返回冲突线程 TID，绝不可降级为单线程 `prctl`）。
+    Failed(i32),
+}
+
+fn classify_seccomp_tsync_result(rc: libc::c_long, errno: i32) -> SeccompSyscallOutcome {
+    if rc == 0 {
+        SeccompSyscallOutcome::Installed
+    } else if rc > 0 {
+        // 多线程 TSYNC 冲突时内核返回首个冲突线程 TID（正数），此时任何线程均未安装过滤器。
+        SeccompSyscallOutcome::Failed(libc::EBUSY)
+    } else if errno == libc::ENOSYS {
+        SeccompSyscallOutcome::FallbackPrctl
+    } else {
+        SeccompSyscallOutcome::Failed(errno)
     }
 }
 
@@ -570,6 +603,14 @@ fn to_stdio(mode: StdioMode) -> Stdio {
 /// 在当前进程内直接施加 Linux Landlock + Seccomp + `rlimit`（自装模式，完整拦截 `execve`/`execveat`）。
 pub(crate) fn apply_current_process(profile: &SandboxProfile) -> Result<(), SandboxError> {
     profile.validate()?;
+    let subject = profile.sandbox_id.as_deref().unwrap_or("current-process");
+    let decision =
+        crate::capabilities::evaluate_plan(crate::capabilities::supports(), profile, subject)?;
+    if let Some(audit) = &decision.fallback_audit {
+        let msg = audit.format_message("sandbox", subject);
+        tracing::warn!(target: "zpf_sandbox", "[audit:dangerous-option] {msg}");
+    }
+
     let rlimits = PreparedRlimits::from_limits(&profile.limits);
     rlimits.apply_no_alloc().map_err(|errno| {
         SandboxError::Platform(format!(
@@ -577,13 +618,16 @@ pub(crate) fn apply_current_process(profile: &SandboxProfile) -> Result<(), Sand
             std::io::Error::from_raw_os_error(errno)
         ))
     })?;
-    let prepared = prepare_linux_sandbox(profile, &[], true)?;
-    prepared.apply_no_alloc().map_err(|errno| {
-        SandboxError::Platform(format!(
-            "应用 Linux Landlock/Seccomp 沙箱失败: {}",
-            std::io::Error::from_raw_os_error(errno)
-        ))
-    })
+    if decision.apply_os_sandbox {
+        let prepared = prepare_linux_sandbox(profile, &[], true)?;
+        prepared.apply_no_alloc().map_err(|errno| {
+            SandboxError::Platform(format!(
+                "应用 Linux Landlock/Seccomp 沙箱失败: {}",
+                std::io::Error::from_raw_os_error(errno)
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// 在 Linux 上启动受限子进程（根据 `command.linux_timing` 选择 `PreExec` 或 `ChildSelfApply`）。
@@ -645,4 +689,34 @@ pub(crate) async fn spawn_linux(
         apply_os_sandbox,
         audit_warning,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_seccomp_tsync_handles_zero_positive_tid_enosys_and_errors() {
+        assert_eq!(
+            classify_seccomp_tsync_result(0, 0),
+            SeccompSyscallOutcome::Installed
+        );
+        // 正数返回值表示 TSYNC 冲突线程 TID，绝不可回退单线程 prctl
+        assert_eq!(
+            classify_seccomp_tsync_result(4242, 0),
+            SeccompSyscallOutcome::Failed(libc::EBUSY)
+        );
+        assert_eq!(
+            classify_seccomp_tsync_result(-1, libc::ENOSYS),
+            SeccompSyscallOutcome::FallbackPrctl
+        );
+        assert_eq!(
+            classify_seccomp_tsync_result(-1, libc::EINVAL),
+            SeccompSyscallOutcome::Failed(libc::EINVAL)
+        );
+        assert_eq!(
+            classify_seccomp_tsync_result(-1, libc::EACCES),
+            SeccompSyscallOutcome::Failed(libc::EACCES)
+        );
+    }
 }

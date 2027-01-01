@@ -237,7 +237,7 @@ pub struct SandboxedChild {
     sandbox_applied: bool,
     audit_warning: Option<String>,
     #[cfg(target_os = "windows")]
-    _win_job_guard: Option<crate::windows::WindowsJobGuard>,
+    win_job_guard: Option<crate::windows::WindowsJobGuard>,
 }
 
 impl SandboxedChild {
@@ -265,7 +265,7 @@ impl SandboxedChild {
             sandbox_applied,
             audit_warning,
             #[cfg(target_os = "windows")]
-            _win_job_guard: win_job_guard,
+            win_job_guard,
         }
     }
 
@@ -288,7 +288,7 @@ impl SandboxedChild {
             exit_status: None,
             sandbox_applied,
             audit_warning,
-            _win_job_guard: spawned.job_guard,
+            win_job_guard: spawned.job_guard,
         }
     }
 
@@ -389,7 +389,10 @@ impl SandboxedChild {
         })
     }
 
-    /// 请求优雅终止（Unix 向进程组或子进程发送 `SIGTERM`；Windows 立即终止进程）。
+    /// 请求优雅终止（Unix 向进程组或子进程发送 `SIGTERM`；Windows 立即终止进程树）。
+    ///
+    /// 注意：在 Unix 上，仅当 `ResourceLimits::kill_on_drop == true`（默认）时子进程会创建独立进程组，
+    /// 才会向整棵进程组发送 `SIGTERM`；若配置 `kill_on_drop == false`，则不建独立进程组，仅发送给直系子进程。
     pub fn terminate(&mut self) -> io::Result<()> {
         if self.exit_status.is_some() {
             return Ok(());
@@ -419,7 +422,10 @@ impl SandboxedChild {
         }
     }
 
-    /// 异步非阻塞发起强杀（Unix 向独立进程组发 `SIGKILL`，确保孙子进程一并终止）。
+    /// 异步非阻塞发起强杀（Unix 向独立进程组发 `SIGKILL`，Windows 优先经 Job Object 终止整棵进程树）。
+    ///
+    /// 注意：当 `ResourceLimits::kill_on_drop == false` 时，Unix 不会为子进程建立独立进程组，仅强杀直系子进程；
+    /// Windows 下只要已绑定 Job Object，仍会经 `TerminateJobObject` 终止整棵进程树。
     pub fn start_kill(&mut self) -> io::Result<()> {
         if self.exit_status.is_some() {
             return Ok(());
@@ -437,6 +443,16 @@ impl SandboxedChild {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        if let Some(job) = &self.win_job_guard {
+            if job.terminate().is_ok() {
+                let _ = match &mut self.backend {
+                    ChildBackend::Tokio(c) => c.start_kill(),
+                    ChildBackend::WindowsAppContainer(p) => p.start_kill(),
+                };
+                return Ok(());
+            }
+        }
         match &mut self.backend {
             ChildBackend::Tokio(c) => c.start_kill(),
             #[cfg(target_os = "windows")]
@@ -445,13 +461,15 @@ impl SandboxedChild {
     }
 
     /// 强杀整棵子进程树并 `wait` 回收僵尸进程。
+    ///
+    /// 注意：在 Unix 上，仅当 `ResourceLimits::kill_on_drop == true`（默认）时子进程位于独立进程组中；
+    /// 若配置 `kill_on_drop == false`，Unix 不建独立进程组，仅终止直系子进程。
     pub async fn kill(&mut self) -> io::Result<()> {
         if self.exit_status.is_some() {
             return Ok(());
         }
         let _ = self.start_kill();
-        let _ = self.wait().await;
-        Ok(())
+        self.wait().await.map(|_| ())
     }
 }
 

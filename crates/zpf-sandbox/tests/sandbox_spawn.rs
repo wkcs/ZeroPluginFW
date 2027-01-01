@@ -383,7 +383,7 @@ async fn unix_shell_command_uds_proxy_and_process_group_cleanup() {
         );
     }
 
-    // 3. 进程组强杀回收（含 kill() 与 terminate()）
+    // 3. 进程组强杀回收（含 kill() 幂等调用与 terminate()）
     let mut sleeper = spawn(
         &SandboxCommand::new(probe).args(["sleep", "60000"]),
         &SandboxProfile::builder().working_dir(&work).build(),
@@ -392,6 +392,8 @@ async fn unix_shell_command_uds_proxy_and_process_group_cleanup() {
     .unwrap();
     sleeper.kill().await.unwrap();
     assert!(sleeper.try_wait().unwrap().is_some());
+    // 已退出后重复调用 kill() 应幂等返回 Ok(())
+    sleeper.kill().await.unwrap();
 
     let mut term_child = spawn(
         &SandboxCommand::new(probe).args(["sleep", "60000"]),
@@ -575,6 +577,22 @@ async fn strict_mode_rejects_unsupported_platform_capabilities() {
         apply_to_current_process(&bad_profile),
         Err(SandboxError::InvalidProfile(_))
     ));
+
+    // Linux 上 apply_to_current_process 接入 evaluate_plan 门禁：不可满足的 Strict 策略在施加前直接拒绝
+    #[cfg(target_os = "linux")]
+    {
+        let strict_unsupported = SandboxProfile::builder()
+            .limits(ResourceLimits {
+                max_processes: Some(2),
+                ..Default::default()
+            })
+            .mode(SandboxMode::Strict)
+            .build();
+        let err = apply_to_current_process(&strict_unsupported).expect_err(
+            "Linux apply_to_current_process 应在 Strict 能力不足时直接返回 PolicyRejected",
+        );
+        assert!(matches!(err, SandboxError::PolicyRejected { .. }));
+    }
 
     // 非 Linux 上 apply_to_current_process 对合法配置返回 Ok(())
     #[cfg(not(target_os = "linux"))]
