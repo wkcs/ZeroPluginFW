@@ -49,7 +49,13 @@ pub struct Manifest {
     pub permissions: toml::Table,
     pub config: Option<ConfigSection>,
     #[serde(default)]
-    pub contributes: Option<toml::Value>,
+    pub hook_points: Vec<HookPointDecl>,
+    #[serde(default)]
+    pub hooks: Vec<HookSubDecl>,
+    #[serde(default)]
+    pub extension_points: Vec<ExtensionPointDecl>,
+    #[serde(default, deserialize_with = "deserialize_contributes")]
+    pub contributes: Vec<ContributeDecl>,
     #[serde(default)]
     pub bundle: Option<BundleSection>,
 }
@@ -187,6 +193,177 @@ pub struct ContractSection {
 #[serde(deny_unknown_fields)]
 pub struct ConfigSection {
     pub schema: Option<String>,
+}
+
+/// Hook 点的调度语义模式声明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookModeDecl {
+    Observe,
+    Transform,
+    Gate,
+    Collect,
+}
+
+/// Hook 点超时或异常时的失败策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FailPolicyDecl {
+    #[default]
+    Open,
+    Closed,
+}
+
+/// 清单中的 `[[hook_points]]` 声明。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookPointDecl {
+    pub id: String,
+    pub mode: HookModeDecl,
+    #[serde(default)]
+    pub payload: String,
+    pub matcher_field: Option<String>,
+    #[serde(default, with = "humantime_serde")]
+    pub timeout: Option<Duration>,
+    #[serde(default)]
+    pub fail: FailPolicyDecl,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub doc: String,
+}
+
+fn default_hook_priority() -> i32 {
+    100
+}
+
+/// 清单中的 `[[hooks]]` 订阅声明。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSubDecl {
+    pub point: String,
+    pub handler: String,
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub filter: BTreeMap<String, String>,
+    #[serde(default = "default_hook_priority")]
+    pub priority: i32,
+    #[serde(default, with = "humantime_serde")]
+    pub timeout: Option<Duration>,
+}
+
+/// 清单中的 `[[extension_points]]` 声明。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionPointDecl {
+    pub id: String,
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub doc: String,
+}
+
+/// 清单中的 `[[contributes]]` 贡献条目声明。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributeDecl {
+    pub point: String,
+    pub descriptor: toml::Value,
+}
+
+/// 兼容 `[[contributes]]` 标准数组与既有 `[contributes]` 表简写两种语法。
+///
+/// 表简写下若值为数组则逐项展开为多条 `ContributeDecl`，其余值作为单条 `descriptor`。
+pub(crate) fn deserialize_contributes<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ContributeDecl>, D::Error> {
+    struct ContributesVisitor;
+
+    impl ContributesVisitor {
+        fn wrong_type<E: de::Error>(actual: &str) -> E {
+            E::custom(format!(
+                "期望 [[contributes]] 数组或 [contributes] 表，实际是 {actual}"
+            ))
+        }
+    }
+
+    impl<'de> Visitor<'de> for ContributesVisitor {
+        type Value = Vec<ContributeDecl>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("[[contributes]] 数组或 [contributes] 表")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<ContributeDecl>()? {
+                out.push(item);
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some((point, value)) = map.next_entry::<String, toml::Value>()? {
+                match value {
+                    toml::Value::Array(items) => {
+                        for item in items {
+                            out.push(ContributeDecl {
+                                point: point.clone(),
+                                descriptor: item,
+                            });
+                        }
+                    }
+                    other => out.push(ContributeDecl {
+                        point,
+                        descriptor: other,
+                    }),
+                }
+            }
+            Ok(out)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Err(Self::wrong_type("布尔值"))
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Err(Self::wrong_type("整数"))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Err(Self::wrong_type("整数"))
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Err(Self::wrong_type("浮点数"))
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Err(Self::wrong_type("字符串"))
+        }
+    }
+
+    d.deserialize_any(ContributesVisitor)
+}
+
+/// 校验 Hook 点 ID：仅允许 `[a-z0-9_.-]`，禁止空段与通配符 `*`。
+fn validate_hook_point_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("不能为空".into());
+    }
+    if id.contains('*') {
+        return Err(format!("hook point `{id}` 不能包含通配符 `*`"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!("hook point `{id}` 只能包含小写字母、数字、`_`、`.`、`-`"));
+    }
+    if id.split('.').any(str::is_empty) {
+        return Err(format!("hook point `{id}` 不能包含空段"));
+    }
+    Ok(())
 }
 
 /// `[contracts]` 与 `[dependencies]` 的取值：简写或详细形式。
@@ -485,6 +662,30 @@ impl Manifest {
                     "loader = \"none\" 的包没有代码，不能声明 [permissions]".into(),
                 ));
             }
+            if !self.hook_points.is_empty() {
+                return Err(err(
+                    "hook_points",
+                    "loader = \"none\" 的包没有代码，不能声明 [[hook_points]]".into(),
+                ));
+            }
+            if !self.hooks.is_empty() {
+                return Err(err(
+                    "hooks",
+                    "loader = \"none\" 的包没有代码，不能声明 [[hooks]]".into(),
+                ));
+            }
+            if !self.extension_points.is_empty() {
+                return Err(err(
+                    "extension_points",
+                    "loader = \"none\" 的包没有代码，不能声明 [[extension_points]]".into(),
+                ));
+            }
+            if !self.contributes.is_empty() {
+                return Err(err(
+                    "contributes",
+                    "loader = \"none\" 的包没有代码，不能声明 [[contributes]]".into(),
+                ));
+            }
             if self.runtime.lifecycle.activation == ActivationMode::Lazy {
                 return Err(err(
                     "runtime.lifecycle.activation",
@@ -492,11 +693,49 @@ impl Manifest {
                 ));
             }
         }
+        for (i, hp) in self.hook_points.iter().enumerate() {
+            validate_hook_point_id(&hp.id).map_err(|m| err(&format!("hook_points[{i}].id"), m))?;
+            for (j, alias) in hp.aliases.iter().enumerate() {
+                let alias_field = format!("hook_points[{i}].aliases[{j}]");
+                if alias.trim().is_empty() {
+                    return Err(err(&alias_field, "不能为空".into()));
+                }
+                if alias == &hp.id {
+                    return Err(err(&alias_field, format!("别名 `{alias}` 不能与 id 重复")));
+                }
+            }
+        }
+        for (i, h) in self.hooks.iter().enumerate() {
+            if h.point.trim().is_empty() {
+                return Err(err(&format!("hooks[{i}].point"), "不能为空".into()));
+            }
+            if h.handler.trim().is_empty() {
+                return Err(err(&format!("hooks[{i}].handler"), "不能为空".into()));
+            }
+            if let Some(m) = &h.matcher {
+                regex::Regex::new(m).map_err(|e| {
+                    err(
+                        &format!("hooks[{i}].matcher"),
+                        format!("无效的正则表达式 `{m}`: {e}"),
+                    )
+                })?;
+            }
+        }
+        for (i, ep) in self.extension_points.iter().enumerate() {
+            if ep.id.trim().is_empty() {
+                return Err(err(&format!("extension_points[{i}].id"), "不能为空".into()));
+            }
+        }
+        for (i, c) in self.contributes.iter().enumerate() {
+            if c.point.trim().is_empty() {
+                return Err(err(&format!("contributes[{i}].point"), "不能为空".into()));
+            }
+        }
         if self.runtime.lifecycle.activation == ActivationMode::Lazy {
-            if self.provides.is_empty() {
+            if self.provides.is_empty() && self.hooks.is_empty() {
                 return Err(err(
                     "runtime.lifecycle.activation",
-                    "activation = \"lazy\" 的插件至少需要声明一条 [[provides]]，否则无法触发激活"
+                    "activation = \"lazy\" 的插件至少需要声明一条 [[provides]] 或 [[hooks]]，否则无法触发激活"
                         .into(),
                 ));
             }
@@ -1159,5 +1398,231 @@ attributes = { "zpf.provider" = "spoof" }
         )
         .unwrap_err();
         assert_eq!(err.field, "provides[0].attributes.zpf.provider");
+    }
+
+    #[test]
+    fn parses_and_validates_hook_points_hooks_extension_points_and_contributes() {
+        let raw = r#"
+schema = 2
+
+[plugin]
+name = "demo.guard"
+version = "1.0.0"
+origin = "local:demo-guard"
+
+[runtime]
+loader = "native"
+
+[[hook_points]]
+id = "demo.guard.pre"
+mode = "gate"
+payload = "demo:hooks/types.pre-payload"
+matcher_field = "tool"
+timeout = "15s"
+fail = "closed"
+aliases = ["legacy:PreTool"]
+doc = "前置拦截"
+
+[[hooks]]
+point = "demo.guard.pre"
+handler = "check-shell"
+matcher = "bash|sh"
+priority = 50
+timeout = "5s"
+filter = { env = "prod" }
+
+[[extension_points]]
+id = "demo.guard.rule"
+schema = "{\"type\":\"object\"}"
+doc = "规则扩展点"
+
+[[contributes]]
+point = "demo.guard.rule"
+descriptor = { name = "no-rm-rf" }
+"#;
+        let m = Manifest::parse(raw, "zpf.toml").expect("新段应合法解析");
+        assert_eq!(m.hook_points.len(), 1);
+        assert_eq!(m.hook_points[0].timeout, Some(Duration::from_secs(15)));
+        assert_eq!(m.hook_points[0].mode, HookModeDecl::Gate);
+        assert_eq!(m.hook_points[0].fail, FailPolicyDecl::Closed);
+        assert_eq!(m.hooks.len(), 1);
+        assert_eq!(m.hooks[0].priority, 50);
+        assert_eq!(m.hooks[0].timeout, Some(Duration::from_secs(5)));
+        assert_eq!(m.hooks[0].filter["env"], "prod");
+        assert_eq!(m.extension_points.len(), 1);
+        assert_eq!(m.contributes.len(), 1);
+        assert_eq!(m.contributes[0].point, "demo.guard.rule");
+
+        // 非法正则必须在静态校验期拒绝
+        let bad_regex = raw.replace("bash|sh", "[unclosed");
+        let err = Manifest::parse(&bad_regex, "zpf.toml").unwrap_err();
+        assert_eq!(err.field, "hooks[0].matcher");
+    }
+
+    #[test]
+    fn contributes_accepts_legacy_table_shorthand() {
+        let raw = r#"
+schema = 2
+
+[plugin]
+name = "demo.legacy"
+version = "1.0.0"
+origin = "local:demo-legacy"
+
+[runtime]
+loader = "native"
+
+[contributes]
+tools = ["tool-a", "tool-b"]
+settings = "./settings.schema.json"
+"demo.rule" = { name = "no-rm-rf" }
+"#;
+        let m = Manifest::parse(raw, "zpf.toml").expect("表简写应兼容解析");
+        assert_eq!(m.contributes.len(), 4);
+        assert_eq!(
+            m.contributes.iter().filter(|c| c.point == "tools").count(),
+            2
+        );
+        assert!(m
+            .contributes
+            .iter()
+            .any(|c| c.point == "settings" && c.descriptor.as_str() == Some("./settings.schema.json")));
+        assert!(m.contributes.iter().any(|c| c.point == "demo.rule"
+            && c.descriptor.get("name").and_then(toml::Value::as_str) == Some("no-rm-rf")));
+
+        // 既不是数组也不是表时报错（置于顶层，避免落入 [runtime] 段）
+        let bad = raw
+            .replace(
+                "schema = 2\n",
+                "schema = 2\ncontributes = \"invalid\"\n",
+            )
+            .replace(
+                "\n[contributes]\ntools = [\"tool-a\", \"tool-b\"]\nsettings = \"./settings.schema.json\"\n\"demo.rule\" = { name = \"no-rm-rf\" }\n",
+                "",
+            );
+        assert_eq!(
+            Manifest::parse(&bad, "zpf.toml").unwrap_err().field,
+            "contributes"
+        );
+    }
+
+    #[test]
+    fn validates_hook_extension_and_lazy_rules() {
+        let base = |extra: &str| {
+            format!(
+                r#"
+schema = 2
+
+[plugin]
+name = "demo.rules"
+version = "1.0.0"
+origin = "local:demo-rules"
+
+[runtime]
+loader = "native"
+{extra}
+"#
+            )
+        };
+
+        // ContractOnly 禁止声明四个新段
+        let none = |extra: &str| base(extra).replace("loader = \"native\"", "loader = \"none\"");
+        for (extra, field) in [
+            (
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"",
+                "hook_points",
+            ),
+            (
+                "[[hooks]]\npoint = \"demo.ev\"\nhandler = \"on-ev\"",
+                "hooks",
+            ),
+            ("[[extension_points]]\nid = \"demo.slot\"", "extension_points"),
+            (
+                "[[contributes]]\npoint = \"demo.slot\"\ndescriptor = { k = \"v\" }",
+                "contributes",
+            ),
+        ] {
+            let err = Manifest::parse(&none(extra), "zpf.toml").unwrap_err();
+            assert_eq!(err.field, field, "loader=none 应拒绝 {field}");
+        }
+
+        // Lazy 放宽：纯 Hook 订阅插件允许启用 lazy
+        let lazy_hook = Manifest::parse(
+            &base(
+                r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[hooks]]
+point = "demo.ev"
+handler = "on-ev"
+"#,
+            ),
+            "zpf.toml",
+        )
+        .expect("纯 Hook 订阅插件应允许 lazy 激活");
+        assert_eq!(lazy_hook.runtime.lifecycle.activation, ActivationMode::Lazy);
+
+        // hook_points.id 非法字符、空段、通配符
+        for bad_id in ["", "Demo.ev", "demo..ev", ".demo", "demo.", "demo.*", "demo:ev"] {
+            let text = base(&format!(
+                "[[hook_points]]\nid = \"{bad_id}\"\nmode = \"observe\""
+            ));
+            let err = Manifest::parse(&text, "zpf.toml").unwrap_err();
+            assert_eq!(err.field, "hook_points[0].id", "应拒绝非法 id: {bad_id}");
+        }
+
+        // aliases 不可为空，不可与 id 重复
+        let err = Manifest::parse(
+            &base(
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\" \"]",
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "hook_points[0].aliases[0]");
+
+        let err = Manifest::parse(
+            &base(
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"demo.ev\"]",
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "hook_points[0].aliases[0]");
+
+        // hooks.point / handler、extension_points.id、contributes.point 非空
+        let err = Manifest::parse(
+            &base("[[hooks]]\npoint = \"\"\nhandler = \"on-ev\""),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "hooks[0].point");
+
+        let err = Manifest::parse(
+            &base("[[hooks]]\npoint = \"demo.ev\"\nhandler = \"  \""),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "hooks[0].handler");
+
+        let err = Manifest::parse(&base("[[extension_points]]\nid = \"\""), "zpf.toml")
+            .unwrap_err();
+        assert_eq!(err.field, "extension_points[0].id");
+
+        let err = Manifest::parse(
+            &base("[[contributes]]\npoint = \"\"\ndescriptor = { a = 1 }"),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "contributes[0].point");
+
+        // hooks 默认优先级为 100
+        let m = Manifest::parse(
+            &base("[[hooks]]\npoint = \"demo.ev\"\nhandler = \"on-ev\""),
+            "zpf.toml",
+        )
+        .unwrap();
+        assert_eq!(m.hooks[0].priority, 100);
     }
 }

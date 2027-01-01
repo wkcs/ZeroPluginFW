@@ -9,7 +9,8 @@ use serde::Deserialize;
 
 use crate::error::ConfigError;
 use crate::manifest::{
-    ActivationMode, BundlePluginRef, BundleSection, LifecycleOptions, LoaderKind, Manifest,
+    deserialize_contributes, ActivationMode, BundlePluginRef, BundleSection, ContributeDecl,
+    ExtensionPointDecl, HookPointDecl, HookSubDecl, LifecycleOptions, LoaderKind, Manifest,
     NativeRuntime, PluginSection, Provide, Require, RuntimeSection, SUPPORTED_SCHEMA_V2,
 };
 
@@ -259,6 +260,74 @@ fn parse_requires_json(
     Ok(out)
 }
 
+fn parse_hook_points_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<Vec<HookPointDecl>, ConfigError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(mut tv) = json_to_toml_value(v, file, "hook_points")? else {
+        return Ok(Vec::new());
+    };
+    // 兼容 package.json 中 HookPointDecl 的 camelCase 字段 matcherField。
+    if let toml::Value::Array(items) = &mut tv {
+        for item in items {
+            if let toml::Value::Table(tbl) = item {
+                if !tbl.contains_key("matcher_field") {
+                    if let Some(mf) = tbl.remove("matcherField") {
+                        tbl.insert("matcher_field".into(), mf);
+                    }
+                }
+            }
+        }
+    }
+    tv.try_into()
+        .map_err(|e| ConfigError::new(file, "hook_points", format!("解析失败: {e}")))
+}
+
+fn parse_hooks_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<Vec<HookSubDecl>, ConfigError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(tv) = json_to_toml_value(v, file, "hooks")? else {
+        return Ok(Vec::new());
+    };
+    tv.try_into()
+        .map_err(|e| ConfigError::new(file, "hooks", format!("解析失败: {e}")))
+}
+
+fn parse_extension_points_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<Vec<ExtensionPointDecl>, ConfigError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(tv) = json_to_toml_value(v, file, "extension_points")? else {
+        return Ok(Vec::new());
+    };
+    tv.try_into()
+        .map_err(|e| ConfigError::new(file, "extension_points", format!("解析失败: {e}")))
+}
+
+fn parse_contributes_json(
+    val: Option<&serde_json::Value>,
+    file: &str,
+) -> Result<Vec<ContributeDecl>, ConfigError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(tv) = json_to_toml_value(v, file, "contributes")? else {
+        return Ok(Vec::new());
+    };
+    deserialize_contributes(tv)
+        .map_err(|e| ConfigError::new(file, "contributes", format!("解析失败: {e}")))
+}
+
 fn parse_bundle_json(val: &serde_json::Value, file: &str) -> Result<BundleSection, ConfigError> {
     let Some(obj) = val.as_object() else {
         return Err(ConfigError::new(file, "bundle", "bundle 字段必须是对象"));
@@ -454,10 +523,17 @@ fn parse_package_json_manifest(
         },
     };
 
-    let contributes = match meta.get("contributes") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => json_to_toml_value(v, &file, "contributes")?,
-    };
+    let hook_points = parse_hook_points_json(
+        meta.get("hookPoints").or_else(|| meta.get("hook_points")),
+        &file,
+    )?;
+    let hooks = parse_hooks_json(meta.get("hooks"), &file)?;
+    let extension_points = parse_extension_points_json(
+        meta.get("extensionPoints")
+            .or_else(|| meta.get("extension_points")),
+        &file,
+    )?;
+    let contributes = parse_contributes_json(meta.get("contributes"), &file)?;
     let prebuilt_url = meta
         .get("prebuiltUrl")
         .or_else(|| meta.get("prebuilt_url"))
@@ -522,6 +598,9 @@ fn parse_package_json_manifest(
         requires,
         permissions,
         config: None,
+        hook_points,
+        hooks,
+        extension_points,
         contributes,
         bundle,
     };
@@ -552,7 +631,14 @@ struct CargoMetaZpf {
     attributes: BTreeMap<String, String>,
     #[serde(default)]
     permissions: toml::Table,
-    contributes: Option<toml::Value>,
+    #[serde(default)]
+    hook_points: Vec<HookPointDecl>,
+    #[serde(default)]
+    hooks: Vec<HookSubDecl>,
+    #[serde(default)]
+    extension_points: Vec<ExtensionPointDecl>,
+    #[serde(default, deserialize_with = "deserialize_contributes")]
+    contributes: Vec<ContributeDecl>,
 }
 
 fn parse_cargo_toml_manifest(path: &Path) -> Result<LoadedManifest, ConfigError> {
@@ -665,6 +751,9 @@ fn parse_cargo_toml_manifest(path: &Path) -> Result<LoadedManifest, ConfigError>
         requires,
         permissions: meta.permissions,
         config: None,
+        hook_points: meta.hook_points,
+        hooks: meta.hooks,
+        extension_points: meta.extension_points,
         contributes: meta.contributes,
         bundle: None,
     };
@@ -1019,5 +1108,123 @@ unknown_opt = true
         let err = load_manifest_from_dir(dir.path(), &ManifestLoadOptions::default()).unwrap_err();
         assert_eq!(err.field, "package.metadata.zpf");
         assert!(err.message.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn package_json_and_cargo_toml_normalize_hook_and_extension_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let js_dir = tmp.path().join("js-plug");
+        std::fs::create_dir_all(&js_dir).unwrap();
+        std::fs::write(
+            js_dir.join("package.json"),
+            r#"{
+              "name": "@demo/hook-js",
+              "version": "1.0.0",
+              "main": "index.mjs",
+              "zpf": {
+                "loader": "js",
+                "hookPoints": [
+                  { "id": "demo.js.ev", "mode": "observe", "doc": "事件", "timeout": "10s", "matcherField": "topic" }
+                ],
+                "hooks": [
+                  { "point": "demo.js.ev", "handler": "on-ev", "priority": 10, "matcher": "^sys\\." }
+                ],
+                "extensionPoints": [
+                  { "id": "demo.js.slot", "doc": "插槽" }
+                ],
+                "contributes": [
+                  { "point": "demo.js.slot", "descriptor": { "name": "item1" } }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_manifest_from_dir(&js_dir, &ManifestLoadOptions::default()).unwrap();
+        assert_eq!(loaded.manifest.hook_points.len(), 1);
+        assert_eq!(
+            loaded.manifest.hook_points[0].timeout,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            loaded.manifest.hook_points[0].matcher_field.as_deref(),
+            Some("topic")
+        );
+        assert_eq!(loaded.manifest.hooks.len(), 1);
+        assert_eq!(loaded.manifest.hooks[0].priority, 10);
+        assert_eq!(loaded.manifest.extension_points.len(), 1);
+        assert_eq!(loaded.manifest.contributes.len(), 1);
+
+        // package.json 也支持 snake_case 与 contributes 对象简写
+        let js_snake_dir = tmp.path().join("js-snake");
+        std::fs::create_dir_all(&js_snake_dir).unwrap();
+        std::fs::write(
+            js_snake_dir.join("package.json"),
+            r#"{
+              "name": "@demo/hook-snake",
+              "version": "1.0.0",
+              "main": "index.mjs",
+              "zpf": {
+                "loader": "js",
+                "hook_points": [
+                  { "id": "demo.snake.ev", "mode": "collect" }
+                ],
+                "extension_points": [
+                  { "id": "demo.snake.slot" }
+                ],
+                "contributes": {
+                  "tools": ["t1", "t2"]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let loaded_snake =
+            load_manifest_from_dir(&js_snake_dir, &ManifestLoadOptions::default()).unwrap();
+        assert_eq!(loaded_snake.manifest.hook_points.len(), 1);
+        assert_eq!(loaded_snake.manifest.extension_points.len(), 1);
+        assert_eq!(loaded_snake.manifest.contributes.len(), 2);
+
+        // Cargo.toml 归一化四个新段
+        let rs_dir = tmp.path().join("rs-plug");
+        std::fs::create_dir_all(&rs_dir).unwrap();
+        std::fs::write(
+            rs_dir.join("Cargo.toml"),
+            r#"[package]
+name = "demo-hook-rs"
+version = "0.1.0"
+
+[package.metadata.zpf]
+loader = "wasm"
+
+[[package.metadata.zpf.hook_points]]
+id = "demo.rs.ev"
+mode = "transform"
+timeout = "5s"
+
+[[package.metadata.zpf.hooks]]
+point = "demo.rs.ev"
+handler = "handle-ev"
+priority = 20
+
+[[package.metadata.zpf.extension_points]]
+id = "demo.rs.slot"
+doc = "插槽"
+
+[[package.metadata.zpf.contributes]]
+point = "demo.rs.slot"
+descriptor = { name = "rs-item" }
+"#,
+        )
+        .unwrap();
+        let loaded_rs = load_manifest_from_dir(&rs_dir, &ManifestLoadOptions::default()).unwrap();
+        assert_eq!(loaded_rs.manifest.hook_points.len(), 1);
+        assert_eq!(
+            loaded_rs.manifest.hook_points[0].timeout,
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(loaded_rs.manifest.hooks.len(), 1);
+        assert_eq!(loaded_rs.manifest.hooks[0].priority, 20);
+        assert_eq!(loaded_rs.manifest.extension_points.len(), 1);
+        assert_eq!(loaded_rs.manifest.contributes.len(), 1);
     }
 }
