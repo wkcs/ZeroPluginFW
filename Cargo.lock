@@ -4310,6 +4310,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-loopback"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "ciborium",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "tracing",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-contract-kernel",
+ "zpf-kernel",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "zpf-pack"
 version = "0.1.0"
 dependencies = [

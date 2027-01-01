@@ -36,6 +36,7 @@ members = [
     "crates/zpf-zpp",
     "plugins/zpf.config",
     "plugins/zpf.log",
+    "plugins/zpf.loopback",
     "plugins/zpf.source.git",
     "plugins/zpf.source.http",
 ]
@@ -100,6 +101,7 @@ zpf-loader-exec = { path = "crates/zpf-loader-exec" }
 zpf-loader-js = { path = "crates/zpf-loader-js" }
 zpf-loader-proc = { path = "crates/zpf-loader-proc" }
 zpf-loader-wasm = { path = "crates/zpf-loader-wasm" }
+zpf-loopback = { path = "plugins/zpf.loopback" }
 zpf-pack = { path = "crates/zpf-pack" }
 zpf-plan = { path = "crates/zpf-plan" }
 zpf-sdk = { path = "crates/zpf-sdk" }

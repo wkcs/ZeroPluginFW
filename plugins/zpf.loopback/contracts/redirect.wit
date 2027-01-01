@@ -1,0 +1,34 @@
+/// zpf 官方宿主侧一次性回环回调捕获契约（ADR-021）。
+package zpf:loopback@1.0.0;
+
+interface redirect {
+  /// 回环捕获请求参数。
+  record capture-request {
+    /// 回调路径，必须以 `/` 开头，不得包含 `?`、`#`、空白或 `..`。
+    path: string,
+    /// 等待超时时长（毫秒），必须大于 0 且不超过服务端上限（默认 600000）。
+    timeout-ms: u64,
+    /// 捕获成功后返回给浏览器的可选 HTML 正文；省略时返回内置完成页面。
+    success-html: option<string>,
+    /// 可选绑定回环地址，仅允许 `"127.0.0.1"`（默认）或 `"::1"`；任何非回环或带端口值一律拒绝。
+    bind-host: option<string>,
+  }
+
+  /// 捕获到的回调查询参数列表（按原始顺序，已完成百分号解码）。
+  record captured {
+    query: list<tuple<string, string>>,
+  }
+
+  /// 一次性回环回调捕获能力对象；丢弃句柄或收到首次请求后立即关闭监听。
+  resource capture {
+    /// 返回本次随机分配的回环重定向 URI（如 `http://127.0.0.1:<随机端口><path>`）。
+    redirect-uri: func() -> string;
+
+    /// 等待一次回环回调请求并立即关闭监听；超期或被取消返回业务错误。
+    /// @timeout(none)
+    wait: func() -> result<captured, string>;
+  }
+
+  /// 申请打开一个一次性回环回调监听器（需调用方持有 `loopback.capture` 生效权限并通过宿主策略/审批门禁）。
+  open: func(req: capture-request) -> result<own<capture>, string>;
+}

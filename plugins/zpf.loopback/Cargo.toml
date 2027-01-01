@@ -1,0 +1,31 @@
+[package]
+name = "zpf-loopback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "官方宿主侧一次性回环回调捕获插件（zpf.loopback，实现 zpf.loopback/redirect@1.0.0，ADR-021）"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+zpf-codec = { workspace = true, default-features = false }
+zpf-kernel = { path = "../../crates/zpf-kernel" }
+zpf-sdk.workspace = true
+
+[dev-dependencies]
+ciborium.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+zpf-contract-kernel = { path = "../../crates/zpf-contract-kernel" }
+
+[build-dependencies]
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }

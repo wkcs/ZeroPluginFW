@@ -1,0 +1,13 @@
+schema = 1
+
+[plugin]
+name = "zpf.loopback"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方宿主侧一次性回环回调捕获插件（ADR-021）"
+
+[runtime]
+loader = "native"
+
+[[provides]]
+interface = "zpf.loopback/redirect@1.0.0"
