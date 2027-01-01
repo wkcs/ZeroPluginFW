@@ -1,7 +1,9 @@
 //! ADR-021 / `zpf.loopback` 端到端安全测试矩阵。
 //!
 //! 覆盖全部 5 组（8 项）安全验收场景及 Tasks 1–5 收紧后的安全不变量：
-//! 1. 无权限拒绝（ACL 拦截 + `lifecycle.update-grants` 禁止运行期放开 `loopback.capture`）；
+//! 1. 无权限拒绝（完整覆盖 ACL 4 象限：未声明未授予、仅声明未授予、经真实 `Boot` + `zpf.app.toml`
+//!    验证仅授予未声明 `declared=false, granted=true` 交集为 false 被拒且对照组 `declared=true, granted=true` 放行，
+//!    以及 `lifecycle.update-grants` 禁止运行期放开 `loopback.capture`）；
 //! 2. 非回环拒绝（请求 `bind_host` 非回环、配置 `default_bind_host` 非回环、非法 `req.path` 脱敏、
 //!    DNS Rebinding 恶意 `Host` / 省略端口 `Host` / 跨地址族 `Host` 均返回 403 并记 `host_header_mismatch`）；
 //! 3. IPv4 (`127.0.0.1`) 与 IPv6 (`::1`) 随机端口一次性捕获、二次 TCP 连接拒绝与重复 `wait` 拒绝；
@@ -480,10 +482,38 @@ async fn unprivileged_plugins_are_denied_and_update_grants_cannot_grant_loopback
         .await
         .unwrap();
     let decoded: ciborium::Value = ciborium::de::from_reader(rep.payload.as_ref()).unwrap();
-    let debug_str = format!("{decoded:?}");
+    let err_entries = match &decoded {
+        ciborium::Value::Map(entries) => entries.iter().find_map(|(k, v)| match (k, v) {
+            (ciborium::Value::Text(key), ciborium::Value::Map(err_map)) if key == "err" => {
+                Some(err_map.as_slice())
+            }
+            _ => None,
+        }),
+        _ => None,
+    }
+    .unwrap_or_else(|| {
+        panic!("update-grants 拒绝应答必须是含 `err` Map 键的 CBOR Map，实际: {decoded:?}")
+    });
+    let err_code = err_entries.iter().find_map(|(k, v)| match (k, v) {
+        (ciborium::Value::Text(key), ciborium::Value::Integer(n)) if key == "code" => {
+            u64::try_from(*n).ok()
+        }
+        _ => None,
+    });
+    let err_msg = err_entries.iter().find_map(|(k, v)| match (k, v) {
+        (ciborium::Value::Text(key), ciborium::Value::Text(msg)) if key == "message" => {
+            Some(msg.as_str())
+        }
+        _ => None,
+    });
+    assert_eq!(
+        err_code,
+        Some(u64::from(ErrorCode::PermissionDenied.as_u32())),
+        "update-grants 拒绝错误码必须为 PermissionDenied: {decoded:?}"
+    );
     assert!(
-        debug_str.contains("err") && debug_str.contains("loopback"),
-        "update-grants 必须拒绝动态授予 loopback.capture: {debug_str}"
+        err_msg.is_some_and(|m| m.contains("loopback")),
+        "update-grants 错误消息必须指明禁止动态授予 loopback: {decoded:?}"
     );
     host.release(mgr).unwrap();
 
@@ -495,6 +525,106 @@ async fn unprivileged_plugins_are_denied_and_update_grants_cannot_grant_loopback
     }
     assert!(acl_denied_count >= 2, "ACL 拒绝必须产生 AclDenied 审计事件");
     kernel.shutdown().await;
+
+    // 经真实 Boot + zpf.app.toml 路径端到端验证 ACL 第 4 象限：
+    // - demo.unpriv：declared = false, granted = true -> compute_kernel_permissions 交集为 false -> ACL 拒绝 + AclDenied 审计；
+    // - demo.oauth：declared = true, granted = true（对照组，使用完全相同的 [grants] 语法）-> 生效放行，自证配置命中。
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_profile = tmp.path().join("zpf.app.toml");
+    let profile_toml = format!(
+        r#"
+schema = 1
+
+[app]
+name = "loopback-acl-quadrant4"
+mode = "development"
+
+[publishers]
+official = {{ key = "{PUB_OFFICIAL}" }}
+
+[[host.requires]]
+interface = "demo.unpriv/ctrl@^1"
+publisher = "official"
+
+[[host.requires]]
+interface = "demo.oauth/ctrl@^1"
+publisher = "official"
+
+[plugins]
+"demo.unpriv" = {{ version = "^1.0", publisher = "official" }}
+"demo.oauth" = {{ version = "^1.0", publisher = "official" }}
+
+[grants."demo.unpriv"]
+loopback = ["capture"]
+
+[grants."demo.oauth"]
+loopback = ["capture"]
+"#
+    );
+    std::fs::write(&boot_profile, profile_toml).unwrap();
+
+    let boot_kernel = Boot::new()
+        .static_plugin(&demo_oauth_plugin::UNPRIV_PLUGIN)
+        .static_plugin(&demo_oauth_plugin::OAUTH_PLUGIN)
+        .profile(&boot_profile)
+        .security_policy(SecurityPolicy::permissive_default())
+        .loopback_approver(allow_all_approver())
+        .into_builder()
+        .unwrap()
+        .plugin(plugin_spec().unwrap())
+        .build()
+        .unwrap();
+
+    let mut boot_audit_rx = boot_kernel.subscribe_audit();
+    boot_kernel.start().await.unwrap();
+    assert_eq!(boot_kernel.state("demo.unpriv"), Some(PluginState::Active));
+    assert_eq!(boot_kernel.state("demo.oauth"), Some(PluginState::Active));
+
+    // 对照组（declared = true, granted = true）：成功打开并随即释放
+    let WitResult::Ok(ctrl_opened) = call_open(
+        &boot_kernel,
+        "demo.oauth/ctrl@^1",
+        OpenCmd {
+            path: "/acl-control".into(),
+            timeout_ms: 5_000,
+            success_html: None,
+            bind_host: None,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("对照组 demo.oauth (declared=true, granted=true) 应获授生效权限并放行");
+    };
+    call_drop(&boot_kernel, "demo.oauth/ctrl@^1", ctrl_opened.slot_id).await;
+
+    // 第 4 象限（declared = false, granted = true）：清单未声明，交集为 false，内核 ACL 必须拒绝
+    let q4_err = call_open(
+        &boot_kernel,
+        "demo.unpriv/ctrl@^1",
+        OpenCmd {
+            path: "/acl-q4".into(),
+            timeout_ms: 5_000,
+            success_html: None,
+            bind_host: None,
+        },
+    )
+    .await
+    .expect_err("清单未声明但配置授予（declared=false, granted=true）必须经交集计算被 ACL 拒绝");
+    assert_eq!(q4_err.code, ErrorCode::PermissionDenied);
+
+    let mut saw_q4_acl_denied = false;
+    while let Ok(ev) = boot_audit_rx.try_recv() {
+        if let AuditEvent::AclDenied(msg) = ev {
+            if msg.contains("demo.unpriv") {
+                saw_q4_acl_denied = true;
+            }
+        }
+    }
+    assert!(
+        saw_q4_acl_denied,
+        "ACL 第 4 象限拒绝必须产生含 demo.unpriv 的 AuditEvent::AclDenied 审计事件"
+    );
+    boot_kernel.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -658,6 +788,10 @@ async fn non_loopback_bind_hosts_and_dns_rebinding_are_rejected_and_audited() {
                 resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
                 "IPv6 非法 Host `{host_header}` ({case}) 必须返回 403 Forbidden，实际: {resp}"
             );
+            assert!(
+                !resp.contains(secret) && !resp.contains(&host_header),
+                "IPv6 403 错误响应不得反射原始查询参数或非法 Host: {resp}"
+            );
             let wait_res = call_wait(&kernel, "demo.oauth/ctrl@^1", opened.slot_id).await;
             assert!(
                 matches!(wait_res, WitResult::Err(ref msg) if msg.contains("DNS Rebinding")),
@@ -701,15 +835,19 @@ async fn non_loopback_bind_hosts_and_dns_rebinding_are_rejected_and_audited() {
 
     let non_loopback_audits = loopback_audits
         .iter()
-        .filter(|m| m.contains("reason=non_loopback_bind_host"))
+        .filter(|m| m.contains("action=rejected") && m.contains("reason=non_loopback_bind_host"))
         .count();
     let invalid_path_audits = loopback_audits
         .iter()
-        .filter(|m| m.contains("reason=invalid_path") && m.contains("path=<invalid>"))
+        .filter(|m| {
+            m.contains("action=rejected")
+                && m.contains("reason=invalid_path")
+                && m.contains("path=<invalid>")
+        })
         .count();
     let host_mismatch_audits = loopback_audits
         .iter()
-        .filter(|m| m.contains("reason=host_header_mismatch"))
+        .filter(|m| m.contains("action=rejected") && m.contains("reason=host_header_mismatch"))
         .count();
 
     assert_eq!(non_loopback_audits, 7, "{loopback_audits:?}");
@@ -943,6 +1081,12 @@ async fn single_shot_ipv4_and_ipv6_capture_rejects_second_request_and_redacts_au
         })
         .await;
         assert_loopback_audits_mode_and_redaction(&v6_events, "permissive", &["V6_SECRET_TOKEN"]);
+        assert!(
+            v6_events
+                .iter()
+                .any(|m| m.contains("action=captured") && m.contains("bind=::1")),
+            "IPv6 捕获必须产出含 bind=::1 的 action=captured 审计事件: {v6_events:?}"
+        );
     }
 
     kernel.shutdown().await;
@@ -1217,6 +1361,12 @@ async fn permissive_approver_and_strict_policy_and_production_profile_gate() {
     })
     .await;
     assert_loopback_audits_mode_and_redaction(&ek_events, "permissive", &[]);
+    assert!(
+        ek_events
+            .iter()
+            .any(|m| m.contains("action=denied") && m.contains("reason=approver_denied")),
+        "审批回调拒绝必须产出 action=denied 与 reason=approver_denied 审计事件: {ek_events:?}"
+    );
     ek_host.release(host_r).unwrap();
     ek.shutdown().await.unwrap();
 
