@@ -173,7 +173,6 @@ export declare class ContractResource<TImpl = unknown> {
   );
   handle(): Handle | null;
   service(): ServiceRef | null;
-  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树并级联清理本作用域及子作用域的本地回调。 */
   dispose(): Promise<void>;
   [Symbol.dispose](): void;
   protected _callTarget(): { ctx: HostContext; svc: ServiceRef };
@@ -199,7 +198,6 @@ export declare class EffectScope {
   /** 登记清理函数，返回幂等取消句柄；立即取消时会触发该清理。 */
   add(disposeFn: () => void | Promise<void>): () => void;
   /** 按 LIFO 逆序执行作用域内全部清理函数（幂等）。 */
-  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树并级联清理本作用域及子作用域的本地回调。 */
   dispose(): Promise<void>;
 }
 

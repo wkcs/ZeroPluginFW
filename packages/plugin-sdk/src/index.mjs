@@ -531,7 +531,19 @@ export class KernelScope {
     const detach = this.#detachFromParent;
     this.#detachFromParent = null;
     if (detach) detach();
-    await this._runLocalCleanups();
+    const h = this.#handle;
+    this.#handle = null;
+    try {
+      if (h) {
+        try {
+          await h.release();
+        } catch {
+          // 父作用域可能已先行回收该子句柄，忽略已失效错误以免阻断后续清理
+        }
+      }
+    } finally {
+      await this._runLocalCleanups();
+    }
   }
 
   handle() {
@@ -1285,17 +1297,19 @@ export class HostContext {
     unwrapUnitResult(rep.payload, "declare-point 失败");
   }
 
-  #releaseHookHandler(handlerName, fn, fallbackHandler = undefined) {
+  #releaseHookHandler(handlerName, fn) {
     if (this.#hookHandlers.get(handlerName) !== fn) {
       return;
     }
+    // 优先切换到剩余活跃订阅中最近注册的同 handlerName 条目（Map 迭代保序，支持 LIFO 退订）。
+    let lastActive = null;
     for (const active of this.#hookSubscriptions.values()) {
-      if (active.handlerName === handlerName && active.fn === fn) {
-        return;
+      if (active.handlerName === handlerName) {
+        lastActive = active;
       }
     }
-    if (fallbackHandler !== undefined) {
-      this.#hookHandlers.set(handlerName, fallbackHandler);
+    if (lastActive !== null) {
+      this.#hookHandlers.set(handlerName, lastActive.fn);
     } else if (this.#explicitHookHandlers.has(handlerName)) {
       this.#hookHandlers.set(handlerName, this.#explicitHookHandlers.get(handlerName));
     } else {
@@ -1363,7 +1377,6 @@ export class HostContext {
       timeoutMs: normalizeOptionalU64(opts.timeoutMs ?? opts.timeout_ms ?? null),
     };
 
-    const prevHandler = this.#hookHandlers.get(handlerName);
     this.#hookHandlers.set(handlerName, fn);
 
     let subId;
@@ -1376,7 +1389,7 @@ export class HostContext {
       const rep = await this.#invokeExt("subscribe", payload, {}, wireHandles);
       subId = unwrapU64Result(rep.payload, "subscribe 失败");
     } catch (err) {
-      this.#releaseHookHandler(handlerName, fn, prevHandler);
+      this.#releaseHookHandler(handlerName, fn);
       throw err;
     }
 

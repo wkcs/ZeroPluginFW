@@ -366,14 +366,23 @@ impl ScopeHandle {
         })
     }
 
-    pub(crate) fn add_local_cleanup(&self, cleanup: impl FnOnce() + Send + 'static) {
+    pub(crate) fn add_local_cleanup(&self, cleanup: impl FnOnce() + Send + 'static) -> u64 {
         let mut guard = lock(&self.local_cleanups);
         if guard.disposed {
             drop(guard);
             cleanup();
-            return;
+            return 0;
         }
-        guard.add(Box::new(cleanup));
+        guard.add(Box::new(cleanup))
+    }
+
+    fn cleanups_arc(&self) -> Arc<Mutex<ScopeCleanups>> {
+        Arc::clone(&self.local_cleanups)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_cleanup_count(&self) -> usize {
+        lock(&self.local_cleanups).items.len()
     }
 
     /// 在当前作用域下创建一个嵌套子作用域。
@@ -494,6 +503,8 @@ pub type HookHandlerFn = Arc<dyn Fn(HookRequest) -> BoxHookFuture + Send + Sync>
 struct SubHandlerEntry {
     name: String,
     handler: HookHandlerFn,
+    seq: u64,
+    scope_detach: Option<ScopeCleanup>,
 }
 
 #[derive(Default)]
@@ -501,6 +512,28 @@ struct HookDispatcherState {
     handlers: HashMap<String, HookHandlerFn>,
     explicit_handlers: HashMap<String, HookHandlerFn>,
     auto_subs: HashMap<u64, SubHandlerEntry>,
+    next_entry_seq: u64,
+}
+
+impl HookDispatcherState {
+    fn latest_sub_handler(&self, name: &str) -> Option<HookHandlerFn> {
+        self.auto_subs
+            .values()
+            .filter(|entry| entry.name == name)
+            .max_by_key(|entry| entry.seq)
+            .map(|entry| Arc::clone(&entry.handler))
+    }
+
+    fn restore_handler_after_removal(&mut self, name: &str) {
+        // 统一优先切回剩余同 name 活跃订阅中最近注册的一条，其次恢复显式处理器，否则删除键。
+        if let Some(remaining) = self.latest_sub_handler(name) {
+            self.handlers.insert(name.to_string(), remaining);
+        } else if let Some(explicit) = self.explicit_handlers.get(name).cloned() {
+            self.handlers.insert(name.to_string(), explicit);
+        } else {
+            self.handlers.remove(name);
+        }
+    }
 }
 
 /// 插件实例内的 Hook 回调分发表。
@@ -546,20 +579,11 @@ impl HookDispatcher {
         format!("__zpf_sdk_hook_{seq}")
     }
 
-    pub(crate) fn install_subscription_handler(
-        &self,
-        name: &str,
-        handler: HookHandlerFn,
-    ) -> Option<HookHandlerFn> {
-        lock(&self.state).handlers.insert(name.to_string(), handler)
+    pub(crate) fn install_subscription_handler(&self, name: &str, handler: HookHandlerFn) {
+        lock(&self.state).handlers.insert(name.to_string(), handler);
     }
 
-    pub(crate) fn rollback_subscription_handler(
-        &self,
-        name: &str,
-        installed: &HookHandlerFn,
-        prev: Option<HookHandlerFn>,
-    ) {
+    pub(crate) fn rollback_subscription_handler(&self, name: &str, installed: &HookHandlerFn) {
         let mut st = lock(&self.state);
         let matches_current = st
             .handlers
@@ -568,21 +592,7 @@ impl HookDispatcher {
         if !matches_current {
             return;
         }
-        let still_used = st
-            .auto_subs
-            .values()
-            .any(|entry| entry.name == name && Arc::ptr_eq(&entry.handler, installed));
-        if still_used {
-            return;
-        }
-        match prev {
-            Some(old) => {
-                st.handlers.insert(name.to_string(), old);
-            }
-            None => {
-                st.handlers.remove(name);
-            }
-        }
+        st.restore_handler_after_removal(name);
     }
 
     pub(crate) fn bind_subscription_handler(
@@ -591,39 +601,44 @@ impl HookDispatcher {
         handler_name: String,
         handler: HookHandlerFn,
     ) {
-        lock(&self.state).auto_subs.insert(
+        let mut st = lock(&self.state);
+        st.next_entry_seq += 1;
+        let seq = st.next_entry_seq;
+        st.auto_subs.insert(
             sub_id,
             SubHandlerEntry {
                 name: handler_name,
                 handler,
+                seq,
+                scope_detach: None,
             },
         );
     }
 
+    pub(crate) fn attach_subscription_scope_detach(&self, sub_id: u64, detach: ScopeCleanup) {
+        if let Some(entry) = lock(&self.state).auto_subs.get_mut(&sub_id) {
+            entry.scope_detach = Some(detach);
+        }
+    }
+
     pub(crate) fn cleanup_subscription_handler(&self, sub_id: u64) {
-        let mut st = lock(&self.state);
-        let Some(removed) = st.auto_subs.remove(&sub_id) else {
-            return;
+        let scope_detach = {
+            let mut st = lock(&self.state);
+            let Some(removed) = st.auto_subs.remove(&sub_id) else {
+                return;
+            };
+            let matches_current = st
+                .handlers
+                .get(&removed.name)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &removed.handler));
+            if matches_current {
+                st.restore_handler_after_removal(&removed.name);
+            }
+            removed.scope_detach
         };
-        // 若仍有其他活跃订阅复用同名处理器，不得移除正在使用的处理器。
-        if st
-            .auto_subs
-            .values()
-            .any(|entry| entry.name == removed.name)
-        {
-            return;
-        }
-        let matches_current = st
-            .handlers
-            .get(&removed.name)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &removed.handler));
-        if !matches_current {
-            return;
-        }
-        if let Some(explicit) = st.explicit_handlers.get(&removed.name).cloned() {
-            st.handlers.insert(removed.name, explicit);
-        } else {
-            st.handlers.remove(&removed.name);
+        // 在锁外摘除作用域里的清理条目，避免与 ScopeHandle::drop 反向加锁死锁。
+        if let Some(detach) = scope_detach {
+            detach();
         }
     }
 
@@ -736,8 +751,7 @@ impl ExtClient {
         }
         let handler_name = sub.handler.clone();
         let handler_arc: HookHandlerFn = Arc::new(move |req| Box::pin(f(req)));
-        let prev = self
-            .ctx
+        self.ctx
             .hook_dispatcher()
             .install_subscription_handler(&handler_name, Arc::clone(&handler_arc));
         match self.subscribe(&sub, scope).await {
@@ -747,18 +761,25 @@ impl ExtClient {
                     .bind_subscription_handler(id, handler_name, handler_arc);
                 if let Some(s) = scope {
                     let ctx = self.ctx.clone();
-                    s.add_local_cleanup(move || {
+                    let entry_id = s.add_local_cleanup(move || {
                         ctx.hook_dispatcher().cleanup_subscription_handler(id);
                     });
+                    if entry_id != 0 {
+                        let scope_cleanups = s.cleanups_arc();
+                        self.ctx.hook_dispatcher().attach_subscription_scope_detach(
+                            id,
+                            Box::new(move || {
+                                lock(&scope_cleanups).remove(entry_id);
+                            }),
+                        );
+                    }
                 }
                 Ok(id)
             }
             Err(err) => {
-                self.ctx.hook_dispatcher().rollback_subscription_handler(
-                    &handler_name,
-                    &handler_arc,
-                    prev,
-                );
+                self.ctx
+                    .hook_dispatcher()
+                    .rollback_subscription_handler(&handler_name, &handler_arc);
                 Err(err)
             }
         }
@@ -1813,6 +1834,19 @@ pub(crate) fn decode_ext_event(bytes: &[u8]) -> Result<ExtEvent> {
                 .to_string();
             if end != bytes.len() {
                 return Err(Error::invalid_argument("CBOR 载荷末尾存在多余字节"));
+            }
+            if matches!(
+                tag.as_str(),
+                "point-declared"
+                    | "point-removed"
+                    | "subscribed"
+                    | "unsubscribed"
+                    | "contributed"
+                    | "withdrawn"
+            ) {
+                return Err(Error::invalid_argument(format!(
+                    "已知 ext-event 分支 `{tag}` 必须携带载荷"
+                )));
             }
             Ok(ExtEvent::Unknown { tag, payload: None })
         }

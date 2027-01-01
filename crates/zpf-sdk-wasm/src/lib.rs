@@ -546,6 +546,18 @@ mod tests {
             0xa1, 0x61, b'x', 0x81, 0xa1, 0x61, b'h', 0xd9, 0x9c, 0xa5, 0x01
         ])
         .is_err());
+        for known in [
+            "point-declared",
+            "point-removed",
+            "subscribed",
+            "unsubscribed",
+            "contributed",
+            "withdrawn",
+        ] {
+            let mut bare = vec![0x60 | (known.len() as u8)];
+            bare.extend_from_slice(known.as_bytes());
+            assert!(crate::ext::decode_ext_event(&bare).is_err());
+        }
 
         // 3. 失败回滚、复用显式 handler 名、drop(child_scope) 与 drop(parent_scope) 级联清理
         struct CleanupMockBackend {
@@ -736,9 +748,84 @@ mod tests {
             Some("explicit")
         );
 
+        // LIFO 顺序退订：先退 sub_b 切回 sub_a，再退 sub_a 恢复显式处理器
+        let sub_a = runtime::block_on(ctx.ext().subscribe_with_fn(
+            SubscriptionSpec::new("demo.pt", "shared"),
+            None,
+            |_req| async move {
+                Ok(HookOutcome {
+                    message: Some("sub_a".into()),
+                    ..HookOutcome::default()
+                })
+            },
+        ))
+        .unwrap();
+        let sub_b = runtime::block_on(ctx.ext().subscribe_with_fn(
+            SubscriptionSpec::new("demo.pt", "shared"),
+            None,
+            |_req| async move {
+                Ok(HookOutcome {
+                    message: Some("sub_b".into()),
+                    ..HookOutcome::default()
+                })
+            },
+        ))
+        .unwrap();
+        runtime::block_on(ctx.ext().unsubscribe(sub_b)).unwrap();
+        assert_eq!(
+            call_dispatch("shared").unwrap().message.as_deref(),
+            Some("sub_a")
+        );
+        runtime::block_on(ctx.ext().unsubscribe(sub_a)).unwrap();
+        assert_eq!(
+            call_dispatch("shared").unwrap().message.as_deref(),
+            Some("explicit")
+        );
+
         runtime::block_on(async {
             let root = ctx.scope_root(Some("r")).await.unwrap();
             let child = root.child("c").await.unwrap();
+            let early_id = ctx
+                .ext()
+                .subscribe_with_fn(
+                    SubscriptionSpec::new("demo.pt", "early-detach"),
+                    Some(&child),
+                    |_req| async move { Ok(HookOutcome::allow()) },
+                )
+                .await
+                .unwrap();
+            assert_eq!(child.local_cleanup_count(), 1);
+            ctx.ext().unsubscribe(early_id).await.unwrap();
+            assert_eq!(child.local_cleanup_count(), 0);
+            assert!(!ctx.hook_dispatcher().has_handler("early-detach"));
+
+            // 同一子作用域挂两条同名订阅，drop 后干净恢复显式或彻底移除
+            ctx.ext()
+                .subscribe_with_fn(
+                    SubscriptionSpec::new("demo.pt", "shared"),
+                    Some(&child),
+                    |_req| async move {
+                        Ok(HookOutcome {
+                            message: Some("s1".into()),
+                            ..HookOutcome::default()
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+            ctx.ext()
+                .subscribe_with_fn(
+                    SubscriptionSpec::new("demo.pt", "shared"),
+                    Some(&child),
+                    |_req| async move {
+                        Ok(HookOutcome {
+                            message: Some("s2".into()),
+                            ..HookOutcome::default()
+                        })
+                    },
+                )
+                .await
+                .unwrap();
             ctx.ext()
                 .subscribe_with_fn(
                     SubscriptionSpec::new("demo.pt", "child-local"),
@@ -765,6 +852,10 @@ mod tests {
             assert!(!ctx.hook_dispatcher().has_handler("cascade-local"));
             drop(child2);
         });
+        assert_eq!(
+            call_dispatch("shared").unwrap().message.as_deref(),
+            Some("explicit")
+        );
     }
 
     #[test]

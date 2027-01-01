@@ -1431,6 +1431,7 @@ test("registerScoped 并发回滚、子作用域本地级联清理、decision �
 
   const unsubscribed = [];
   const unregistered = [];
+  const released = [];
   const watchDeadlines = [];
   let nextReg = 1n;
   let nextSub = 1n;
@@ -1464,6 +1465,7 @@ test("registerScoped 并发回滚、子作用域本地级联清理、decision �
       throw ZpfError.notFound(params.interface_req);
     }
     if (method === ZppMethod.HOST_RELEASE) {
+      released.push(BigInt(params.handle));
       return {};
     }
     if (method === ZppMethod.HOST_INVOKE) {
@@ -1645,6 +1647,9 @@ test("registerScoped 并发回滚、子作用域本地级联清理、decision �
   }));
   await rootScope.dispose();
   assert.deepEqual(unsubscribed, []);
+  // 父作用域级联释放时必须主动 release 子作用域句柄，不能依赖 GC
+  assert.ok(released.includes(500n));
+  assert.ok(released.includes(502n));
 
   await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
     call_id: 3n,
@@ -1661,6 +1666,96 @@ test("registerScoped 并发回滚、子作用域本地级联清理、decision �
     meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
   });
   assert.equal(fallbackCount, 2);
+
+  // 2b. 同名显式 handler 多订阅 LIFO 退订与同作用域双订阅释放
+  capturedCtx.registerHookHandler("shared", async () => ({ message: "explicit" }));
+  const offShared1 = await capturedCtx.hook("demo.pt", { handler: "shared" }, async () => ({
+    message: "fn1",
+  }));
+  const offShared2 = await capturedCtx.hook("demo.pt", { handler: "shared" }, async () => ({
+    message: "fn2",
+  }));
+  await offShared2();
+  const afterLifoPop = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 31n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "shared",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(decodeCborValue(HOOK_OUTCOME_RES_DESC, afterLifoPop.payload).val.message, "fn1");
+  await offShared1();
+  const afterBothPop = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 32n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "shared",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(decodeCborValue(HOOK_OUTCOME_RES_DESC, afterBothPop.payload).val.message, "explicit");
+
+  // 同一子作用域挂两条同名订阅，dispose 后干净恢复显式或彻底移除
+  const scopeShared = await capturedCtx.createScope("shared-scope");
+  await capturedCtx.hook("demo.pt", { handler: "shared", scope: scopeShared }, async () => ({
+    message: "scoped-fn1",
+  }));
+  await capturedCtx.hook("demo.pt", { handler: "shared", scope: scopeShared }, async () => ({
+    message: "scoped-fn2",
+  }));
+  await capturedCtx.hook("demo.pt", { handler: "no-exp-js", scope: scopeShared }, async () => ({
+    message: "no-exp-1",
+  }));
+  await capturedCtx.hook("demo.pt", { handler: "no-exp-js", scope: scopeShared }, async () => ({
+    message: "no-exp-2",
+  }));
+  await scopeShared.dispose();
+  const afterScopedShared = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 33n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "shared",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(
+    decodeCborValue(HOOK_OUTCOME_RES_DESC, afterScopedShared.payload).val.message,
+    "explicit",
+  );
+  await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 34n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "no-exp-js",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(fallbackCount, 3);
 
   // 3. _dispatchHook 返回非法 decision.kind 时返回契约 result.err(INVALID_ARGUMENT) 而非抛 RPC 异常
   capturedCtx.registerHookHandler("bad-decision", async () => ({

@@ -672,6 +672,23 @@ fn ext_event_unknown_open_variant_and_rejects_handle_tag() {
         0xa1, 0x61, b'x', 0x81, 0xa1, 0x61, b'h', 0xd9, 0x9c, 0xa5, 0x01,
     ];
     assert!(crate::ext::decode_ext_event(&nested_handle).is_err());
+
+    // 4. 已知带载荷分支若以无载荷纯文本 Text 形式出现必须被拒绝
+    for known in [
+        "point-declared",
+        "point-removed",
+        "subscribed",
+        "unsubscribed",
+        "contributed",
+        "withdrawn",
+    ] {
+        let mut bare = vec![0x60 | (known.len() as u8)];
+        bare.extend_from_slice(known.as_bytes());
+        assert!(
+            crate::ext::decode_ext_event(&bare).is_err(),
+            "已知分支 `{known}` 不得接受无载荷纯文本"
+        );
+    }
 }
 
 #[test]
@@ -787,10 +804,162 @@ fn subscribe_with_fn_preserves_explicit_and_reused_handlers_and_cleans_with_scop
         Some("explicit")
     );
 
-    // 3. drop(child_scope) 自动清理绑定到 child_scope 的本地回调
+    // 2b. LIFO 顺序退订：先退 sub2 切回 sub1，再退 sub1 恢复显式处理器
+    let sub_a = block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("sub_a".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .unwrap();
+    let sub_b = block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("sub_b".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .unwrap();
+    block_on(ctx.ext().unsubscribe(sub_b)).unwrap();
+    let back_to_a = invoke_hook(103, "shared");
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&back_to_a.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("sub_a")
+    );
+    block_on(ctx.ext().unsubscribe(sub_a)).unwrap();
+    let back_to_explicit = invoke_hook(104, "shared");
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&back_to_explicit.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("explicit")
+    );
+
+    // 2c. 失败回滚时若此前已有活跃订阅 sub_keep，切回 sub_keep
+    let sub_keep = block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("sub_keep".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .unwrap();
+    fail_sub.store(true, Ordering::SeqCst);
+    assert!(block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("sub_fail_after_keep".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .is_err());
+    fail_sub.store(false, Ordering::SeqCst);
+    let kept = invoke_hook(105, "shared");
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&kept.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("sub_keep")
+    );
+    block_on(ctx.ext().unsubscribe(sub_keep)).unwrap();
+
+    // 2d. 同一子作用域挂两条同名订阅：drop 作用域后干净恢复显式处理器或彻底移除
+    let (root_shared, child_shared) = block_on(async {
+        let root = ctx.scope_root(Some("root-shared")).await.unwrap();
+        let child = root.child("child-shared").await.unwrap();
+        ctx.ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "shared"),
+                Some(&child),
+                |_req| async move {
+                    Ok(HookOutcome {
+                        message: Some("scoped1".into()),
+                        ..HookOutcome::default()
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        ctx.ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "shared"),
+                Some(&child),
+                |_req| async move {
+                    Ok(HookOutcome {
+                        message: Some("scoped2".into()),
+                        ..HookOutcome::default()
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        ctx.ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "no-exp"),
+                Some(&child),
+                |_req| async move { Ok(HookOutcome::allow()) },
+            )
+            .await
+            .unwrap();
+        ctx.ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "no-exp"),
+                Some(&child),
+                |_req| async move { Ok(HookOutcome::allow()) },
+            )
+            .await
+            .unwrap();
+        (root, child)
+    });
+    assert!(ctx.hook_dispatcher().has_handler("no-exp"));
+    drop(child_shared);
+    assert!(!ctx.hook_dispatcher().has_handler("no-exp"));
+    let after_scope_drop = invoke_hook(106, "shared");
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&after_scope_drop.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("explicit")
+    );
+    drop(root_shared);
+
+    // 3. drop(child_scope) 自动清理绑定到 child_scope 的本地回调，提前 unsubscribe 会摘除清理条目
     block_on(async {
         let root = ctx.scope_root(Some("root")).await.unwrap();
         let child = root.child("child").await.unwrap();
+        let early_id = ctx
+            .ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "early-detach"),
+                Some(&child),
+                |_req| async move { Ok(HookOutcome::allow()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(child.local_cleanup_count(), 1);
+        ctx.ext().unsubscribe(early_id).await.unwrap();
+        assert_eq!(child.local_cleanup_count(), 0);
+        assert!(!ctx.hook_dispatcher().has_handler("early-detach"));
+
         ctx.ext()
             .subscribe_with_fn(
                 SubscriptionSpec::new("demo.pt", "child-only"),
