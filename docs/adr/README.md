@@ -47,7 +47,7 @@
 | [ADR-020](ADR-020-双轨扩展模型与内核EffectScope.md) | 双轨扩展模型、内核 EffectScope 与 ADR-009 修订 | 已决定 | 拍板 | v2 M1 |
 | [ADR-021](ADR-021-一次性回环回调捕获.md) | 一次性回环回调捕获与 `zpf.loopback` 插件（修订 ADR-010 适用边界） | 已决定 | 拍板 | v2 M2 |
 | [ADR-022](ADR-022-跨运行时HookBus与层级EffectScope.md) | 跨运行时 HookBus、层级 EffectScope 与事件总线统一（修订 ADR-020） | 已决定 | 拍板 | v2 M3 |
-| [ADR-023](ADR-023-独立操作系统沙箱库zpf-sandbox.md) | 将三平台操作系统级沙箱抽取为独立基础库 `zpf-sandbox` | 已决定 | 拍板 | v2 M0 |
+| [ADR-023](ADR-023-独立操作系统沙箱库zpf-sandbox.md) | 将三平台操作系统级沙箱抽取为独立基础库 `zpf-sandbox`（修订 ADR-007） | 已决定 | 拍板 | v2 M0 |
 
 ## 4. 模板
 

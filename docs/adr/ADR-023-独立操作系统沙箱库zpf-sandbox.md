@@ -35,8 +35,8 @@
 1. 新增工作区 crate `crates/zpf-sandbox`，仅依赖 `serde`、`serde_json`、`thiserror`、`tokio`、`tracing` 与 Unix `libc`（Windows 直连系统 Win32 DLL），不依赖任何其他 `zpf-*` crate。
 2. 提供统一公共 API：`SandboxProfile`（可读/可写/可执行路径、子进程策略、UDS 路径、网络策略 `None`/`LoopbackOnly`/`Proxy`/`AllowEndpoints`、环境变量白名单、工作目录、资源限制、模式与降级策略）、`SandboxCommand`、`supports()` 能力探测、`evaluate_plan()` 策略评估、`spawn()` 异步沙箱化启动（返回跨平台 `SandboxedChild` 句柄，支持进程树回收）与 `apply_to_current_process()` 自装入口。
 3. Linux 区分两种实施时机：
-   - `PreExec`（默认，面向任意外部命令）：在 `fork` 前预构建零堆分配规则，于 `pre_exec` 中施加 `setpgid`、`setrlimit`、`PR_SET_NO_NEW_PRIVS`、Landlock（含目标程序 RX 规则）与 Seccomp（不拦截本次 `execve`，`ProcessPolicy::Deny` 时拦截 `fork`/`vfork`/`clone3`/`clone(!CLONE_THREAD)` 并依靠 Landlock 限定 `EXECUTE` 范围；禁网/UDS 代理时拦截 `AF_INET`/`AF_INET6`）。
-   - `ChildSelfApply`（面向 `zpf-plugin-host`）：允许子进程先完成 UDS 预连接，再于多线程初始化与 `dlopen` 前调用 `apply_to_current_process()`，完整拦截 `execve`/`execveat`。
+   - `PreExec`（默认，面向任意外部命令）：在 `fork` 前预构建零堆分配规则，于 `pre_exec` 中施加 `setpgid`、`setrlimit`、`PR_SET_NO_NEW_PRIVS`、Landlock（含目标程序 RX 规则）与 Seccomp；由于 classic seccomp-bpf 无法仅放行首跳 `execve` 而拦截后续原地替换映像，该模式下 seccomp-bpf **完全不拦截 `execve`/`execveat`**，受限进程仅受 `ProcessPolicy::Deny` 的 `fork`/`vfork`/`clone3`/`clone(!CLONE_THREAD)` 拦截以及 Landlock 的 `EXECUTE` 路径白名单约束；禁网/UDS 代理时拦截 `AF_INET`/`AF_INET6`。
+   - `ChildSelfApply`（面向 `zpf-plugin-host`）：允许子进程先完成 UDS 预连接，再于多线程初始化与 `dlopen` 前调用 `apply_to_current_process()` 自装 seccomp，完整拦截 `execve`/`execveat`。
 4. 彻底删除 `crates/zpf-loader-proc/src/sandbox.rs`，全工作区直接迁移到 `zpf-sandbox`，不做兼容层；`zpf-kernel` 维持原有极简依赖闭包不变。
 
 ## 理由
