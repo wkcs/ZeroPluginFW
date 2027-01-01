@@ -144,6 +144,11 @@ impl HostCtx {
         self.caller.instance
     }
 
+    /// 获取该宿主上下文绑定的不可伪造调用方身份（供 HookBus 等内核服务使用）。
+    pub fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
     /// 内核配置的流参数（初始额度、单帧上限），`native` 模块用它告知插件。
     pub(crate) fn stream_limits(&self) -> StreamLimits {
         self.router.limits()
@@ -329,7 +334,10 @@ impl HostCtx {
             None => acl::resolve_lookup_publisher(&self.manifest, &req),
         };
         pub_res.is_ok_and(|mut p| {
-            if self.host_contract_packages.contains(&entry.interface.package) {
+            if self
+                .host_contract_packages
+                .contains(&entry.interface.package)
+            {
                 p.clear();
             }
             p == entry.key.publisher

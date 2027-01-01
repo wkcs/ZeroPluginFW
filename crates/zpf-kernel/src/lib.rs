@@ -10,6 +10,7 @@ pub mod contract;
 pub mod embedded;
 pub mod error;
 pub mod ext;
+pub(crate) mod ext_svc;
 pub mod grants;
 pub mod graph;
 pub mod host;

@@ -510,7 +510,6 @@ impl Router {
     /// 为内核内置元服务创建一个 `owner_only = true` 的匿名能力对象句柄（如 `zpf:kernel/scope`）。
     ///
     /// 禁止经 `Own` 转移或由非内置服务通过应答转出，仅允许 `Borrow` 给已登记的内核内置元服务。
-    #[allow(dead_code)] // 供后续 Task 5 ScopeSystemService 接入使用
     pub(crate) fn register_owner_only_anonymous(
         &self,
         provider_slot: &Arc<InstanceSlot>,
@@ -548,7 +547,6 @@ impl Router {
 
     /// 供内核内置元服务解析调用方传入的匿名句柄（如 `borrow<scope>` 临时句柄），
     /// 并校验其归属 `callee` 且确实由 `expected_provider_slot` 签发。
-    #[allow(dead_code)] // 供后续 Task 5/6 Scope/Ext 元服务接入使用
     pub(crate) fn resolve_borrowed_anonymous_token(
         &self,
         callee: InstanceId,
@@ -939,7 +937,6 @@ impl Router {
     /// 与 [`Router::invoke`] 共享同一套校验、在途准入、deadline、`traceparent` 级联取消、
     /// 载荷上限校验、`adopt_reply` 与故障上报管线；跳过绑定表查找与目标接口 ACL
     /// （由调用方自行完成订阅权限与生命周期校验）。
-    #[allow(dead_code)] // 供后续 Task 6 HookBus.fire 接入使用
     pub(crate) async fn invoke_slot(
         &self,
         caller: &Caller,

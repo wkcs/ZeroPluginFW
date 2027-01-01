@@ -301,7 +301,6 @@ impl KernelBuilder {
 
         let registry = Arc::new(Registry::new());
         let loaders = Arc::new(LoaderTable::new());
-        let ext = Arc::new(ExtRegistry::new());
         let scopes = Arc::new(ScopeTree::new(registry.clone()));
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
@@ -325,6 +324,14 @@ impl KernelBuilder {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (audit_events, _) = broadcast::channel(EVENT_CAPACITY);
         router.set_audit_sender(audit_events.clone());
+        let ext_audit_tx = audit_events.clone();
+        let ext = Arc::new(ExtRegistry::new(
+            router.clone(),
+            scopes.clone(),
+            Some(Arc::new(move |ev| {
+                let _ = ext_audit_tx.send(ev);
+            })),
+        ));
         let host_contract_packages = Arc::new(self.config.host_contract_packages.clone());
         let inner = Arc::new(Inner {
             cfg: self.config,
@@ -361,6 +368,7 @@ impl KernelBuilder {
             builtin_registry_slot: OnceLock::new(),
             builtin_tty_slot: OnceLock::new(),
             builtin_scope_slot: OnceLock::new(),
+            builtin_ext_slot: OnceLock::new(),
         });
 
         let kernel_plugin_id = PluginId {
@@ -529,6 +537,7 @@ pub(crate) struct Inner {
     builtin_registry_slot: OnceLock<Arc<InstanceSlot>>,
     builtin_tty_slot: OnceLock<Arc<InstanceSlot>>,
     builtin_scope_slot: OnceLock<Arc<InstanceSlot>>,
+    builtin_ext_slot: OnceLock<Arc<InstanceSlot>>,
 }
 
 #[derive(Clone)]
@@ -555,9 +564,14 @@ impl Kernel {
         &self.inner.registry
     }
 
-    /// 获取内核级动态扩展与 EffectScope 注册表（`zpf.kernel/ext`）。
+    /// 获取内核级动态扩展与 HookBus 注册表（`zpf.kernel/ext@2.0.0`）。
     pub fn ext(&self) -> &Arc<ExtRegistry> {
         &self.inner.ext
+    }
+
+    /// 获取内核层级效应作用域树（`zpf.kernel/scope@2.0.0`）。
+    pub fn scopes(&self) -> &Arc<ScopeTree> {
+        &self.inner.scopes
     }
 
     /// 当前持有 `host.tty` 独占权限的活跃插件名称。
@@ -739,11 +753,91 @@ impl Inner {
         &self.scopes
     }
 
+    pub(crate) fn ext(&self) -> &Arc<ExtRegistry> {
+        &self.ext
+    }
+
     pub(crate) fn builtin_scope_slot(&self) -> Result<Arc<InstanceSlot>> {
         self.builtin_scope_slot
             .get()
             .cloned()
             .ok_or_else(|| ZpfError::new(ErrorCode::Internal, "内置 scope 服务槽位未初始化"))
+    }
+
+    pub(crate) fn builtin_ext_slot(&self) -> Result<Arc<InstanceSlot>> {
+        self.builtin_ext_slot
+            .get()
+            .cloned()
+            .ok_or_else(|| ZpfError::new(ErrorCode::Internal, "内置 ext 服务槽位未初始化"))
+    }
+
+    /// 按实例 ID 查找当前存活节点的槽位（供内置 `zpf.kernel/ext` 服务订阅回调使用）。
+    pub(crate) fn node_slot_by_instance(&self, inst_id: InstanceId) -> Option<Arc<InstanceSlot>> {
+        let nodes = self.nodes_snapshot();
+        for node in nodes {
+            let rt = node.runtime.lock().unwrap();
+            if !rt.retired && rt.instance_id == inst_id {
+                return rt.slot.clone();
+            }
+        }
+        None
+    }
+
+    /// 根据入站调用元数据中的 `caller` 身份解析 `Caller`、生效 `KernelPermissions` 与是否内核内部上下文。
+    pub(crate) fn caller_ext_context(
+        &self,
+        caller: Option<&PluginId>,
+    ) -> Result<(Caller, KernelPermissions, bool)> {
+        let Some(pid) = caller else {
+            return Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                "调用缺少可信的调用方身份标识",
+            ));
+        };
+        if pid.name == "host" && pid.publisher.is_empty() {
+            return Ok((
+                Caller {
+                    plugin: pid.clone(),
+                    instance: self.host_instance_id,
+                },
+                KernelPermissions::full_host(),
+                false,
+            ));
+        }
+        if pid.name == "zpf.kernel" && pid.publisher.is_empty() {
+            return Ok((
+                Caller {
+                    plugin: pid.clone(),
+                    instance: self.kernel_instance_id,
+                },
+                KernelPermissions::full_host(),
+                true,
+            ));
+        }
+        let nodes = self.nodes_snapshot();
+        for node in nodes {
+            if node.manifest.identity() != *pid {
+                continue;
+            }
+            let rt = node.runtime.lock().unwrap();
+            if rt.retired {
+                continue;
+            }
+            let inst_id = rt.instance_id;
+            drop(rt);
+            return Ok((
+                Caller {
+                    plugin: pid.clone(),
+                    instance: inst_id,
+                },
+                node.kernel_perms.clone(),
+                false,
+            ));
+        }
+        Err(ZpfError::new(
+            ErrorCode::Unavailable,
+            format!("调用方插件 `{pid}` 当前不存在或已退役"),
+        ))
     }
 
     /// 根据入站调用元数据中的 `caller` 身份还原其真实的 [`HostCtx`] 与是否具备全局只读可见性（`kernel.manage` 或内核内部上下文）。
@@ -2085,9 +2179,9 @@ impl Inner {
         self.transition(old_node, PluginState::Stopped, None);
         self.transition(old_node, PluginState::Unloaded, None);
         self.release_stdio(old_inst_id);
+        self.scopes.dispose_instance(old_inst_id);
         self.router.release_owner(old_inst_id);
         self.loaders.remove_owner(old_inst_id);
-        self.ext.dispose_instance(old_inst_id);
         self.check_unload_safe_veto(&old, old_slot_opt.as_ref(), old_inst_id);
         self.release_slot(old_node);
         Ok(())
@@ -2212,9 +2306,9 @@ impl Inner {
                     }
                     self.transition(node, PluginState::Stopped, None);
                     self.release_stdio(old_id);
+                    self.scopes.dispose_instance(old_id);
                     self.router.release_owner(old_id);
                     self.loaders.remove_owner(old_id);
-                    self.ext.dispose_instance(old_id);
                     self.check_unload_safe_veto(&n, slot.as_ref(), old_id);
                     self.release_slot(node);
                     // 从 Stopped -> Unloaded 不可逆，为复用状态机合法边，先迁往 Failed? 不：`Stopped -> Initialized` 是合法边，或把旧节点退役并克隆新节点！
@@ -2722,9 +2816,9 @@ impl Inner {
             ));
         }
         self.release_stdio(inst_id);
+        self.scopes.dispose_instance(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
-        self.ext.dispose_instance(inst_id);
     }
 
     /// wasm / js / proc 已经挂上延迟工厂时，kind 缺失留到 `create` 再失败。
@@ -2897,9 +2991,9 @@ impl Inner {
         self.transition(node, PluginState::Stopped, None);
         self.transition(node, PluginState::Unloaded, None);
         self.release_stdio(inst_id);
+        self.scopes.dispose_instance(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
-        self.ext.dispose_instance(inst_id);
         self.check_unload_safe_veto(&n, slot.as_ref(), inst_id);
         self.release_slot(node);
     }
@@ -2910,9 +3004,9 @@ impl Inner {
         let slot = n.runtime.lock().unwrap().slot.clone();
         self.transition(node, PluginState::Unloaded, None);
         self.release_stdio(inst_id);
+        self.scopes.dispose_instance(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
-        self.ext.dispose_instance(inst_id);
         self.check_unload_safe_veto(&n, slot.as_ref(), inst_id);
         self.release_slot(node);
     }
@@ -2927,9 +3021,9 @@ impl Inner {
         }
         self.transition(node, PluginState::Unloaded, reason);
         self.release_stdio(inst_id);
+        self.scopes.dispose_instance(inst_id);
         self.router.release_owner(inst_id);
         self.loaders.remove_owner(inst_id);
-        self.ext.dispose_instance(inst_id);
         self.release_slot(node);
     }
 
@@ -4865,17 +4959,45 @@ interface = "demo.lazy-tool/run@^1"
         kernel.start().await.unwrap();
         assert_eq!(kernel.state("test.ext-plugin"), Some(Active));
 
-        let inst_id = f.host().instance_id();
+        let host = f.host();
+        let inst_id = host.instance_id();
+        let root_scope = kernel.scopes().root_of(inst_id);
+        let host_ctx = kernel.host_context();
+        let host_root = kernel.scopes().root_of(host_ctx.instance_id());
         let ext = kernel.ext();
-        ext.declare_extension_point("tool", None);
-        ext.contribute(inst_id, "tool", serde_json::json!({"name": "demo_tool"}))
+        ext.declare_extension_point(
+            host_ctx.instance_id(),
+            host_root,
+            "tool".into(),
+            None,
+            "工具扩展点".into(),
+        )
+        .unwrap();
+        let desc = crate::cbor_wire::encode_json_value_canonical(
+            &serde_json::json!({"name": "demo_tool"}),
+        );
+        ext.contribute(host.caller(), root_scope, "tool", desc)
             .unwrap();
 
         let order = Arc::new(StdMutex::new(Vec::new()));
         let o1 = order.clone();
-        ext.register_cleanup(inst_id, Box::new(move || o1.lock().unwrap().push(1)));
+        kernel
+            .scopes()
+            .register_cleanup(
+                root_scope,
+                inst_id,
+                Box::new(move || o1.lock().unwrap().push(1)),
+            )
+            .unwrap();
         let o2 = order.clone();
-        ext.register_cleanup(inst_id, Box::new(move || o2.lock().unwrap().push(2)));
+        kernel
+            .scopes()
+            .register_cleanup(
+                root_scope,
+                inst_id,
+                Box::new(move || o2.lock().unwrap().push(2)),
+            )
+            .unwrap();
 
         assert_eq!(ext.list_contributions("tool").len(), 1);
         assert!(order.lock().unwrap().is_empty());

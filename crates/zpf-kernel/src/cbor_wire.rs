@@ -61,7 +61,6 @@ pub(crate) fn null_bytes() -> Vec<u8> {
 pub(crate) const HANDLE_TAG: u64 = 40101;
 
 /// 将有符号 64 位整数编码为确定性 CBOR（负数走 major 1）。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn i64_bytes(v: i64) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
     if v >= 0 {
@@ -73,12 +72,10 @@ pub(crate) fn i64_bytes(v: i64) -> Vec<u8> {
 }
 
 /// 将有符号 32 位整数编码为确定性 CBOR（负数走 major 1）。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn i32_bytes(v: i32) -> Vec<u8> {
     i64_bytes(i64::from(v))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn opt_u64_bytes(opt: Option<u64>) -> Vec<u8> {
     match opt {
         Some(v) => u64_bytes(v),
@@ -86,7 +83,6 @@ pub(crate) fn opt_u64_bytes(opt: Option<u64>) -> Vec<u8> {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn opt_bytes_val(opt: Option<&[u8]>) -> Vec<u8> {
     match opt {
         Some(b) => byte_string_bytes(b),
@@ -110,52 +106,103 @@ pub(crate) fn encode_text_val(s: &str) -> Bytes {
     Bytes::from(text_bytes(s))
 }
 
-/// 将 `serde_json::Value` 递归按键 UTF-8 字典序规范化并编码为紧凑 JSON 字节（无多余空白）。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+/// 将 `f64` 无损转换为 IEEE 754 binary16（半精度浮点）；无法精确表示时返回 `None`。
+fn f64_to_f16_exact(x: f64) -> Option<u16> {
+    if x.is_nan() {
+        return Some(0x7e00);
+    }
+    let bits = x.to_bits();
+    let sign = ((bits >> 63) & 1) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & ((1u64 << 52) - 1);
+    if exp == 0 && mant == 0 {
+        return Some(sign << 15);
+    }
+    if exp == 0x7ff {
+        return if mant == 0 {
+            Some((sign << 15) | 0x7c00)
+        } else {
+            Some(0x7e00)
+        };
+    }
+    let unbiased = exp - 1023;
+    if (-14..=15).contains(&unbiased) {
+        if mant & ((1u64 << 42) - 1) != 0 {
+            return None;
+        }
+        let f16_exp = (unbiased + 15) as u16;
+        let f16_mant = (mant >> 42) as u16;
+        Some((sign << 15) | (f16_exp << 10) | f16_mant)
+    } else if (-24..=-15).contains(&unbiased) {
+        let full_mant = (1u64 << 52) | mant;
+        let shift = (-14 - unbiased) as u32 + 42;
+        if full_mant & ((1u64 << shift) - 1) != 0 {
+            return None;
+        }
+        let f16_mant = (full_mant >> shift) as u16;
+        Some((sign << 15) | f16_mant)
+    } else {
+        None
+    }
+}
+
+/// 将 `f64` 编码为 RFC 8949 第 4.2.1 节确定性 CBOR 最短浮点形式（f16 / f32 / f64）。
+fn float_bytes(x: f64) -> Vec<u8> {
+    if x.is_nan() {
+        return vec![0xf9, 0x7e, 0x00];
+    }
+    if let Some(h) = f64_to_f16_exact(x) {
+        let mut out = Vec::with_capacity(3);
+        out.push(0xf9);
+        out.extend_from_slice(&h.to_be_bytes());
+        return out;
+    }
+    let f32_val = x as f32;
+    if f64::from(f32_val).to_bits() == x.to_bits() {
+        let mut out = Vec::with_capacity(5);
+        out.push(0xfa);
+        out.extend_from_slice(&f32_val.to_bits().to_be_bytes());
+        return out;
+    }
+    let mut out = Vec::with_capacity(9);
+    out.push(0xfb);
+    out.extend_from_slice(&x.to_bits().to_be_bytes());
+    out
+}
+
+/// 将 `serde_json::Value` 递归编码为确定性 CBOR（RFC 8949 第 4.2 节：最短整数/长度/浮点，Map 键按已编码字节序排序）。
 pub(crate) fn encode_json_value_canonical(value: &serde_json::Value) -> Vec<u8> {
-    fn write_val(v: &serde_json::Value, out: &mut Vec<u8>) {
-        match v {
-            serde_json::Value::Null => out.extend_from_slice(b"null"),
-            serde_json::Value::Bool(b) => {
-                out.extend_from_slice(if *b { b"true" } else { b"false" });
-            }
-            serde_json::Value::Number(n) => {
-                serde_json::to_writer(&mut *out, n).expect("serde_json::Number 序列化不会失败");
-            }
-            serde_json::Value::String(s) => {
-                serde_json::to_writer(&mut *out, s).expect("字符串序列化为 JSON 不会失败");
-            }
-            serde_json::Value::Array(items) => {
-                out.push(b'[');
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(b',');
-                    }
-                    write_val(item, out);
-                }
-                out.push(b']');
-            }
-            serde_json::Value::Object(map) => {
-                // 显式按 UTF-8 字节字典序排序，确保即使上游启用 preserve_order 也能输出确定性字节
-                let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-                entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-                out.push(b'{');
-                for (idx, (k, val)) in entries.into_iter().enumerate() {
-                    if idx > 0 {
-                        out.push(b',');
-                    }
-                    serde_json::to_writer(&mut *out, k).expect("键序列化为 JSON 不会失败");
-                    out.push(b':');
-                    write_val(val, out);
-                }
-                out.push(b'}');
+    match value {
+        serde_json::Value::Null => null_bytes(),
+        serde_json::Value::Bool(b) => bool_bytes(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u64_bytes(u)
+            } else if let Some(i) = n.as_i64() {
+                i64_bytes(i)
+            } else if let Some(f) = n.as_f64() {
+                float_bytes(f)
+            } else {
+                null_bytes()
             }
         }
+        serde_json::Value::String(s) => text_bytes(s),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::new();
+            write_head(&mut out, 4, items.len() as u64);
+            for item in items {
+                out.extend_from_slice(&encode_json_value_canonical(item));
+            }
+            out
+        }
+        serde_json::Value::Object(map) => {
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = map
+                .iter()
+                .map(|(k, v)| (text_bytes(k), encode_json_value_canonical(v)))
+                .collect();
+            sorted_map_bytes(entries)
+        }
     }
-
-    let mut out = Vec::new();
-    write_val(value, &mut out);
-    out
 }
 
 pub(crate) fn byte_string_bytes(b: &[u8]) -> Vec<u8> {
@@ -617,7 +664,6 @@ pub(crate) fn opt_str_field(fields: &[(String, CValue)], name: &str) -> Result<O
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn opt_bytes_field(fields: &[(String, CValue)], name: &str) -> Result<Option<Bytes>> {
     match fields.iter().find(|(k, _)| k == name) {
         None | Some((_, CValue::Null)) => Ok(None),
@@ -625,7 +671,6 @@ pub(crate) fn opt_bytes_field(fields: &[(String, CValue)], name: &str) -> Result
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn opt_u64_field(fields: &[(String, CValue)], name: &str) -> Result<Option<u64>> {
     match fields.iter().find(|(k, _)| k == name) {
         None | Some((_, CValue::Null)) => Ok(None),
@@ -665,7 +710,6 @@ pub(crate) fn require_u64_field(fields: &[(String, CValue)], name: &str) -> Resu
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn require_u32_field(fields: &[(String, CValue)], name: &str) -> Result<u32> {
     let raw = require_u64_field(fields, name)?;
     u32::try_from(raw).map_err(|_| {
@@ -676,7 +720,6 @@ pub(crate) fn require_u32_field(fields: &[(String, CValue)], name: &str) -> Resu
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn require_i32_field(fields: &[(String, CValue)], name: &str) -> Result<i32> {
     let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
         return Err(ZpfError::new(
@@ -698,7 +741,6 @@ pub(crate) fn require_i32_field(fields: &[(String, CValue)], name: &str) -> Resu
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn require_bool_field(fields: &[(String, CValue)], name: &str) -> Result<bool> {
     let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
         return Err(ZpfError::new(
@@ -715,7 +757,6 @@ pub(crate) fn require_bool_field(fields: &[(String, CValue)], name: &str) -> Res
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn parse_cbor_sub_map(val: &CValue, name: &str) -> Result<Vec<(String, CValue)>> {
     let CValue::Map(entries) = val else {
         return Err(ZpfError::new(
@@ -736,7 +777,6 @@ pub(crate) fn parse_cbor_sub_map(val: &CValue, name: &str) -> Result<Vec<(String
     Ok(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_handle_slot_value(val: &CValue, name: &str) -> Result<u32> {
     match val {
         CValue::Tag(tag, inner) if *tag == HANDLE_TAG => match inner.as_ref() {
@@ -762,7 +802,6 @@ pub(crate) fn decode_handle_slot_value(val: &CValue, name: &str) -> Result<u32> 
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_opt_handle_slot(
     fields: &[(String, CValue)],
     name: &str,
@@ -773,7 +812,6 @@ pub(crate) fn decode_opt_handle_slot(
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_string_list_field(
     fields: &[(String, CValue)],
     name: &str,
@@ -803,7 +841,6 @@ pub(crate) fn decode_string_list_field(
     Ok(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_kv_list_field(
     fields: &[(String, CValue)],
     name: &str,
@@ -830,7 +867,6 @@ pub(crate) fn decode_kv_list_field(
     Ok(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_bytes_list_field(
     fields: &[(String, CValue)],
     name: &str,
@@ -854,7 +890,6 @@ pub(crate) fn decode_bytes_list_field(
     Ok(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_string_list_bytes(items: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     write_head(&mut out, 4, items.len() as u64);
@@ -864,7 +899,6 @@ pub(crate) fn encode_string_list_bytes(items: &[String]) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_kv_list_bytes(items: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::new();
     write_head(&mut out, 4, items.len() as u64);
@@ -878,7 +912,6 @@ pub(crate) fn encode_kv_list_bytes(items: &[(String, String)]) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_bytes_list_bytes(items: &[Bytes]) -> Vec<u8> {
     let mut out = Vec::new();
     write_head(&mut out, 4, items.len() as u64);
@@ -888,7 +921,6 @@ pub(crate) fn encode_bytes_list_bytes(items: &[Bytes]) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_kernel_error_value(val: &CValue) -> Result<ZpfError> {
     let fields = parse_cbor_sub_map(val, "kernel-error")?;
     let code_num = require_u32_field(&fields, "code")?;
@@ -926,7 +958,6 @@ pub(crate) fn decode_scope_bind_registration_args(bytes: &[u8]) -> Result<u64> {
 // --- zpf:kernel/ext@2.0.0 与 zpf:kernel/hook-handler@2.0.0 ---
 
 /// 对应 `zpf:kernel/ext@2.0.0.hook-mode`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WireHookMode {
     Observe,
@@ -936,7 +967,6 @@ pub(crate) enum WireHookMode {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.fail-policy`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WireFailPolicy {
     Open,
@@ -944,7 +974,6 @@ pub(crate) enum WireFailPolicy {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.hook-point`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireHookPoint {
     pub(crate) id: String,
@@ -958,7 +987,6 @@ pub(crate) struct WireHookPoint {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.subscription`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireSubscription {
     pub(crate) point: String,
@@ -970,7 +998,6 @@ pub(crate) struct WireSubscription {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.subscription-info`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireSubscriptionInfo {
     pub(crate) id: u64,
@@ -980,7 +1007,6 @@ pub(crate) struct WireSubscriptionInfo {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.contribution-info`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireContributionInfo {
     pub(crate) id: u64,
@@ -990,7 +1016,6 @@ pub(crate) struct WireContributionInfo {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.fire-context`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireFireContext {
     pub(crate) attrs: Vec<(String, String)>,
@@ -998,7 +1023,6 @@ pub(crate) struct WireFireContext {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.decision`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WireDecision {
     Allow,
@@ -1008,7 +1032,6 @@ pub(crate) enum WireDecision {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.decision-outcome`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireDecisionOutcome {
     pub(crate) kind: WireDecision,
@@ -1016,7 +1039,6 @@ pub(crate) struct WireDecisionOutcome {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.hook-outcome`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireHookOutcome {
     pub(crate) decision: Option<WireDecisionOutcome>,
@@ -1029,7 +1051,6 @@ pub(crate) struct WireHookOutcome {
 }
 
 /// 对应 `zpf:kernel/ext@2.0.0.ext-event`。
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WireExtEvent {
     PointDeclared(WireHookPoint),
@@ -1040,7 +1061,6 @@ pub(crate) enum WireExtEvent {
     Withdrawn(u64),
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_hook_mode_str(mode: WireHookMode) -> &'static str {
     match mode {
         WireHookMode::Observe => "observe",
@@ -1050,7 +1070,6 @@ pub(crate) fn encode_hook_mode_str(mode: WireHookMode) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_hook_mode_str(raw: &str) -> Result<WireHookMode> {
     match raw {
         "observe" => Ok(WireHookMode::Observe),
@@ -1064,7 +1083,6 @@ pub(crate) fn decode_hook_mode_str(raw: &str) -> Result<WireHookMode> {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_fail_policy_str(fail: WireFailPolicy) -> &'static str {
     match fail {
         WireFailPolicy::Open => "open",
@@ -1072,7 +1090,6 @@ pub(crate) fn encode_fail_policy_str(fail: WireFailPolicy) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_fail_policy_str(raw: &str) -> Result<WireFailPolicy> {
     match raw {
         "open" => Ok(WireFailPolicy::Open),
@@ -1084,7 +1101,6 @@ pub(crate) fn decode_fail_policy_str(raw: &str) -> Result<WireFailPolicy> {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_decision_str(d: WireDecision) -> &'static str {
     match d {
         WireDecision::Allow => "allow",
@@ -1094,7 +1110,6 @@ pub(crate) fn encode_decision_str(d: WireDecision) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_decision_str(raw: &str) -> Result<WireDecision> {
     match raw {
         "allow" => Ok(WireDecision::Allow),
@@ -1108,7 +1123,6 @@ pub(crate) fn decode_decision_str(raw: &str) -> Result<WireDecision> {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_hook_point_bytes(p: &WireHookPoint) -> Vec<u8> {
     sorted_map_bytes(vec![
         (text_bytes("id"), text_bytes(&p.id)),
@@ -1128,7 +1142,6 @@ pub(crate) fn encode_hook_point_bytes(p: &WireHookPoint) -> Vec<u8> {
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_hook_point_value(val: &CValue) -> Result<WireHookPoint> {
     let fields = parse_cbor_sub_map(val, "hook-point")?;
     let id = require_str_field(&fields, "id")?;
@@ -1151,7 +1164,6 @@ pub(crate) fn decode_hook_point_value(val: &CValue) -> Result<WireHookPoint> {
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_subscription_bytes(sub: &WireSubscription) -> Vec<u8> {
     sorted_map_bytes(vec![
         (text_bytes("point"), text_bytes(&sub.point)),
@@ -1166,7 +1178,6 @@ pub(crate) fn encode_subscription_bytes(sub: &WireSubscription) -> Vec<u8> {
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_subscription_value(val: &CValue) -> Result<WireSubscription> {
     let fields = parse_cbor_sub_map(val, "subscription")?;
     let point = require_str_field(&fields, "point")?;
@@ -1185,7 +1196,6 @@ pub(crate) fn decode_subscription_value(val: &CValue) -> Result<WireSubscription
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_subscription_info_bytes(info: &WireSubscriptionInfo) -> Vec<u8> {
     sorted_map_bytes(vec![
         (text_bytes("id"), u64_bytes(info.id)),
@@ -1195,7 +1205,6 @@ pub(crate) fn encode_subscription_info_bytes(info: &WireSubscriptionInfo) -> Vec
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_subscription_info_list(list: &[WireSubscriptionInfo]) -> Bytes {
     let mut out = Vec::new();
     write_head(&mut out, 4, list.len() as u64);
@@ -1205,7 +1214,6 @@ pub(crate) fn encode_subscription_info_list(list: &[WireSubscriptionInfo]) -> By
     Bytes::from(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_contribution_info_bytes(info: &WireContributionInfo) -> Vec<u8> {
     sorted_map_bytes(vec![
         (text_bytes("id"), u64_bytes(info.id)),
@@ -1218,7 +1226,6 @@ pub(crate) fn encode_contribution_info_bytes(info: &WireContributionInfo) -> Vec
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_contribution_info_list(list: &[WireContributionInfo]) -> Bytes {
     let mut out = Vec::new();
     write_head(&mut out, 4, list.len() as u64);
@@ -1228,7 +1235,6 @@ pub(crate) fn encode_contribution_info_list(list: &[WireContributionInfo]) -> By
     Bytes::from(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_fire_context_bytes(ctx: &WireFireContext) -> Vec<u8> {
     sorted_map_bytes(vec![
         (text_bytes("attrs"), encode_kv_list_bytes(&ctx.attrs)),
@@ -1239,7 +1245,6 @@ pub(crate) fn encode_fire_context_bytes(ctx: &WireFireContext) -> Vec<u8> {
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_fire_context_value(val: &CValue) -> Result<WireFireContext> {
     let fields = parse_cbor_sub_map(val, "fire-context")?;
     let attrs = decode_kv_list_field(&fields, "attrs")?;
@@ -1250,7 +1255,6 @@ pub(crate) fn decode_fire_context_value(val: &CValue) -> Result<WireFireContext>
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_decision_outcome_bytes(d: &WireDecisionOutcome) -> Vec<u8> {
     sorted_map_bytes(vec![
         (text_bytes("kind"), text_bytes(encode_decision_str(d.kind))),
@@ -1258,7 +1262,6 @@ pub(crate) fn encode_decision_outcome_bytes(d: &WireDecisionOutcome) -> Vec<u8> 
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_decision_outcome_value(val: &CValue) -> Result<WireDecisionOutcome> {
     let fields = parse_cbor_sub_map(val, "decision-outcome")?;
     let kind = decode_decision_str(&require_str_field(&fields, "kind")?)?;
@@ -1266,7 +1269,6 @@ pub(crate) fn decode_decision_outcome_value(val: &CValue) -> Result<WireDecision
     Ok(WireDecisionOutcome { kind, reason })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_hook_outcome_bytes(outcome: &WireHookOutcome) -> Vec<u8> {
     let decision = match &outcome.decision {
         Some(d) => encode_decision_outcome_bytes(d),
@@ -1298,7 +1300,6 @@ pub(crate) fn encode_hook_outcome_bytes(outcome: &WireHookOutcome) -> Vec<u8> {
     ])
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_hook_outcome_value(val: &CValue) -> Result<WireHookOutcome> {
     let fields = parse_cbor_sub_map(val, "hook-outcome")?;
     let decision = match fields.iter().find(|(k, _)| k == "decision") {
@@ -1322,7 +1323,6 @@ pub(crate) fn decode_hook_outcome_value(val: &CValue) -> Result<WireHookOutcome>
     })
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_hook_outcome_result(res: &Result<WireHookOutcome>) -> Bytes {
     let map = match res {
         Ok(outcome) => {
@@ -1333,7 +1333,6 @@ pub(crate) fn encode_hook_outcome_result(res: &Result<WireHookOutcome>) -> Bytes
     Bytes::from(map)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_hook_outcome_result(bytes: &[u8]) -> Result<Result<WireHookOutcome>> {
     let fields = parse_cbor_map(bytes)?;
     if fields.len() != 1 {
@@ -1355,7 +1354,6 @@ pub(crate) fn decode_hook_outcome_result(bytes: &[u8]) -> Result<Result<WireHook
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_hook_point_list(list: &[WireHookPoint]) -> Bytes {
     let mut out = Vec::new();
     write_head(&mut out, 4, list.len() as u64);
@@ -1365,7 +1363,6 @@ pub(crate) fn encode_hook_point_list(list: &[WireHookPoint]) -> Bytes {
     Bytes::from(out)
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_ext_event(ev: &WireExtEvent) -> Bytes {
     let map = match ev {
         WireExtEvent::PointDeclared(p) => sorted_map_bytes(vec![(
@@ -1399,6 +1396,7 @@ pub(crate) fn encode_ext_event(ev: &WireExtEvent) -> Bytes {
     Bytes::from(map)
 }
 
+#[cfg(test)]
 fn opt_handle_slot_bytes(slot: Option<u32>) -> Vec<u8> {
     match slot {
         Some(idx) => handle_slot_bytes(idx),
@@ -1406,7 +1404,7 @@ fn opt_handle_slot_bytes(slot: Option<u32>) -> Vec<u8> {
     }
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_declare_point_args(p: &WireHookPoint, scope_slot: Option<u32>) -> Bytes {
     Bytes::from(sorted_map_bytes(vec![
         (text_bytes("p"), encode_hook_point_bytes(p)),
@@ -1414,7 +1412,6 @@ pub(crate) fn encode_declare_point_args(p: &WireHookPoint, scope_slot: Option<u3
     ]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_declare_point_args(bytes: &[u8]) -> Result<(WireHookPoint, Option<u32>)> {
     let fields = parse_cbor_map(bytes)?;
     let Some((_, pval)) = fields.iter().find(|(k, _)| k == "p") else {
@@ -1428,7 +1425,7 @@ pub(crate) fn decode_declare_point_args(bytes: &[u8]) -> Result<(WireHookPoint, 
     Ok((point, scope_slot))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_subscribe_args(sub: &WireSubscription, scope_slot: Option<u32>) -> Bytes {
     Bytes::from(sorted_map_bytes(vec![
         (text_bytes("sub"), encode_subscription_bytes(sub)),
@@ -1436,7 +1433,6 @@ pub(crate) fn encode_subscribe_args(sub: &WireSubscription, scope_slot: Option<u
     ]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_subscribe_args(bytes: &[u8]) -> Result<(WireSubscription, Option<u32>)> {
     let fields = parse_cbor_map(bytes)?;
     let Some((_, sval)) = fields.iter().find(|(k, _)| k == "sub") else {
@@ -1450,18 +1446,17 @@ pub(crate) fn decode_subscribe_args(bytes: &[u8]) -> Result<(WireSubscription, O
     Ok((sub, scope_slot))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_id_args(id: u64) -> Bytes {
     Bytes::from(sorted_map_bytes(vec![(text_bytes("id"), u64_bytes(id))]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_id_args(bytes: &[u8]) -> Result<u64> {
     let fields = parse_cbor_map(bytes)?;
     require_u64_field(&fields, "id")
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_fire_args(point: &str, payload: &[u8], ctx: &WireFireContext) -> Bytes {
     Bytes::from(sorted_map_bytes(vec![
         (text_bytes("point"), text_bytes(point)),
@@ -1470,7 +1465,6 @@ pub(crate) fn encode_fire_args(point: &str, payload: &[u8], ctx: &WireFireContex
     ]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_fire_args(bytes: &[u8]) -> Result<(String, Bytes, WireFireContext)> {
     let fields = parse_cbor_map(bytes)?;
     let point = require_str_field(&fields, "point")?;
@@ -1485,7 +1479,7 @@ pub(crate) fn decode_fire_args(bytes: &[u8]) -> Result<(String, Bytes, WireFireC
     Ok((point, payload, ctx))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_declare_extension_point_args(
     id: &str,
     schema: Option<&str>,
@@ -1500,7 +1494,6 @@ pub(crate) fn encode_declare_extension_point_args(
     ]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_declare_extension_point_args(
     bytes: &[u8],
 ) -> Result<(String, Option<String>, String, Option<u32>)> {
@@ -1512,7 +1505,7 @@ pub(crate) fn decode_declare_extension_point_args(
     Ok((id, schema, doc, scope_slot))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_contribute_args(
     point: &str,
     descriptor: &[u8],
@@ -1525,7 +1518,6 @@ pub(crate) fn encode_contribute_args(
     ]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_contribute_args(bytes: &[u8]) -> Result<(String, Bytes, Option<u32>)> {
     let fields = parse_cbor_map(bytes)?;
     let point = require_str_field(&fields, "point")?;
@@ -1534,7 +1526,7 @@ pub(crate) fn decode_contribute_args(bytes: &[u8]) -> Result<(String, Bytes, Opt
     Ok((point, descriptor, scope_slot))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_opt_prefix_args(prefix: Option<&str>) -> Bytes {
     Bytes::from(sorted_map_bytes(vec![(
         text_bytes("prefix"),
@@ -1542,7 +1534,6 @@ pub(crate) fn encode_opt_prefix_args(prefix: Option<&str>) -> Bytes {
     )]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_opt_prefix_args(bytes: &[u8]) -> Result<Option<String>> {
     if bytes.is_empty() {
         return Ok(None);
@@ -1551,7 +1542,7 @@ pub(crate) fn decode_opt_prefix_args(bytes: &[u8]) -> Result<Option<String>> {
     opt_str_field(&fields, "prefix")
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn encode_point_args(point: &str) -> Bytes {
     Bytes::from(sorted_map_bytes(vec![(
         text_bytes("point"),
@@ -1559,13 +1550,11 @@ pub(crate) fn encode_point_args(point: &str) -> Bytes {
     )]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn decode_point_args(bytes: &[u8]) -> Result<String> {
     let fields = parse_cbor_map(bytes)?;
     require_str_field(&fields, "point")
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
 pub(crate) fn encode_hook_handle_args(
     point: &str,
     handler: &str,
@@ -1580,7 +1569,7 @@ pub(crate) fn encode_hook_handle_args(
     ]))
 }
 
-#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[cfg(test)]
 pub(crate) fn decode_hook_handle_args(
     bytes: &[u8],
 ) -> Result<(String, String, Bytes, WireFireContext)> {
@@ -1673,16 +1662,39 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_sorts_object_keys_recursively_without_whitespace() {
+    fn encode_json_value_canonical_produces_deterministic_cbor() {
         let v = serde_json::json!({
-            "z": 1,
-            "a": { "d": [true, null, "x"], "b": -2 },
+            "zz": 1,
+            "a": { "dd": [true, null, "x"], "b": -2 },
             "m": "hi"
         });
-        assert_eq!(
-            String::from_utf8(encode_json_value_canonical(&v)).unwrap(),
-            r#"{"a":{"b":-2,"d":[true,null,"x"]},"m":"hi","z":1}"#
-        );
+        let encoded = encode_json_value_canonical(&v);
+        // 顶层键按确定性 CBOR 键字节序先短后长排列："a"、"m" 均 1 字节，排在 2 字节 "zz" 之前
+        assert_eq!(key_order(&encoded), vec!["a", "m", "zz"]);
+
+        // 解码回 serde_json::Value 保持完全等价
+        let decoded: serde_json::Value = ciborium::de::from_reader(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, v);
+
+        // 浮点编码与 zpf-codec 确定性 CBOR（RFC 8949 §4.2.1）逐字节一致
+        for x in [
+            0.0f64,
+            -0.0,
+            0.5,
+            1.5,
+            -42.25,
+            65504.0,
+            5.960_464_477_539_063e-8, // 2^-24，最小 f16 次正规数
+            6.103_515_625e-5,         // 2^-14，最小 f16 正规数
+            0.1,
+            std::f64::consts::PI,
+            1e100,
+        ] {
+            let jv = serde_json::Value::Number(serde_json::Number::from_f64(x).unwrap());
+            let ours = encode_json_value_canonical(&jv);
+            let zpf_bytes = zpf_codec::serde_support::to_vec(&x).unwrap();
+            assert_eq!(ours, zpf_bytes, "f64={x:?}");
+        }
     }
 
     #[test]

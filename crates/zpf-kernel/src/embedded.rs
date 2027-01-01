@@ -10,7 +10,8 @@ use zpf_abi::StaticPlugin;
 use crate::boot::factory::PluginFactoryBuilder;
 use crate::contract::ContractRegistry;
 use crate::error::{ErrorCode, Result, ZpfError};
-use crate::ext::{ExtRegistry, HookMode};
+use crate::ext::{ExtRegistry, HookPointSpec};
+use crate::grants::KernelPermissions;
 use crate::kernel::{Kernel, KernelConfig, PluginSpec, UnloadPolicy};
 use crate::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use crate::security::{SecurityPolicy, TrustLevel};
@@ -27,7 +28,7 @@ pub struct EmbeddedKernelBuilder {
     manifest_options: ManifestLoadOptions,
     contracts: Option<Arc<dyn ContractRegistry>>,
     ext_points: Vec<(String, Option<serde_json::Value>)>,
-    hook_points: Vec<(String, HookMode)>,
+    hook_points: Vec<HookPointSpec>,
     core_plugins: Vec<&'static StaticPlugin>,
     loader_plugins: Vec<(&'static StaticPlugin, Option<Bytes>)>,
 }
@@ -99,8 +100,8 @@ impl EmbeddedKernelBuilder {
         self
     }
 
-    pub fn declare_hook_point(mut self, name: impl Into<String>, mode: HookMode) -> Self {
-        self.hook_points.push((name.into(), mode));
+    pub fn declare_hook_point(mut self, spec: HookPointSpec) -> Self {
+        self.hook_points.push(spec);
         self
     }
 
@@ -155,11 +156,22 @@ impl EmbeddedKernelBuilder {
             )
         })?;
 
+        let host_ctx = kernel.host_context();
+        let host_root = kernel.scopes().root_of(host_ctx.instance_id());
+        let host_perms = KernelPermissions::full_host();
         for (name, schema) in self.ext_points {
-            kernel.ext().declare_extension_point(&name, schema);
+            kernel.ext().declare_extension_point(
+                host_ctx.instance_id(),
+                host_root,
+                name,
+                schema.map(|v| v.to_string()),
+                String::new(),
+            )?;
         }
-        for (name, mode) in self.hook_points {
-            kernel.ext().declare_hook_point(&name, mode);
+        for spec in self.hook_points {
+            kernel
+                .ext()
+                .declare_point(host_ctx.caller(), host_root, spec, true, &host_perms)?;
         }
         kernel.start().await?;
 
@@ -302,7 +314,7 @@ impl EmbeddedKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::HookMode;
+    use crate::ext::{FailPolicy, HookMode, HookPointSpec};
     use crate::security::SecurityMode;
     use crate::testutil::manifest_toml;
     use std::fs;
@@ -335,7 +347,16 @@ mod tests {
             .plugins_dir(tmp.path().join("plugins"))
             .security_policy(SecurityPolicy::strict_default())
             .declare_extension_point("tool", None)
-            .declare_hook_point("prompt:transform", HookMode::Waterfall)
+            .declare_hook_point(HookPointSpec {
+                id: "prompt.transform".into(),
+                mode: HookMode::Transform,
+                payload_type: String::new(),
+                matcher_field: None,
+                timeout_ms: None,
+                fail: FailPolicy::Open,
+                aliases: Vec::new(),
+                doc: "提示词转换".into(),
+            })
             .build()
             .await
             .unwrap();
@@ -386,7 +407,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
-        assert!(err.message.contains("allowed_sources") || err.message.contains("白名单"), "{err}");
+        assert!(
+            err.message.contains("allowed_sources") || err.message.contains("白名单"),
+            "{err}"
+        );
 
         ek.shutdown().await.unwrap();
     }
@@ -523,13 +547,13 @@ interface = "plain.iface/svc@1.0.0"
             "prov_v1.toml",
         )
         .unwrap();
-        let p1_factory = Arc::new(
-            MockFactory::new(MockInstance::new("prov.v1")).with_init(Arc::new(|host| {
+        let p1_factory = Arc::new(MockFactory::new(MockInstance::new("prov.v1")).with_init(
+            Arc::new(|host| {
                 host.register("demo.iface/svc@1.0.0", &[])?;
                 host.register("plain.iface/svc@1.0.0", &[])?;
                 Ok(())
-            })),
-        );
+            }),
+        ));
 
         // schema = 2 提供者：无 publisher、无 [contracts]，提供相同的两个接口
         let p2_manifest = Manifest::parse(
@@ -551,13 +575,13 @@ interface = "plain.iface/svc@1.0.0"
             "prov_v2.toml",
         )
         .unwrap();
-        let p2_factory = Arc::new(
-            MockFactory::new(MockInstance::new("prov.v2")).with_init(Arc::new(|host| {
+        let p2_factory = Arc::new(MockFactory::new(MockInstance::new("prov.v2")).with_init(
+            Arc::new(|host| {
                 host.register("demo.iface/svc@1.0.0", &[])?;
                 host.register("plain.iface/svc@1.0.0", &[])?;
                 Ok(())
-            })),
-        );
+            }),
+        ));
 
         // schema = 1 调用方：声明 demo.iface（未指定 publisher，默认自身 fp()）和 plain.iface（指定 fp()）
         let c1_manifest = Manifest::parse(
@@ -669,7 +693,8 @@ interface = "demo.extra/svc@1.0.0"
         )
         .unwrap();
         let extra_prov_factory = Arc::new(
-            MockFactory::new(MockInstance::new("extra.prov")).with_init(registers("demo.extra/svc@1.0.0")),
+            MockFactory::new(MockInstance::new("extra.prov"))
+                .with_init(registers("demo.extra/svc@1.0.0")),
         );
         let extra_cons_manifest = Manifest::parse(
             &format!(
@@ -731,7 +756,11 @@ when = "start"
                 .lookup_all("demo.iface/svc@^1.0", None)
                 .unwrap()
                 .members();
-            assert_eq!(entries.len(), 2, "demo.iface 应同时查到 schema=1 与 schema=2 提供者");
+            assert_eq!(
+                entries.len(),
+                2,
+                "demo.iface 应同时查到 schema=1 与 schema=2 提供者"
+            );
             assert!(entries.iter().all(|e| e.key.publisher.is_empty()));
         }
 
@@ -766,7 +795,9 @@ when = "start"
     async fn embedded_kernel_passes_isolated_config_to_loader_plugin() {
         use std::ffi::c_void;
         use std::sync::Mutex;
-        use zpf_abi::{ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZResult, ZStreamParams};
+        use zpf_abi::{
+            ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZResult, ZStreamParams,
+        };
 
         static CAPTURED_CONFIGS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
