@@ -4,7 +4,7 @@
 //! 第 2 条（发布者与签名一致）推迟到 M4，第 4 条（WIT 文件可解析）推迟到 M2。
 //! 第 5 条由 [`Manifest::native_artifact`] 在 dlopen 时检查。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -346,13 +346,16 @@ pub(crate) fn deserialize_contributes<'de, D: Deserializer<'de>>(
     d.deserialize_any(ContributesVisitor)
 }
 
-/// 校验 Hook 点 ID：仅允许 `[a-z0-9_.-]`，禁止空段与通配符 `*`。
+/// 校验 Hook 点 ID：仅允许 `[a-z0-9_.-]`，禁止空段、首尾空白与通配符（`*`、`>`、`#`）。
 fn validate_hook_point_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("不能为空".into());
     }
-    if id.contains('*') {
-        return Err(format!("hook point `{id}` 不能包含通配符 `*`"));
+    if id.trim() != id {
+        return Err(format!("hook point `{id}` 首尾不能包含空白"));
+    }
+    if id.contains('*') || id.contains('>') || id.contains('#') {
+        return Err(format!("hook point `{id}` 不能包含通配符（`*`、`>`、`#`）"));
     }
     if !id
         .bytes()
@@ -695,15 +698,41 @@ impl Manifest {
                 ));
             }
         }
+        let mut seen_hook_names: HashSet<&str> = HashSet::new();
         for (i, hp) in self.hook_points.iter().enumerate() {
-            validate_hook_point_id(&hp.id).map_err(|m| err(&format!("hook_points[{i}].id"), m))?;
+            let id_field = format!("hook_points[{i}].id");
+            validate_hook_point_id(&hp.id).map_err(|m| err(&id_field, m))?;
+            if !seen_hook_names.insert(hp.id.as_str()) {
+                return Err(err(
+                    &id_field,
+                    format!("hook point `{}` 与同清单内已有 id 或别名重复", hp.id),
+                ));
+            }
             for (j, alias) in hp.aliases.iter().enumerate() {
                 let alias_field = format!("hook_points[{i}].aliases[{j}]");
                 if alias.trim().is_empty() {
                     return Err(err(&alias_field, "不能为空".into()));
                 }
+                if alias.trim() != alias {
+                    return Err(err(
+                        &alias_field,
+                        format!("别名 `{alias}` 首尾不能包含空白"),
+                    ));
+                }
+                if alias.contains('*') || alias.contains('>') || alias.contains('#') {
+                    return Err(err(
+                        &alias_field,
+                        format!("别名 `{alias}` 不能包含通配符（`*`、`>`、`#`）"),
+                    ));
+                }
                 if alias == &hp.id {
                     return Err(err(&alias_field, format!("别名 `{alias}` 不能与 id 重复")));
+                }
+                if !seen_hook_names.insert(alias.as_str()) {
+                    return Err(err(
+                        &alias_field,
+                        format!("别名 `{alias}` 与同清单内已有 id 或别名重复"),
+                    ));
                 }
             }
         }
@@ -723,9 +752,23 @@ impl Manifest {
                 })?;
             }
         }
+        let mut seen_ext_points: HashSet<&str> = HashSet::new();
         for (i, ep) in self.extension_points.iter().enumerate() {
+            let ep_field = format!("extension_points[{i}].id");
             if ep.id.trim().is_empty() {
-                return Err(err(&format!("extension_points[{i}].id"), "不能为空".into()));
+                return Err(err(&ep_field, "不能为空".into()));
+            }
+            if ep.id.trim() != ep.id {
+                return Err(err(
+                    &ep_field,
+                    format!("扩展点 `{}` 首尾不能包含空白", ep.id),
+                ));
+            }
+            if !seen_ext_points.insert(ep.id.as_str()) {
+                return Err(err(
+                    &ep_field,
+                    format!("扩展点 `{}` 在同清单内重复声明", ep.id),
+                ));
             }
         }
         for (i, c) in self.contributes.iter().enumerate() {
@@ -1569,9 +1612,10 @@ handler = "on-ev"
         .expect("纯 Hook 订阅插件应允许 lazy 激活");
         assert_eq!(lazy_hook.runtime.lifecycle.activation, ActivationMode::Lazy);
 
-        // hook_points.id 非法字符、空段、通配符
+        // hook_points.id 非法字符、首尾空白、空段、通配符
         for bad_id in [
-            "", "Demo.ev", "demo..ev", ".demo", "demo.", "demo.*", "demo:ev",
+            "", " demo.ev", "demo.ev ", "Demo.ev", "demo..ev", ".demo", "demo.", "demo.*",
+            "demo.>", "demo.#", "demo:ev",
         ] {
             let text = base(&format!(
                 "[[hook_points]]\nid = \"{bad_id}\"\nmode = \"observe\""
@@ -1580,22 +1624,67 @@ handler = "on-ev"
             assert_eq!(err.field, "hook_points[0].id", "应拒绝非法 id: {bad_id}");
         }
 
-        // aliases 不可为空，不可与 id 重复
+        // aliases 不可为空、首尾空白、含通配符，不可与 id 重复
+        for bad_alias in [
+            " ",
+            " legacy.ev",
+            "legacy.ev ",
+            "legacy.*",
+            "legacy.>",
+            "legacy.#",
+            "demo.ev",
+        ] {
+            let err = Manifest::parse(
+                &base(&format!(
+                    "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"{bad_alias}\"]"
+                )),
+                "zpf.toml",
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.field, "hook_points[0].aliases[0]",
+                "应拒绝非法 alias: {bad_alias}"
+            );
+        }
+
+        // 同清单内 hook_points 的 id / aliases 重名冲突
         let err = Manifest::parse(
-            &base("[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\" \"]"),
+            &base(
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\n[[hook_points]]\nid = \"demo.ev\"\nmode = \"gate\"",
+            ),
             "zpf.toml",
         )
         .unwrap_err();
-        assert_eq!(err.field, "hook_points[0].aliases[0]");
+        assert_eq!(err.field, "hook_points[1].id");
 
         let err = Manifest::parse(
-            &base("[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"demo.ev\"]"),
+            &base(
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"dup.alias\", \"dup.alias\"]",
+            ),
             "zpf.toml",
         )
         .unwrap_err();
-        assert_eq!(err.field, "hook_points[0].aliases[0]");
+        assert_eq!(err.field, "hook_points[0].aliases[1]");
 
-        // hooks.point / handler、extension_points.id、contributes.point 非空
+        let err = Manifest::parse(
+            &base(
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\naliases = [\"shared.name\"]\n[[hook_points]]\nid = \"shared.name\"\nmode = \"collect\"",
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "hook_points[1].id");
+
+        let err = Manifest::parse(
+            &base(
+                "[[hook_points]]\nid = \"demo.ev\"\nmode = \"observe\"\n[[hook_points]]\nid = \"demo.other\"\nmode = \"collect\"\naliases = [\"demo.ev\"]",
+            ),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "hook_points[1].aliases[0]");
+
+        // hooks.point / handler、extension_points.id、contributes.point 非空与边界
         let err = Manifest::parse(
             &base("[[hooks]]\npoint = \"\"\nhandler = \"on-ev\""),
             "zpf.toml",
@@ -1610,9 +1699,24 @@ handler = "on-ev"
         .unwrap_err();
         assert_eq!(err.field, "hooks[0].handler");
 
-        let err =
-            Manifest::parse(&base("[[extension_points]]\nid = \"\""), "zpf.toml").unwrap_err();
-        assert_eq!(err.field, "extension_points[0].id");
+        for bad_ep in ["", " demo.slot", "demo.slot "] {
+            let err = Manifest::parse(
+                &base(&format!("[[extension_points]]\nid = \"{bad_ep}\"")),
+                "zpf.toml",
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.field, "extension_points[0].id",
+                "应拒绝非法 extension_point: {bad_ep}"
+            );
+        }
+
+        let err = Manifest::parse(
+            &base("[[extension_points]]\nid = \"demo.slot\"\n[[extension_points]]\nid = \"demo.slot\""),
+            "zpf.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "extension_points[1].id");
 
         let err = Manifest::parse(
             &base("[[contributes]]\npoint = \"\"\ndescriptor = { a = 1 }"),

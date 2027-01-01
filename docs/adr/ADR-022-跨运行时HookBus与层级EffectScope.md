@@ -45,4 +45,6 @@
 - 新增 `crates/zpf-contract-kernel/contracts/kernel-v2.wit`；
 - 重写 `crates/zpf-kernel/src/ext.rs`，新增 `scope.rs`、`scope_svc.rs`、`ext_svc.rs`；
 - 移除 `plugins/zpf.event`；
-- 升级 `zpf-sdk`、`zpf-sdk-wasm`、`@zpf/plugin-sdk` 与三轨清单解析器。
+- 升级 `zpf-sdk`、`zpf-sdk-wasm`、`@zpf/plugin-sdk` 与三轨清单解析器；
+- 当前在清单声明静态 `[[hook_points]]` / `[[extension_points]]` 的插件暂不支持蓝绿热升级同名切换（因新实例 `activate` 先于旧实例 `dispose_instance`，同名点会冲突拒升/回滚；当前需先卸载再安装，同插件代际交接留待后续独立演进）；
+- 静态 `[[contributes]]` 若依赖其他插件的 `[[extension_points]]`，应在清单 `[dependencies]` 中声明依赖以确保拓扑分层启动顺序。

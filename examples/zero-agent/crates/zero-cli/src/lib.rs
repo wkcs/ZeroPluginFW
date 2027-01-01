@@ -137,6 +137,7 @@ pub(crate) fn host_driver_spec_for_publisher(publisher: &str, with_manage: bool)
         kernel_manage: with_manage,
         host_stdio: false,
         host_tty: false,
+        ..Default::default()
     })
 }
 

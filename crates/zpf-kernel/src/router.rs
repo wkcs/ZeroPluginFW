@@ -719,7 +719,8 @@ impl Router {
     /// 在同一个临界区里校验并传递请求携带的句柄，返回被调用方名下的编号（顺序与 `args` 一致）。
     ///
     /// 全部句柄都存在、属于调用方、互不重复（`own` 的还不能是 borrow 临时条目）才会传递；
-    /// 任何一个不满足就返回 `InvalidArgument`，什么也不改。被调用方已经卸载时返回 `Unavailable`。
+    /// `owner_only` 违例（试图 `own` 转移或借给非内核内置元服务）返回 `PermissionDenied`；
+    /// 其余不满足项返回 `InvalidArgument`，什么也不改。被调用方已经卸载时返回 `Unavailable`。
     /// 校验与转移在同一把锁内完成，所以并发地 `own` 同一个句柄只有一次成功。
     fn pass_handles(
         &self,

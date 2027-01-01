@@ -98,8 +98,14 @@ pub fn hook_pattern_matches(pattern: &str, target: &str) -> bool {
     if target.is_empty() || pattern.is_empty() {
         return false;
     }
+    if target.split('.').any(str::is_empty) {
+        return false;
+    }
     if pattern == "*" || pattern == ">" || pattern == "#" {
         return true;
+    }
+    if pattern.split('.').any(str::is_empty) {
+        return false;
     }
     let pat_segs: Vec<&str> = pattern.split('.').collect();
     let tgt_segs: Vec<&str> = target.split('.').collect();
@@ -119,6 +125,9 @@ pub fn hook_pattern_matches(pattern: &str, target: &str) -> bool {
 
 /// 判定模式 `narrow` 是否被模式 `broad` 覆盖（用于 `declared ∩ granted` 单向收紧）。
 fn hook_pattern_covers(broad: &str, narrow: &str) -> bool {
+    if broad.is_empty() || narrow.is_empty() {
+        return false;
+    }
     if broad == narrow || broad == "*" || broad == ">" || broad == "#" {
         return true;
     }
@@ -819,6 +828,24 @@ mod tests {
         assert!(!hook_pattern_matches("demo.>.pre", "demo.tool.pre"));
         assert!(!hook_pattern_matches("", "demo.tool.pre"));
         assert!(!hook_pattern_matches("demo.>", ""));
+        // 空段拒判（含前导/尾随点、连续点与通配符）
+        for bad in ["", ".", "a..b", ".a", "a."] {
+            assert!(!hook_pattern_matches("*", bad), "* 不应匹配 `{bad}`");
+            assert!(!hook_pattern_matches(">", bad), "> 不应匹配 `{bad}`");
+            assert!(!hook_pattern_matches("#", bad), "# 不应匹配 `{bad}`");
+            assert!(
+                !hook_pattern_matches("a.*.b", bad),
+                "a.*.b 不应匹配 `{bad}`"
+            );
+            assert!(!hook_pattern_matches(bad, "a.b"), "`{bad}` 不应匹配 a.b");
+        }
+        assert!(!hook_pattern_matches("a.*.b", "a..b"));
+        assert!(!hook_pattern_matches("a..b", "a..b"));
+        // 空串 covers 显式返回 false
+        assert!(!hook_pattern_covers("", ""));
+        assert!(!hook_pattern_covers("*", ""));
+        assert!(!hook_pattern_covers("", "demo.a"));
+        assert!(hook_pattern_covers("demo.>", "demo.a"));
 
         let declared = toml_table(
             r#"

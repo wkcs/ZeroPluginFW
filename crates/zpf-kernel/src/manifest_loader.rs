@@ -524,13 +524,16 @@ fn parse_package_json_manifest(
     };
 
     let hook_points = parse_hook_points_json(
-        meta.get("hookPoints").or_else(|| meta.get("hook_points")),
+        meta.get("hookPoints")
+            .filter(|v| !v.is_null())
+            .or_else(|| meta.get("hook_points").filter(|v| !v.is_null())),
         &file,
     )?;
     let hooks = parse_hooks_json(meta.get("hooks"), &file)?;
     let extension_points = parse_extension_points_json(
         meta.get("extensionPoints")
-            .or_else(|| meta.get("extension_points")),
+            .filter(|v| !v.is_null())
+            .or_else(|| meta.get("extension_points").filter(|v| !v.is_null())),
         &file,
     )?;
     let contributes = parse_contributes_json(meta.get("contributes"), &file)?;
@@ -1183,6 +1186,42 @@ unknown_opt = true
         assert_eq!(loaded_snake.manifest.hook_points.len(), 1);
         assert_eq!(loaded_snake.manifest.extension_points.len(), 1);
         assert_eq!(loaded_snake.manifest.contributes.len(), 2);
+
+        // 前键显式为 null 时仍应回退读取 snake_case 键
+        let js_null_fallback_dir = tmp.path().join("js-null-fallback");
+        std::fs::create_dir_all(&js_null_fallback_dir).unwrap();
+        std::fs::write(
+            js_null_fallback_dir.join("package.json"),
+            r#"{
+              "name": "@demo/hook-null-fallback",
+              "version": "1.0.0",
+              "main": "index.mjs",
+              "zpf": {
+                "loader": "js",
+                "hookPoints": null,
+                "hook_points": [
+                  { "id": "demo.fallback.ev", "mode": "observe" }
+                ],
+                "extensionPoints": null,
+                "extension_points": [
+                  { "id": "demo.fallback.slot" }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let loaded_fallback =
+            load_manifest_from_dir(&js_null_fallback_dir, &ManifestLoadOptions::default()).unwrap();
+        assert_eq!(loaded_fallback.manifest.hook_points.len(), 1);
+        assert_eq!(
+            loaded_fallback.manifest.hook_points[0].id,
+            "demo.fallback.ev"
+        );
+        assert_eq!(loaded_fallback.manifest.extension_points.len(), 1);
+        assert_eq!(
+            loaded_fallback.manifest.extension_points[0].id,
+            "demo.fallback.slot"
+        );
 
         // Cargo.toml 归一化四个新段
         let rs_dir = tmp.path().join("rs-plug");

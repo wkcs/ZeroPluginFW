@@ -5,7 +5,7 @@
 
 **ZeroPluginFW (`zpf`)** 是一个秉持 **“一切皆插件（Everything is a Plugin）”** 理念的 Rust 微内核插件框架，专为 AI 时代软件的高频迭代、多语言生态融合与严苛安全隔离而设计。
 
-在 `zpf` 中，微内核仅保留能力注册表、句柄所有权表、路由/流控调度、生命周期状态机与权限决策点；加载器、配置中心、结构化日志、事件总线、包来源乃至核心业务编排全部以对等插件形态接入。
+在 `zpf` 中，微内核仅保留能力注册表、句柄所有权表、路由/流控调度、生命周期状态机与权限决策点；加载器、配置中心、结构化日志、包来源乃至核心业务编排全部以对等插件形态接入。
 
 ---
 
@@ -42,7 +42,7 @@ flowchart TB
         Router["调用路由 / 流背压控制 / Deadline 级联取消"]
         Handle["全局句柄所有权表 ($release 自动回收)"]
         ACL["ACL 鉴权 / origin 调用链 / Audit 审计流"]
-        LC["内置元服务: zpf.kernel/registry & zpf.kernel/lifecycle & zpf.kernel/tty"]
+        LC["内置元服务: zpf.kernel/registry & zpf.kernel/lifecycle & zpf.kernel/tty & zpf.kernel/scope & zpf.kernel/ext"]
     end
 
     subgraph Loaders["多运行时加载器层"]
@@ -54,7 +54,7 @@ flowchart TB
     end
 
     subgraph Ecosystem["官方基础插件 & 业务插件生态"]
-        CorePlugins["zpf.log / zpf.config / zpf.event / zpf.source.http / zpf.source.git"]
+        CorePlugins["zpf.log / zpf.config / zpf.source.http / zpf.source.git"]
         BizPlugins["领域插件 (如 examples/zero-agent 全插件化 AI Coding Agent)"]
     end
 
@@ -74,7 +74,7 @@ ZeroPluginFW/
 │   ├── zpf-abi/               # 稳定 C ABI 头文件级定义（零外部运行时依赖）
 │   ├── zpf-kernel/            # 微内核核心（注册表、路由器、状态机、ACL、内置系统服务）
 │   ├── zpf-contract/          # WIT 契约解析器、语义指纹计算与兼容性演进分类器
-│   ├── zpf-contract-kernel/   # DirContractRegistry 与内置 zpf:kernel@1.0.0 元契约
+│   ├── zpf-contract-kernel/   # DirContractRegistry 与内置 zpf:kernel@1.0.0 / zpf:kernel@2.0.0 元契约（事件发布/订阅统一归口至 zpf.kernel/ext@2.0.0 的 observe 模式）
 │   ├── zpf-codec/             # 确定性 CBOR / MessagePack 编解码与资源句柄作用域
 │   ├── zpf-bindgen/           # Rust 与 TypeScript 双语言契约代码生成器
 │   ├── zpf-dynamic/           # 免预编译的运行期 WIT 动态 JSON <-> CBOR 桥接调用器
@@ -92,7 +92,7 @@ ZeroPluginFW/
 │   └── zpf-conformance/       # 跨加载器行为一致性套件、双 rustc ABI 测试与性能基准
 ├── packages/
 │   └── plugin-sdk/            # `@zpf/plugin-sdk`（零外部依赖 JS/TS SDK 与 zpf-js-host）
-├── plugins/                   # 官方基础与包来源插件（zpf.log / config / event / source.http / source.git）
+├── plugins/                   # 官方基础与包来源插件（zpf.log / config / source.http / source.git）
 ├── examples/
 │   └── zero-agent/            # 独立 Cargo 工作区：全插件化 AI Coding Agent 完整示例（12 个插件/契约包）
 └── docs/

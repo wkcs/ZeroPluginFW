@@ -677,7 +677,7 @@ impl Kernel {
         .with_loaders(self.inner.loaders.clone())
     }
 
-    /// 获取内核自身内部特权上下文（唯一允许查找与调用 `zpf.kernel/loader`、`zpf.kernel/source` 的上下文，07 章第 4 节）。
+    /// 获取内核自身内部特权上下文（唯一允许查找与调用 `zpf.kernel/loader`、`zpf.kernel/source`、`zpf.kernel/hook-handler` 的上下文，07 章第 4 节）。
     pub fn kernel_internal_context(&self) -> HostCtx {
         HostCtx::new(
             Caller {

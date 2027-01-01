@@ -556,6 +556,14 @@ pub fn check_hook_subscribe_kind(
     mode_str: &str,
     point_id: &str,
 ) -> Result<()> {
+    if !matches!(mode_str, "observe" | "transform" | "gate" | "collect") {
+        return Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "插件 `{plugin_name}` 使用了未知的 Hook 订阅模式 `{mode_str}`（仅允许 observe/transform/gate/collect）"
+            ),
+        ));
+    }
     if is_kernel_internal || perms.hooks.matches_for(mode_str, point_id) {
         Ok(())
     } else {
@@ -788,7 +796,10 @@ interface = "zeroflow.host/context@^1.0"
         // 无 [contracts] 的 schema = 2 插件仍可解析自身 [[provides]] 与 [[requires]] 中声明的宿主接口
         let provided = InterfaceId::parse("zeroflow.extension/provider@1.0.0").unwrap();
         assert!(check_register(&m, &provided).is_ok());
-        assert_eq!(resolve_interface_owner_publisher(&m, &provided).unwrap(), "");
+        assert_eq!(
+            resolve_interface_owner_publisher(&m, &provided).unwrap(),
+            ""
+        );
         assert_eq!(
             resolve_lookup_publisher(&m, &req("zeroflow.host/context@^1.0")).unwrap(),
             ""
@@ -852,6 +863,19 @@ interface = "zeroflow.host/context@^1.0"
                 .is_err()
         );
         assert!(check_hook_subscribe_kind("demo.sub", &empty, true, "transform", "demo.a").is_ok());
+        // 未知订阅模式（即便在内核内部上下文下）必须拒绝
+        for bad_mode in ["declare", "fire", "", "unknown"] {
+            for internal in [false, true] {
+                let err =
+                    check_hook_subscribe_kind("demo.sub", &empty, internal, bad_mode, "demo.a")
+                        .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    ErrorCode::PermissionDenied,
+                    "模式 `{bad_mode}` (internal={internal}) 应返回 PermissionDenied"
+                );
+            }
+        }
 
         // 3) fire 仅限点声明者、持有 hooks.fire 或内核/宿主上下文
         let owner = crate::slot::InstanceId::next();

@@ -251,6 +251,7 @@ struct CrossEnv {
     _tmp: TempDir,
     ek: EmbeddedKernel,
     driver: SdkHostContext,
+    #[cfg_attr(not(unix), allow(dead_code))]
     proc_data_dir: PathBuf,
 }
 
