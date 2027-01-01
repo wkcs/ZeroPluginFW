@@ -349,8 +349,7 @@ pub(crate) fn app_boot(app: &Path) -> Boot {
         .static_plugin(&zpf_source_http::PLUGIN)
         .static_plugin(&zpf_source_git::PLUGIN)
         .static_plugin(&zpf_log::PLUGIN)
-        .static_plugin(&zpf_config::PLUGIN)
-        .static_plugin(&zpf_event::PLUGIN);
+        .static_plugin(&zpf_config::PLUGIN);
     match load_contracts(app) {
         Some(registry) => boot.contracts(registry),
         None => boot,

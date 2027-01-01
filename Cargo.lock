@@ -4055,7 +4055,6 @@ dependencies = [
  "zpf-contract",
  "zpf-contract-kernel",
  "zpf-dynamic",
- "zpf-event",
  "zpf-installer",
  "zpf-kernel",
  "zpf-loader-exec",
@@ -4160,20 +4159,6 @@ dependencies = [
  "zpf-contract",
  "zpf-contract-kernel",
  "zpf-kernel",
-]
-
-[[package]]
-name = "zpf-event"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "serde",
- "tokio",
- "toml 0.8.23",
- "zpf-bindgen",
- "zpf-codec",
- "zpf-kernel",
- "zpf-sdk",
 ]
 
 [[package]]

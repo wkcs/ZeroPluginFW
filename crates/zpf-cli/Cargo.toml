@@ -41,7 +41,6 @@ zpf-plan.workspace = true
 zpf-source-git.workspace = true
 zpf-source-http.workspace = true
 zpf-config = { path = "../../plugins/zpf.config" }
-zpf-event = { path = "../../plugins/zpf.event" }
 zpf-log = { path = "../../plugins/zpf.log" }
 
 [target.'cfg(unix)'.dependencies]

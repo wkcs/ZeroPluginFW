@@ -34,7 +34,6 @@ members = [
     "crates/zpf-sdk-wasm",
     "crates/zpf-zpp",
     "plugins/zpf.config",
-    "plugins/zpf.event",
     "plugins/zpf.log",
     "plugins/zpf.source.git",
     "plugins/zpf.source.http",

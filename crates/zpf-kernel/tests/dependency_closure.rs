@@ -65,7 +65,9 @@ fn 普通依赖闭包不含_wasmtime() {
         "zpf-source-http",
         "zpf-log",
         "zpf-config",
-        "zpf-event",
+        // F3：原 `zpf-event` 插件已移除，进程内事件统一由 `zpf.kernel/ext@2.0.0` `observe` 模式承载
+        // ZPF-D：确保微内核依赖闭包不反向引入独立沙箱库
+        "zpf-sandbox",
     ] {
         assert!(
             !names.contains(forbidden),
