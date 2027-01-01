@@ -54,7 +54,7 @@ flowchart TB
     end
 
     subgraph Ecosystem["官方基础插件 & 业务插件生态"]
-        CorePlugins["zpf.log / zpf.config / zpf.source.http / zpf.source.git / zpf.loopback"]
+        CorePlugins["zpf.log / zpf.config / zpf.blob / zpf.source.http / zpf.source.git / zpf.loopback"]
         BizPlugins["领域插件 (如 examples/zero-agent 全插件化 AI Coding Agent)"]
     end
 
@@ -92,7 +92,7 @@ ZeroPluginFW/
 │   └── zpf-conformance/       # 跨加载器行为一致性套件、双 rustc ABI 测试与性能基准
 ├── packages/
 │   └── plugin-sdk/            # `@zpf/plugin-sdk`（零外部依赖 JS/TS SDK 与 zpf-js-host）
-├── plugins/                   # 官方基础、包来源与受控回环插件（zpf.log / config / source.http / source.git / loopback）
+├── plugins/                   # 官方基础、存储、包来源与受控回环插件（zpf.log / config / blob / source.http / source.git / loopback）
 ├── examples/
 │   └── zero-agent/            # 独立 Cargo 工作区：全插件化 AI Coding Agent 完整示例（12 个插件/契约包）
 └── docs/

@@ -25,7 +25,7 @@
 | # | 草案写法 | 正式契约修正 | 修正理由 |
 | --- | --- | --- | --- |
 | 1 | `read(offset: u64, len: u64) -> stream<u8>` | `/// @timeout(none)`<br>`read(offset: u64, len: option<u64>) -> result<stream<list<u8>>, blob-error>` | ① 在 ZPF 流协议中每个 `T` 占一个独立 `Frame::Data` 与 1 点 credit，`stream<u8>` 每字节一帧（16 MiB 需 1600 万帧）完全不可用；改为 `stream<list<u8>>`（CBOR byte string，每帧按 `min(read_chunk_size, max_frame_size - 16)` 分块，默认 64 KiB）；② 外包 `result<..., blob-error>` 使越界、损坏或 I/O 错误可在首帧明确返回；③ `len: option<u64>` 消除 `0` 与“读至末尾”的语义歧义；④ `@timeout(none)` 防止大对象读取被默认 60s 超时误杀 |
-| 2 | 错误类型全部使用裸 `string` | 新增 `/// @open variant blob-error`（9 个标准分支） | 符合 ADR-015，调用方可按结构化错误分支精确处理 `not-found`、`invalid-hash`、`chunk-too-large`、`writer-closed`、`quota-exceeded`、`corrupted`、`permission-denied`、`io`，且后续 minor 版本可无破坏追加分支 |
+| 2 | 错误类型全部使用裸 `string` | 新增 `/// @open variant blob-error`（9 个标准分支） | 符合 ADR-015，调用方可按结构化错误分支精确处理 `not-found`、`invalid-hash`、`invalid-argument`、`chunk-too-large`、`writer-closed`、`quota-exceeded`、`corrupted`、`permission-denied`、`io`，且后续 minor 版本可无破坏追加分支 |
 | 3 | `blob` 仅暴露 `hash`/`size`/`mime` | 保留三方法并新增 `blob.meta() -> blob-meta` 与 `store.stat(hash) -> result<blob-meta, blob-error>` | 跨进程/跨运行时场景下一次 RPC 即可取得完整元信息（含 `compressed-size`、`created-at-ms`、`pin-count`），避免 3 次往返；`stat` 支持不创建句柄快速检查存在性与引用数 |
 | 4 | `create() -> own<writer>` 且无中止方法 | `create() -> result<own<writer>, blob-error>`，并新增 `writer.abort()` 与 `writer.written-bytes()` | 允许返回活跃写入器数超限、配额已满或磁盘不可写错误；`abort()` 允许调用方确定性立即删除临时文件（同时 `$release` 兜底保证崩溃/遗忘丢弃也必清理） |
 | 5 | 未限制单次 `writer.write` 块大小 | 服务端校验 `chunk.len() <= max_write_chunk_size`（默认 `8 MiB`，可配置区间 `1 KiB..=15 MiB`），超限返回 `chunk-too-large(max)`；客户端推荐 `4 MiB` 分块 | 内核默认 `max_payload_size = 16 MiB`（ZPP 默认帧上限亦为 `16 MiB`），CBOR 参数包装与 ZPP 信封均占用头部字节，单块严格小于 16 MiB 可在 `native`/`wasm`/`proc`/`js` 下保持一致行为 |
@@ -141,29 +141,33 @@ interface store {
 │       └── <h[2..4]>/
 │           └── <hash>.pins.json     # 原子写入的持久化 pin 集合（无 pin 时删除）
 └── tmp/
-    ├── write-<pid>-<seq>.tmp        # 活跃 writer 正在流式压缩写入的临时文件
-    └── gc-<pid>-<seq>-<name>        # GC 阶段先原子 rename 移出 objects/ 再锁外删除
+    └── inst-<pid>-<seq>/            # 每个 BlobStore 实例独占的临时子目录（防热升级/双实例互删）
+        ├── .alive                   # OS 排他文件锁（崩溃或 SIGKILL 时由内核自动释放）
+        ├── write-<seq>.tmp          # 活跃 writer 正在流式压缩写入的临时文件
+        └── gc-<seq>-<name>          # GC 阶段先原子 rename 移出 objects/ 再锁外删除
 ```
 
 ### 3.1 核心不变量
 
 1. **流式写常量内存**：`writer.write(chunk)` 直接将字节喂给 `blake3::Hasher` 与 `zstd::stream::write::Encoder<BufWriter<File>>`，全程不在内存累积完整原始字节；任意超过 `16 MiB` 的对象均可通过多块写入平稳落盘。
 2. **内容寻址原子去重**：`writer.finish(mime)` 完成 zstd 帧刷盘并计算 BLAKE3 后，在索引互斥锁下判定 `hash` 是否已存在；若已存在则删除临时文件、保留既有不可变对象及其元信息，并立即递增 `live_handles` 返回只读 `own<blob>`；若不存在则先 `rename(tmp, <hash>.zst)`，再经 `.meta.json.tmp` → `rename` 原子落盘元信息。
-3. **启动崩溃恢复**：`BlobStore::open` 启动时自动清理 `tmp/` 目录中残留的未完成写入或未删除的 GC 文件；扫描 `objects/` 时剔除未配对的孤儿 `.zst` / `.meta.json.tmp` / 损坏 `.meta.json`；扫描 `pins/` 恢复全部持久化 pin 并清理指向不存在对象的孤儿 `.pins.json`。
+3. **启动崩溃恢复、实例隔离与单目录单写前提**：每个 `BlobStore` 实例在 `BlobStore::open` 时独占创建 `tmp/inst-<pid>-<seq>/` 并持有 `.alive` OS 排他锁（同时在进程内注册表登记防止同进程热升级双实例互删）；启动恢复仅清理已失活实例目录与顶层历史残留，不触碰在途存活实例的临时文件；扫描 `objects/` 时剔除未配对的孤儿 `.zst` / `.meta.json.tmp` / 损坏 `.meta.json`，扫描 `pins/` 恢复全部持久化 pin 并清理孤儿 `.pins.json`。**部署前提**：同一 `<storage_dir>` 目录遵循**单目录单写**约定（常规运行仅允许单个活跃写实例挂载，有状态蓝绿升级切流期间允许新旧实例短暂并存过渡）。
 4. **GC 零竞态**：
    - 仅当 `entry.pins.is_empty() && entry.live_handles == 0` 时候选回收；
-   - 在持有索引锁期间，先将目标条目从内存索引摘除并把其 `.zst`、`.meta.json`、`.pins.json` 原子 `rename` 到 `tmp/gc-*`，随后释放索引锁再执行磁盘 `remove_file`，彻底杜绝“刚摘除索引尚未 unlink 时并发重写同 hash 导致新文件被误删”的竞态。
+   - 在持有索引锁期间，先将目标条目从内存索引摘除并把其 `.zst`、`.meta.json`、`.pins.json` 原子 `rename` 到当前实例 `tmp/inst-<pid>-<seq>/gc-*`，随后释放索引锁再执行磁盘 `remove_file`，彻底杜绝“刚摘除索引尚未 unlink 时并发重写同 hash 导致新文件被误删”的竞态。
 5. **句柄释放幂等兜底**：`BlobResource::on_release` 与 `Drop` 共用 `AtomicBool` 守卫，保证每个 `own<blob>` 的 `live_handles` 恰好递减一次；`WriterResource::finish` / `abort` / `on_release` / `Drop` 共用 `Mutex<WriterState>`，保证未提交临时文件必然被清理且活跃写入器计数必归零。
-6. **流式读取完整性与背压**：`blob.read(offset, len)` 在独立阻塞线程中按 `chunk_size = min(cfg.read_chunk_size, out.max_frame_size().saturating_sub(16).max(1))` 解压并通过有界通道（容量 4）推送到异步 `out.send(&ByteBuf)` 循环；对端取消流时通道关闭立即终止解压线程；全量读取（`offset == 0` 且覆盖到文件末尾）同时计算 BLAKE3 校验，发现磁盘篡改立即以错误帧终止流。
+6. **流式读取完整性、错误分级与背压**：`blob.read(offset, len)` 在独立阻塞线程中按 `chunk_size = min(cfg.read_chunk_size, out.max_frame_size().saturating_sub(16).max(1))` 解压并通过有界通道（容量 4）推送到异步 `out.send(&ByteBuf)` 循环；对端取消流时通道关闭立即终止解压线程。错误分级遵循协议帧边界：
+   - **首帧发送前**：在发出任何数据帧前预先完成数据文件打开、zstd 解码器初始化、偏移跳过、首块解压（及单块全量读取的尾字节与 BLAKE3 校验）；若此阶段发现文件缺失、损坏或单块哈希不匹配，统一返回业务错误 `Ok(Err(BlobError::Corrupted))`（底层文件打开失败返回 `Ok(Err(BlobError::Io))`）；
+   - **首帧发送后（流中途 / EOF）**：由于流结果首帧已确立为 `Ok`，后续流中途解压错误、提前 EOF、尾字节冗余或全量读取结束时的 BLAKE3 篡改校验失败统一走传输层 `Frame::Error`（`ErrorCode::Internal`）终止流。
 
 ---
 
 ## 4. 安全与访问控制
 
-- **调用方身份**：所有入站请求与流均通过内核不可伪造的 `Call.meta.caller` 提取调用方插件名（`name@version` 取 `@` 前段，缺省 `"unknown"`）。
-- **Pin 命名空间隔离**：`pin(hash, owner)` / `unpin(hash, owner)` 以 `(caller, owner)` 作为键存储；插件无法解除其他插件的 pin。
-- **GC 权限**：默认仅 `"host"`、`"zpf.kernel"` 及 `[config] managers` 中登记的插件允许调用 `gc()`（可通过 `[config] allow_any_gc = true` 显式放开）；未授权返回 `BlobError::PermissionDenied`。
-- **路径与沙箱权限**：`zpf.blob/zpf.toml` 声明 `"fs.read" = ["$DATA/blobs", "$PLUGIN_DATA"]` 与 `"fs.write" = ["$DATA/blobs", "$PLUGIN_DATA"]`，支持以 `proc` 模式在 Linux Landlock / macOS SBPL / Windows AppContainer 沙箱内安全运行。
+- **调用方身份**：所有入站请求与流均通过 `parse_caller_identity` 解析内核不可伪造的 `Call.meta.caller`（兼容 `name@version`、`name@version#tag`、`@scope/pkg@version#tag` 与 `host@1.0.0#`），完整保留发布者短指纹 `#tag` 作为隔离键 `caller_key`（无 `#tag` 时退化为 `name`）；缺失或非法的 `caller` 在敏感操作中显式返回 `BlobError::PermissionDenied`。
+- **Pin 命名空间隔离**：`pin(hash, owner)` / `unpin(hash, owner)` 以 `(caller_key, owner)` 作为键存储；不同插件乃至不同发布者的同名插件彼此完全隔离，无法解除其他插件的 pin。
+- **GC 权限**：默认仅 `"host"`、`"zpf.kernel"`（须无 `#tag` 后缀，防同名非内置插件冒用）及 `[config] managers` 中登记的插件允许调用 `gc()`（可通过 `[config] allow_any_gc = true` 显式放开）；未授权返回 `BlobError::PermissionDenied`。
+- **路径与沙箱权限**：`zpf.blob/zpf.toml` 声明 `"fs.read" = ["$DATA/blobs", "$PLUGIN_DATA"]` 与 `"fs.write" = ["$DATA/blobs", "$PLUGIN_DATA"]`，支持以 `proc` 模式在 Linux Landlock / macOS SBPL / Windows AppContainer 沙箱内安全运行。**Linux Landlock 注意事项**：由于 Landlock 采用 `add_path_rule_if_exists` 语义（仅对已存在路径挂载目录规则），以 `proc` 形态启动 `zpf.blob` 前须确保 `$DATA/blobs`（或所配置的 `storage_dir`）已预先创建。
 
 ---
 
@@ -180,7 +184,7 @@ interface store {
 | `max_total_bytes` | `u64` | 无（不限） | 存储库总原始字节配额上限 |
 | `max_active_writers` | `usize` | `256` | 同时允许的活跃未关闭 writer 数量上限 |
 | `fsync` | `bool` | `false` | 是否在落盘时执行 `File::sync_all` |
-| `managers` | `list<string>` | `[]` | 允许调用 `gc` 的管理插件名列表 |
+| `managers` | `list<string>` | `[]` | 允许调用 `gc` 的管理插件列表，支持插件名 `name` 或带发布者短指纹的精确键 `name#tag`（推荐 `name#tag` 以防止同名不同发布者插件越权） |
 | `allow_any_gc` | `bool` | `false` | 是否允许所有有访问权限的插件调用 `gc` |
 
 ---

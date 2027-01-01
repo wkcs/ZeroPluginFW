@@ -1,0 +1,38 @@
+/// zpf.blob 跨运行时一致性测试驱动与零拷贝中继契约。
+package test:blobclient@1.0.0;
+
+interface driver {
+  use zpf:blob/store@1.0.0.{blob};
+
+  /// 按确定性模式分块写入大对象，返回 (blake3_hash, raw_size)。
+  /// @timeout(none)
+  write-pattern: func(seed: u8, total-bytes: u64, chunk-size: u64, mime: string) -> result<tuple<string, u64>, string>;
+
+  /// 尝试单次调用 writer.write 传入超限块，返回观察到的错误类别字符串。
+  probe-oversize-write: func(chunk-bytes: u64) -> string;
+
+  /// 打开指定 hash 的 Blob，按区间流式读取并返回 (读取字节数, 读取片段的 blake3)。
+  /// @timeout(none)
+  read-range-hash: func(hash: string, offset: u64, len: option<u64>) -> result<tuple<u64, string>, string>;
+
+  /// 写入部分数据后直接丢弃未完成 writer，用于验证跨运行时 $release 清理临时文件。
+  abandon-writer: func(bytes: u64) -> result<_, string>;
+
+  /// 在本插件内打开 Blob 并将 own<blob> 跨边界返回给调用方。
+  open-and-return: func(hash: string) -> result<own<blob>, string>;
+
+  /// 借用检查：只查询元信息不消费所有权，验证 borrow<blob> 临时租约。
+  inspect-borrowed: func(b: borrow<blob>) -> result<tuple<string, u64, string>, string>;
+
+  /// 零拷贝中继：不读取字节，将 own<blob> 原样移交返回给下一跳。
+  relay-owned: func(b: own<blob>) -> own<blob>;
+
+  /// 消费 own<blob> 并全量流式读取，返回 (读取字节数, blake3 摘要)。
+  /// @timeout(none)
+  consume-owned: func(b: own<blob>) -> result<tuple<u64, string>, string>;
+
+  /// 以本插件身份调用 pin / unpin / gc，用于验证跨运行时 caller 命名空间隔离。
+  pin-blob: func(hash: string, owner: string) -> result<_, string>;
+  unpin-blob: func(hash: string, owner: string) -> result<_, string>;
+  try-gc: func() -> result<u64, string>;
+}

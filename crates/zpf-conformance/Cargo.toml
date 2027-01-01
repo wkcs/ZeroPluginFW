@@ -15,6 +15,8 @@ zpf-abi.workspace = true
 zpf-kernel = { path = "../zpf-kernel" }
 
 [dev-dependencies]
+blake3.workspace = true
+blob-client = { path = "plugins/blob-client" }
 echo-consumer = { path = "plugins/echo-consumer" }
 echo-provider = { path = "plugins/echo-provider" }
 futures-util.workspace = true
@@ -23,6 +25,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 toml.workspace = true
 zpf-bindgen = { path = "../zpf-bindgen" }
+zpf-blob.workspace = true
 zpf-codec = { workspace = true, features = ["dynamic"] }
 zpf-contract.workspace = true
 zpf-loader-js = { path = "../zpf-loader-js" }

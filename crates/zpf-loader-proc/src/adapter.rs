@@ -176,11 +176,16 @@ enum StreamState {
     InboundOpening {
         buffered: Vec<BufferedStreamEvent>,
         _origin: OriginLease,
+        host_ended: bool,
     },
-    /// 入站流已接受：直接转发帧/额度，直到收到任一方向的终止帧再释放 `_origin`。
-    InboundOpen { _origin: OriginLease },
-    /// 子进程主动发起的出站流（奇数 `sid`）。
-    OutboundOpen,
+    /// 入站流已接受：直接转发帧/额度，子进程发 `End` 时立即释放 `_origin`，直到双向结束或错误才移除条目。
+    InboundOpen {
+        _origin: Option<OriginLease>,
+        child_ended: bool,
+        host_ended: bool,
+    },
+    /// 子进程主动发起的出站流（奇数 `sid`）：双向均结束或错误才移除条目，避免半关闭后丢弃 `STREAM_GRANT`。
+    OutboundOpen { child_ended: bool, host_ended: bool },
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +379,7 @@ impl ProcSession {
             .filter_map(|(sid, state)| match state {
                 // 尚未调用 `done` 的入站流已由上面的 `pending_dones` 以错误完成，不发流帧
                 StreamState::InboundOpening { .. } => None,
-                StreamState::InboundOpen { .. } | StreamState::OutboundOpen => Some(sid),
+                StreamState::InboundOpen { .. } | StreamState::OutboundOpen { .. } => Some(sid),
             })
             .collect();
         for sid in active_sids {
@@ -386,21 +391,54 @@ impl ProcSession {
 
     fn deliver_child_stream_frame(&self, params: StreamFrameParams) {
         let sid = params.sid;
-        let is_terminal = matches!(params.kind, StreamFrameKind::End | StreamFrameKind::Failed);
         let mut forward_now = false;
         {
             let mut streams = lock(&self.streams);
+            let mut remove = false;
             match streams.get_mut(&sid) {
                 Some(StreamState::InboundOpening { buffered, .. }) => {
                     buffered.push(BufferedStreamEvent::Frame(params.clone()));
                 }
-                Some(StreamState::InboundOpen { .. } | StreamState::OutboundOpen) => {
+                Some(StreamState::InboundOpen {
+                    _origin,
+                    child_ended,
+                    host_ended,
+                }) => {
                     forward_now = true;
-                    if is_terminal {
-                        streams.remove(&sid);
+                    match params.kind {
+                        StreamFrameKind::Data => {}
+                        StreamFrameKind::End => {
+                            *child_ended = true;
+                            // 子进程发送方向结束后立即释放 OriginLease，但保留半关闭流以继续转发 host->child 方向额度
+                            *_origin = None;
+                            remove = *host_ended;
+                        }
+                        StreamFrameKind::Failed => {
+                            remove = true;
+                        }
+                    }
+                }
+                Some(StreamState::OutboundOpen {
+                    child_ended,
+                    host_ended,
+                }) => {
+                    forward_now = true;
+                    match params.kind {
+                        StreamFrameKind::Data => {}
+                        StreamFrameKind::End => {
+                            *child_ended = true;
+                            // 仅在双向均 End 时摘除条目，避免服务端单向流（server-streaming）半关闭后丢弃 STREAM_GRANT
+                            remove = *host_ended;
+                        }
+                        StreamFrameKind::Failed => {
+                            remove = true;
+                        }
                     }
                 }
                 None => {}
+            }
+            if remove {
+                streams.remove(&sid);
             }
         }
         if forward_now {
@@ -416,7 +454,7 @@ impl ProcSession {
                 Some(StreamState::InboundOpening { buffered, .. }) => {
                     buffered.push(BufferedStreamEvent::Grant(credit));
                 }
-                Some(StreamState::InboundOpen { .. } | StreamState::OutboundOpen) => {
+                Some(StreamState::InboundOpen { .. } | StreamState::OutboundOpen { .. }) => {
                     forward_now = true;
                 }
                 None => {}
@@ -424,6 +462,35 @@ impl ProcSession {
         }
         if forward_now {
             self.host.stream_grant(sid, credit);
+        }
+    }
+
+    /// 记录宿主/内核向子进程方向已发送 `End`，若子进程发送方向也已结束则移除流条目。
+    fn note_host_stream_end(&self, sid: u64) {
+        let mut streams = lock(&self.streams);
+        let remove = match streams.get_mut(&sid) {
+            Some(StreamState::InboundOpening { host_ended, .. }) => {
+                *host_ended = true;
+                false
+            }
+            Some(
+                StreamState::InboundOpen {
+                    child_ended,
+                    host_ended,
+                    ..
+                }
+                | StreamState::OutboundOpen {
+                    child_ended,
+                    host_ended,
+                },
+            ) => {
+                *host_ended = true;
+                *child_ended
+            }
+            None => false,
+        };
+        if remove {
+            streams.remove(&sid);
         }
     }
 
@@ -436,17 +503,34 @@ impl ProcSession {
                 return;
             };
             match prev {
-                StreamState::InboundOpening { buffered, _origin } => {
-                    let has_terminal = buffered.iter().any(|ev| {
+                StreamState::InboundOpening {
+                    buffered,
+                    _origin,
+                    host_ended,
+                } => {
+                    let has_failed = buffered.iter().any(|ev| {
                         matches!(
                             ev,
-                            BufferedStreamEvent::Frame(f)
-                                if matches!(f.kind, StreamFrameKind::End | StreamFrameKind::Failed)
+                            BufferedStreamEvent::Frame(f) if f.kind == StreamFrameKind::Failed
+                        )
+                    });
+                    let child_ended = buffered.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            BufferedStreamEvent::Frame(f) if f.kind == StreamFrameKind::End
                         )
                     });
                     to_flush = buffered;
-                    if !has_terminal {
-                        streams.insert(sid, StreamState::InboundOpen { _origin });
+                    let fully_closed = has_failed || (child_ended && host_ended);
+                    if !fully_closed {
+                        streams.insert(
+                            sid,
+                            StreamState::InboundOpen {
+                                _origin: (!child_ended).then_some(_origin),
+                                child_ended,
+                                host_ended,
+                            },
+                        );
                     }
                 }
                 other => {
@@ -572,7 +656,13 @@ impl RpcHandler for ProcSession {
                         self.host.release_handles_quiet(&p.handles);
                         return Err(denied);
                     }
-                    lock(&self.streams).insert(p.sid, StreamState::OutboundOpen);
+                    lock(&self.streams).insert(
+                        p.sid,
+                        StreamState::OutboundOpen {
+                            child_ended: false,
+                            host_ended: false,
+                        },
+                    );
                     lock(&self.outbound_calls).insert(id, p.call_id);
                     let res = self.host.open_stream(&p).await;
                     lock(&self.outbound_calls).remove(&id);
@@ -1427,6 +1517,7 @@ unsafe extern "C" fn vt_stream_open(
             StreamState::InboundOpening {
                 buffered: Vec::new(),
                 _origin: origin_lease,
+                host_ended: false,
             },
         );
     }
@@ -1492,12 +1583,15 @@ unsafe extern "C" fn vt_stream_frame(this: *mut c_void, sid: u64, mut frame: ZFr
             data: Some(ZppBytes(data)),
             error: None,
         },
-        frame_kind::END => StreamFrameParams {
-            sid,
-            kind: StreamFrameKind::End,
-            data: None,
-            error: None,
-        },
+        frame_kind::END => {
+            adapter.session.note_host_stream_end(sid);
+            StreamFrameParams {
+                sid,
+                kind: StreamFrameKind::End,
+                data: None,
+                error: None,
+            }
+        }
         frame_kind::ERROR => {
             let msg = String::from_utf8_lossy(&data).into_owned();
             let norm = if (1..=10).contains(&code) {
@@ -1751,5 +1845,44 @@ mod tests {
             .err()
             .expect("未收到握手应超时");
         assert_eq!(err.status, status::DEADLINE_EXCEEDED);
+    }
+
+    #[test]
+    fn half_closed_outbound_stream_keeps_forwarding_grants_until_host_ends() {
+        let (session, _hello_rx) = ProcSession::new(
+            HostSlot::new(std::ptr::null()),
+            ZppCodec::Msgpack,
+            HANDSHAKE_MAX_FRAME_SIZE,
+        );
+        let sid = 7;
+        lock(&session.streams).insert(
+            sid,
+            StreamState::OutboundOpen {
+                child_ended: false,
+                host_ended: false,
+            },
+        );
+
+        // 子进程先半关闭发送方向（模拟 server-streaming 消费者立即丢弃 StreamSender）
+        session.deliver_child_stream_frame(StreamFrameParams {
+            sid,
+            kind: StreamFrameKind::End,
+            data: None,
+            error: None,
+        });
+        assert!(
+            lock(&session.streams).contains_key(&sid),
+            "半关闭后流条目必须保留以便继续转发 STREAM_GRANT"
+        );
+
+        // 宿主方向未结束前，额度归还与状态追踪仍有效；宿主发 End 后才彻底清理
+        session.deliver_child_stream_grant(sid, 1);
+        assert!(lock(&session.streams).contains_key(&sid));
+
+        session.note_host_stream_end(sid);
+        assert!(
+            !lock(&session.streams).contains_key(&sid),
+            "双向均 End 后流条目必须被清理"
+        );
     }
 }

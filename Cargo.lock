@@ -277,6 +277,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blob-client"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4135,6 +4145,8 @@ name = "zpf-conformance"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "blake3",
+ "blob-client",
  "bytes",
  "echo-consumer",
  "echo-provider",
@@ -4145,6 +4157,7 @@ dependencies = [
  "toml 0.8.23",
  "zpf-abi",
  "zpf-bindgen",
+ "zpf-blob",
  "zpf-codec",
  "zpf-contract",
  "zpf-kernel",

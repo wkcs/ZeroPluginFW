@@ -1,0 +1,25 @@
+schema = 1
+
+[plugin]
+name = "test.blobclient"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf.blob 跨运行时一致性测试中性消费者与能力对象中继插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libblob_client"
+
+[runtime.lifecycle]
+restart = "never"
+
+[contracts]
+"zpf.blob" = "^1.0"
+
+[[requires]]
+interface = "zpf.blob/store@^1"
+
+[[provides]]
+interface = "test.blobclient/driver@1.0.0"

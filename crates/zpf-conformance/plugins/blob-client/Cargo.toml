@@ -1,0 +1,22 @@
+[package]
+name = "blob-client"
+description = "zpf.blob 跨运行时一致性中性测试插件：同时充当大载荷消费者与 own/borrow 零拷贝中继"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+blake3.workspace = true
+zpf-codec = { workspace = true, default-features = false }
+zpf-sdk.workspace = true
+
+[build-dependencies]
+zpf-bindgen = { path = "../../../zpf-bindgen" }
