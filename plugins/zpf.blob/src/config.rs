@@ -78,6 +78,17 @@ impl BlobConfig {
             toml::from_str(text).map_err(|e| format!("zpf.blob 配置解析失败: {e}"))?
         };
 
+        if let Some(dir) = &parsed.storage_dir {
+            if dir.as_os_str().to_string_lossy().trim().is_empty() {
+                return Err("storage_dir 不能为空或纯空白".to_string());
+            }
+        }
+        if let Some(data_dir) = &parsed.data_dir {
+            if data_dir.as_os_str().to_string_lossy().trim().is_empty() {
+                return Err("data_dir 不能为空或纯空白".to_string());
+            }
+        }
+
         let storage_dir = resolve_storage_dir(&parsed, env_lookup, cwd);
 
         let compression_level = parsed
@@ -151,8 +162,11 @@ fn resolve_storage_dir(
     if let Some(data_dir) = &parsed.data_dir {
         return join_if_relative(cwd, data_dir).join("blobs");
     }
-    if let Some(env_data) = env_lookup("ZPF_DATA_DIR").filter(|s| !s.trim().is_empty()) {
-        return join_if_relative(cwd, Path::new(&env_data)).join("blobs");
+    if let Some(env_data) = env_lookup("ZPF_DATA_DIR") {
+        let trimmed = env_data.trim();
+        if !trimmed.is_empty() {
+            return join_if_relative(cwd, Path::new(trimmed)).join("blobs");
+        }
     }
     cwd.join("blobs")
 }
@@ -216,5 +230,15 @@ max_write_chunk_size = 4194304
         );
         assert!(BlobConfig::from_toml_bytes(b"compression_level = 99", no_env, cwd).is_err());
         assert!(BlobConfig::from_toml_bytes(b"unknown_key = true", no_env, cwd).is_err());
+        assert!(BlobConfig::from_toml_bytes(br#"storage_dir = """#, no_env, cwd).is_err());
+        assert!(BlobConfig::from_toml_bytes(br#"storage_dir = "   ""#, no_env, cwd).is_err());
+        assert!(BlobConfig::from_toml_bytes(br#"data_dir = """#, no_env, cwd).is_err());
+        assert!(BlobConfig::from_toml_bytes(br#"data_dir = "   ""#, no_env, cwd).is_err());
+
+        // 6) ZPF_DATA_DIR 首尾空白应自动 trim
+        let with_padded_env =
+            |k: &str| (k == "ZPF_DATA_DIR").then(|| "  /srv/zpf-data  ".to_string());
+        let c5 = BlobConfig::from_toml_bytes(b"", with_padded_env, cwd).unwrap();
+        assert_eq!(c5.storage_dir, PathBuf::from("/srv/zpf-data/blobs"));
     }
 }

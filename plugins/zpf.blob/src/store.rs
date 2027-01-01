@@ -112,6 +112,61 @@ impl BlobEntry {
     }
 }
 
+/// 活跃写入器配额 RAII 释放守卫，确保 `finish` 全过程持有配额并在任何返回路径仅归还一次。
+struct ActiveWriterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveWriterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct WriteBackend {
+    inner: WriteBackendInner,
+}
+
+enum WriteBackendInner {
+    File(File),
+    #[cfg(test)]
+    Failing,
+}
+
+impl WriteBackend {
+    fn from_file(file: File) -> Self {
+        Self {
+            inner: WriteBackendInner::File(file),
+        }
+    }
+
+    fn into_file(self) -> Result<File, BlobError> {
+        match self.inner {
+            WriteBackendInner::File(file) => Ok(file),
+            #[cfg(test)]
+            WriteBackendInner::Failing => {
+                Err(BlobError::Io("注入的写入后端无底层文件".to_string()))
+            }
+        }
+    }
+}
+
+impl Write for WriteBackend {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.inner {
+            WriteBackendInner::File(file) => file.write(buf),
+            #[cfg(test)]
+            WriteBackendInner::Failing => Err(io::Error::other("模拟底层写入 I/O 失败")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.inner {
+            WriteBackendInner::File(file) => file.flush(),
+            #[cfg(test)]
+            WriteBackendInner::Failing => Err(io::Error::other("模拟底层刷新 I/O 失败")),
+        }
+    }
+}
+
 #[derive(Default)]
 struct StoreIndex {
     entries: HashMap<String, BlobEntry>,
@@ -217,7 +272,7 @@ impl BlobStore {
             }
         };
         let encoder = match zstd::stream::write::Encoder::new(
-            BufWriter::new(file),
+            BufWriter::new(WriteBackend::from_file(file)),
             self.cfg.compression_level,
         ) {
             Ok(enc) => enc,
@@ -278,6 +333,11 @@ impl BlobStore {
     /// 为指定 Blob 添加调用方命名空间下的持久 pin（同一 `(caller, owner)` 幂等）。
     pub fn pin(&self, hash: &str, caller: &str, owner: &str) -> Result<(), BlobError> {
         validate_hash(hash)?;
+        if caller.trim().is_empty() {
+            return Err(BlobError::InvalidArgument(
+                "pin caller 不能为空".to_string(),
+            ));
+        }
         if owner.trim().is_empty() {
             return Err(BlobError::InvalidArgument("pin owner 不能为空".to_string()));
         }
@@ -302,6 +362,11 @@ impl BlobStore {
     /// 移除调用方命名空间下的指定 owner pin（Blob 不存在报错；该 owner 未 pin 时幂等成功）。
     pub fn unpin(&self, hash: &str, caller: &str, owner: &str) -> Result<(), BlobError> {
         validate_hash(hash)?;
+        if caller.trim().is_empty() {
+            return Err(BlobError::InvalidArgument(
+                "unpin caller 不能为空".to_string(),
+            ));
+        }
         if owner.trim().is_empty() {
             return Err(BlobError::InvalidArgument(
                 "unpin owner 不能为空".to_string(),
@@ -574,7 +639,7 @@ impl BlobStore {
 pub struct WriteSession {
     store: Arc<BlobStore>,
     tmp_path: PathBuf,
-    encoder: Option<zstd::stream::write::Encoder<'static, BufWriter<File>>>,
+    encoder: Option<zstd::stream::write::Encoder<'static, BufWriter<WriteBackend>>>,
     hasher: blake3::Hasher,
     written_bytes: u64,
     closed: bool,
@@ -609,8 +674,11 @@ impl WriteSession {
         let Some(enc) = self.encoder.as_mut() else {
             return Err(BlobError::WriterClosed);
         };
-        enc.write_all(chunk)
-            .map_err(|e| BlobError::Io(format!("写入压缩临时文件失败: {e}")))?;
+        if let Err(e) = enc.write_all(chunk) {
+            // 底层写入一旦失败，临时文件与 zstd 流状态不再可信，立即中止并封锁会话
+            self.abort();
+            return Err(BlobError::Io(format!("写入压缩临时文件失败: {e}")));
+        }
         self.hasher.update(chunk);
         self.written_bytes = next_total;
         Ok(())
@@ -626,7 +694,8 @@ impl WriteSession {
             return Err(BlobError::WriterClosed);
         }
         self.closed = true;
-        self.store.active_writers.fetch_sub(1, Ordering::AcqRel);
+        // 在整个刷盘、同步与提交落盘完成前保持配额占用，避免高并发突破上限
+        let _writer_guard = ActiveWriterGuard(&self.store.active_writers);
 
         let Some(enc) = self.encoder.take() else {
             let _ = fs::remove_file(&self.tmp_path);
@@ -640,10 +709,17 @@ impl WriteSession {
             let _ = fs::remove_file(&self.tmp_path);
             BlobError::Io(format!("刷新写入缓冲失败: {e}"))
         })?;
-        let file = bw.into_inner().map_err(|e| {
+        let backend = bw.into_inner().map_err(|e| {
             let _ = fs::remove_file(&self.tmp_path);
             BlobError::Io(format!("释放写入缓冲失败: {}", e.into_error()))
         })?;
+        let file = match backend.into_file() {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = fs::remove_file(&self.tmp_path);
+                return Err(err);
+            }
+        };
         if self.store.cfg.fsync {
             file.sync_all().map_err(|e| {
                 let _ = fs::remove_file(&self.tmp_path);
@@ -769,8 +845,11 @@ fn clear_dir_entries(dir: &Path) -> Result<(), BlobError> {
         .map_err(|e| BlobError::Io(format!("读取临时目录 {} 失败: {e}", dir.display())))?;
     for entry in entries {
         let entry = entry.map_err(|e| BlobError::Io(format!("遍历临时目录失败: {e}")))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| BlobError::Io(format!("读取临时目录项类型失败: {e}")))?;
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             let _ = fs::remove_dir_all(&path);
         } else {
             let _ = fs::remove_file(&path);
@@ -787,10 +866,17 @@ fn walk_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), BlobError> {
         .map_err(|e| BlobError::Io(format!("读取目录 {} 失败: {e}", root.display())))?;
     for entry in entries {
         let entry = entry.map_err(|e| BlobError::Io(format!("遍历目录失败: {e}")))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| BlobError::Io(format!("读取目录项类型失败: {e}")))?;
+        // 跳过符号链接，防止目录符号链接环引发无限递归
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             walk_files(&path, out)?;
-        } else {
+        } else if file_type.is_file() {
             out.push(path);
         }
     }
@@ -814,15 +900,32 @@ fn recover_objects(objects_dir: &Path, index: &mut StoreIndex) -> Result<(), Blo
                 continue;
             }
             let zst = path.with_file_name(format!("{hash}.zst"));
-            if !zst.is_file() {
-                let _ = fs::remove_file(&path);
-                continue;
+            match fs::metadata(&zst) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(BlobError::Io(format!(
+                        "读取对象数据文件元信息 {} 失败: {e}",
+                        zst.display()
+                    )));
+                }
             }
             let raw = match fs::read(&path) {
                 Ok(b) => b,
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                    continue;
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    // 底层读取错误 fail-closed，避免误删不可读 .meta.json 并级联删除 .zst
+                    return Err(BlobError::Io(format!(
+                        "读取对象元信息文件 {} 失败: {e}",
+                        path.display()
+                    )));
                 }
             };
             let parsed: DiskMeta = match serde_json::from_slice::<DiskMeta>(&raw) {
@@ -896,7 +999,14 @@ fn recover_pins(pins_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError
         };
         let raw = match fs::read(&path) {
             Ok(b) => b,
-            Err(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                // 底层读取错误 fail-closed，避免丢失内存 pin 导致后续 gc 误回收有效对象
+                return Err(BlobError::Io(format!(
+                    "读取 pin 文件 {} 失败: {e}",
+                    path.display()
+                )));
+            }
         };
         match serde_json::from_slice::<DiskPins>(&raw) {
             Ok(parsed) if parsed.schema == PINS_SCHEMA_VERSION => {
@@ -1188,5 +1298,254 @@ mod tests {
             h.validate_read_range(11, Some(1)),
             Err(BlobError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn write_chunk_io_error_aborts_and_seals_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        let mut writer = store.begin_write().unwrap();
+        assert_eq!(store.active_writer_count(), 1);
+        assert!(writer.tmp_path.exists());
+
+        // 替换为注入失败的写入后端，触发底层 write_all 返回 Err
+        writer.encoder = Some(
+            zstd::stream::write::Encoder::new(
+                BufWriter::new(WriteBackend {
+                    inner: WriteBackendInner::Failing,
+                }),
+                store.cfg.compression_level,
+            )
+            .unwrap(),
+        );
+        // 构造高熵不可压缩数据并分块写入，确保 zstd 刷向底层 WriteBackend 并触发错误
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let payload: Vec<u8> = (0..(1024 * 1024))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let err = payload
+            .chunks(256 * 1024)
+            .find_map(|chunk| writer.write_chunk(chunk).err());
+        assert!(matches!(err, Some(BlobError::Io(_))));
+
+        assert_eq!(store.active_writer_count(), 0);
+        let tmp_entries: Vec<_> = std::fs::read_dir(root.join("tmp"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(tmp_entries.is_empty(), "写入失败后临时文件必须立即删除");
+        assert!(matches!(
+            writer.write_chunk(b"after-error"),
+            Err(BlobError::WriterClosed)
+        ));
+        assert!(matches!(
+            writer.finish("application/octet-stream"),
+            Err(BlobError::WriterClosed)
+        ));
+    }
+
+    #[test]
+    fn pin_unpin_reject_blank_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        let mut w = store.begin_write().unwrap();
+        w.write_chunk(b"pin-caller-check").unwrap();
+        let h = w.finish("text/plain").unwrap();
+        let hash = h.hash().to_string();
+        drop(h);
+
+        for caller in ["", "   "] {
+            assert!(matches!(
+                store.pin(&hash, caller, "owner"),
+                Err(BlobError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                store.unpin(&hash, caller, "owner"),
+                Err(BlobError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn recovery_cleans_schema_hash_mismatch_and_misplaced_shards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        let valid_payload = b"valid-blob".to_vec();
+        let valid_hash = blake3::hash(&valid_payload).to_hex().to_string();
+        let mut w = store.begin_write().unwrap();
+        w.write_chunk(&valid_payload).unwrap();
+        drop(w.finish("text/plain").unwrap());
+        drop(store);
+
+        // 1) schema 不匹配的 .meta.json 及其 .zst
+        let h_schema = blake3::hash(b"wrong-schema").to_hex().to_string();
+        let meta_schema = sharded_file_path(&root.join("objects"), &h_schema, ".meta.json");
+        let zst_schema = sharded_file_path(&root.join("objects"), &h_schema, ".zst");
+        std::fs::create_dir_all(meta_schema.parent().unwrap()).unwrap();
+        std::fs::write(&zst_schema, b"zst").unwrap();
+        std::fs::write(
+            &meta_schema,
+            serde_json::to_vec(&DiskMeta {
+                schema: 99,
+                hash: h_schema.clone(),
+                size: 3,
+                mime: "text/plain".to_string(),
+                compressed_size: 3,
+                created_at_ms: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2) 内容 hash 与文件名不匹配的 .meta.json 及其 .zst
+        let h_mismatch = blake3::hash(b"hash-mismatch").to_hex().to_string();
+        let meta_mismatch = sharded_file_path(&root.join("objects"), &h_mismatch, ".meta.json");
+        let zst_mismatch = sharded_file_path(&root.join("objects"), &h_mismatch, ".zst");
+        std::fs::create_dir_all(meta_mismatch.parent().unwrap()).unwrap();
+        std::fs::write(&zst_mismatch, b"zst").unwrap();
+        std::fs::write(
+            &meta_mismatch,
+            serde_json::to_vec(&DiskMeta {
+                schema: META_SCHEMA_VERSION,
+                hash: "0".repeat(64),
+                size: 3,
+                mime: "text/plain".to_string(),
+                compressed_size: 3,
+                created_at_ms: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3) 错位分片目录的 .meta.json / .zst / .pins.json
+        let h_misplaced = format!("ab{}", "c".repeat(62));
+        let wrong_obj_dir = root.join("objects").join("ff").join("ee");
+        let wrong_pin_dir = root.join("pins").join("ff").join("ee");
+        std::fs::create_dir_all(&wrong_obj_dir).unwrap();
+        std::fs::create_dir_all(&wrong_pin_dir).unwrap();
+        let misplaced_meta = wrong_obj_dir.join(format!("{h_misplaced}.meta.json"));
+        let misplaced_zst = wrong_obj_dir.join(format!("{h_misplaced}.zst"));
+        let misplaced_pin = wrong_pin_dir.join(format!("{h_misplaced}.pins.json"));
+        std::fs::write(&misplaced_zst, b"zst").unwrap();
+        std::fs::write(
+            &misplaced_meta,
+            serde_json::to_vec(&DiskMeta {
+                schema: META_SCHEMA_VERSION,
+                hash: h_misplaced.clone(),
+                size: 3,
+                mime: "text/plain".to_string(),
+                compressed_size: 3,
+                created_at_ms: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&misplaced_pin, b"{}").unwrap();
+
+        // 4) schema 不匹配的合法对象 .pins.json
+        let bad_schema_pin = sharded_file_path(&root.join("pins"), &valid_hash, ".pins.json");
+        std::fs::create_dir_all(bad_schema_pin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bad_schema_pin,
+            serde_json::to_vec(&DiskPins {
+                schema: 99,
+                pins: vec![PinKey {
+                    caller: "plugin.a".to_string(),
+                    owner: "s1".to_string(),
+                }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reopened = BlobStore::open(test_config(&root)).unwrap();
+        assert!(!meta_schema.exists());
+        assert!(!zst_schema.exists());
+        assert!(!meta_mismatch.exists());
+        assert!(!zst_mismatch.exists());
+        assert!(!misplaced_meta.exists());
+        assert!(!misplaced_zst.exists());
+        assert!(!misplaced_pin.exists());
+        assert!(!bad_schema_pin.exists());
+        assert_eq!(reopened.stat(&valid_hash).unwrap().pin_count, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_fail_closed_on_unreadable_meta_and_pins_and_skips_symlink_loop() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        let payload = b"fail-closed-recovery".to_vec();
+        let hash = blake3::hash(&payload).to_hex().to_string();
+        let mut w = store.begin_write().unwrap();
+        w.write_chunk(&payload).unwrap();
+        drop(w.finish("text/plain").unwrap());
+        store.pin(&hash, "plugin.a", "owner").unwrap();
+        drop(store);
+
+        // 在 objects/ 内制造目录符号链接环，验证 walk_files 跳过符号链接不无限递归
+        let loop_link = root.join("objects").join("loop");
+        symlink(root.join("objects"), &loop_link).unwrap();
+        let reopened_with_loop = BlobStore::open(test_config(&root)).unwrap();
+        assert_eq!(reopened_with_loop.stat(&hash).unwrap().pin_count, 1);
+        drop(reopened_with_loop);
+
+        let meta_path = sharded_file_path(&root.join("objects"), &hash, ".meta.json");
+        let zst_path = sharded_file_path(&root.join("objects"), &hash, ".zst");
+        let pins_path = sharded_file_path(&root.join("pins"), &hash, ".pins.json");
+
+        // 1) 不可读 .meta.json：open 必须 fail-closed 返回 Io，且不删除 .meta.json 与 .zst
+        {
+            let _restore = RestoreMode(meta_path.clone());
+            fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&meta_path).is_ok() {
+                // 若当前以 root 运行，chmod 0o000 不会触发权限错误，跳过断言避免误报
+                return;
+            }
+            assert!(matches!(
+                BlobStore::open(test_config(&root)),
+                Err(BlobError::Io(_))
+            ));
+            assert!(meta_path.exists());
+            assert!(zst_path.exists());
+        }
+
+        // 2) 不可读 .pins.json：open 必须 fail-closed 返回 Io，且不删除 .pins.json
+        {
+            let _restore = RestoreMode(pins_path.clone());
+            fs::set_permissions(&pins_path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(
+                BlobStore::open(test_config(&root)),
+                Err(BlobError::Io(_))
+            ));
+            assert!(pins_path.exists());
+            assert!(zst_path.exists());
+        }
+
+        // 权限恢复后存储可正常打开且 pin 完整保留
+        let recovered = BlobStore::open(test_config(&root)).unwrap();
+        assert_eq!(recovered.stat(&hash).unwrap().pin_count, 1);
     }
 }
