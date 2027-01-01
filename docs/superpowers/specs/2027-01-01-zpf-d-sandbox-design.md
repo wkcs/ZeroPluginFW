@@ -38,7 +38,7 @@ pub enum SandboxFallbackPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
+#[serde(tag = "mode", content = "value", rename_all = "kebab-case")]
 pub enum ProcessPolicy {
     #[default]
     Deny,                    // 默认：禁止派生任何子进程
@@ -78,8 +78,8 @@ pub struct SandboxProfile {
 
 **环境变量清理与覆盖优先级（`resolve_effective_env`）**：
 - 所有受限子进程启动前强制执行 `env_clear()`，**不隐式透传 `PATH` 等任何宿主环境变量**。
-- `validate()` 拒绝空键名、含 `=` 或任何控制字符的环境变量名，以及 `env_vars` / `ProxyPolicy::extra_env` 中包含 NUL 字符（`\0`）的值。
-- `resolve_effective_env(profile, command, host_lookup)` 按以下优先级由低到高合并（后者覆盖前者）：
+- `validate()` 拒绝空键名、含 `=` 或任何控制字符的环境变量名，`env_vars` / `ProxyPolicy::extra_env` 中包含 NUL 字符（`\0`）的值，以及非空的空/全空白或含控制字符的 `sandbox_id`。
+- `resolve_effective_env(profile, command, host_lookup) -> Result<Vec<(String, OsString)>, SandboxError>` 对全部来源（`env_whitelist`、`host_lookup` 返回值、代理自动注入变量、`ProxyPolicy::extra_env`、`SandboxProfile::env_vars`、`SandboxCommand::extra_env`）统一执行键名与 NUL 校验；Windows 下按 ASCII 大小写不敏感覆盖。按以下优先级由低到高合并（后者覆盖前者）：
   1. `SandboxProfile::env_whitelist`（从 `host_lookup` 查找并拷贝的宿主变量）；
   2. `NetworkPolicy::Proxy(p)` 且 `p.inject_env == true` 时自动注入的代理环境变量（`LoopbackTcp` 注入 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`http_proxy`/`https_proxy`/`all_proxy` 及非空 `NO_PROXY`/`no_proxy`；`UnixSocket` 注入 `ZPF_SANDBOX_PROXY_SOCK`）以及 `ProxyPolicy::extra_env`；
   3. `SandboxProfile::env_vars` 显式注入的固定环境变量；
@@ -112,7 +112,7 @@ pub struct ProxyPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
+#[serde(tag = "mode", content = "value", rename_all = "kebab-case")]
 pub enum NetworkPolicy {
     #[default]
     None,                              // 完全禁止网络
@@ -207,6 +207,8 @@ pub fn evaluate_plan(
     subject: &str,
 ) -> Result<SandboxDecision, SandboxError>;
 ```
+
+`SandboxCapabilities` 提供 `supports_profile(&self, profile: &SandboxProfile) -> ProfileSupportReport`（对应早期草稿所称 `check_profile`）与 `all_grants_enforced(&self, has_non_empty_net: bool) -> bool`。其中 `limits.max_processes` 独立对照 `windows_job_available` 判定（Unix 下 `RLIMIT_NPROC` 按 UID 全局计数，缺失时记入 `"limits.max_processes"`）；其余 4 项资源限额对照 `resource_limits_enforced` 判定。
 
 #### 基础能力矩阵
 

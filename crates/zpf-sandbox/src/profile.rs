@@ -349,6 +349,14 @@ impl SandboxProfile {
                 "limits.max_processes 必须 >= 1".to_string(),
             ));
         }
+        if let Some(id) = &self.sandbox_id {
+            validate_no_control_chars(id, "sandbox_id")?;
+            if id.trim().is_empty() {
+                return Err(SandboxError::InvalidProfile(
+                    "字段 `sandbox_id` 不能为空或全空白".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -540,11 +548,27 @@ pub fn parse_net_endpoint(raw: &str) -> Result<NetEndpointRule, SandboxError> {
             "网络规则 `{raw}` 缺少主机名"
         )));
     }
-    let clean_host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-        .to_string();
+    let clean_host = if host.contains('[') || host.contains(']') {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                SandboxError::InvalidProfile(format!("网络规则 `{raw}` 的 IPv6 方括号未成对闭合"))
+            })?;
+        if inner.contains('[') || inner.contains(']') {
+            return Err(SandboxError::InvalidProfile(format!(
+                "网络规则 `{raw}` 包含非法嵌套方括号"
+            )));
+        }
+        inner.to_string()
+    } else {
+        host.to_string()
+    };
+    if clean_host.is_empty() {
+        return Err(SandboxError::InvalidProfile(format!(
+            "网络规则 `{raw}` 缺少主机名"
+        )));
+    }
     let port = if port_str == "*" {
         None
     } else {
@@ -648,6 +672,31 @@ mod tests {
             let raw = p.to_json().unwrap();
             assert_eq!(SandboxProfile::from_json(&raw).unwrap(), p);
         }
+
+        // 断言 AllowEndpoints 与 AllowList 的 JSON 序列化形状（adjacently tagged）
+        let shape_profile = SandboxProfile::builder()
+            .network(NetworkPolicy::AllowEndpoints(vec![NetEndpointRule {
+                host: "api.example.com".into(),
+                port: Some(443),
+            }]))
+            .process_policy(ProcessPolicy::AllowList(vec![PathBuf::from("/bin/echo")]))
+            .build();
+        let value: serde_json::Value =
+            serde_json::from_str(&shape_profile.to_json().unwrap()).unwrap();
+        assert_eq!(
+            value["network"],
+            serde_json::json!({
+                "mode": "allow-endpoints",
+                "value": [{ "host": "api.example.com", "port": 443 }]
+            })
+        );
+        assert_eq!(
+            value["process_policy"],
+            serde_json::json!({
+                "mode": "allow-list",
+                "value": ["/bin/echo"]
+            })
+        );
     }
 
     #[test]
@@ -703,6 +752,23 @@ mod tests {
         );
         assert!(parse_net_endpoint("example.com:0").is_err());
         assert!(parse_net_endpoint("missing-port").is_err());
+        for bad_endpoint in ["[]:443", "[::1:443", "a]:443", "[[::1]]:443"] {
+            assert!(
+                matches!(
+                    parse_net_endpoint(bad_endpoint),
+                    Err(SandboxError::InvalidProfile(_))
+                ),
+                "非法端点 `{bad_endpoint}` 应被拒绝"
+            );
+        }
+
+        for bad_id in ["", "   ", "bad\nid"] {
+            let p = SandboxProfile::builder().sandbox_id(bad_id).build();
+            assert!(
+                matches!(p.validate(), Err(SandboxError::InvalidProfile(_))),
+                "非法 sandbox_id `{bad_id:?}` 应被拒绝"
+            );
+        }
     }
 
     #[test]

@@ -150,8 +150,10 @@ fn validate_os_env_value(key: &str, val: &OsStr, field: &str) -> Result<(), Sand
 
 /// 解析最终应注入子进程的完整环境变量表（默认强制清空继承环境，绝不泄露未授权宿主变量）。
 ///
-/// 在进入 OS 启动前对 `command.extra_env` 执行与 `profile.env_vars` 一致的键名（非空、不含 `=`、
-/// 不含控制字符/NUL）与值（不含 NUL）校验。
+/// 在进入 OS 启动前对全部来源（`env_whitelist`、`host_lookup` 返回值、代理自动注入变量、
+/// `proxy.extra_env`、`profile.env_vars`、`command.extra_env`）统一执行键名（非空、不含 `=`、
+/// 不含控制字符/NUL）与值（不含 NUL）校验。Windows 下按 ASCII 大小写不敏感合并，高优先级来源
+/// 会覆盖同键不同大小写的低优先级项。
 ///
 /// 合并优先级（由低到高，后者覆盖前者）：
 /// 1. `profile.env_whitelist` 从 `host_lookup` 提取的宿主变量；
@@ -161,18 +163,35 @@ fn validate_os_env_value(key: &str, val: &OsStr, field: &str) -> Result<(), Sand
 pub fn resolve_effective_env(
     profile: &SandboxProfile,
     command: &SandboxCommand,
-    mut host_lookup: impl FnMut(&str) -> Option<OsString>,
+    host_lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Vec<(String, OsString)>, SandboxError> {
-    for (k, v) in &command.extra_env {
-        validate_env_key(k, "command.extra_env")?;
-        validate_os_env_value(k, v, "command.extra_env")?;
-    }
+    resolve_effective_env_inner(profile, command, host_lookup, cfg!(windows))
+}
 
-    let mut map: BTreeMap<String, OsString> = BTreeMap::new();
+/// 可指定键名大小写敏感性的内部实现（供跨平台单元测试直接验证 Windows 覆盖语义）。
+pub(crate) fn resolve_effective_env_inner(
+    profile: &SandboxProfile,
+    command: &SandboxCommand,
+    mut host_lookup: impl FnMut(&str) -> Option<OsString>,
+    case_insensitive_keys: bool,
+) -> Result<Vec<(String, OsString)>, SandboxError> {
+    let mut map: BTreeMap<String, (String, OsString)> = BTreeMap::new();
+    let mut insert = |key: &str, val: OsString, field: &str| -> Result<(), SandboxError> {
+        validate_env_key(key, field)?;
+        validate_os_env_value(key, &val, field)?;
+        let map_key = if case_insensitive_keys {
+            key.to_ascii_lowercase()
+        } else {
+            key.to_string()
+        };
+        map.insert(map_key, (key.to_string(), val));
+        Ok(())
+    };
 
     for key in &profile.env_whitelist {
+        validate_env_key(key, "env_whitelist")?;
         if let Some(val) = host_lookup(key) {
-            map.insert(key.clone(), val);
+            insert(key, val, "env_whitelist")?;
         }
     }
 
@@ -193,36 +212,45 @@ pub fn resolve_effective_env(
                         "https_proxy",
                         "all_proxy",
                     ] {
-                        map.insert(k.to_string(), OsString::from(&url));
+                        insert(k, OsString::from(&url), "network.proxy.endpoint")?;
                     }
                     if !proxy.no_proxy.is_empty() {
                         let joined = proxy.no_proxy.join(",");
-                        map.insert("NO_PROXY".to_string(), OsString::from(&joined));
-                        map.insert("no_proxy".to_string(), OsString::from(&joined));
+                        insert(
+                            "NO_PROXY",
+                            OsString::from(&joined),
+                            "network.proxy.no_proxy",
+                        )?;
+                        insert(
+                            "no_proxy",
+                            OsString::from(&joined),
+                            "network.proxy.no_proxy",
+                        )?;
                     }
                 }
                 ProxyEndpoint::UnixSocket { path } => {
-                    map.insert(
-                        "ZPF_SANDBOX_PROXY_SOCK".to_string(),
+                    insert(
+                        "ZPF_SANDBOX_PROXY_SOCK",
                         path.as_os_str().to_owned(),
-                    );
+                        "network.proxy.endpoint",
+                    )?;
                 }
             }
             for (k, v) in &proxy.extra_env {
-                map.insert(k.clone(), OsString::from(v));
+                insert(k, OsString::from(v), "network.proxy.extra_env")?;
             }
         }
     }
 
     for (k, v) in &profile.env_vars {
-        map.insert(k.clone(), OsString::from(v));
+        insert(k, OsString::from(v), "env_vars")?;
     }
 
     for (k, v) in &command.extra_env {
-        map.insert(k.clone(), v.clone());
+        insert(k, v.clone(), "command.extra_env")?;
     }
 
-    Ok(map.into_iter().collect())
+    Ok(map.into_values().collect())
 }
 
 /// 将待启动程序解析为绝对路径（含符号链接 `canonicalize` 目标），供 OS 沙箱放行其自身执行。
@@ -434,6 +462,130 @@ mod tests {
 
         assert!(matches!(
             resolve_program_paths(Path::new("nonexistent-bin"), Some(dir.path().as_os_str())),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+    }
+
+    #[test]
+    fn case_insensitive_keys_override_precedence() {
+        let profile = SandboxProfile::builder()
+            .env_whitelist(["Path"])
+            .env_var("PATH", "/from/profile")
+            .network(NetworkPolicy::Proxy(ProxyPolicy::loopback_tcp(
+                18080,
+                vec![],
+            )))
+            .build();
+        let cmd = SandboxCommand::new("/bin/echo").env("HtTp_PrOxY", "http://127.0.0.1:19999");
+
+        // 模拟 Windows：按 ASCII 小写去重，高优先级来源覆盖低优先级不同大小写键
+        let win_env = resolve_effective_env_inner(
+            &profile,
+            &cmd,
+            |k| (k == "Path").then(|| OsString::from("C:\\Windows")),
+            true,
+        )
+        .unwrap();
+        let path_entries: Vec<_> = win_env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
+            .collect();
+        assert_eq!(path_entries.len(), 1);
+        assert_eq!(path_entries[0].0, "PATH");
+        assert_eq!(path_entries[0].1, OsString::from("/from/profile"));
+
+        let proxy_entries: Vec<_> = win_env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("http_proxy"))
+            .collect();
+        assert_eq!(proxy_entries.len(), 1);
+        assert_eq!(proxy_entries[0].0, "HtTp_PrOxY");
+        assert_eq!(proxy_entries[0].1, OsString::from("http://127.0.0.1:19999"));
+
+        // 大小写敏感模式（Unix）：`Path` 与 `PATH` 并存
+        let unix_env: BTreeMap<String, OsString> = resolve_effective_env_inner(
+            &profile,
+            &cmd,
+            |k| (k == "Path").then(|| OsString::from("/from/host")),
+            false,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        assert_eq!(unix_env.get("Path"), Some(&OsString::from("/from/host")));
+        assert_eq!(unix_env.get("PATH"), Some(&OsString::from("/from/profile")));
+    }
+
+    #[test]
+    fn rejects_invalid_env_from_all_sources() {
+        let cmd = SandboxCommand::new("/bin/echo");
+
+        // 1. env_whitelist 非法键名（即便 host_lookup 返回 None）
+        let bad_wl = SandboxProfile::builder().env_whitelist(["BAD=KEY"]).build();
+        assert!(matches!(
+            resolve_effective_env(&bad_wl, &cmd, |_| None),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        // 2. host_lookup 返回含 NUL 字节的值
+        let ok_wl = SandboxProfile::builder().env_whitelist(["SAFE"]).build();
+        assert!(matches!(
+            resolve_effective_env(&ok_wl, &cmd, |_| Some(OsString::from("bad\0val"))),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        // 3. proxy.extra_env 非法键名与含 NUL 值
+        let mut bad_proxy_k = ProxyPolicy::loopback_tcp(8080, vec![]);
+        bad_proxy_k.extra_env.push(("BAD\0K".into(), "ok".into()));
+        let p_bad_pk = SandboxProfile::builder()
+            .network(NetworkPolicy::Proxy(bad_proxy_k))
+            .build();
+        assert!(matches!(
+            resolve_effective_env(&p_bad_pk, &cmd, |_| None),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        let mut bad_proxy_v = ProxyPolicy::loopback_tcp(8080, vec![]);
+        bad_proxy_v.extra_env.push(("TOK".into(), "a\0b".into()));
+        let p_bad_pv = SandboxProfile::builder()
+            .network(NetworkPolicy::Proxy(bad_proxy_v))
+            .build();
+        assert!(matches!(
+            resolve_effective_env(&p_bad_pv, &cmd, |_| None),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        // 4. proxy no_proxy / unix socket 含 NUL
+        let mut bad_no_proxy = ProxyPolicy::loopback_tcp(8080, vec![]);
+        bad_no_proxy.no_proxy.push("bad\0host".into());
+        let p_bad_np = SandboxProfile::builder()
+            .network(NetworkPolicy::Proxy(bad_no_proxy))
+            .build();
+        assert!(matches!(
+            resolve_effective_env(&p_bad_np, &cmd, |_| None),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        let p_bad_uds = SandboxProfile::builder()
+            .network(NetworkPolicy::Proxy(ProxyPolicy::unix_socket(
+                "/tmp/a\0b.sock",
+                vec![],
+            )))
+            .build();
+        assert!(matches!(
+            resolve_effective_env(&p_bad_uds, &cmd, |_| None),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        // 5. 未先调用 profile.validate() 时，profile.env_vars 仍被拦截
+        let p_bad_var_k = SandboxProfile::builder().env_var("A=B", "ok").build();
+        assert!(matches!(
+            resolve_effective_env(&p_bad_var_k, &cmd, |_| None),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+        let p_bad_var_v = SandboxProfile::builder().env_var("OK", "x\0y").build();
+        assert!(matches!(
+            resolve_effective_env(&p_bad_var_v, &cmd, |_| None),
             Err(SandboxError::InvalidProfile(_))
         ));
     }

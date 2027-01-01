@@ -122,13 +122,15 @@ impl SandboxCapabilities {
             }
         }
 
-        let wants_limits = profile.limits.max_memory_bytes.is_some()
+        let wants_general_limits = profile.limits.max_memory_bytes.is_some()
             || profile.limits.max_cpu_time.is_some()
-            || profile.limits.max_processes.is_some()
             || profile.limits.max_open_files.is_some()
             || profile.limits.max_file_size_bytes.is_some();
-        if wants_limits && !self.resource_limits_enforced {
+        if wants_general_limits && !self.resource_limits_enforced {
             missing.push("limits".to_string());
+        }
+        if profile.limits.max_processes.is_some() && !self.windows_job_available {
+            missing.push("limits.max_processes".to_string());
         }
 
         let can_apply_partial = self.fs_enforced
@@ -237,12 +239,29 @@ pub fn evaluate_plan(
     }
 
     if profile.mode == SandboxMode::Strict || profile.fallback == SandboxFallbackPolicy::Deny {
+        let backend_summary = match caps.platform {
+            "linux" => format!(
+                "landlock_abi={}, seccomp={}",
+                caps.landlock_abi, caps.seccomp_available
+            ),
+            "macos" => format!(
+                "sandbox_exec={}",
+                caps.macos_sandbox_exec
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "缺失".to_string())
+            ),
+            "windows" => format!(
+                "appcontainer={}, job={}",
+                caps.windows_appcontainer_available, caps.windows_job_available
+            ),
+            other => format!("platform={other}"),
+        };
         return Err(SandboxError::PolicyRejected {
             platform: caps.platform,
             missing: report.missing,
             detail: format!(
-                "主体 `{subject}` 在当前策略下要求严格强制（landlock_abi={}, seccomp={}），已拒绝启动",
-                caps.landlock_abi, caps.seccomp_available
+                "主体 `{subject}` 在当前策略下要求严格强制（{backend_summary}），已拒绝启动"
             ),
         });
     }
@@ -401,5 +420,74 @@ mod tests {
         let report = caps.supports_profile(&profile);
         assert!(!report.is_fully_enforced());
         assert_eq!(report.missing, vec!["limits".to_string()]);
+    }
+
+    #[test]
+    fn max_processes_requires_windows_job_and_detail_matches_platform() {
+        let linux = linux_abi3_caps();
+        let strict_procs = SandboxProfile::builder()
+            .limits(ResourceLimits {
+                max_processes: Some(2),
+                ..ResourceLimits::default()
+            })
+            .mode(SandboxMode::Strict)
+            .build();
+        let err = evaluate_plan(&linux, &strict_procs, "demo.linux").unwrap_err();
+        match err {
+            SandboxError::PolicyRejected {
+                platform,
+                missing,
+                detail,
+            } => {
+                assert_eq!(platform, "linux");
+                assert_eq!(missing, vec!["limits.max_processes".to_string()]);
+                assert!(detail.contains("landlock_abi=3, seccomp=true"));
+            }
+            other => panic!("预期 PolicyRejected，实际: {other:?}"),
+        }
+
+        let win = windows_full_caps();
+        let win_dec = evaluate_plan(&win, &strict_procs, "demo.win").unwrap();
+        assert!(win_dec.apply_os_sandbox);
+        assert!(win_dec.fallback_audit.is_none());
+
+        let macos = SandboxCapabilities {
+            platform: "macos",
+            fs_enforced: false,
+            process_spawn_enforced: false,
+            net_none_enforced: false,
+            net_loopback_enforced: false,
+            net_port_enforced: false,
+            proxy_uds_enforced: false,
+            resource_limits_enforced: true,
+            landlock_abi: 0,
+            seccomp_available: false,
+            macos_sandbox_exec: None,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
+        };
+        let mac_err = evaluate_plan(&macos, &strict_procs, "demo.mac").unwrap_err();
+        match mac_err {
+            SandboxError::PolicyRejected { detail, .. } => {
+                assert!(detail.contains("sandbox_exec=缺失"));
+            }
+            other => panic!("预期 PolicyRejected，实际: {other:?}"),
+        }
+
+        let win_no_net = SandboxCapabilities {
+            windows_appcontainer_available: false,
+            windows_job_available: false,
+            fs_enforced: false,
+            process_spawn_enforced: false,
+            net_none_enforced: false,
+            ..win
+        };
+        let win_err = evaluate_plan(&win_no_net, &strict_procs, "demo.win").unwrap_err();
+        match win_err {
+            SandboxError::PolicyRejected { detail, .. } => {
+                assert!(detail.contains("appcontainer=false, job=false"));
+            }
+            other => panic!("预期 PolicyRejected，实际: {other:?}"),
+        }
     }
 }
