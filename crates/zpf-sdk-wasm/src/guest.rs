@@ -17,39 +17,49 @@ pub trait ErasedWasmPlugin: Send + Sync + 'static {
     fn import_state(&self, state: &[u8]) -> Result<()>;
 }
 
-struct PluginBox<P>(P);
+struct PluginBox<P> {
+    ctx: HostContext,
+    plugin: P,
+}
 
 impl<P: Plugin> ErasedWasmPlugin for PluginBox<P> {
     fn start(&self) -> Result<()> {
-        let res = block_on(self.0.start());
+        let res = block_on(self.plugin.start());
         drain_local_tasks();
         res
     }
 
     fn stop(&self) -> Result<()> {
-        let res = block_on(self.0.stop());
+        let res = block_on(self.plugin.stop());
         drain_local_tasks();
         res
     }
 
     fn invoke(&self, call: Call) -> Result<Reply> {
-        let res = block_on(self.0.invoke(call));
+        let res = block_on(async {
+            if call.method == crate::ext::HOOK_HANDLE_METHOD && call.object_id == 0 {
+                if let Some(reply) = self.ctx.try_dispatch_hook(&call).await? {
+                    return Ok(reply);
+                }
+            }
+            self.plugin.invoke(call).await
+        });
         drain_local_tasks();
         res
     }
 
     fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
-        let res = block_on(self.0.open_stream(call, end));
+        let res = block_on(self.plugin.open_stream(call, end));
         drain_local_tasks();
         res
     }
 
     fn export_state(&self) -> Result<Vec<u8>> {
-        self.0.export_state()
+        self.plugin.export_state()
     }
 
     fn import_state(&self, state: &[u8]) -> Result<()> {
-        self.0.import_state(state)
+        self.plugin.import_state(state)
     }
 }
 
@@ -57,7 +67,10 @@ impl<P: Plugin> ErasedWasmPlugin for PluginBox<P> {
 pub fn instantiate_plugin<P: Plugin>(ctx: &HostContext) -> Result<Box<dyn ErasedWasmPlugin>> {
     let plugin = block_on(P::init(ctx))?;
     drain_local_tasks();
-    Ok(Box::new(PluginBox(plugin)))
+    Ok(Box::new(PluginBox {
+        ctx: ctx.clone(),
+        plugin,
+    }))
 }
 
 #[cfg(target_arch = "wasm32")]

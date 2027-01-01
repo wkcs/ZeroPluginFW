@@ -201,11 +201,144 @@ export declare class EffectScope {
   dispose(): Promise<void>;
 }
 
+export type HookMode = "observe" | "transform" | "gate" | "collect";
+export type FailPolicy = "open" | "closed";
+export type Decision = "allow" | "ask" | "defer" | "deny";
+
+export interface DecisionOutcome {
+  kind: Decision;
+  reason: string | null;
+}
+
+export interface HookPointSpec {
+  id: string;
+  mode: HookMode;
+  payloadType?: string;
+  matcherField?: string | null;
+  timeoutMs?: bigint | number | null;
+  fail?: FailPolicy;
+  aliases?: string[];
+  doc?: string;
+}
+
+export interface HookPointInfo {
+  id: string;
+  mode: HookMode;
+  payloadType: string;
+  matcherField: string | null;
+  timeoutMs: bigint | null;
+  fail: FailPolicy;
+  aliases: string[];
+  doc: string;
+}
+
+export interface HookSubscriptionOpts {
+  handler?: string;
+  matcher?: string | null;
+  filter?: Record<string, string> | Array<[string, string]>;
+  priority?: number;
+  timeoutMs?: bigint | number | null;
+  scope?: KernelScope | null;
+}
+
+export interface SubscriptionInfo {
+  id: bigint;
+  subscriber: string;
+  dormant: boolean;
+  sub: {
+    point: string;
+    handler: string;
+    matcher: string | null;
+    filter: Record<string, string>;
+    priority: number;
+    timeoutMs: bigint | null;
+  };
+}
+
+export interface ContributionInfo {
+  id: bigint;
+  owner: string;
+  point: string;
+  descriptor: Uint8Array;
+}
+
+export interface FireContext {
+  attrs: Record<string, string>;
+  awaitObservers: boolean;
+}
+
+export interface FireOpts extends InvokeOpts {
+  attrs?: Record<string, string> | Array<[string, string]>;
+  awaitObservers?: boolean;
+}
+
+export interface HookOutcome {
+  decision: DecisionOutcome | null;
+  replace: Uint8Array | null;
+  patch: string | null;
+  updatedInput: Uint8Array | null;
+  context: Uint8Array[];
+  halt: string | null;
+  message: string | null;
+}
+
+export interface HookOutcomeInput {
+  decision?: { kind: Decision; reason?: string | null } | null;
+  replace?: Uint8Array | string | null;
+  patch?: string | null;
+  updatedInput?: Uint8Array | string | null;
+  context?: Array<Uint8Array | string>;
+  halt?: string | null;
+  message?: string | null;
+}
+
+export interface HookRequest {
+  readonly point: string;
+  readonly handler: string;
+  readonly payload: Uint8Array;
+  readonly ctx: FireContext;
+}
+
+export type HookHandlerFn = (
+  req: HookRequest,
+) => HookOutcomeInput | void | null | undefined | Promise<HookOutcomeInput | void | null | undefined>;
+
+export interface HookUnsubscribe {
+  (): Promise<void>;
+  readonly id: bigint;
+}
+
+export type ExtEvent =
+  | { readonly tag: "pointDeclared"; readonly val: HookPointInfo }
+  | { readonly tag: "pointRemoved"; readonly val: string }
+  | { readonly tag: "subscribed"; readonly val: [bigint, string] }
+  | { readonly tag: "unsubscribed"; readonly val: bigint }
+  | { readonly tag: "contributed"; readonly val: [bigint, string] }
+  | { readonly tag: "withdrawn"; readonly val: bigint }
+  | { readonly $unknown: string; readonly payload?: Uint8Array };
+
+/** 内核层级效应作用域句柄（对应 `zpf:kernel/scope@2.0.0.scope`）。 */
+export declare class KernelScope {
+  handle(): Handle | null;
+  service(): ServiceRef;
+  child(label: string): Promise<KernelScope>;
+  id(): Promise<bigint>;
+  label(): Promise<string>;
+  bindRegistration(regId: bigint | number): Promise<void>;
+  dispose(): Promise<void>;
+}
+
 export declare class HostContext {
   pluginId(): string;
   config(): Uint8Array;
   configText(): string;
   register(
+    interfaceOrBound: string | BoundService,
+    attributes?: Record<string, string> | Array<[string, string]>,
+  ): Promise<bigint>;
+  /** 注册能力并绑定到指定 KernelScope；绑定失败自动 unregister 回滚。 */
+  registerScoped(
+    scope: KernelScope,
     interfaceOrBound: string | BoundService,
     attributes?: Record<string, string> | Array<[string, string]>,
   ): Promise<bigint>;
@@ -240,49 +373,40 @@ export declare class HostContext {
    * 同步抛错或返回的 Rejected Promise 会被内部捕获。
    */
   timer(intervalMs: number, fn: () => void | Promise<void>): () => void;
-  /**
-   * 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   */
+  /** 通过内核 `zpf.kernel/scope@^2` 创建受管层级效应作用域。 */
+  createScope(label?: string | null): Promise<KernelScope>;
+  /** 向内核 `zpf.kernel/ext@^2` 声明一个 Hook 点。 */
+  declareHookPoint(spec: HookPointSpec, opts?: { scope?: KernelScope | null }): Promise<void>;
+  /** 登记命名异步 Hook 处理器（供静态 `[[hooks]]` 或显式订阅绑定）。 */
+  registerHookHandler(name: string, handler: HookHandlerFn): () => void;
+  /** 登记 JS 异步回调并向内核 `zpf.kernel/ext@^2` 订阅 Hook 点，返回幂等退订函数并纳入 EffectScope。 */
+  hook(point: string, handler: HookHandlerFn): Promise<HookUnsubscribe>;
+  hook(point: string, opts: HookSubscriptionOpts, handler: HookHandlerFn): Promise<HookUnsubscribe>;
+  /** 取消一条内核 Hook 订阅。 */
+  unsubscribe(id: bigint | number): Promise<void>;
+  /** 通过内核 `zpf.kernel/ext@^2` 触发指定 Hook 点。 */
+  fire(point: string, payload?: Uint8Array | string | null, opts?: FireOpts): Promise<HookOutcome>;
+  /** 向内核 `zpf.kernel/ext@^2` 声明一个扩展点。 */
+  declareExtensionPoint(
+    id: string,
+    opts?: { schema?: string | null; doc?: string; scope?: KernelScope | null },
+  ): Promise<void>;
+  /** 向内核 `zpf.kernel/ext@^2` 指定扩展点提交贡献条目，返回贡献 ID。 */
   contribute(
     point: string,
-    descriptor: Record<string, unknown>,
-    handler: (...args: any[]) => unknown,
-  ): () => void;
-  /**
-   * 查询指定扩展点当前已注册的贡献条目快照。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   */
-  listContributions(point: string): Array<{
-    point: string;
-    descriptor: Record<string, unknown>;
-    handler: (...args: any[]) => unknown;
-  }>;
-  /**
-   * 向指定流水线钩子点注册拦截处理器（默认优先级 100）。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   */
-  hook<T = unknown>(point: string, handler: (payload: T) => T | Promise<T>): () => void;
-  hook<T = unknown>(
-    point: string,
-    opts: { priority?: number },
-    handler: (payload: T) => T | Promise<T>,
-  ): () => void;
-  /**
-   * 按优先级顺序串行执行指定钩子点的瀑布流转换。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   */
-  runWaterfall<T = unknown>(point: string, initial: T): Promise<T>;
-  /**
-   * 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   */
-  on<T = unknown>(topic: string, handler: (payload: T) => void | Promise<void>): () => void;
-  /**
-   * 向指定主题的当前订阅者依次派发本地事件（单观察者异常不阻塞其余订阅者）。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   */
-  emitEvent<T = unknown>(topic: string, payload: T): Promise<void>;
+    descriptor: Uint8Array | string,
+    opts?: { scope?: KernelScope | null },
+  ): Promise<bigint>;
+  /** 撤回一条已提交的扩展贡献。 */
+  withdraw(id: bigint | number): Promise<void>;
+  /** 列出内核已声明的 Hook 点（可按前缀过滤）。 */
+  listPoints(prefix?: string | null): Promise<HookPointInfo[]>;
+  /** 列出指定 Hook 点的全部订阅快照。 */
+  listSubscriptions(point: string): Promise<SubscriptionInfo[]>;
+  /** 列出指定扩展点的全部贡献快照。 */
+  listContributions(point: string): Promise<ContributionInfo[]>;
+  /** 订阅内核 `zpf.kernel/ext@^2` 变更事件流。 */
+  watchExt(prefix?: string | null, opts?: InvokeOpts): AsyncGenerator<ExtEvent, void, void>;
   /** 释放当前插件上下文登记的所有副作用（幂等）。 */
   disposeEffects(): Promise<void>;
 }

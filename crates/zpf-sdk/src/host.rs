@@ -252,6 +252,8 @@ pub(crate) struct HostInner {
     /// 插件分配奇数 sid：1、3、5……
     next_sid: AtomicU64,
     streams: Mutex<HashMap<u64, Arc<StreamShared>>>,
+    /// 实例级 Hook 回调分发表（由 `HostContext::register_hook_handler` 登记，入站 `zpf-hook-handle` 自动分发）。
+    hook_dispatcher: crate::ext::HookDispatcher,
     /// 契约特性下的对象表。同一个实例只有这一张，token 从 1 递增。
     #[cfg(feature = "contract")]
     object_table: OnceLock<Arc<dyn Any + Send + Sync>>,
@@ -273,6 +275,7 @@ impl HostInner {
             next_call_id: AtomicU64::new(1),
             next_sid: AtomicU64::new(1),
             streams: Mutex::new(HashMap::new()),
+            hook_dispatcher: crate::ext::HookDispatcher::default(),
             #[cfg(feature = "contract")]
             object_table: OnceLock::new(),
         })
@@ -644,6 +647,54 @@ impl HostContext {
     /// 注册一个能力，返回注册号。`attrs` 是该能力的属性键值对。
     pub fn register(&self, interface: &str, attrs: &[(&str, &str)]) -> Result<u64> {
         self.inner.register(interface, attrs)
+    }
+
+    /// 注册一个能力并绑定到指定层级效应作用域；若绑定失败则立即自动 `unregister` 回滚。
+    pub async fn register_scoped(
+        &self,
+        scope: &crate::ext::ScopeHandle,
+        interface: &str,
+        attrs: &[(&str, &str)],
+    ) -> Result<u64> {
+        let id = self.register(interface, attrs)?;
+        if let Err(err) = scope.bind_registration(id).await {
+            let _ = self.unregister(id);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    /// 在本插件实例根作用域下创建一个受管层级效应作用域（`zpf.kernel/scope@^2`）。
+    pub async fn scope_root(&self, label: Option<&str>) -> Result<crate::ext::ScopeHandle> {
+        crate::ext::ScopeHandle::root(self, label).await
+    }
+
+    /// 返回内核扩展总线（`zpf.kernel/ext@^2`）客户端。
+    pub fn ext(&self) -> crate::ext::ExtClient {
+        crate::ext::ExtClient::new(self.clone())
+    }
+
+    /// 登记一个命名异步 Hook 处理器，用于自动响应入站 `zpf-hook-handle` 调用。
+    pub fn register_hook_handler<F, Fut>(&self, name: impl Into<String>, f: F)
+    where
+        F: Fn(crate::ext::HookRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<crate::ext::HookOutcome>> + Send + 'static,
+    {
+        self.inner.hook_dispatcher.register_handler(name, f);
+    }
+
+    /// 注销指定名称的异步 Hook 处理器。
+    pub fn unregister_hook_handler(&self, name: &str) -> bool {
+        self.inner.hook_dispatcher.unregister_handler(name)
+    }
+
+    pub(crate) fn hook_dispatcher(&self) -> &crate::ext::HookDispatcher {
+        &self.inner.hook_dispatcher
+    }
+
+    /// 尝试将入站 `zpf-hook-handle` 调用分发至本上下文已登记的 Hook 处理器；未命中返回 `Ok(None)`。
+    pub async fn try_dispatch_hook(&self, call: &crate::types::Call) -> Result<Option<Reply>> {
+        self.inner.hook_dispatcher.try_dispatch(call).await
     }
 
     /// 登记一种加载器。`kind` 以借用传给内核；`this` 与 `vtable` 在登记有效期间必须保持有效。

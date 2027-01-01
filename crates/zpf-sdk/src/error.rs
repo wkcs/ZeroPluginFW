@@ -109,6 +109,11 @@ impl Error {
         Self::new(ErrorCode::Unavailable, message)
     }
 
+    /// `PermissionDenied`。
+    pub fn permission_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PermissionDenied, message)
+    }
+
     /// `InvalidArgument`。
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidArgument, message)

@@ -368,6 +368,7 @@ impl<P: Plugin> Shared<P> {
             return;
         };
         let (call_id, call, scope) = split_call(parsed);
+        let host_ctx = HostContext::new(self.host.clone(), Bytes::new());
         let guard = CompletionGuard::new(cell.clone());
         self.tasks.spawn(
             &self.host,
@@ -385,6 +386,12 @@ impl<P: Plugin> Shared<P> {
                             bytes::Bytes::new(),
                             crate::types::Codec::Raw,
                         ))
+                    } else if call.method == crate::ext::HOOK_HANDLE_METHOD && call.object_id == 0 {
+                        if let Some(reply) = host_ctx.try_dispatch_hook(&call).await? {
+                            Ok(reply)
+                        } else {
+                            plugin.invoke(call).await
+                        }
                     } else {
                         plugin.invoke(call).await
                     }

@@ -15,6 +15,7 @@ pub mod backend;
 #[cfg(feature = "contract")]
 pub mod contract;
 mod error;
+pub mod ext;
 pub mod guest;
 mod host;
 mod plugin;
@@ -24,6 +25,11 @@ mod types;
 
 pub use async_trait::async_trait;
 pub use error::{Error, ErrorCode, Result};
+pub use ext::{
+    ContributionInfo, Decision, DecisionOutcome, ExtClient, ExtEvent, ExtWatch, FailPolicy,
+    FireContext, HookDispatcher, HookMode, HookOutcome, HookPointSpec, HookRequest, ScopeHandle,
+    SubscriptionInfo, SubscriptionSpec,
+};
 pub use host::HostContext;
 pub use plugin::Plugin;
 pub use stream::{StreamEnd, StreamReceiver, StreamSender};
@@ -36,9 +42,11 @@ pub use zpf_abi as abi;
 /// 常用类型集合，`use zpf_sdk::prelude::*;` 即可。
 pub mod prelude {
     pub use crate::{
-        export_wasm_plugin, Arg, BindMode, Call, Codec, Error, ErrorCode, Frame, Handle,
-        HostContext, InvokeOpts, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result,
-        ServiceRef, StreamEnd, StreamReceiver, StreamSender,
+        export_wasm_plugin, Arg, BindMode, Call, Codec, ContributionInfo, Decision,
+        DecisionOutcome, Error, ErrorCode, ExtClient, ExtEvent, ExtWatch, FailPolicy, FireContext,
+        Frame, Handle, HookMode, HookOutcome, HookPointSpec, HookRequest, HostContext, InvokeOpts,
+        LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ScopeHandle, ServiceRef, StreamEnd,
+        StreamReceiver, StreamSender, SubscriptionInfo, SubscriptionSpec,
     };
 }
 
@@ -125,6 +133,353 @@ mod tests {
         }
         fn stream_cancel(&self, _sid: u64) {}
         fn log(&self, _level: LogLevel, _message: &str) {}
+    }
+
+    #[test]
+    fn wasm_sdk_scope_ext_client_and_hook_dispatch_unit() {
+        use crate::ext::{
+            Decision, DecisionOutcome, ExtEvent, FireContext, HookMode, HookOutcome, HookPointSpec,
+            SubscriptionSpec, HOOK_HANDLE_METHOD,
+        };
+        use crate::guest::instantiate_plugin;
+        use std::collections::VecDeque;
+        use zpf_abi::handle::BORROW_FLAG;
+
+        struct RecordedInvoke {
+            method: String,
+            handles: Vec<u64>,
+            deadline_ms: Option<u64>,
+        }
+
+        struct ExtMockBackend {
+            released: Mutex<Vec<u64>>,
+            unregistered: Mutex<Vec<u64>>,
+            invokes: Mutex<Vec<RecordedInvoke>>,
+            fail_bind: std::sync::atomic::AtomicBool,
+            stream_frames: Mutex<VecDeque<Frame>>,
+        }
+
+        impl ExtMockBackend {
+            fn new(frames: Vec<Frame>) -> Self {
+                Self {
+                    released: Mutex::new(Vec::new()),
+                    unregistered: Mutex::new(Vec::new()),
+                    invokes: Mutex::new(Vec::new()),
+                    fail_bind: std::sync::atomic::AtomicBool::new(false),
+                    stream_frames: Mutex::new(VecDeque::from(frames)),
+                }
+            }
+        }
+
+        impl GuestBackend for ExtMockBackend {
+            fn register(&self, _interface: &str, _attrs: &[(&str, &str)]) -> Result<u64> {
+                Ok(77)
+            }
+            fn register_anonymous(&self, _token: u64) -> Result<u64> {
+                Ok(101)
+            }
+            fn unregister(&self, h: u64) -> Result<()> {
+                self.unregistered.lock().unwrap().push(h);
+                Ok(())
+            }
+            fn lookup_one(&self, interface_req: &str, _selector: Option<&str>) -> Result<u64> {
+                match interface_req {
+                    "zpf.kernel/scope@^2" => Ok(10),
+                    "zpf.kernel/ext@^2" => Ok(20),
+                    _ => Err(Error::not_found(interface_req)),
+                }
+            }
+            fn lookup_all(
+                &self,
+                _interface_req: &str,
+                _selector: Option<&str>,
+            ) -> Result<Vec<u64>> {
+                Ok(vec![])
+            }
+            fn release(&self, h: u64) {
+                self.released.lock().unwrap().push(h);
+            }
+            fn invoke(
+                &self,
+                target: u64,
+                _call_id: u64,
+                method: &str,
+                _payload: &[u8],
+                _codec: Codec,
+                handles: &[u64],
+                meta: Option<&WireOutMeta>,
+            ) -> Result<WireReply> {
+                self.invokes.lock().unwrap().push(RecordedInvoke {
+                    method: method.to_string(),
+                    handles: handles.to_vec(),
+                    deadline_ms: meta.and_then(|m| m.deadline_ms),
+                });
+                let ok_unit = vec![0xa1, 0x62, b'o', b'k', 0xf6];
+                let slot_0 = vec![0xd9, 0x9c, 0xa5, 0x00];
+                match method {
+                    "root" => Ok(WireReply {
+                        payload: Bytes::from(slot_0),
+                        codec: Codec::Cbor,
+                        handles: vec![301],
+                    }),
+                    "scope.child" => Ok(WireReply {
+                        payload: Bytes::from(slot_0),
+                        codec: Codec::Cbor,
+                        handles: vec![302],
+                    }),
+                    "scope.id" => Ok(WireReply {
+                        payload: Bytes::from(vec![if target == 301 { 1 } else { 2 }]),
+                        codec: Codec::Cbor,
+                        handles: vec![],
+                    }),
+                    "scope.label" => {
+                        let s = if target == 301 { "root-s" } else { "child-s" };
+                        let mut b = vec![0x60 | s.len() as u8];
+                        b.extend_from_slice(s.as_bytes());
+                        Ok(WireReply {
+                            payload: Bytes::from(b),
+                            codec: Codec::Cbor,
+                            handles: vec![],
+                        })
+                    }
+                    "scope.bind-registration" => {
+                        if self.fail_bind.load(Ordering::SeqCst) {
+                            let mut out = vec![0xa1, 0x63, b'e', b'r', b'r', 0xa4];
+                            out.extend_from_slice(&[0x64, b'c', b'o', b'd', b'e', 1]);
+                            out.extend_from_slice(&[
+                                0x67, b'd', b'e', b't', b'a', b'i', b'l', b's', 0xf6,
+                            ]);
+                            out.extend_from_slice(&[
+                                0x67, b'm', b'e', b's', b's', b'a', b'g', b'e', 0x63, b'b', b'a',
+                                b'd',
+                            ]);
+                            out.extend_from_slice(&[
+                                0x69, b'r', b'e', b't', b'r', b'y', b'a', b'b', b'l', b'e', 0xf4,
+                            ]);
+                            Ok(WireReply {
+                                payload: Bytes::from(out),
+                                codec: Codec::Cbor,
+                                handles: vec![],
+                            })
+                        } else {
+                            Ok(WireReply {
+                                payload: Bytes::from(ok_unit),
+                                codec: Codec::Cbor,
+                                handles: vec![],
+                            })
+                        }
+                    }
+                    "declare-point" | "unsubscribe" | "declare-extension-point" | "withdraw" => {
+                        Ok(WireReply {
+                            payload: Bytes::from(ok_unit),
+                            codec: Codec::Cbor,
+                            handles: vec![],
+                        })
+                    }
+                    "subscribe" => Ok(WireReply {
+                        payload: Bytes::from(vec![0xa1, 0x62, b'o', b'k', 12]),
+                        codec: Codec::Cbor,
+                        handles: vec![],
+                    }),
+                    "contribute" => Ok(WireReply {
+                        payload: Bytes::from(vec![0xa1, 0x62, b'o', b'k', 18]),
+                        codec: Codec::Cbor,
+                        handles: vec![],
+                    }),
+                    "fire" => Ok(WireReply {
+                        payload: crate::ext::encode_hook_outcome_result(&Ok(HookOutcome::allow())),
+                        codec: Codec::Cbor,
+                        handles: vec![],
+                    }),
+                    "list-points" | "list-subscriptions" | "list-contributions" => Ok(WireReply {
+                        payload: Bytes::from_static(&[0x80]),
+                        codec: Codec::Cbor,
+                        handles: vec![],
+                    }),
+                    other => Err(Error::invalid_argument(other)),
+                }
+            }
+            fn cancel(&self, _call_id: u64) {}
+            fn stream_open(
+                &self,
+                _target: u64,
+                _call_id: u64,
+                _method: &str,
+                _payload: &[u8],
+                _codec: Codec,
+                _meta: Option<&WireOutMeta>,
+            ) -> Result<u64> {
+                Ok(5)
+            }
+            fn stream_read(&self, _sid: u64) -> Result<Frame> {
+                Ok(self
+                    .stream_frames
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Frame::End))
+            }
+            fn stream_write(&self, _sid: u64, _frame: &Frame) -> Result<()> {
+                Ok(())
+            }
+            fn stream_cancel(&self, _sid: u64) {}
+            fn log(&self, _level: LogLevel, _message: &str) {}
+        }
+
+        struct HookTestPlugin;
+
+        #[async_trait]
+        impl Plugin for HookTestPlugin {
+            async fn init(ctx: &HostContext) -> Result<Self> {
+                ctx.register_hook_handler("wasm-guard", |req| async move {
+                    assert_eq!(req.point, "tool.before");
+                    Ok(HookOutcome::deny("blocked-in-wasm"))
+                });
+                Ok(Self)
+            }
+
+            async fn invoke(&self, call: Call) -> Result<Reply> {
+                Ok(Reply::new(format!("fallback:{}", call.method), Codec::Raw))
+            }
+        }
+
+        let ev_bytes = crate::ext::encode_ext_event(&ExtEvent::Unsubscribed(12));
+        let mock = Arc::new(ExtMockBackend::new(vec![
+            Frame::Data(Bytes::from(ev_bytes)),
+            Frame::End,
+        ]));
+        let ctx = HostContext::with_backend(mock.clone(), "demo.wasm.ext", Bytes::new());
+
+        runtime::block_on(async {
+            let root = ctx.scope_root(Some("root-s")).await.unwrap();
+            assert_eq!(root.id().await.unwrap(), 1);
+            assert_eq!(root.label().await.unwrap(), "root-s");
+
+            let child = root.child("child-s").await.unwrap();
+            assert_eq!(child.id().await.unwrap(), 2);
+            assert_eq!(child.label().await.unwrap(), "child-s");
+
+            let reg_id = ctx
+                .register_scoped(&child, "demo.svc/api@1.0.0", &[])
+                .await
+                .unwrap();
+            assert_eq!(reg_id, 77);
+            assert!(mock.unregistered.lock().unwrap().is_empty());
+
+            // 绑定失败自动回滚 unregister
+            mock.fail_bind.store(true, Ordering::SeqCst);
+            let bind_err = ctx
+                .register_scoped(&child, "demo.svc/fail@1.0.0", &[])
+                .await
+                .unwrap_err();
+            assert_eq!(bind_err.code, ErrorCode::NotFound);
+            assert_eq!(mock.unregistered.lock().unwrap().as_slice(), &[77]);
+            mock.fail_bind.store(false, Ordering::SeqCst);
+
+            let ext = ctx.ext();
+            ext.declare_point(
+                &HookPointSpec::new("tool.before", HookMode::Gate),
+                Some(&child),
+            )
+            .await
+            .unwrap();
+            let sub_id = ext
+                .subscribe(
+                    &SubscriptionSpec::new("tool.before", "wasm-guard"),
+                    Some(&child),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sub_id, 12);
+            let out = ext
+                .fire("tool.before", b"in", &FireContext::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                out.decision,
+                Some(DecisionOutcome {
+                    kind: Decision::Allow,
+                    reason: None
+                })
+            );
+            ext.declare_extension_point("ext.x", None, "doc", Some(&child))
+                .await
+                .unwrap();
+            assert_eq!(ext.contribute("ext.x", b"d", None).await.unwrap(), 18);
+            assert!(ext.list_points(None).await.unwrap().is_empty());
+            assert!(ext
+                .list_subscriptions("tool.before")
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(ext.list_contributions("ext.x").await.unwrap().is_empty());
+            ext.unsubscribe(12).await.unwrap();
+            ext.withdraw(18).await.unwrap();
+
+            let mut watch = ext.watch(None).await.unwrap();
+            assert_eq!(
+                watch.next().await.unwrap(),
+                Some(ExtEvent::Unsubscribed(12))
+            );
+            assert_eq!(watch.next().await.unwrap(), None);
+
+            drop(child);
+            drop(root);
+        });
+
+        // 核验 borrow 句柄传递与 Drop 释放
+        let invokes = mock.invokes.lock().unwrap();
+        let sub_inv = invokes.iter().find(|i| i.method == "subscribe").unwrap();
+        assert_eq!(sub_inv.handles, vec![302 | BORROW_FLAG]);
+        let fire_inv = invokes.iter().find(|i| i.method == "fire").unwrap();
+        assert_eq!(fire_inv.deadline_ms, Some(zpf_abi::DEADLINE_NONE));
+        let released = mock.released.lock().unwrap();
+        assert!(released.contains(&301) && released.contains(&302));
+
+        // 核验 guest::PluginBox::invoke 优先拦截 zpf-hook-handle，未命中则回落 Plugin::invoke
+        let erased = instantiate_plugin::<HookTestPlugin>(&ctx).unwrap();
+        let hit_args = crate::ext::encode_hook_handle_args(
+            "tool.before",
+            "wasm-guard",
+            b"payload",
+            &FireContext::default(),
+        );
+        let hit_reply = erased
+            .invoke(Call {
+                method: HOOK_HANDLE_METHOD.into(),
+                payload: Bytes::from(hit_args),
+                codec: Codec::Cbor,
+                meta: Metadata::default(),
+                handles: vec![],
+                object_id: 0,
+            })
+            .unwrap();
+        let decoded = crate::ext::decode_hook_outcome_result(&hit_reply.payload).unwrap();
+        assert_eq!(
+            decoded.decision,
+            Some(DecisionOutcome {
+                kind: Decision::Deny,
+                reason: Some("blocked-in-wasm".into()),
+            })
+        );
+
+        let miss_args = crate::ext::encode_hook_handle_args(
+            "tool.before",
+            "other-handler",
+            b"payload",
+            &FireContext::default(),
+        );
+        let miss_reply = erased
+            .invoke(Call {
+                method: HOOK_HANDLE_METHOD.into(),
+                payload: Bytes::from(miss_args),
+                codec: Codec::Cbor,
+                meta: Metadata::default(),
+                handles: vec![],
+                object_id: 0,
+            })
+            .unwrap();
+        assert_eq!(miss_reply.payload.as_ref(), b"fallback:zpf-hook-handle");
     }
 
     #[test]

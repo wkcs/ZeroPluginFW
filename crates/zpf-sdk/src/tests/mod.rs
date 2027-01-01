@@ -10,6 +10,7 @@ mod contract;
 mod contract_handles;
 #[cfg(feature = "contract")]
 mod contract_streams;
+mod ext;
 mod handles;
 mod host_api;
 mod lifecycle;

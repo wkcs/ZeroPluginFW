@@ -49,6 +49,7 @@ mod completion;
 pub mod contract;
 pub mod entry;
 mod error;
+pub mod ext;
 mod host;
 pub mod live;
 mod plugin;
@@ -61,6 +62,11 @@ mod tests;
 
 pub use entry::{entry_v1, static_plugin};
 pub use error::{Error, ErrorCode, Result};
+pub use ext::{
+    ContributionInfo, Decision, DecisionOutcome, ExtClient, ExtEvent, ExtWatch, FailPolicy,
+    FireContext, HookDispatcher, HookMode, HookOutcome, HookPointSpec, HookRequest, ScopeHandle,
+    SubscriptionInfo, SubscriptionSpec,
+};
 pub use host::HostContext;
 pub use live::{CapabilityEvent, CapabilityInfo, LiveMember, LiveServiceSet, LiveServiceWatch};
 pub use plugin::Plugin;
@@ -84,9 +90,11 @@ pub use async_trait::async_trait;
 pub mod prelude {
     pub use crate::{
         entry_v1, static_plugin, Arg, BindMode, Call, CapabilityEvent, CapabilityInfo, Codec,
-        Error, ErrorCode, Frame, Handle, HostContext, InvokeOpts, LiveMember, LiveServiceSet,
-        LiveServiceWatch, LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ServiceRef,
-        StaticPlugin, StreamEnd, StreamReceiver, StreamSender,
+        ContributionInfo, Decision, DecisionOutcome, Error, ErrorCode, ExtClient, ExtEvent,
+        ExtWatch, FailPolicy, FireContext, Frame, Handle, HookMode, HookOutcome, HookPointSpec,
+        HookRequest, HostContext, InvokeOpts, LiveMember, LiveServiceSet, LiveServiceWatch,
+        LogLevel, Metadata, OriginEntry, Plugin, Reply, Result, ScopeHandle, ServiceRef,
+        StaticPlugin, StreamEnd, StreamReceiver, StreamSender, SubscriptionInfo, SubscriptionSpec,
     };
     pub use zpf_sdk_macros::zpf_plugin;
 }

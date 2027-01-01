@@ -109,7 +109,436 @@ const KERNEL_ERROR_DESC = {
     { wit: "retryable", js: "retryable", ty: { k: "bool" }, optional: false },
   ],
 };
+const KV_PAIR_DESC = {
+  k: "record",
+  fields: [
+    { wit: "key", js: "key", ty: { k: "string" }, optional: false },
+    { wit: "value", js: "value", ty: { k: "string" }, optional: false },
+  ],
+};
+const KV_LIST_DESC = { k: "list", elem: KV_PAIR_DESC };
+const UNIT_RESULT_DESC = { k: "result", ok: null, err: KERNEL_ERROR_DESC };
 const U64_RESULT_DESC = { k: "result", ok: { k: "u64" }, err: KERNEL_ERROR_DESC };
+
+// zpf:kernel/scope@2.0.0 与 zpf:kernel/ext@2.0.0 线协议 CBOR 描述符
+const SCOPE_INTERFACE_REQ = "zpf.kernel/scope@^2";
+const EXT_INTERFACE_REQ = "zpf.kernel/ext@^2";
+const HOOK_HANDLE_METHOD = "zpf-hook-handle";
+
+const OWN_SCOPE_DESC = {
+  k: "own",
+  resource: "scope",
+  wrap: (ctx, handle) => new KernelScope(ctx, handle),
+};
+const BORROW_SCOPE_DESC = {
+  k: "borrow",
+  resource: "scope",
+  wrap: () => null,
+};
+const OPT_BORROW_SCOPE_DESC = { k: "option", inner: BORROW_SCOPE_DESC };
+
+const SCOPE_ROOT_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "label", js: "label", ty: { k: "option", inner: { k: "string" } }, optional: true },
+  ],
+};
+const SCOPE_CHILD_ARGS_DESC = {
+  k: "record",
+  fields: [{ wit: "label", js: "label", ty: { k: "string" }, optional: false }],
+};
+const SCOPE_BIND_REG_ARGS_DESC = {
+  k: "record",
+  fields: [{ wit: "registration", js: "registration", ty: { k: "u64" }, optional: false }],
+};
+
+const HOOK_MODE_DESC = {
+  k: "enum",
+  open: false,
+  cases: ["observe", "transform", "gate", "collect"],
+};
+const FAIL_POLICY_DESC = {
+  k: "enum",
+  open: false,
+  cases: ["open", "closed"],
+};
+const DECISION_DESC = {
+  k: "enum",
+  open: false,
+  cases: ["allow", "ask", "defer", "deny"],
+};
+const HOOK_POINT_DESC = {
+  k: "record",
+  fields: [
+    { wit: "id", js: "id", ty: { k: "string" }, optional: false },
+    { wit: "mode", js: "mode", ty: HOOK_MODE_DESC, optional: false },
+    { wit: "payload-type", js: "payloadType", ty: { k: "string" }, optional: false },
+    { wit: "matcher-field", js: "matcherField", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    { wit: "timeout-ms", js: "timeoutMs", ty: { k: "option", inner: { k: "u64" } }, optional: true },
+    { wit: "fail", js: "fail", ty: FAIL_POLICY_DESC, optional: false },
+    { wit: "aliases", js: "aliases", ty: { k: "list", elem: { k: "string" } }, optional: false },
+    { wit: "doc", js: "doc", ty: { k: "string" }, optional: false },
+  ],
+};
+const SUBSCRIPTION_DESC = {
+  k: "record",
+  fields: [
+    { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+    { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+    { wit: "matcher", js: "matcher", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    { wit: "filter", js: "filter", ty: KV_LIST_DESC, optional: false },
+    { wit: "priority", js: "priority", ty: { k: "s32" }, optional: false },
+    { wit: "timeout-ms", js: "timeoutMs", ty: { k: "option", inner: { k: "u64" } }, optional: true },
+  ],
+};
+const SUBSCRIPTION_INFO_DESC = {
+  k: "record",
+  fields: [
+    { wit: "id", js: "id", ty: { k: "u64" }, optional: false },
+    { wit: "subscriber", js: "subscriber", ty: { k: "string" }, optional: false },
+    { wit: "sub", js: "sub", ty: SUBSCRIPTION_DESC, optional: false },
+    { wit: "dormant", js: "dormant", ty: { k: "bool" }, optional: false },
+  ],
+};
+const CONTRIBUTION_INFO_DESC = {
+  k: "record",
+  fields: [
+    { wit: "id", js: "id", ty: { k: "u64" }, optional: false },
+    { wit: "owner", js: "owner", ty: { k: "string" }, optional: false },
+    { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+    { wit: "descriptor", js: "descriptor", ty: { k: "bytes" }, optional: false },
+  ],
+};
+const FIRE_CONTEXT_DESC = {
+  k: "record",
+  fields: [
+    { wit: "attrs", js: "attrs", ty: KV_LIST_DESC, optional: false },
+    { wit: "await-observers", js: "awaitObservers", ty: { k: "bool" }, optional: false },
+  ],
+};
+const DECISION_OUTCOME_DESC = {
+  k: "record",
+  fields: [
+    { wit: "kind", js: "kind", ty: DECISION_DESC, optional: false },
+    { wit: "reason", js: "reason", ty: { k: "option", inner: { k: "string" } }, optional: true },
+  ],
+};
+const HOOK_OUTCOME_DESC = {
+  k: "record",
+  fields: [
+    { wit: "decision", js: "decision", ty: { k: "option", inner: DECISION_OUTCOME_DESC }, optional: true },
+    { wit: "replace", js: "replace", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+    { wit: "patch", js: "patch", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    { wit: "updated-input", js: "updatedInput", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+    { wit: "context", js: "context", ty: { k: "list", elem: { k: "bytes" } }, optional: false },
+    { wit: "halt", js: "halt", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    { wit: "message", js: "message", ty: { k: "option", inner: { k: "string" } }, optional: true },
+  ],
+};
+const HOOK_OUTCOME_RESULT_DESC = {
+  k: "result",
+  ok: HOOK_OUTCOME_DESC,
+  err: KERNEL_ERROR_DESC,
+};
+const EXT_EVENT_DESC = {
+  k: "variant",
+  open: true,
+  cases: [
+    { wit: "point-declared", js: "pointDeclared", ty: HOOK_POINT_DESC },
+    { wit: "point-removed", js: "pointRemoved", ty: { k: "string" } },
+    { wit: "subscribed", js: "subscribed", ty: { k: "tuple", items: [{ k: "u64" }, { k: "string" }] } },
+    { wit: "unsubscribed", js: "unsubscribed", ty: { k: "u64" } },
+    { wit: "contributed", js: "contributed", ty: { k: "tuple", items: [{ k: "u64" }, { k: "string" }] } },
+    { wit: "withdrawn", js: "withdrawn", ty: { k: "u64" } },
+  ],
+};
+const DECLARE_POINT_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "p", js: "p", ty: HOOK_POINT_DESC, optional: false },
+    { wit: "s", js: "s", ty: OPT_BORROW_SCOPE_DESC, optional: true },
+  ],
+};
+const SUBSCRIBE_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "sub", js: "sub", ty: SUBSCRIPTION_DESC, optional: false },
+    { wit: "s", js: "s", ty: OPT_BORROW_SCOPE_DESC, optional: true },
+  ],
+};
+const ID_ARGS_DESC = {
+  k: "record",
+  fields: [{ wit: "id", js: "id", ty: { k: "u64" }, optional: false }],
+};
+const FIRE_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+    { wit: "payload", js: "payload", ty: { k: "bytes" }, optional: false },
+    { wit: "ctx", js: "ctx", ty: FIRE_CONTEXT_DESC, optional: false },
+  ],
+};
+const DECLARE_EXT_POINT_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "id", js: "id", ty: { k: "string" }, optional: false },
+    { wit: "schema", js: "schema", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    { wit: "doc", js: "doc", ty: { k: "string" }, optional: false },
+    { wit: "s", js: "s", ty: OPT_BORROW_SCOPE_DESC, optional: true },
+  ],
+};
+const CONTRIBUTE_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+    { wit: "descriptor", js: "descriptor", ty: { k: "bytes" }, optional: false },
+    { wit: "s", js: "s", ty: OPT_BORROW_SCOPE_DESC, optional: true },
+  ],
+};
+const OPT_PREFIX_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "prefix", js: "prefix", ty: { k: "option", inner: { k: "string" } }, optional: true },
+  ],
+};
+const POINT_ARGS_DESC = {
+  k: "record",
+  fields: [{ wit: "point", js: "point", ty: { k: "string" }, optional: false }],
+};
+const HOOK_HANDLE_ARGS_DESC = {
+  k: "record",
+  fields: [
+    { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+    { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+    { wit: "payload", js: "payload", ty: { k: "bytes" }, optional: false },
+    { wit: "ctx", js: "ctx", ty: FIRE_CONTEXT_DESC, optional: false },
+  ],
+};
+const HOOK_POINT_LIST_DESC = { k: "list", elem: HOOK_POINT_DESC };
+const SUBSCRIPTION_INFO_LIST_DESC = { k: "list", elem: SUBSCRIPTION_INFO_DESC };
+const CONTRIBUTION_INFO_LIST_DESC = { k: "list", elem: CONTRIBUTION_INFO_DESC };
+
+const TEXT_ENCODER = new TextEncoder();
+
+function kernelErrorToZpfError(errObj, fallbackMsg) {
+  const obj = errObj && typeof errObj === "object" ? errObj : {};
+  return new ZpfError(Number(obj.code ?? ErrorCode.INTERNAL), String(obj.message ?? fallbackMsg), {
+    retryable: Boolean(obj.retryable),
+    details: obj.details instanceof Uint8Array ? obj.details : null,
+  });
+}
+
+function unwrapUnitResult(bytes, fallbackMsg) {
+  const res = decodeCborValue(UNIT_RESULT_DESC, bytes);
+  if (res.tag === "ok") return;
+  throw kernelErrorToZpfError(res.val, fallbackMsg);
+}
+
+function unwrapU64Result(bytes, fallbackMsg) {
+  const res = decodeCborValue(U64_RESULT_DESC, bytes);
+  if (res.tag === "ok") return BigInt(res.val);
+  throw kernelErrorToZpfError(res.val, fallbackMsg);
+}
+
+function toKvPairs(input) {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.map((item) => {
+      if (Array.isArray(item) && item.length >= 2) {
+        return { key: String(item[0]), value: String(item[1]) };
+      }
+      if (item && typeof item === "object" && "key" in item && "value" in item) {
+        return { key: String(item.key), value: String(item.value) };
+      }
+      throw new TypeError("键值对列表元素必须是 [key, value] 或 { key, value }");
+    });
+  }
+  if (typeof input === "object") {
+    return Object.entries(input).map(([k, v]) => ({ key: String(k), value: String(v) }));
+  }
+  throw new TypeError("键值对参数必须是对象或数组");
+}
+
+function toBytesArg(val, fieldName) {
+  if (val === null || val === undefined) {
+    return new Uint8Array(0);
+  }
+  if (val instanceof Uint8Array) {
+    return val;
+  }
+  if (ArrayBuffer.isView(val)) {
+    return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+  }
+  if (typeof val === "string") {
+    return TEXT_ENCODER.encode(val);
+  }
+  throw new TypeError(`${fieldName} 必须是 Uint8Array 或字符串`);
+}
+
+function normalizeOptionalU64(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number" && Number.isInteger(val) && val >= 0) return BigInt(val);
+  throw new TypeError("超时时间必须是非负整数或 null");
+}
+
+function normalizeHookOutcome(raw) {
+  if (raw === null || raw === undefined) {
+    return {
+      decision: null,
+      replace: null,
+      patch: null,
+      updatedInput: null,
+      context: [],
+      halt: null,
+      message: null,
+    };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw ZpfError.invalidArgument("Hook 处理器返回值必须是对象或空");
+  }
+  let decision = null;
+  if (raw.decision !== null && raw.decision !== undefined) {
+    decision = {
+      kind: String(raw.decision.kind),
+      reason: raw.decision.reason !== undefined && raw.decision.reason !== null ? String(raw.decision.reason) : null,
+    };
+  }
+  const replaceRaw = raw.replace;
+  const updatedRaw = raw.updatedInput ?? raw.updated_input;
+  const contextRaw = raw.context ?? [];
+  if (!Array.isArray(contextRaw)) {
+    throw ZpfError.invalidArgument("HookOutcome.context 必须是字节数组列表");
+  }
+  return {
+    decision,
+    replace: replaceRaw !== null && replaceRaw !== undefined ? toBytesArg(replaceRaw, "HookOutcome.replace") : null,
+    patch: raw.patch !== null && raw.patch !== undefined ? String(raw.patch) : null,
+    updatedInput:
+      updatedRaw !== null && updatedRaw !== undefined
+        ? toBytesArg(updatedRaw, "HookOutcome.updatedInput")
+        : null,
+    context: contextRaw.map((c, idx) => toBytesArg(c, `HookOutcome.context[${idx}]`)),
+    halt: raw.halt !== null && raw.halt !== undefined ? String(raw.halt) : null,
+    message: raw.message !== null && raw.message !== undefined ? String(raw.message) : null,
+  };
+}
+
+function encodeWithOptionalScope(desc, argsObj, scope) {
+  const wireHandles = [];
+  const handleSink = (val, isBorrow, _resource, path) => {
+    if (!isBorrow) {
+      throw ZpfError.invalidArgument(`${path}: 作用域参数仅允许借用传递`);
+    }
+    const handle = val instanceof KernelScope ? val._requireHandle() : val instanceof Handle ? val : null;
+    if (!handle) {
+      throw new TypeError(`${path}: scope 参数必须是有效的 KernelScope 实例`);
+    }
+    const idx = wireHandles.length;
+    wireHandles.push(handle.id | BORROW_FLAG);
+    return idx;
+  };
+  const payload = encodeCborValue(desc, { ...argsObj, s: scope ?? null }, handleSink);
+  return { payload, wireHandles };
+}
+
+function decodeScopeFromReply(ctx, reply) {
+  return decodeCborValue(OWN_SCOPE_DESC, reply.payload, (idx, wrap, path) => {
+    if (idx < 0 || idx >= reply.handles.length) {
+      throw ZpfError.internal(`${path}: 作用域句柄下标 ${idx} 超出应答句柄数量 ${reply.handles.length}`);
+    }
+    return wrap(ctx, reply.handles[idx]);
+  });
+}
+
+/**
+ * 内核层级效应作用域（对应 `zpf:kernel/scope@2.0.0.scope`）。
+ * 调用 `dispose()` 释放底层句柄触发内核 `$release`，按 LIFO 递归回收本作用域及全部子作用域资源。
+ */
+export class KernelScope {
+  constructor(ctx, handle) {
+    this.#ctx = ctx;
+    this.#handle = handle;
+    this.#disposed = false;
+  }
+  #ctx;
+  #handle;
+  #disposed;
+
+  _requireHandle() {
+    if (this.#disposed || !this.#handle) {
+      throw ZpfError.unavailable("KernelScope 已被释放");
+    }
+    return this.#handle;
+  }
+
+  handle() {
+    return this.#disposed ? null : this.#handle;
+  }
+
+  service() {
+    return this._requireHandle().service();
+  }
+
+  /** 在当前作用域下创建一个嵌套子作用域。 */
+  async child(label) {
+    const h = this._requireHandle();
+    const rep = await this.#ctx.invoke(
+      h.service(),
+      "scope.child",
+      encodeCborValue(SCOPE_CHILD_ARGS_DESC, { label: String(label) }),
+      Codec.CBOR,
+    );
+    return decodeScopeFromReply(this.#ctx, rep);
+  }
+
+  /** 查询当前作用域全局唯一 ID。 */
+  async id() {
+    const h = this._requireHandle();
+    const rep = await this.#ctx.invoke(
+      h.service(),
+      "scope.id",
+      encodeCborValue(EMPTY_REC_DESC, {}),
+      Codec.CBOR,
+    );
+    return BigInt(decodeCborValue({ k: "u64" }, rep.payload));
+  }
+
+  /** 查询当前作用域标签。 */
+  async label() {
+    const h = this._requireHandle();
+    const rep = await this.#ctx.invoke(
+      h.service(),
+      "scope.label",
+      encodeCborValue(EMPTY_REC_DESC, {}),
+      Codec.CBOR,
+    );
+    return decodeCborValue({ k: "string" }, rep.payload);
+  }
+
+  /** 将本实例已注册的能力编号绑定到当前作用域，作用域释放时自动 unregister。 */
+  async bindRegistration(regId) {
+    const h = this._requireHandle();
+    const rep = await this.#ctx.invoke(
+      h.service(),
+      "scope.bind-registration",
+      encodeCborValue(SCOPE_BIND_REG_ARGS_DESC, { registration: BigInt(regId) }),
+      Codec.CBOR,
+    );
+    unwrapUnitResult(rep.payload, "scope.bind-registration 失败");
+  }
+
+  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树。 */
+  async dispose() {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    const h = this.#handle;
+    this.#handle = null;
+    if (h) {
+      await h.release();
+    }
+  }
+}
 const LOOKUP_ARGS_DESC = {
   k: "record",
   fields: [
@@ -319,9 +748,8 @@ export class HostContext {
     this.#objectTable = new ObjectTable();
     this.#boundServers = [];
     this.#scope = new EffectScope();
-    this.#contributions = new Map();
-    this.#hooks = new Map();
-    this.#listeners = new Map();
+    this.#hookHandlers = new Map();
+    this.#nextHookSeq = 0;
   }
   #conn;
   #pluginId;
@@ -329,9 +757,8 @@ export class HostContext {
   #objectTable;
   #boundServers;
   #scope;
-  #contributions;
-  #hooks;
-  #listeners;
+  #hookHandlers;
+  #nextHookSeq;
 
   _setConfig(bytes) {
     this.#config = bytes;
@@ -681,130 +1108,431 @@ export class HostContext {
   }
 
   /**
-   * 向指定扩展点注册贡献条目，并在作用域销毁或提前取消时自动注销。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   * @param {string} point
-   * @param {Record<string, unknown>} descriptor
-   * @param {(...args: any[]) => unknown} handler
-   * @returns {() => void}
+   * 通过内置 `zpf.kernel/scope@^2` 在本插件根作用域下创建层级效应作用域。
+   * @param {string | null} [label]
+   * @returns {Promise<KernelScope>}
    */
-  contribute(point, descriptor, handler) {
-    if (typeof handler !== "function") {
-      throw new TypeError("HostContext.contribute 需要传入处理函数");
+  async createScope(label = null) {
+    const scopeSvc = await this.lookupOne(SCOPE_INTERFACE_REQ, "", "rebindable");
+    try {
+      const rep = await this.invoke(
+        scopeSvc,
+        "root",
+        encodeCborValue(SCOPE_ROOT_ARGS_DESC, {
+          label: label !== undefined && label !== null ? String(label) : null,
+        }),
+        Codec.CBOR,
+      );
+      return decodeScopeFromReply(this, rep);
+    } finally {
+      await this.releaseQuietly(scopeSvc.id);
     }
-    const entry = { point, descriptor, handler };
-    const list = this.#contributions.get(point) ?? [];
-    list.push(entry);
-    this.#contributions.set(point, list);
-    return this.effect(() => {
-      const cur = this.#contributions.get(point);
-      if (!cur) return;
-      const idx = cur.indexOf(entry);
-      if (idx >= 0) cur.splice(idx, 1);
-      if (cur.length === 0) this.#contributions.delete(point);
-    });
   }
 
   /**
-   * 查询指定扩展点当前已注册的贡献条目快照。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   * @param {string} point
+   * 注册能力并将其绑定到指定 KernelScope；若绑定失败则立即自动 unregister 回滚。
+   * @param {KernelScope} scope
+   * @param {string | any} interfaceOrBound
+   * @param {Record<string, string> | Array<[string, string]>} [attributes]
+   * @returns {Promise<bigint>}
    */
-  listContributions(point) {
-    return [...(this.#contributions.get(point) ?? [])];
+  async registerScoped(scope, interfaceOrBound, attributes = {}) {
+    if (!(scope instanceof KernelScope)) {
+      throw new TypeError("registerScoped 第一个参数必须是 KernelScope 实例");
+    }
+    const prevServerCount = this.#boundServers.length;
+    const regId = await this.register(interfaceOrBound, attributes);
+    try {
+      await scope.bindRegistration(regId);
+      return regId;
+    } catch (err) {
+      if (this.#boundServers.length > prevServerCount) {
+        this.#boundServers.length = prevServerCount;
+      }
+      await this.unregister(regId).catch(() => {});
+      throw err;
+    }
+  }
+
+  async #invokeExt(method, payload, opts = {}, wireHandles = []) {
+    const extSvc = await this.lookupOne(EXT_INTERFACE_REQ, "", "rebindable");
+    try {
+      return await this.invokeRaw(extSvc, method, payload, Codec.CBOR, opts, wireHandles);
+    } finally {
+      await this.releaseQuietly(extSvc.id);
+    }
   }
 
   /**
-   * 向指定流水线钩子点注册拦截处理器（按 priority 升序执行，默认 100）。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   * @template T
-   * @param {string} point
-   * @param {{ priority?: number } | ((payload: T) => T | Promise<T>)} opts
-   * @param {(payload: T) => T | Promise<T>} [handler]
+   * 向内核 `zpf.kernel/ext@^2` 声明一个 Hook 点。
+   */
+  async declareHookPoint(spec, opts = {}) {
+    if (!spec || typeof spec !== "object" || typeof spec.id !== "string" || spec.id.length === 0) {
+      throw new TypeError("declareHookPoint 需要包含有效 id 的 HookPointSpec 对象");
+    }
+    const scope = opts?.scope ?? spec.scope ?? null;
+    const pointRecord = {
+      id: spec.id,
+      mode: String(spec.mode ?? "observe"),
+      payloadType: String(spec.payloadType ?? spec.payload_type ?? ""),
+      matcherField:
+        spec.matcherField !== undefined
+          ? spec.matcherField
+          : spec.matcher_field !== undefined
+            ? spec.matcher_field
+            : null,
+      timeoutMs: normalizeOptionalU64(spec.timeoutMs ?? spec.timeout_ms ?? null),
+      fail: String(spec.fail ?? "open"),
+      aliases: Array.isArray(spec.aliases) ? spec.aliases.map(String) : [],
+      doc: String(spec.doc ?? ""),
+    };
+    const { payload, wireHandles } = encodeWithOptionalScope(
+      DECLARE_POINT_ARGS_DESC,
+      { p: pointRecord },
+      scope,
+    );
+    const rep = await this.#invokeExt("declare-point", payload, {}, wireHandles);
+    unwrapUnitResult(rep.payload, "declare-point 失败");
+  }
+
+  /**
+   * 登记一个命名异步 Hook 处理器（供清单 `[[hooks]]` 静态声明绑定或显式 subscribe 使用）。
+   * 返回幂等注销函数。
+   * @param {string} name
+   * @param {(req: any) => any | Promise<any>} handler
    * @returns {() => void}
    */
-  hook(point, opts, handler) {
-    const fn = typeof opts === "function" ? opts : handler;
+  registerHookHandler(name, handler) {
+    if (typeof name !== "string" || name.length === 0) {
+      throw new TypeError("registerHookHandler 需要非空处理器名称");
+    }
+    if (typeof handler !== "function") {
+      throw new TypeError("registerHookHandler 需要传入处理函数");
+    }
+    this.#hookHandlers.set(name, handler);
+    return () => {
+      if (this.#hookHandlers.get(name) === handler) {
+        this.#hookHandlers.delete(name);
+      }
+    };
+  }
+
+  /**
+   * 登记 JS 异步回调并向内核 `zpf.kernel/ext@^2` 订阅指定 Hook 点。
+   * 返回幂等异步取消函数（含只读 `.id` 属性），并自动纳入插件根 EffectScope 以便 stop 时自动退订。
+   */
+  async hook(point, optsOrHandler, maybeHandler) {
+    const isTwoArg = typeof optsOrHandler === "function";
+    const opts = isTwoArg ? {} : optsOrHandler && typeof optsOrHandler === "object" ? optsOrHandler : {};
+    const fn = isTwoArg ? optsOrHandler : maybeHandler;
+    if (typeof point !== "string" || point.length === 0) {
+      throw new TypeError("HostContext.hook 需要非空 Hook 点名称");
+    }
     if (typeof fn !== "function") {
       throw new TypeError("HostContext.hook 需要传入处理函数");
     }
-    const raw =
-      typeof opts === "object" && opts !== null && opts.priority !== undefined
-        ? Number(opts.priority)
-        : 100;
-    const priority = Number.isFinite(raw) ? raw : 100;
-    const entry = { priority, fn };
-    const list = this.#hooks.get(point) ?? [];
-    list.push(entry);
-    list.sort((a, b) => a.priority - b.priority);
-    this.#hooks.set(point, list);
-    return this.effect(() => {
-      const cur = this.#hooks.get(point);
-      if (!cur) return;
-      const idx = cur.indexOf(entry);
-      if (idx >= 0) cur.splice(idx, 1);
-      if (cur.length === 0) this.#hooks.delete(point);
-    });
-  }
 
-  /**
-   * 按优先级顺序串行执行指定钩子点的瀑布流转换。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   * @template T
-   * @param {string} point
-   * @param {T} initial
-   * @returns {Promise<T>}
-   */
-  async runWaterfall(point, initial) {
-    const list = [...(this.#hooks.get(point) ?? [])];
-    let acc = initial;
-    for (const item of list) {
-      acc = await item.fn(acc);
+    const handlerName =
+      typeof opts.handler === "string" && opts.handler.length > 0
+        ? opts.handler
+        : `__zpf_js_hook_${++this.#nextHookSeq}`;
+    const rawPriority = opts.priority !== undefined ? Number(opts.priority) : 100;
+    const priority = Number.isFinite(rawPriority) ? Math.trunc(rawPriority) : 100;
+
+    const subRecord = {
+      point,
+      handler: handlerName,
+      matcher: opts.matcher !== undefined && opts.matcher !== null ? String(opts.matcher) : null,
+      filter: toKvPairs(opts.filter),
+      priority,
+      timeoutMs: normalizeOptionalU64(opts.timeoutMs ?? opts.timeout_ms ?? null),
+    };
+
+    const prevHandler = this.#hookHandlers.get(handlerName);
+    this.#hookHandlers.set(handlerName, fn);
+
+    let subId;
+    try {
+      const { payload, wireHandles } = encodeWithOptionalScope(
+        SUBSCRIBE_ARGS_DESC,
+        { sub: subRecord },
+        opts.scope ?? null,
+      );
+      const rep = await this.#invokeExt("subscribe", payload, {}, wireHandles);
+      subId = unwrapU64Result(rep.payload, "subscribe 失败");
+    } catch (err) {
+      if (this.#hookHandlers.get(handlerName) === fn) {
+        if (prevHandler !== undefined) {
+          this.#hookHandlers.set(handlerName, prevHandler);
+        } else {
+          this.#hookHandlers.delete(handlerName);
+        }
+      }
+      throw err;
     }
-    return acc;
-  }
 
-  /**
-   * 订阅指定主题的本地事件，并在作用域销毁或提前取消时自动退订。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   * @template T
-   * @param {string} topic
-   * @param {(payload: T) => void | Promise<void>} handler
-   * @returns {() => void}
-   */
-  on(topic, handler) {
-    if (typeof handler !== "function") {
-      throw new TypeError("HostContext.on 需要传入事件处理函数");
-    }
-    const list = this.#listeners.get(topic) ?? [];
-    list.push(handler);
-    this.#listeners.set(topic, list);
-    return this.effect(() => {
-      const cur = this.#listeners.get(topic);
-      if (!cur) return;
-      const idx = cur.indexOf(handler);
-      if (idx >= 0) cur.splice(idx, 1);
-      if (cur.length === 0) this.#listeners.delete(topic);
-    });
-  }
-
-  /**
-   * 向指定主题的当前订阅者依次派发本地事件（单观察者异常不阻塞其余订阅者）。
-   * 当前为 JS 进程内本地扩展总线，跨进程桥接内核 `zpf.kernel/ext` 将在后续版本接入。
-   * @template T
-   * @param {string} topic
-   * @param {T} payload
-   * @returns {Promise<void>}
-   */
-  async emitEvent(topic, payload) {
-    const list = [...(this.#listeners.get(topic) ?? [])];
-    for (const fn of list) {
+    let cancelled = false;
+    let removeFromScope = () => {};
+    const unsubscribe = async () => {
+      if (cancelled) return;
+      cancelled = true;
+      removeFromScope();
+      if (this.#hookHandlers.get(handlerName) === fn) {
+        this.#hookHandlers.delete(handlerName);
+      }
       try {
-        await fn(payload);
-      } catch {
-        // 单观察者异常不阻塞其余订阅者
+        await this.unsubscribe(subId);
+      } catch (err) {
+        if (err instanceof ZpfError && err.code === ErrorCode.NOT_FOUND) {
+          return;
+        }
+        throw err;
+      }
+    };
+    Object.defineProperty(unsubscribe, "id", {
+      value: subId,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+
+    removeFromScope = this.#scope.add(() => unsubscribe());
+    return unsubscribe;
+  }
+
+  /**
+   * 取消一条内核 Hook 订阅。
+   * @param {bigint | number} id
+   */
+  async unsubscribe(id) {
+    const rep = await this.#invokeExt(
+      "unsubscribe",
+      encodeCborValue(ID_ARGS_DESC, { id: BigInt(id) }),
+    );
+    unwrapUnitResult(rep.payload, "unsubscribe 失败");
+  }
+
+  /**
+   * 通过内核 `zpf.kernel/ext@^2` 触发指定 Hook 点（默认豁免超时 `@timeout(none)`）。
+   */
+  async fire(point, payload = new Uint8Array(0), opts = {}) {
+    if (typeof point !== "string" || point.length === 0) {
+      throw new TypeError("HostContext.fire 需要非空 Hook 点名称");
+    }
+    const payloadBytes = toBytesArg(payload, "fire payload");
+    const fireCtx = {
+      attrs: toKvPairs(opts?.attrs),
+      awaitObservers: Boolean(opts?.awaitObservers ?? opts?.await_observers ?? false),
+    };
+    const invokeOpts = { ...opts };
+    if (
+      invokeOpts.timeoutMs === undefined &&
+      invokeOpts.deadlineMs === undefined &&
+      invokeOpts.noDeadline === undefined
+    ) {
+      invokeOpts.noDeadline = true;
+    }
+    const rep = await this.#invokeExt(
+      "fire",
+      encodeCborValue(FIRE_ARGS_DESC, { point, payload: payloadBytes, ctx: fireCtx }),
+      invokeOpts,
+    );
+    const decoded = decodeCborValue(HOOK_OUTCOME_RESULT_DESC, rep.payload);
+    if (decoded.tag === "ok") {
+      return decoded.val;
+    }
+    throw kernelErrorToZpfError(decoded.val, "fire 失败");
+  }
+
+  /**
+   * 向内核 `zpf.kernel/ext@^2` 声明一个扩展点。
+   */
+  async declareExtensionPoint(id, opts = {}) {
+    if (typeof id !== "string" || id.length === 0) {
+      throw new TypeError("declareExtensionPoint 需要非空扩展点标识");
+    }
+    const { payload, wireHandles } = encodeWithOptionalScope(
+      DECLARE_EXT_POINT_ARGS_DESC,
+      {
+        id,
+        schema: opts?.schema !== undefined && opts?.schema !== null ? String(opts.schema) : null,
+        doc: String(opts?.doc ?? ""),
+      },
+      opts?.scope ?? null,
+    );
+    const rep = await this.#invokeExt("declare-extension-point", payload, {}, wireHandles);
+    unwrapUnitResult(rep.payload, "declare-extension-point 失败");
+  }
+
+  /**
+   * 向内核 `zpf.kernel/ext@^2` 指定扩展点提交贡献条目，返回贡献 ID。
+   */
+  async contribute(point, descriptor, opts = {}) {
+    if (typeof point !== "string" || point.length === 0) {
+      throw new TypeError("HostContext.contribute 需要非空扩展点名称");
+    }
+    if (typeof opts === "function") {
+      throw new TypeError(
+        "HostContext.contribute 已迁移至内核 ext@2.0.0：签名为 contribute(point, descriptorBytes, { scope? })",
+      );
+    }
+    const descBytes = toBytesArg(descriptor, "contribute descriptor");
+    const { payload, wireHandles } = encodeWithOptionalScope(
+      CONTRIBUTE_ARGS_DESC,
+      { point, descriptor: descBytes },
+      opts?.scope ?? null,
+    );
+    const rep = await this.#invokeExt("contribute", payload, {}, wireHandles);
+    return unwrapU64Result(rep.payload, "contribute 失败");
+  }
+
+  /**
+   * 撤回一条已提交的扩展贡献。
+   * @param {bigint | number} id
+   */
+  async withdraw(id) {
+    const rep = await this.#invokeExt(
+      "withdraw",
+      encodeCborValue(ID_ARGS_DESC, { id: BigInt(id) }),
+    );
+    unwrapUnitResult(rep.payload, "withdraw 失败");
+  }
+
+  /**
+   * 列出内核已声明的 Hook 点（可按前缀过滤）。
+   */
+  async listPoints(prefix = null) {
+    const rep = await this.#invokeExt(
+      "list-points",
+      encodeCborValue(OPT_PREFIX_ARGS_DESC, {
+        prefix: prefix !== undefined && prefix !== null ? String(prefix) : null,
+      }),
+    );
+    return decodeCborValue(HOOK_POINT_LIST_DESC, rep.payload);
+  }
+
+  /**
+   * 列出指定 Hook 点的全部订阅快照。
+   */
+  async listSubscriptions(point) {
+    const rep = await this.#invokeExt(
+      "list-subscriptions",
+      encodeCborValue(POINT_ARGS_DESC, { point: String(point) }),
+    );
+    const list = decodeCborValue(SUBSCRIPTION_INFO_LIST_DESC, rep.payload);
+    return list.map((info) => ({
+      id: BigInt(info.id),
+      subscriber: info.subscriber,
+      dormant: Boolean(info.dormant),
+      sub: {
+        ...info.sub,
+        filter: toAttrMap(info.sub.filter),
+      },
+    }));
+  }
+
+  /**
+   * 列出指定扩展点的全部贡献快照。
+   */
+  async listContributions(point) {
+    const rep = await this.#invokeExt(
+      "list-contributions",
+      encodeCborValue(POINT_ARGS_DESC, { point: String(point) }),
+    );
+    const list = decodeCborValue(CONTRIBUTION_INFO_LIST_DESC, rep.payload);
+    return list.map((info) => ({
+      id: BigInt(info.id),
+      owner: info.owner,
+      point: info.point,
+      descriptor: info.descriptor,
+    }));
+  }
+
+  /**
+   * 订阅内核 `zpf.kernel/ext@^2` 变更事件流（默认豁免超时 `@timeout(none)`）。
+   */
+  async *watchExt(prefix = null, opts = {}) {
+    const extSvc = await this.lookupOne(EXT_INTERFACE_REQ, "", "rebindable");
+    let session;
+    try {
+      session = await this.openStream(
+        extSvc,
+        "watch",
+        encodeCborValue(OPT_PREFIX_ARGS_DESC, {
+          prefix: prefix !== undefined && prefix !== null ? String(prefix) : null,
+        }),
+        Codec.CBOR,
+        { ...opts, noDeadline: true },
+      );
+    } finally {
+      await this.releaseQuietly(extSvc.id);
+    }
+    let completed = false;
+    try {
+      for (;;) {
+        const frame = await session.recvFrame();
+        if (frame.kind === "end") {
+          completed = true;
+          break;
+        }
+        if (frame.kind === "failed") {
+          completed = true;
+          throw frame.error;
+        }
+        yield decodeCborValue(EXT_EVENT_DESC, frame.data);
+      }
+    } finally {
+      if (!completed) {
+        await session.cancel?.("watchExt 消费者提前退出").catch?.(() => {});
       }
     }
+  }
+
+  /**
+   * 内部：拦截入站 `zpf-hook-handle` 并分发至本上下文登记的处理器；未命中返回 `null`。
+   */
+  async _dispatchHook(call) {
+    if (call.objectId !== 0n || call.method !== HOOK_HANDLE_METHOD || this.#hookHandlers.size === 0) {
+      return null;
+    }
+    const req = decodeCborValue(HOOK_HANDLE_ARGS_DESC, call.payload);
+    const fn = this.#hookHandlers.get(req.handler);
+    if (!fn) {
+      return null;
+    }
+    const hookReq = {
+      point: req.point,
+      handler: req.handler,
+      payload: req.payload,
+      ctx: {
+        attrs: toAttrMap(req.ctx.attrs),
+        awaitObservers: Boolean(req.ctx.awaitObservers),
+      },
+    };
+    let resultValue;
+    try {
+      const outcome = normalizeHookOutcome(await fn(hookReq));
+      resultValue = { tag: "ok", val: outcome };
+    } catch (err) {
+      const zerr =
+        err instanceof ZpfError
+          ? err
+          : ZpfError.internal(err instanceof Error ? err.message : String(err));
+      resultValue = {
+        tag: "err",
+        val: {
+          code: zerr.code,
+          message: zerr.message,
+          details: zerr.details instanceof Uint8Array ? zerr.details : null,
+          retryable: Boolean(zerr.retryable),
+        },
+      };
+    }
+    return {
+      payload: encodeCborValue(HOOK_OUTCOME_RESULT_DESC, resultValue),
+      codec: Codec.CBOR,
+      handles: [],
+    };
   }
 
   /**
@@ -949,6 +1677,12 @@ export async function runPluginSession({
     if (method === ZppMethod.PLUGIN_INVOKE) {
       const { call, scope } = parseInboundCall(params, signal);
       return await CALL_SCOPE_ALS.run(scope, async () => {
+        if (call.objectId === 0n && call.method === HOOK_HANDLE_METHOD) {
+          const hookReply = await ctx._dispatchHook(call);
+          if (hookReply !== null) {
+            return hookReply;
+          }
+        }
         for (const srv of ctx._boundServers()) {
           if (srv.canHandle(call)) {
             const reply = await srv.dispatch(call);

@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 import {
   BORROW_FLAG,
   Codec,
+  DEADLINE_NONE,
   decodeCborValue,
   definePlugin,
   encodeCborValue,
   ErrorCode,
   HANDLE_TAG,
+  KernelScope,
   msgpackDecode,
   msgpackEncode,
   runPluginSession,
@@ -741,4 +743,587 @@ test("zpf-js-host Bun 1.3：extra_modules 顶层受 fetch 守卫约束、stdout 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("KernelScope / registerScoped / ext@2.0.0 全部方法、watchExt 流与 zpf-hook-handle 自动分发闭环", async () => {
+  const c2s = new TransformStream();
+  const s2c = new TransformStream();
+
+  let capturedCtx = null;
+  let fallbackCalls = 0;
+
+  const plugin = definePlugin({
+    async init(ctx) {
+      capturedCtx = ctx;
+      ctx.registerHookHandler("static-guard", async (req) => {
+        if (new TextDecoder().decode(req.payload) === "bad") {
+          return {
+            decision: { kind: "deny", reason: "static-denied" },
+          };
+        }
+        return { decision: { kind: "allow", reason: null } };
+      });
+      ctx.registerHookHandler("err-handler", async () => {
+        throw ZpfError.permissionDenied("hook-denied");
+      });
+      return {
+        async invoke(call) {
+          fallbackCalls += 1;
+          return {
+            payload: encodeCborValue({ k: "string" }, `fallback:${call.method}`),
+            codec: Codec.CBOR,
+          };
+        },
+      };
+    },
+  });
+
+  const KERNEL_ERR_DESC = {
+    k: "record",
+    fields: [
+      { wit: "code", js: "code", ty: { k: "u32" }, optional: false },
+      { wit: "message", js: "message", ty: { k: "string" }, optional: false },
+      { wit: "details", js: "details", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+      { wit: "retryable", js: "retryable", ty: { k: "bool" }, optional: false },
+    ],
+  };
+  const KV_LIST_DESC = {
+    k: "list",
+    elem: {
+      k: "record",
+      fields: [
+        { wit: "key", js: "key", ty: { k: "string" }, optional: false },
+        { wit: "value", js: "value", ty: { k: "string" }, optional: false },
+      ],
+    },
+  };
+  const HOOK_POINT_DESC = {
+    k: "record",
+    fields: [
+      { wit: "id", js: "id", ty: { k: "string" }, optional: false },
+      { wit: "mode", js: "mode", ty: { k: "enum", open: false, cases: ["observe", "transform", "gate", "collect"] }, optional: false },
+      { wit: "payload-type", js: "payloadType", ty: { k: "string" }, optional: false },
+      { wit: "matcher-field", js: "matcherField", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "timeout-ms", js: "timeoutMs", ty: { k: "option", inner: { k: "u64" } }, optional: true },
+      { wit: "fail", js: "fail", ty: { k: "enum", open: false, cases: ["open", "closed"] }, optional: false },
+      { wit: "aliases", js: "aliases", ty: { k: "list", elem: { k: "string" } }, optional: false },
+      { wit: "doc", js: "doc", ty: { k: "string" }, optional: false },
+    ],
+  };
+  const SUB_DESC = {
+    k: "record",
+    fields: [
+      { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+      { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+      { wit: "matcher", js: "matcher", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "filter", js: "filter", ty: KV_LIST_DESC, optional: false },
+      { wit: "priority", js: "priority", ty: { k: "s32" }, optional: false },
+      { wit: "timeout-ms", js: "timeoutMs", ty: { k: "option", inner: { k: "u64" } }, optional: true },
+    ],
+  };
+  const FIRE_CTX_DESC = {
+    k: "record",
+    fields: [
+      { wit: "attrs", js: "attrs", ty: KV_LIST_DESC, optional: false },
+      { wit: "await-observers", js: "awaitObservers", ty: { k: "bool" }, optional: false },
+    ],
+  };
+  const DECISION_OUTCOME_DESC = {
+    k: "record",
+    fields: [
+      { wit: "kind", js: "kind", ty: { k: "enum", open: false, cases: ["allow", "ask", "defer", "deny"] }, optional: false },
+      { wit: "reason", js: "reason", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    ],
+  };
+  const HOOK_OUTCOME_DESC = {
+    k: "record",
+    fields: [
+      { wit: "decision", js: "decision", ty: { k: "option", inner: DECISION_OUTCOME_DESC }, optional: true },
+      { wit: "replace", js: "replace", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+      { wit: "patch", js: "patch", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "updated-input", js: "updatedInput", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+      { wit: "context", js: "context", ty: { k: "list", elem: { k: "bytes" } }, optional: false },
+      { wit: "halt", js: "halt", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "message", js: "message", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    ],
+  };
+  const HOOK_OUTCOME_RES_DESC = { k: "result", ok: HOOK_OUTCOME_DESC, err: KERNEL_ERR_DESC };
+  const HOOK_HANDLE_ARGS_DESC = {
+    k: "record",
+    fields: [
+      { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+      { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+      { wit: "payload", js: "payload", ty: { k: "bytes" }, optional: false },
+      { wit: "ctx", js: "ctx", ty: FIRE_CTX_DESC, optional: false },
+    ],
+  };
+  const EXT_EVENT_DESC = {
+    k: "variant",
+    open: true,
+    cases: [
+      { wit: "point-declared", js: "pointDeclared", ty: HOOK_POINT_DESC },
+      { wit: "point-removed", js: "pointRemoved", ty: { k: "string" } },
+      { wit: "subscribed", js: "subscribed", ty: { k: "tuple", items: [{ k: "u64" }, { k: "string" }] } },
+      { wit: "unsubscribed", js: "unsubscribed", ty: { k: "u64" } },
+      { wit: "contributed", js: "contributed", ty: { k: "tuple", items: [{ k: "u64" }, { k: "string" }] } },
+      { wit: "withdrawn", js: "withdrawn", ty: { k: "u64" } },
+    ],
+  };
+
+  const hostConn = new ZppConnection(c2s.readable, s2c.writable, {
+    codec: "msgpack",
+    isChild: false,
+    initialCredit: 4,
+  });
+
+  const released = [];
+  const unregistered = [];
+  const recordedExtCalls = [];
+  let failBindReg = false;
+  let capturedSubHandler = null;
+  let nextReg = 10n;
+
+  hostConn.requestHandler = async (method, params) => {
+    if (method === ZppMethod.ZPP_HELLO) {
+      return {
+        protocol_version: 1,
+        codec: "msgpack",
+        max_frame_size: 1024 * 1024,
+        initial_credit: 4,
+        plugin_id: params.plugin_id,
+        worker_threads: 1,
+      };
+    }
+    if (method === ZppMethod.HOST_REGISTER) {
+      return { registration: nextReg++ };
+    }
+    if (method === ZppMethod.HOST_UNREGISTER) {
+      unregistered.push(BigInt(params.registration));
+      return {};
+    }
+    if (method === ZppMethod.HOST_LOOKUP_ONE) {
+      if (params.interface_req === "zpf.kernel/scope@^2") return { handle: 100n };
+      if (params.interface_req === "zpf.kernel/ext@^2") return { handle: 200n };
+      throw ZpfError.notFound(params.interface_req);
+    }
+    if (method === ZppMethod.HOST_RELEASE) {
+      released.push(BigInt(params.handle));
+      return {};
+    }
+    if (method === ZppMethod.HOST_INVOKE) {
+      const target = BigInt(params.target);
+      const handles = (params.handles ?? []).map((x) => BigInt(x));
+      if (target === 100n && params.method === "root") {
+        return {
+          payload: new Uint8Array([0xd9, 0x9c, 0xa5, 0x00]),
+          codec: Codec.CBOR,
+          handles: [301n],
+        };
+      }
+      if ((target === 301n || target === 302n) && params.method === "scope.child") {
+        return {
+          payload: new Uint8Array([0xd9, 0x9c, 0xa5, 0x00]),
+          codec: Codec.CBOR,
+          handles: [302n],
+        };
+      }
+      if ((target === 301n || target === 302n) && params.method === "scope.id") {
+        return {
+          payload: encodeCborValue({ k: "u64" }, target === 301n ? 1n : 2n),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if ((target === 301n || target === 302n) && params.method === "scope.label") {
+        return {
+          payload: encodeCborValue({ k: "string" }, target === 301n ? "sess" : "child"),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if ((target === 301n || target === 302n) && params.method === "scope.bind-registration") {
+        if (failBindReg) {
+          return {
+            payload: encodeCborValue(
+              { k: "result", ok: null, err: KERNEL_ERR_DESC },
+              {
+                tag: "err",
+                val: { code: ErrorCode.NOT_FOUND, message: "scope gone", details: null, retryable: false },
+              },
+            ),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        return {
+          payload: encodeCborValue({ k: "result", ok: null, err: KERNEL_ERR_DESC }, { tag: "ok", val: null }),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if (target === 200n) {
+        recordedExtCalls.push({
+          method: params.method,
+          handles,
+          deadlineMs: params.meta?.deadline_ms,
+          payload: params.payload,
+        });
+        if (
+          params.method === "declare-point" ||
+          params.method === "unsubscribe" ||
+          params.method === "declare-extension-point" ||
+          params.method === "withdraw"
+        ) {
+          return {
+            payload: encodeCborValue({ k: "result", ok: null, err: KERNEL_ERR_DESC }, { tag: "ok", val: null }),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        if (params.method === "subscribe") {
+          const decodedSub = decodeCborValue(
+            {
+              k: "record",
+              fields: [
+                { wit: "sub", js: "sub", ty: SUB_DESC, optional: false },
+                { wit: "s", js: "s", ty: { k: "option", inner: { k: "borrow", resource: "scope", wrap: () => null } }, optional: true },
+              ],
+            },
+            params.payload,
+            (idx) => idx,
+          );
+          capturedSubHandler = decodedSub.sub.handler;
+          assert.equal(decodedSub.sub.priority, -15);
+          return {
+            payload: encodeCborValue({ k: "result", ok: { k: "u64" }, err: KERNEL_ERR_DESC }, { tag: "ok", val: 41n }),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        if (params.method === "contribute") {
+          return {
+            payload: encodeCborValue({ k: "result", ok: { k: "u64" }, err: KERNEL_ERR_DESC }, { tag: "ok", val: 88n }),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        if (params.method === "fire") {
+          return {
+            payload: encodeCborValue(HOOK_OUTCOME_RES_DESC, {
+              tag: "ok",
+              val: {
+                decision: { kind: "ask", reason: "need-ok" },
+                replace: new Uint8Array([9, 8]),
+                patch: null,
+                updatedInput: null,
+                context: [new Uint8Array([1, 2])],
+                halt: null,
+                message: "ok-msg",
+              },
+            }),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        if (params.method === "list-points") {
+          return {
+            payload: encodeCborValue({ k: "list", elem: HOOK_POINT_DESC }, [
+              {
+                id: "demo.gate",
+                mode: "gate",
+                payloadType: "",
+                matcherField: "tool",
+                timeoutMs: 1000n,
+                fail: "closed",
+                aliases: ["old.gate"],
+                doc: "gate doc",
+              },
+            ]),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        if (params.method === "list-subscriptions") {
+          return {
+            payload: encodeCborValue(
+              {
+                k: "list",
+                elem: {
+                  k: "record",
+                  fields: [
+                    { wit: "id", js: "id", ty: { k: "u64" }, optional: false },
+                    { wit: "subscriber", js: "subscriber", ty: { k: "string" }, optional: false },
+                    { wit: "sub", js: "sub", ty: SUB_DESC, optional: false },
+                    { wit: "dormant", js: "dormant", ty: { k: "bool" }, optional: false },
+                  ],
+                },
+              },
+              [
+                {
+                  id: 41n,
+                  subscriber: "demo.js@1.0.0",
+                  sub: {
+                    point: "demo.gate",
+                    handler: capturedSubHandler ?? "h",
+                    matcher: "^bash$",
+                    filter: [{ key: "env", value: "prod" }],
+                    priority: -15,
+                    timeoutMs: 500n,
+                  },
+                  dormant: false,
+                },
+              ],
+            ),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+        if (params.method === "list-contributions") {
+          return {
+            payload: encodeCborValue(
+              {
+                k: "list",
+                elem: {
+                  k: "record",
+                  fields: [
+                    { wit: "id", js: "id", ty: { k: "u64" }, optional: false },
+                    { wit: "owner", js: "owner", ty: { k: "string" }, optional: false },
+                    { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+                    { wit: "descriptor", js: "descriptor", ty: { k: "bytes" }, optional: false },
+                  ],
+                },
+              },
+              [
+                {
+                  id: 88n,
+                  owner: "demo.js@1.0.0",
+                  point: "demo.tools",
+                  descriptor: new TextEncoder().encode("desc"),
+                },
+              ],
+            ),
+            codec: Codec.CBOR,
+            handles: [],
+          };
+        }
+      }
+    }
+    if (method === ZppMethod.STREAM_OPEN) {
+      const sid = BigInt(params.sid);
+      assert.equal(BigInt(params.target), 200n);
+      assert.equal(params.method, "watch");
+      assert.equal(BigInt(params.meta.deadline_ms), DEADLINE_NONE);
+      setTimeout(() => {
+        void hostConn.notify(ZppMethod.STREAM_FRAME, {
+          sid,
+          kind: "data",
+          data: encodeCborValue(EXT_EVENT_DESC, {
+            tag: "subscribed",
+            val: [41n, "demo.js@1.0.0"],
+          }),
+        });
+        void hostConn.notify(ZppMethod.STREAM_FRAME, {
+          sid,
+          kind: "data",
+          data: encodeCborValue(EXT_EVENT_DESC, { tag: "withdrawn", val: 88n }),
+        });
+        void hostConn.notify(ZppMethod.STREAM_FRAME, { sid, kind: "end" });
+      }, 10);
+      return { initial_credit: 4, max_frame_size: 65536 };
+    }
+    throw ZpfError.notFound(method);
+  };
+
+  const sessionTask = runPluginSession({
+    readable: s2c.readable,
+    writable: c2s.writable,
+    pluginId: "demo.js@1.0.0",
+    pluginDef: plugin,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  await hostConn.request(ZppMethod.PLUGIN_INIT, { config: new Uint8Array(0) });
+  await hostConn.request(ZppMethod.PLUGIN_START, {});
+
+  // 1. KernelScope 生命周期与 registerScoped（含失败自动 unregister 回滚）
+  const rootScope = await capturedCtx.createScope("sess");
+  assert.ok(rootScope instanceof KernelScope);
+  assert.equal(await rootScope.id(), 1n);
+  assert.equal(await rootScope.label(), "sess");
+
+  const childScope = await rootScope.child("child");
+  assert.equal(await childScope.id(), 2n);
+  assert.equal(await childScope.label(), "child");
+
+  const regOk = await capturedCtx.registerScoped(childScope, "demo.js/ephemeral@1.0.0", { k: "v" });
+  assert.equal(regOk, 10n);
+  assert.deepEqual(unregistered, []);
+
+  failBindReg = true;
+  await assert.rejects(
+    () => capturedCtx.registerScoped(childScope, "demo.js/fail@1.0.0"),
+    (err) => err instanceof ZpfError && err.code === ErrorCode.NOT_FOUND,
+  );
+  assert.deepEqual(unregistered, [11n]);
+  failBindReg = false;
+
+  // 2. declareHookPoint / hook / fire / declareExtensionPoint / contribute / list* / watchExt
+  await capturedCtx.declareHookPoint(
+    {
+      id: "demo.gate",
+      mode: "gate",
+      matcherField: "tool",
+      timeoutMs: 1000,
+      fail: "closed",
+      aliases: ["old.gate"],
+      doc: "gate doc",
+    },
+    { scope: childScope },
+  );
+
+  const offHook = await capturedCtx.hook(
+    "demo.gate",
+    { matcher: "^bash$", filter: { env: "prod" }, priority: -15, timeoutMs: 500, scope: childScope },
+    async (req) => ({
+      replace: new Uint8Array([...req.payload, 0x21]),
+      message: `from=${req.ctx.attrs.env}`,
+    }),
+  );
+  assert.equal(offHook.id, 41n);
+
+  const fireRes = await capturedCtx.fire("demo.gate", new Uint8Array([1, 2]), {
+    attrs: { env: "prod" },
+    awaitObservers: true,
+  });
+  assert.equal(fireRes.decision.kind, "ask");
+  assert.equal(fireRes.decision.reason, "need-ok");
+  assert.deepEqual([...fireRes.replace], [9, 8]);
+  assert.equal(fireRes.context.length, 1);
+  assert.equal(fireRes.message, "ok-msg");
+
+  await capturedCtx.declareExtensionPoint("demo.tools", {
+    schema: "schema-v1",
+    doc: "tools",
+    scope: childScope,
+  });
+  const contribId = await capturedCtx.contribute("demo.tools", new TextEncoder().encode("desc"), {
+    scope: childScope,
+  });
+  assert.equal(contribId, 88n);
+
+  const points = await capturedCtx.listPoints("demo.");
+  assert.equal(points.length, 1);
+  assert.equal(points[0].id, "demo.gate");
+
+  const subs = await capturedCtx.listSubscriptions("demo.gate");
+  assert.equal(subs.length, 1);
+  assert.equal(subs[0].sub.priority, -15);
+  assert.equal(subs[0].sub.filter.env, "prod");
+
+  const contribs = await capturedCtx.listContributions("demo.tools");
+  assert.equal(contribs.length, 1);
+  assert.equal(new TextDecoder().decode(contribs[0].descriptor), "desc");
+
+  const watchEvents = [];
+  for await (const ev of capturedCtx.watchExt("demo.")) {
+    watchEvents.push(ev);
+  }
+  assert.deepEqual(watchEvents, [
+    { tag: "subscribed", val: [41n, "demo.js@1.0.0"] },
+    { tag: "withdrawn", val: 88n },
+  ]);
+
+  // 校验 borrow 句柄位与 @timeout(none)
+  const subRec = recordedExtCalls.find((c) => c.method === "subscribe");
+  assert.deepEqual(subRec.handles, [BORROW_FLAG | 302n]);
+  const fireRec = recordedExtCalls.find((c) => c.method === "fire");
+  assert.equal(BigInt(fireRec.deadlineMs), DEADLINE_NONE);
+
+  // 3. 入站 zpf-hook-handle 回环：命中 ctx.hook、命中 registerHookHandler、错误转 result.err、未命中回落 invoke
+  const hookHit = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 100n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.gate",
+      handler: capturedSubHandler,
+      payload: new Uint8Array([0x41]),
+      ctx: { attrs: [{ key: "env", value: "prod" }], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  const hookHitRes = decodeCborValue(HOOK_OUTCOME_RES_DESC, hookHit.payload);
+  assert.equal(hookHitRes.tag, "ok");
+  assert.deepEqual([...hookHitRes.val.replace], [0x41, 0x21]);
+  assert.equal(hookHitRes.val.message, "from=prod");
+
+  const staticHit = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 101n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.gate",
+      handler: "static-guard",
+      payload: new TextEncoder().encode("bad"),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  const staticHitRes = decodeCborValue(HOOK_OUTCOME_RES_DESC, staticHit.payload);
+  assert.equal(staticHitRes.tag, "ok");
+  assert.equal(staticHitRes.val.decision.kind, "deny");
+  assert.equal(staticHitRes.val.decision.reason, "static-denied");
+
+  const errHit = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 102n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.gate",
+      handler: "err-handler",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  const errHitRes = decodeCborValue(HOOK_OUTCOME_RES_DESC, errHit.payload);
+  assert.equal(errHitRes.tag, "err");
+  assert.equal(errHitRes.val.code, ErrorCode.PERMISSION_DENIED);
+  assert.equal(errHitRes.val.message, "hook-denied");
+
+  // 未注册 handler 回落至 userInstance.invoke
+  const missHit = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 103n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.gate",
+      handler: "unknown-handler",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(decodeCborValue({ k: "string" }, missHit.payload), "fallback:zpf-hook-handle");
+  assert.equal(fallbackCalls, 1);
+
+  // 4. 显式退订、撤回贡献、释放作用域
+  await offHook();
+  await capturedCtx.withdraw(contribId);
+  await childScope.dispose();
+  await rootScope.dispose();
+  assert.ok(released.includes(302n));
+  assert.ok(released.includes(301n));
+
+  await hostConn.request(ZppMethod.PLUGIN_STOP, {});
+  await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+  await sessionTask;
 });
