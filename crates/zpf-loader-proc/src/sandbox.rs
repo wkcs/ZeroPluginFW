@@ -1442,15 +1442,18 @@ mod linux_impl {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
+#[allow(non_camel_case_types)]
 pub mod windows_impl {
-    use std::ffi::c_void;
-    use std::mem::size_of;
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::mem::{size_of, size_of_val};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::RawHandle;
-    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use zpf_abi::status;
 
     use super::{
@@ -1460,6 +1463,7 @@ pub mod windows_impl {
 
     type HANDLE = *mut c_void;
     type BOOL = i32;
+    type WORD = u16;
     type DWORD = u32;
     type HRESULT = i32;
     type PSID = *mut c_void;
@@ -1467,9 +1471,13 @@ pub mod windows_impl {
     type PSECURITY_DESCRIPTOR = *mut c_void;
     type LPCWSTR = *const u16;
     type LPWSTR = *mut u16;
+    type LPBYTE = *mut u8;
+    type LPPROC_THREAD_ATTRIBUTE_LIST = *mut c_void;
 
     const ERROR_SUCCESS: DWORD = 0;
+    const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
     const HRESULT_ALREADY_EXISTS: HRESULT = -2_147_024_713; // 0x800700B7 (ERROR_ALREADY_EXISTS)
+    const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
     const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
@@ -1486,12 +1494,34 @@ pub mod windows_impl {
     const TRUSTEE_IS_SID: i32 = 0;
     const TRUSTEE_IS_UNKNOWN: i32 = 0;
     const GENERIC_ALL_MASK: DWORD = 0x1000_0000;
+    const GENERIC_READ_MASK: DWORD = 0x8000_0000;
+    const GENERIC_WRITE_MASK: DWORD = 0x4000_0000;
     const GENERIC_READ_EXECUTE_MASK: DWORD = 0xA000_0000; // GENERIC_READ | GENERIC_EXECUTE
     const GENERIC_READ_WRITE_MASK: DWORD = 0xC000_0000; // GENERIC_READ | GENERIC_WRITE
     const SE_GROUP_ENABLED: DWORD = 0x0000_0004;
 
+    const FILE_SHARE_READ_WRITE: DWORD = 0x0000_0001 | 0x0000_0002;
+    const OPEN_EXISTING: DWORD = 3;
+    const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
+
+    const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
+    const CREATE_SUSPENDED: DWORD = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
+    const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+
+    const WAIT_OBJECT_0: DWORD = 0;
+    const INFINITE: DWORD = 0xFFFF_FFFF;
+    const STILL_ACTIVE: DWORD = 259;
+
+    /// `ProcThreadAttributeValue(ProcThreadAttributeHandleList=2, FALSE, TRUE, FALSE)`
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     /// `ProcThreadAttributeValue(ProcThreadAttributeSecurityCapabilities=9, FALSE, TRUE, FALSE)`
     const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+
+    static NEXT_STDIO_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+    /// 串行化带继承句柄表的 `CreateProcessW` 临界区，避免并发子进程启动时意外继承其他线程的句柄。
+    static CREATE_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -1551,12 +1581,51 @@ pub mod windows_impl {
         reserved: DWORD,
     }
 
-    /// 供 `CommandExt::raw_attribute` 按值传递的透明包装；底层指针生命周期由 [`WindowsAppContainerContext`] 保持至 `spawn()` 返回之后。
-    #[repr(transparent)]
+    #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct SendSecurityCapabilities(pub SECURITY_CAPABILITIES);
-    unsafe impl Send for SendSecurityCapabilities {}
-    unsafe impl Sync for SendSecurityCapabilities {}
+    struct SECURITY_ATTRIBUTES {
+        n_length: DWORD,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: BOOL,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct STARTUPINFOW {
+        cb: DWORD,
+        lp_reserved: LPWSTR,
+        lp_desktop: LPWSTR,
+        lp_title: LPWSTR,
+        dw_x: DWORD,
+        dw_y: DWORD,
+        dw_x_size: DWORD,
+        dw_y_size: DWORD,
+        dw_x_count_chars: DWORD,
+        dw_y_count_chars: DWORD,
+        dw_fill_attribute: DWORD,
+        dw_flags: DWORD,
+        w_show_window: WORD,
+        cb_reserved2: WORD,
+        lp_reserved2: LPBYTE,
+        h_std_input: HANDLE,
+        h_std_output: HANDLE,
+        h_std_error: HANDLE,
+    }
+
+    #[repr(C)]
+    struct STARTUPINFOEXW {
+        startup_info: STARTUPINFOW,
+        lp_attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PROCESS_INFORMATION {
+        h_process: HANDLE,
+        h_thread: HANDLE,
+        dw_process_id: DWORD,
+        dw_thread_id: DWORD,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1590,6 +1659,47 @@ pub mod windows_impl {
         fn CloseHandle(h_object: HANDLE) -> BOOL;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> DWORD;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST,
+            dw_attribute_count: DWORD,
+            dw_flags: DWORD,
+            lp_size: *mut usize,
+        ) -> BOOL;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST,
+            dw_flags: DWORD,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> BOOL;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST);
+        fn CreateFileW(
+            lp_file_name: LPCWSTR,
+            dw_desired_access: DWORD,
+            dw_share_mode: DWORD,
+            lp_security_attributes: *const SECURITY_ATTRIBUTES,
+            dw_creation_disposition: DWORD,
+            dw_flags_and_attributes: DWORD,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
+        fn CreateProcessW(
+            lp_application_name: LPCWSTR,
+            lp_command_line: LPWSTR,
+            lp_process_attributes: *const SECURITY_ATTRIBUTES,
+            lp_thread_attributes: *const SECURITY_ATTRIBUTES,
+            b_inherit_handles: BOOL,
+            dw_creation_flags: DWORD,
+            lp_environment: *const c_void,
+            lp_current_directory: LPCWSTR,
+            lp_startup_info: *const STARTUPINFOW,
+            lp_process_information: *mut PROCESS_INFORMATION,
+        ) -> BOOL;
+        fn ResumeThread(h_thread: HANDLE) -> DWORD;
+        fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
+        fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut DWORD) -> BOOL;
     }
 
     #[link(name = "userenv")]
@@ -1853,26 +1963,550 @@ pub mod windows_impl {
         }
     }
 
-    impl WindowsAppContainerContext {
-        /// 将 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` 注入 `std::process::Command`。
-        pub fn apply_to_command(&mut self, cmd: &mut std::process::Command) {
-            let sec_caps = SECURITY_CAPABILITIES {
-                app_container_sid: self.app_sid,
-                capabilities: if self.cap_attrs.is_empty() {
-                    null_mut()
-                } else {
-                    self.cap_attrs.as_mut_ptr()
-                },
-                capability_count: self.cap_attrs.len() as DWORD,
-                reserved: 0,
-            };
-            // SAFETY: `self` 在调用方栈帧中保持存活直到 `cmd.spawn()` 完成返回。
-            unsafe {
-                cmd.raw_attribute(
-                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                    SendSecurityCapabilities(sec_caps),
-                );
+    /// 通过 Win32 `CreateProcessW` + `STARTUPINFOEXW` 启动 AppContainer 子进程的请求描述。
+    pub struct WindowsSpawnRequest<'a> {
+        pub program: &'a Path,
+        pub args: &'a [OsString],
+        pub envs: &'a [(String, OsString)],
+        pub current_dir: &'a Path,
+        pub pipe_stdin: bool,
+        pub attach_job: bool,
+        pub err_label: &'a str,
+    }
+
+    /// 通过 Win32 `CreateProcessW` + `STARTUPINFOEXW` 在 AppContainer 中启动的子进程句柄。
+    pub struct WindowsSpawnedProcess {
+        pid: u32,
+        handle: HANDLE,
+    }
+    unsafe impl Send for WindowsSpawnedProcess {}
+    unsafe impl Sync for WindowsSpawnedProcess {}
+
+    impl Drop for WindowsSpawnedProcess {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = null_mut();
             }
+        }
+    }
+
+    impl WindowsSpawnedProcess {
+        pub fn id(&self) -> u32 {
+            self.pid
+        }
+
+        pub async fn wait(&mut self) -> std::io::Result<u32> {
+            let raw = self.handle as usize;
+            tokio::task::spawn_blocking(move || {
+                let h = raw as HANDLE;
+                let wait_rc = unsafe { WaitForSingleObject(h, INFINITE) };
+                if wait_rc != WAIT_OBJECT_0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut code: DWORD = 0;
+                if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(code)
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        }
+
+        pub fn start_kill(&mut self) -> std::io::Result<()> {
+            if self.handle.is_null() {
+                return Ok(());
+            }
+            let ok = unsafe { TerminateProcess(self.handle, 1) };
+            if ok == 0 {
+                // 若进程已退出，`TerminateProcess` 可能返回 ERROR_ACCESS_DENIED，先确认是否已退出。
+                let mut code: DWORD = STILL_ACTIVE;
+                if unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0
+                    && code != STILL_ACTIVE
+                {
+                    return Ok(());
+                }
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub async fn kill(&mut self) -> std::io::Result<()> {
+            self.start_kill()?;
+            let _ = self.wait().await?;
+            Ok(())
+        }
+
+        pub fn try_wait(&mut self) -> std::io::Result<Option<u32>> {
+            if self.handle.is_null() {
+                return Ok(Some(0));
+            }
+            let mut code: DWORD = STILL_ACTIVE;
+            if unsafe { GetExitCodeProcess(self.handle, &mut code) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if code == STILL_ACTIVE {
+                Ok(None)
+            } else {
+                Ok(Some(code))
+            }
+        }
+    }
+
+    /// AppContainer 子进程启动结果：受管进程句柄、异步 stdio 命名管道与可选 Job Object 守卫。
+    pub struct WindowsSpawnedIo {
+        pub process: WindowsSpawnedProcess,
+        pub stdin: Option<NamedPipeServer>,
+        pub stdout: NamedPipeServer,
+        pub stderr: NamedPipeServer,
+        pub job_guard: Option<WindowsJobGuard>,
+    }
+
+    struct OwnedWinHandle(HANDLE);
+
+    impl OwnedWinHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    struct ProcThreadAttrList {
+        buf: Vec<u64>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn new(attr_count: DWORD) -> Result<Self, ProcLoadError> {
+            let mut size: usize = 0;
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), attr_count, 0, &mut size);
+            }
+            let err = unsafe { GetLastError() };
+            if size == 0 || err != ERROR_INSUFFICIENT_BUFFER {
+                return Err(ProcLoadError::new(
+                    status::INTERNAL,
+                    format!("InitializeProcThreadAttributeList 查询尺寸失败 (err={err})"),
+                ));
+            }
+            let words = size.div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let ok = unsafe {
+                InitializeProcThreadAttributeList(
+                    buf.as_mut_ptr().cast(),
+                    attr_count,
+                    0,
+                    &mut size,
+                )
+            };
+            if ok == 0 {
+                return Err(ProcLoadError::new(
+                    status::INTERNAL,
+                    format!(
+                        "InitializeProcThreadAttributeList 初始化失败 (err={})",
+                        unsafe { GetLastError() }
+                    ),
+                ));
+            }
+            Ok(Self {
+                buf,
+                initialized: true,
+            })
+        }
+
+        fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.buf.as_mut_ptr().cast()
+        }
+
+        unsafe fn update(
+            &mut self,
+            attribute: usize,
+            value: *const c_void,
+            size: usize,
+        ) -> Result<(), ProcLoadError> {
+            let ok = UpdateProcThreadAttribute(
+                self.as_mut_ptr(),
+                0,
+                attribute,
+                value,
+                size,
+                null_mut(),
+                null_mut(),
+            );
+            if ok == 0 {
+                return Err(ProcLoadError::new(
+                    status::INTERNAL,
+                    format!("UpdateProcThreadAttribute({attribute:#x}) 失败 (err={})", GetLastError()),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.as_mut_ptr());
+                }
+                self.initialized = false;
+            }
+        }
+    }
+
+    fn create_stdio_pipe(for_stdin: bool) -> Result<(NamedPipeServer, OwnedWinHandle), ProcLoadError> {
+        let seq = NEXT_STDIO_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\zpf-stdio-{}-{seq}", std::process::id());
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true);
+        if for_stdin {
+            opts.access_inbound(false).access_outbound(true);
+        } else {
+            opts.access_inbound(true).access_outbound(false);
+        }
+        let server = opts.create(&pipe_name).map_err(|e| {
+            ProcLoadError::new(status::INTERNAL, format!("创建 stdio 命名管道失败: {e}"))
+        })?;
+
+        let w_name = to_wide_nul(&pipe_name);
+        let sa = SECURITY_ATTRIBUTES {
+            n_length: size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lp_security_descriptor: null_mut(),
+            b_inherit_handle: 1,
+        };
+        let access = if for_stdin {
+            GENERIC_READ_MASK
+        } else {
+            GENERIC_WRITE_MASK
+        };
+        let client = unsafe {
+            CreateFileW(
+                w_name.as_ptr(),
+                access,
+                0,
+                &sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if client == INVALID_HANDLE_VALUE || client.is_null() {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!(
+                    "打开 stdio 管道客户端句柄失败 (err={})",
+                    unsafe { GetLastError() }
+                ),
+            ));
+        }
+        Ok((server, OwnedWinHandle(client)))
+    }
+
+    fn open_nul_inheritable(access: DWORD) -> Result<OwnedWinHandle, ProcLoadError> {
+        let w_nul = to_wide_nul("NUL");
+        let sa = SECURITY_ATTRIBUTES {
+            n_length: size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lp_security_descriptor: null_mut(),
+            b_inherit_handle: 1,
+        };
+        let h = unsafe {
+            CreateFileW(
+                w_nul.as_ptr(),
+                access,
+                FILE_SHARE_READ_WRITE,
+                &sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return Err(ProcLoadError::new(
+                status::INTERNAL,
+                format!("打开 NUL 句柄失败 (err={})", unsafe { GetLastError() }),
+            ));
+        }
+        Ok(OwnedWinHandle(h))
+    }
+
+    fn append_windows_arg(cmdline: &mut Vec<u16>, arg: &OsStr) {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        let needs_quote = units.is_empty()
+            || units
+                .iter()
+                .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+        if !needs_quote {
+            cmdline.extend_from_slice(&units);
+            return;
+        }
+        cmdline.push(b'"' as u16);
+        let mut backslashes: usize = 0;
+        for &u in &units {
+            if u == b'\\' as u16 {
+                backslashes += 1;
+            } else if u == b'"' as u16 {
+                for _ in 0..(backslashes * 2 + 1) {
+                    cmdline.push(b'\\' as u16);
+                }
+                cmdline.push(b'"' as u16);
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    cmdline.push(b'\\' as u16);
+                }
+                backslashes = 0;
+                cmdline.push(u);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            cmdline.push(b'\\' as u16);
+        }
+        cmdline.push(b'"' as u16);
+    }
+
+    fn build_windows_cmdline(program: &Path, args: &[OsString]) -> Vec<u16> {
+        let mut cmdline = Vec::new();
+        append_windows_arg(&mut cmdline, program.as_os_str());
+        for arg in args {
+            cmdline.push(b' ' as u16);
+            append_windows_arg(&mut cmdline, arg.as_os_str());
+        }
+        cmdline.push(0);
+        cmdline
+    }
+
+    fn build_windows_env_block(envs: &[(String, OsString)]) -> Vec<u16> {
+        let mut sorted: Vec<(&str, &OsStr)> = envs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        sorted.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+        let mut block = Vec::new();
+        for (k, v) in sorted {
+            block.extend(k.encode_utf16());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn strip_verbatim_drive_prefix(path: &Path) -> Vec<u16> {
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        // `CreateProcessW` 的 `lpCurrentDirectory` 对 `\\?\C:\...` 逐字前缀兼容性较差，常规盘符路径剥离前缀。
+        let slice = if units.len() >= 6
+            && units[0] == b'\\' as u16
+            && units[1] == b'\\' as u16
+            && units[2] == b'?' as u16
+            && units[3] == b'\\' as u16
+            && units[5] == b':' as u16
+        {
+            &units[4..]
+        } else {
+            &units[..]
+        };
+        let mut out = Vec::with_capacity(slice.len() + 1);
+        out.extend_from_slice(slice);
+        out.push(0);
+        out
+    }
+
+    impl WindowsAppContainerContext {
+        /// 直接通过 Win32 `CreateProcessW` + `STARTUPINFOEXW` 在 AppContainer 中启动受限子进程，
+        /// 规避 stable Rust 缺少 `CommandExt::raw_attribute` 的限制。
+        pub async fn spawn_process(
+            &mut self,
+            req: &WindowsSpawnRequest<'_>,
+        ) -> Result<WindowsSpawnedIo, ProcLoadError> {
+            // 将所有含裸指针的 Win32 临时结构限制在同步块内，避免跨 `.await` 破坏 Future 的 `Send` 约束。
+            let (mut process, stdin_server, stdout_server, stderr_server, job_guard) = {
+                let w_app = path_to_wide_nul(req.program);
+                let mut w_cmdline = build_windows_cmdline(req.program, req.args);
+                let w_env = build_windows_env_block(req.envs);
+                let w_cwd = strip_verbatim_drive_prefix(req.current_dir);
+
+                let sec_caps = SECURITY_CAPABILITIES {
+                    app_container_sid: self.app_sid,
+                    capabilities: if self.cap_attrs.is_empty() {
+                        null_mut()
+                    } else {
+                        self.cap_attrs.as_mut_ptr()
+                    },
+                    capability_count: self.cap_attrs.len() as DWORD,
+                    reserved: 0,
+                };
+
+                let (stdin_server, stdout_server, stderr_server, pi) = {
+                    let _lock = CREATE_PROCESS_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                    let (stdin_server, child_stdin) = if req.pipe_stdin {
+                        let (srv, h) = create_stdio_pipe(true)?;
+                        (Some(srv), h)
+                    } else {
+                        (None, open_nul_inheritable(GENERIC_READ_MASK)?)
+                    };
+                    let (stdout_server, child_stdout) = create_stdio_pipe(false)?;
+                    let (stderr_server, child_stderr) = create_stdio_pipe(false)?;
+
+                    let inherit_handles: [HANDLE; 3] =
+                        [child_stdin.raw(), child_stdout.raw(), child_stderr.raw()];
+
+                    let mut attr_list = ProcThreadAttrList::new(2)?;
+                    // SAFETY: `sec_caps`、`self.app_sid`、`self.cap_attrs` 与 `inherit_handles` 均存活至 `CreateProcessW` 返回及 `attr_list` 析构之后。
+                    unsafe {
+                        attr_list.update(
+                            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                            std::ptr::from_ref(&sec_caps).cast(),
+                            size_of::<SECURITY_CAPABILITIES>(),
+                        )?;
+                        attr_list.update(
+                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                            inherit_handles.as_ptr().cast(),
+                            size_of_val(&inherit_handles),
+                        )?;
+                    }
+
+                    let si = STARTUPINFOW {
+                        cb: size_of::<STARTUPINFOEXW>() as DWORD,
+                        lp_reserved: null_mut(),
+                        lp_desktop: null_mut(),
+                        lp_title: null_mut(),
+                        dw_x: 0,
+                        dw_y: 0,
+                        dw_x_size: 0,
+                        dw_y_size: 0,
+                        dw_x_count_chars: 0,
+                        dw_y_count_chars: 0,
+                        dw_fill_attribute: 0,
+                        dw_flags: STARTF_USESTDHANDLES,
+                        w_show_window: 0,
+                        cb_reserved2: 0,
+                        lp_reserved2: null_mut(),
+                        h_std_input: child_stdin.raw(),
+                        h_std_output: child_stdout.raw(),
+                        h_std_error: child_stderr.raw(),
+                    };
+                    let si_ex = STARTUPINFOEXW {
+                        startup_info: si,
+                        lp_attribute_list: attr_list.as_mut_ptr(),
+                    };
+                    let mut pi = PROCESS_INFORMATION {
+                        h_process: null_mut(),
+                        h_thread: null_mut(),
+                        dw_process_id: 0,
+                        dw_thread_id: 0,
+                    };
+
+                    // 包含 `CREATE_NO_WINDOW`，避免 release 桌面端拉起子进程时弹出黑色命令行窗口。
+                    let flags = EXTENDED_STARTUPINFO_PRESENT
+                        | CREATE_UNICODE_ENVIRONMENT
+                        | CREATE_NO_WINDOW
+                        | CREATE_SUSPENDED;
+                    let ok = unsafe {
+                        CreateProcessW(
+                            w_app.as_ptr(),
+                            w_cmdline.as_mut_ptr(),
+                            null(),
+                            null(),
+                            1,
+                            flags,
+                            w_env.as_ptr().cast(),
+                            w_cwd.as_ptr(),
+                            std::ptr::from_ref(&si_ex).cast(),
+                            &mut pi,
+                        )
+                    };
+                    if ok == 0 {
+                        return Err(ProcLoadError::new(
+                            status::INTERNAL,
+                            format!(
+                                "{} `{}` (AppContainer) 失败 (err={})",
+                                req.err_label,
+                                req.program.display(),
+                                unsafe { GetLastError() }
+                            ),
+                        ));
+                    }
+
+                    (stdin_server, stdout_server, stderr_server, pi)
+                };
+
+                let thread_guard = OwnedWinHandle(pi.h_thread);
+                let mut process = WindowsSpawnedProcess {
+                    pid: pi.dw_process_id,
+                    handle: pi.h_process,
+                };
+
+                let job_guard = if req.attach_job {
+                    match attach_child_to_job_object(&self.plan, pi.h_process.cast()) {
+                        Ok(g) => Some(g),
+                        Err(e) => {
+                            let _ = process.start_kill();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let resumed = unsafe { ResumeThread(thread_guard.raw()) };
+                drop(thread_guard);
+                if resumed == u32::MAX {
+                    let err = unsafe { GetLastError() };
+                    let _ = process.start_kill();
+                    return Err(ProcLoadError::new(
+                        status::INTERNAL,
+                        format!("ResumeThread 失败 (err={err})"),
+                    ));
+                }
+
+                (process, stdin_server, stdout_server, stderr_server, job_guard)
+            };
+
+            // 客户端句柄在 `CreateProcessW` 前已由宿主打开，此处 `connect().await` 立即完成并激活 IOCP 读写状态。
+            if let Some(ref srv) = stdin_server {
+                srv.connect().await.map_err(|e| {
+                    let _ = process.start_kill();
+                    ProcLoadError::new(status::INTERNAL, format!("连接 stdin 命名管道失败: {e}"))
+                })?;
+            }
+            stdout_server.connect().await.map_err(|e| {
+                let _ = process.start_kill();
+                ProcLoadError::new(status::INTERNAL, format!("连接 stdout 命名管道失败: {e}"))
+            })?;
+            stderr_server.connect().await.map_err(|e| {
+                let _ = process.start_kill();
+                ProcLoadError::new(status::INTERNAL, format!("连接 stderr 命名管道失败: {e}"))
+            })?;
+
+            Ok(WindowsSpawnedIo {
+                process,
+                stdin: stdin_server,
+                stdout: stdout_server,
+                stderr: stderr_server,
+                job_guard,
+            })
         }
 
         /// 向宿主创建的本地命名管道句柄授予当前 AppContainer SID 读写权限。

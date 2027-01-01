@@ -192,6 +192,7 @@ mod windows_pipe {
                 .first_pipe_instance(true)
                 .max_instances(1)
                 .reject_remote_clients(true)
+                .write_dac(true)
                 .create(&pipe_name)?;
             let guard = UdsCleanupGuard::new(PathBuf::from(pipe_name));
             Ok(Self { server, guard })

@@ -37,10 +37,50 @@ pub struct CustomCommandSpec {
     pub pre_exec_sandbox: Option<Box<SandboxSpec>>,
 }
 
+enum ChildHandle {
+    Tokio(Box<Child>),
+    #[cfg(target_os = "windows")]
+    WindowsAppContainer(crate::sandbox::windows_impl::WindowsSpawnedProcess),
+}
+
+impl ChildHandle {
+    async fn wait(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tokio(c) => c.wait().await.map(|_| ()),
+            #[cfg(target_os = "windows")]
+            Self::WindowsAppContainer(p) => p.wait().await.map(|_| ()),
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tokio(c) => c.kill().await,
+            #[cfg(target_os = "windows")]
+            Self::WindowsAppContainer(p) => p.kill().await,
+        }
+    }
+
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tokio(c) => c.start_kill(),
+            #[cfg(target_os = "windows")]
+            Self::WindowsAppContainer(p) => p.start_kill(),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tokio(c) => c.try_wait().map(|_| ()),
+            #[cfg(target_os = "windows")]
+            Self::WindowsAppContainer(p) => p.try_wait().map(|_| ()),
+        }
+    }
+}
+
 /// 托管的子进程句柄（或共享进程会话守卫）、UDS/命名管道清理守卫与 Windows Job Object 守卫。
 pub struct ManagedChild {
     pid: Option<u32>,
-    child: AsyncMutex<Option<Child>>,
+    child: AsyncMutex<Option<ChildHandle>>,
     shared_hooks: Option<SharedSessionHooks>,
     #[cfg(any(unix, windows))]
     uds_guard: Mutex<Option<zpf_zpp::transport::UdsCleanupGuard>>,
@@ -255,34 +295,22 @@ fn prepare_effective_spec(
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_with_optional_windows_sandbox(
+fn collect_effective_env(
+    effective: &CustomCommandSpec,
+    env_policy: &EnvPolicy,
+) -> Vec<(String, OsString)> {
+    let mut envs = env_policy.filtered_env();
+    envs.extend(effective.extra_env.iter().cloned());
+    envs
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_tokio_with_optional_windows_job(
     mut cmd: Command,
     effective: &CustomCommandSpec,
-    pipe_raw_handle: Option<std::os::windows::io::RawHandle>,
     err_label: &str,
 ) -> Result<(Child, Option<crate::sandbox::windows_impl::WindowsJobGuard>), ProcLoadError> {
     use crate::sandbox::{generate_windows_sandbox_plan, probe_host_sandbox, windows_impl};
-
-    let caps = probe_host_sandbox();
-    let mut ac_ctx = if let Some(sb) = &effective.pre_exec_sandbox {
-        if caps.windows_appcontainer_available {
-            let plugin_hint = sb
-                .artifact_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("plugin");
-            let mut ctx = windows_impl::prepare_appcontainer_context(plugin_hint, sb)?;
-            if let Some(ph) = pipe_raw_handle {
-                ctx.grant_named_pipe_handle(ph)?;
-            }
-            ctx.apply_to_command(cmd.as_std_mut());
-            Some(ctx)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let mut child = cmd.spawn().map_err(|e| {
         ProcLoadError::new(
@@ -290,8 +318,8 @@ fn spawn_with_optional_windows_sandbox(
             format!("{err_label} `{}` 失败: {e}", effective.program.display()),
         )
     })?;
-    drop(ac_ctx.take());
 
+    let caps = probe_host_sandbox();
     let job_guard = if let Some(sb) = &effective.pre_exec_sandbox {
         if caps.windows_job_available {
             let plan = generate_windows_sandbox_plan("win-job", sb)?;
@@ -330,6 +358,53 @@ pub async fn spawn_custom_process<H: RpcHandler>(
     match options.transport {
         ProcTransport::Stdio => {
             let effective = prepare_effective_spec(spec, None)?;
+
+            #[cfg(target_os = "windows")]
+            if let Some(sb) = effective.pre_exec_sandbox.as_deref() {
+                let caps = crate::sandbox::probe_host_sandbox();
+                if caps.windows_appcontainer_available {
+                    let plugin_hint = sb
+                        .artifact_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("plugin");
+                    let mut ctx = crate::sandbox::windows_impl::prepare_appcontainer_context(
+                        plugin_hint,
+                        sb,
+                    )?;
+                    let envs = collect_effective_env(&effective, env_policy);
+                    let req = crate::sandbox::windows_impl::WindowsSpawnRequest {
+                        program: &effective.program,
+                        args: &effective.args,
+                        envs: &envs,
+                        current_dir: env_policy.plugin_data(),
+                        pipe_stdin: true,
+                        attach_job: caps.windows_job_available,
+                        err_label: "启动子进程",
+                    };
+                    let spawned = ctx.spawn_process(&req).await?;
+                    drop(ctx);
+
+                    let pid = Some(spawned.process.id());
+                    let stdin = spawned.stdin.expect("piped stdin");
+                    let stdout = spawned.stdout;
+                    spawn_stream_logger(spawned.stderr, host_slot, effective.log_prefix, "stderr");
+
+                    let conn =
+                        Connection::spawn(stdout, stdin, wire_codec, handshake_limit, handler);
+                    let managed = Arc::new(ManagedChild {
+                        pid,
+                        child: AsyncMutex::new(Some(ChildHandle::WindowsAppContainer(
+                            spawned.process,
+                        ))),
+                        shared_hooks: None,
+                        uds_guard: Mutex::new(None),
+                        win_job_guard: Mutex::new(spawned.job_guard),
+                    });
+                    return Ok((conn, managed));
+                }
+            }
+
             let mut cmd = build_command_from_spec(&effective, env_policy);
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -337,7 +412,7 @@ pub async fn spawn_custom_process<H: RpcHandler>(
 
             #[cfg(target_os = "windows")]
             let (mut child, win_job) =
-                spawn_with_optional_windows_sandbox(cmd, &effective, None, "启动子进程")?;
+                spawn_tokio_with_optional_windows_job(cmd, &effective, "启动子进程")?;
             #[cfg(not(target_os = "windows"))]
             let mut child = cmd.spawn().map_err(|e| {
                 ProcLoadError::new(
@@ -356,7 +431,7 @@ pub async fn spawn_custom_process<H: RpcHandler>(
             let conn = Connection::spawn(stdout, stdin, wire_codec, handshake_limit, handler);
             let managed = Arc::new(ManagedChild {
                 pid,
-                child: AsyncMutex::new(Some(child)),
+                child: AsyncMutex::new(Some(ChildHandle::Tokio(Box::new(child)))),
                 shared_hooks: None,
                 #[cfg(any(unix, windows))]
                 uds_guard: Mutex::new(None),
@@ -378,36 +453,100 @@ pub async fn spawn_custom_process<H: RpcHandler>(
                 let sock_path = server.path().to_path_buf();
 
                 let effective = prepare_effective_spec(spec, Some(&sock_path))?;
-                let mut cmd = build_command_from_spec(&effective, env_policy);
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
 
                 #[cfg(target_os = "windows")]
-                let (mut child, win_job) = spawn_with_optional_windows_sandbox(
-                    cmd,
-                    &effective,
-                    Some(server.raw_handle()),
-                    "启动 UDS 子进程",
-                )?;
-                #[cfg(not(target_os = "windows"))]
-                let mut child = cmd.spawn().map_err(|e| {
-                    ProcLoadError::new(
-                        status::INTERNAL,
-                        format!(
-                            "启动 UDS 子进程 `{}` 失败: {e}",
-                            effective.program.display()
-                        ),
-                    )
-                })?;
+                let (mut child, pid, win_job) = {
+                    let caps = crate::sandbox::probe_host_sandbox();
+                    if let Some(sb) = effective
+                        .pre_exec_sandbox
+                        .as_deref()
+                        .filter(|_| caps.windows_appcontainer_available)
+                    {
+                        let plugin_hint = sb
+                            .artifact_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("plugin");
+                        let mut ctx = crate::sandbox::windows_impl::prepare_appcontainer_context(
+                            plugin_hint,
+                            sb,
+                        )?;
+                        ctx.grant_named_pipe_handle(server.raw_handle())?;
+                        let envs = collect_effective_env(&effective, env_policy);
+                        let req = crate::sandbox::windows_impl::WindowsSpawnRequest {
+                            program: &effective.program,
+                            args: &effective.args,
+                            envs: &envs,
+                            current_dir: env_policy.plugin_data(),
+                            pipe_stdin: false,
+                            attach_job: caps.windows_job_available,
+                            err_label: "启动 UDS 子进程",
+                        };
+                        let spawned = ctx.spawn_process(&req).await?;
+                        drop(ctx);
 
-                let pid = child.id();
-                if let Some(stdout) = child.stdout.take() {
-                    spawn_stream_logger(stdout, host_slot.clone(), spec.log_prefix, "stdout");
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");
-                }
+                        let pid = Some(spawned.process.id());
+                        spawn_stream_logger(
+                            spawned.stdout,
+                            host_slot.clone(),
+                            spec.log_prefix,
+                            "stdout",
+                        );
+                        spawn_stream_logger(spawned.stderr, host_slot, spec.log_prefix, "stderr");
+                        (
+                            ChildHandle::WindowsAppContainer(spawned.process),
+                            pid,
+                            spawned.job_guard,
+                        )
+                    } else {
+                        let mut cmd = build_command_from_spec(&effective, env_policy);
+                        cmd.stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        let (mut child, win_job) = spawn_tokio_with_optional_windows_job(
+                            cmd,
+                            &effective,
+                            "启动 UDS 子进程",
+                        )?;
+                        let pid = child.id();
+                        if let Some(stdout) = child.stdout.take() {
+                            spawn_stream_logger(
+                                stdout,
+                                host_slot.clone(),
+                                spec.log_prefix,
+                                "stdout",
+                            );
+                        }
+                        if let Some(stderr) = child.stderr.take() {
+                            spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");
+                        }
+                        (ChildHandle::Tokio(Box::new(child)), pid, win_job)
+                    }
+                };
+                #[cfg(not(target_os = "windows"))]
+                let (mut child, pid) = {
+                    let mut cmd = build_command_from_spec(&effective, env_policy);
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    let mut child = cmd.spawn().map_err(|e| {
+                        ProcLoadError::new(
+                            status::INTERNAL,
+                            format!(
+                                "启动 UDS 子进程 `{}` 失败: {e}",
+                                effective.program.display()
+                            ),
+                        )
+                    })?;
+                    let pid = child.id();
+                    if let Some(stdout) = child.stdout.take() {
+                        spawn_stream_logger(stdout, host_slot.clone(), spec.log_prefix, "stdout");
+                    }
+                    if let Some(stderr) = child.stderr.take() {
+                        spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");
+                    }
+                    (ChildHandle::Tokio(Box::new(child)), pid)
+                };
 
                 let accept_res =
                     tokio::time::timeout(options.handshake_timeout, server.accept_once()).await;
