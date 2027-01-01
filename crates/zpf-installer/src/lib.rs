@@ -128,6 +128,15 @@ pub struct InstallOptions {
     pub trust_store: Option<TrustStore>,
 }
 
+/// 来源与权限校验通过后、替换安装目录前提供给宿主的只读信息。
+#[derive(Debug)]
+pub struct InstallCandidate<'a> {
+    pub name: &'a str,
+    pub origin: &'a str,
+    pub install_dir_rel: &'a str,
+    pub lock: &'a PluginsLockFile,
+}
+
 /// 统一安全安装器：串接 Spec 解析 → 来源白名单 → Staging 拉取 → 信任分级与 origin 硬不变量 → 权限审批 → 原子落盘 → 锁文件写入。
 pub struct PluginInstaller {
     plugins_dir: PathBuf,
@@ -240,8 +249,24 @@ impl PluginInstaller {
     }
 
     pub async fn install(&self, raw_spec: &str, opts: &InstallOptions) -> Result<LockedPluginEntry> {
+        self.install_checked(raw_spec, opts, |_| Ok(())).await
+    }
+
+    /// 宿主可依据已解析的身份和当前锁拒绝安装。回调失败时仅清理暂存文件。
+    pub async fn install_checked(
+        &self,
+        raw_spec: &str,
+        opts: &InstallOptions,
+        before_commit: impl FnOnce(InstallCandidate<'_>) -> Result<()>,
+    ) -> Result<LockedPluginEntry> {
         let spec = InstallSpec::parse(raw_spec)?;
         let source_key = spec.source_key();
+        let cargo_config = match &spec {
+            InstallSpec::Cargo { registry, .. } => {
+                self.config.cargo.for_registry(registry.as_deref())?
+            }
+            _ => std::borrow::Cow::Borrowed(&self.config.cargo),
+        };
         // 对 npm/cargo 额外构造带 registry URL 的规范键，与 spec.source_key() 任一命中白名单即放行
         // （对齐 zpf-kernel::security 示例；二级 CDN 下载 URL 出站白名单留待 M3 网络策略统一收口）。
         let url_source_key = match &spec {
@@ -272,8 +297,7 @@ impl PluginInstaller {
                 let (prefix, base_opt) = match registry {
                     Some(alias) => (
                         format!("cargo+{alias}"),
-                        self.config
-                            .cargo
+                        cargo_config
                             .named_registries
                             .get(alias)
                             .map(|e| e.index_base.as_str()),
@@ -331,7 +355,7 @@ impl PluginInstaller {
             } => {
                 let f = source_cargo::fetch_and_stage_cargo(
                     self.http.as_ref(),
-                    &self.config.cargo,
+                    &cargo_config,
                     &self.policy,
                     registry.as_deref(),
                     crate_name,
@@ -475,6 +499,12 @@ impl PluginInstaller {
             )));
         }
 
+        before_commit(InstallCandidate {
+            name: &loaded.manifest.plugin.name,
+            origin: &canonical_origin,
+            install_dir_rel: &install_dir_rel,
+            lock: &lock,
+        })?;
         let target_dir = self.plugins_dir.join(&install_dir_rel);
         staging::atomic_install_dir(&staging_dir, &target_dir)?;
 
@@ -561,6 +591,49 @@ mod tests {
             },
         );
         (signed_bytes, publisher, store)
+    }
+
+    #[tokio::test]
+    async fn precommit_rejection_preserves_installed_files_and_lock() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir(&src).unwrap();
+        fs::write(
+            src.join("package.json"),
+            r#"{"name":"@demo/check","version":"0.1.0","main":"index.ts","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(src.join("index.ts"), "export default 1").unwrap();
+        let plugins = tmp.path().join("plugins");
+        let installer = PluginInstaller::new(
+            &plugins,
+            SecurityPolicy::permissive_default(),
+            InstallerConfig::default(),
+        );
+        let spec = format!("dir:{}", src.display());
+        let opts = InstallOptions::default();
+        let old = installer.install(&spec, &opts).await.unwrap();
+        let lock = fs::read(installer.lock_path()).unwrap();
+        let target = plugins.join(&old.install_dir_rel).join("index.ts");
+        fs::write(src.join("index.ts"), "export default 2").unwrap();
+        let result = installer
+            .install_checked(&spec, &opts, |candidate| {
+                assert_eq!(candidate.name, old.name);
+                assert_eq!(candidate.origin, old.origin);
+                assert_eq!(candidate.install_dir_rel, old.install_dir_rel);
+                assert_eq!(candidate.lock.plugins[&old.origin], old);
+                assert_eq!(fs::read_to_string(&target).unwrap(), "export default 1");
+                Err(InstallError::SecurityDenied("宿主拒绝升级".into()))
+            })
+            .await;
+        assert!(matches!(result, Err(InstallError::SecurityDenied(_))));
+        assert_eq!(fs::read(installer.lock_path()).unwrap(), lock);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "export default 1");
+        assert_eq!(fs::read_dir(plugins.join(".staging")).unwrap().count(), 0);
+        installer.verify_lock().unwrap();
+        installer.install(&spec, &opts).await.unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "export default 2");
+        installer.verify_lock().unwrap();
     }
 
     #[tokio::test]

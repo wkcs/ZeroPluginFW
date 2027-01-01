@@ -1,5 +1,6 @@
 //! `cargo:` / `cargo+<registry>:` 来源安装器：Sparse Index 解析、预编译制品优先与受控源码构建门禁。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -58,6 +59,54 @@ impl Default for CargoSourceConfig {
     }
 }
 
+impl CargoSourceConfig {
+    /// 仅为本次请求的别名补齐宿主配置。预检与下载共用快照，避免重复读取环境变量。
+    pub(crate) fn for_registry(&self, alias: Option<&str>) -> Result<Cow<'_, Self>> {
+        let Some(alias) = alias else {
+            return Ok(Cow::Borrowed(self));
+        };
+        if self.named_registries.contains_key(alias) {
+            return Ok(Cow::Borrowed(self));
+        }
+        // 仅接受可无歧义地映射到大写环境变量的别名，禁止折叠大小写或混用连字符与下划线。
+        if alias.is_empty()
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(InstallError::NotFound(format!(
+                "未配置 Cargo registry 别名 `{alias}`，环境变量方式仅支持小写英文字母、数字和下划线"
+            )));
+        }
+        let prefix = format!("ZPF_CARGO_REGISTRIES_{}", alias.to_ascii_uppercase());
+        let endpoint = |suffix: &str| -> Result<String> {
+            let key = format!("{prefix}_{suffix}");
+            let raw = std::env::var(&key).map_err(|err| match err {
+                std::env::VarError::NotPresent => InstallError::NotFound(format!(
+                    "未配置 Cargo registry 别名 `{alias}` 所需的环境变量 `{key}`"
+                )),
+                std::env::VarError::NotUnicode(_) => {
+                    InstallError::InvalidSpec(format!("`{key}` 必须是有效的 UTF-8"))
+                }
+            })?;
+            // 不回显环境变量原文，避免误填的凭据进入报错和日志。
+            if !parse_and_validate_http_url(&raw, false).is_ok_and(|url| url.scheme == "https") {
+                return Err(InstallError::InvalidSpec(format!(
+                    "`{key}` 必须是有效的 HTTPS 基础地址，不能携带凭据、查询参数或片段"
+                )));
+            }
+            Ok(raw)
+        };
+        let endpoints = CargoRegistryEndpoints {
+            index_base: endpoint("INDEX_BASE")?,
+            dl_base: endpoint("DL_BASE")?,
+        };
+        let mut cfg = self.clone();
+        cfg.named_registries.insert(alias.to_owned(), endpoints);
+        Ok(Cow::Owned(cfg))
+    }
+}
+
 /// Cargo 源码目录的编译期代码执行风险扫描结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CargoBuildRisk {
@@ -101,8 +150,8 @@ pub struct CargoFetched {
     pub manifest: LoadedManifest,
 }
 
-/// 复用 `zpf_kernel::ids::PluginOrigin::parse` 严格校验 Cargo crate 名（前置拦截空串与首尾空白）。
-fn validate_cargo_crate_name(crate_name: &str) -> Result<()> {
+/// 复用 `zpf_kernel::ids::PluginOrigin::parse` 严格校验仓库别名和 Cargo crate 名（前置拦截空串与首尾空白）。
+fn validate_cargo_origin(registry_alias: Option<&str>, crate_name: &str) -> Result<()> {
     if crate_name.is_empty() {
         return Err(InstallError::InvalidSpec("Cargo crate 名不能为空".into()));
     }
@@ -111,7 +160,11 @@ fn validate_cargo_crate_name(crate_name: &str) -> Result<()> {
             "Cargo crate 名不能包含首尾空白: `{crate_name:?}`"
         )));
     }
-    PluginOrigin::parse(&format!("cargo:{crate_name}"))
+    let origin = match registry_alias {
+        Some(alias) => format!("cargo+{alias}:{crate_name}"),
+        None => format!("cargo:{crate_name}"),
+    };
+    PluginOrigin::parse(&origin)
         .map(|_| ())
         .map_err(InstallError::InvalidSpec)
 }
@@ -496,8 +549,9 @@ pub async fn fetch_and_stage_cargo(
     manifest_opts: &ManifestLoadOptions,
     trust_store: Option<&TrustStore>,
 ) -> Result<CargoFetched> {
-    validate_cargo_crate_name(crate_name)?;
+    validate_cargo_origin(registry_alias, crate_name)?;
 
+    let cfg = cfg.for_registry(registry_alias)?;
     let endpoints = match registry_alias {
         Some(alias) => cfg
             .named_registries
@@ -1037,6 +1091,149 @@ loader = "wasm"
                 "缺少或空白 cksum 应返回 IntegrityMismatch/Manifest，实际: {err2:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn private_registry_env_is_scoped_validated_and_checked_before_fetch() {
+        use crate::{InstallOptions, InstallerConfig, PluginInstaller};
+
+        // 在隔离测试进程中为各别名提供独立配置，避免修改并发测试共享的环境。
+        const CHILD: &str = "ZPF_TEST_CARGO_REGISTRY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "source_cargo::tests::private_registry_env_is_scoped_validated_and_checked_before_fetch",
+                ])
+                .env_clear()
+                .env(CHILD, "1");
+            for (name, index, dl) in [
+                (
+                    "CORP",
+                    "https://index.corp.test/repo/",
+                    "https://dl.corp.test/pkg/",
+                ),
+                ("CORP_2", "https://index.corp.test", "https://dl.corp.test"),
+                ("EMPTY", "", "https://dl.corp.test"),
+                ("EMPTY_DL", "https://index.corp.test", ""),
+                (
+                    "INSECURE_INDEX",
+                    "http://index.corp.test",
+                    "https://dl.corp.test",
+                ),
+                ("INSECURE", "https://index.corp.test", "http://dl.corp.test"),
+                ("BAD", "http://index.corp.test", "https://dl.corp.test"),
+                (
+                    "BAD_DL",
+                    "https://index.corp.test",
+                    "https://u:secret@dl.corp.test",
+                ),
+                (
+                    "QUERY",
+                    "https://index.corp.test?q=1",
+                    "https://dl.corp.test",
+                ),
+            ] {
+                child.env(format!("ZPF_CARGO_REGISTRIES_{name}_INDEX_BASE"), index);
+                child.env(format!("ZPF_CARGO_REGISTRIES_{name}_DL_BASE"), dl);
+            }
+            let output = child
+                .env(
+                    "ZPF_CARGO_REGISTRIES_HALF_INDEX_BASE",
+                    "https://index.corp.test",
+                )
+                .env("ZPF_CARGO_REGISTRIES_OTHER_DL_BASE", "https://dl.corp.test")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+
+        let tmp = tempdir().unwrap();
+        let http = Arc::new(MockHttp::new(HashMap::from([(
+            "https://index.corp.test/repo/de/mo/demo".into(),
+            br#"{"vers":"1.2.3","cksum":"abc"}"#.to_vec(),
+        )])));
+        let mut policy = SecurityPolicy::strict_default();
+        let mut config = InstallerConfig::default();
+        config.cargo.named_registries.insert(
+            "bad".into(),
+            CargoRegistryEndpoints {
+                index_base: "https://explicit.test".into(),
+                dl_base: "https://dl.test".into(),
+            },
+        );
+        let opts = InstallOptions::default();
+        for allowed in ["https://other.test/", "https://index.corp.test/repo/"] {
+            policy.allowed_sources = vec![format!("cargo+corp:{allowed}")];
+            let installer = PluginInstaller::new(tmp.path(), policy.clone(), config.clone())
+                .with_http(http.clone());
+            let err = installer
+                .install("cargo+corp:demo@1", &opts)
+                .await
+                .unwrap_err();
+            if allowed == "https://other.test/" {
+                assert!(matches!(err, InstallError::SecurityDenied(_)));
+                assert!(http.requested.lock().unwrap().is_empty());
+            } else {
+                assert!(matches!(err, InstallError::NotFound(_)), "{err:?}");
+                assert_eq!(
+                    http.requested.lock().unwrap().as_slice(),
+                    [
+                        "https://index.corp.test/repo/de/mo/demo",
+                        "https://dl.corp.test/pkg/demo/demo-1.2.3.crate",
+                    ]
+                );
+            }
+        }
+        let installer =
+            PluginInstaller::new(tmp.path(), SecurityPolicy::permissive_default(), config)
+                .with_http(http.clone());
+        http.requested.lock().unwrap().clear();
+        for alias in [
+            "empty",
+            "empty_dl",
+            "insecure_index",
+            "insecure",
+            "bad_dl",
+            "query",
+            "half",
+            "other",
+            "missing",
+            "Corp",
+            "corp-2",
+            "bad/reg",
+        ] {
+            let err = installer
+                .install(&format!("cargo+{alias}:demo"), &opts)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                InstallError::InvalidSpec(_) | InstallError::NotFound(_)
+            ));
+            assert!(!err.to_string().contains("secret"));
+            assert!(http.requested.lock().unwrap().is_empty(), "{alias}");
+        }
+        for spec in ["cargo+bad:demo", "cargo:demo", "cargo+corp_2:demo"] {
+            assert!(matches!(
+                installer.install(spec, &opts).await,
+                Err(InstallError::NotFound(_))
+            ));
+        }
+        assert_eq!(
+            http.requested.lock().unwrap().as_slice(),
+            [
+                "https://explicit.test/de/mo/demo",
+                "https://index.crates.io/de/mo/demo",
+                "https://index.corp.test/de/mo/demo",
+            ]
+        );
     }
 
     #[tokio::test]
