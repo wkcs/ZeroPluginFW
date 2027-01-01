@@ -1,7 +1,7 @@
 # ZPF-B 设计规格：官方 `zpf.blob` 内容寻址大载荷插件（落地 ADR-018 决策 2B）
 
 - 日期：2027-01-01
-- 状态：已批准待实施
+- 状态：已实施
 - 关联决策：[ADR-015](../../adr/ADR-015-开放变体.md)、[ADR-018](../../adr/ADR-018-大载荷与流句柄评估.md)
 - 关联设计：[01-内核与能力模型](../../design/01-内核与能力模型.md)、[08-契约IDL与绑定生成](../../design/08-契约IDL与绑定生成.md)
 
@@ -159,6 +159,7 @@ interface store {
 6. **流式读取完整性、错误分级与背压**：`blob.read(offset, len)` 在独立阻塞线程中按 `chunk_size = min(cfg.read_chunk_size, out.max_frame_size().saturating_sub(16).max(1))` 解压并通过有界通道（容量 4）推送到异步 `out.send(&ByteBuf)` 循环；对端取消流时通道关闭立即终止解压线程。错误分级遵循协议帧边界：
    - **首帧发送前**：在发出任何数据帧前预先完成数据文件打开、zstd 解码器初始化、偏移跳过、首块解压（及单块全量读取的尾字节与 BLAKE3 校验）；若此阶段发现文件缺失、损坏或单块哈希不匹配，统一返回业务错误 `Ok(Err(BlobError::Corrupted))`（底层文件打开失败返回 `Ok(Err(BlobError::Io))`）；
    - **首帧发送后（流中途 / EOF）**：由于流结果首帧已确立为 `Ok`，后续流中途解压错误、提前 EOF、尾字节冗余或全量读取结束时的 BLAKE3 篡改校验失败统一走传输层 `Frame::Error`（`ErrorCode::Internal`）终止流。
+7. **边界语义与并发打开保护**：`blob.read` 当 `offset == size` 返回空流、`offset > size` 返回 `invalid-argument`、`offset + len > size` 截断至末尾（无 `u64` 溢出）；`max_total_bytes` 在 `finish` 去重后校验（去重命中豁免增量）；`unpin` 在对象不存在时返回 `not-found`、对象存在但 pin 不存在时幂等返回 `Ok(())`。同目录存在存活实例时，`BlobStore::open` 通过 `tmp/.open.lock`（配合进程内短锁）协调并切换为非破坏只读装载（不删除 `objects/`、`pins/` 与 `tmp/` 顶层散落项，绝不误删热升级在途文件）。
 
 ---
 
@@ -196,4 +197,4 @@ interface store {
 2. `native` `zpf.blob` + `proc` `test.blobclient`（跨进程 ZPP 消费者）
 3. `proc` `zpf.blob` + `native` `test.blobclient`（进程外 OS 沙箱内的 `zpf.blob` 提供者）
 
-每组拓扑均验证：20 MiB 分块写入、超 16 MiB 单次写入被内核拦截为 `ResourceExhausted`、内容寻址去重、流式区间读取与小 `max_frame_size` 自适应分帧、`own<blob>` / `borrow<blob>` 零拷贝多跳透传、遗弃 `writer` 触发 `$release` 清理临时文件、`live_handles` 与 `pin`/`unpin` 对 `gc` 的联合保护。
+每组拓扑均验证：20 MiB 分块写入、超 16 MiB 单次写入（`native` 消费端被内核拦截为 `ResourceExhausted`，`proc` 消费端由 ZPP 发帧前拦截且不断连，当前映射为 `Unavailable` 或 `ResourceExhausted`）、内容寻址去重、流式区间读取与小 `max_frame_size` 自适应分帧、`own<blob>` / `borrow<blob>` 零拷贝多跳透传、遗弃 `writer` 触发 `$release` 清理临时文件、`live_handles` 与 `pin`/`unpin` 对 `gc` 的联合保护。

@@ -278,10 +278,13 @@ max_write_chunk_size = 4194304
         let restored = BlobConfig::from_state_toml_bytes(state_toml.as_bytes()).unwrap();
         assert_eq!(restored, c4);
         assert!(BlobConfig::from_state_toml_bytes(b"compression_level = 3").is_err());
-        assert!(BlobConfig::from_state_toml_bytes(
-            br#"storage_dir = "/x"\ncompression_level = 99"#
-        )
-        .is_err());
+        let err =
+            BlobConfig::from_state_toml_bytes(b"storage_dir = \"/x\"\ncompression_level = 99")
+                .expect_err("超出范围的 compression_level 必须被拒绝");
+        assert!(
+            err.contains("compression_level"),
+            "预期命中 compression_level 业务范围校验，实际错误: {err}"
+        );
 
         // 5) 非法参数拒绝：超过 15 MiB 写块上限、非法压缩级别、未知字段
         assert!(

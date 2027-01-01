@@ -266,18 +266,6 @@ impl BlobResource for LiveBlob {
         };
 
         let zst_path = self.handle.object_path();
-        if !zst_path.is_file() {
-            return Ok(Err(BlobError::Corrupted(format!(
-                "Blob `{}` 底层数据文件不存在",
-                self.handle.hash()
-            ))));
-        }
-
-        // 空区间直接成功结束（首帧由框架补发 {"ok": null}）
-        if to_read == 0 {
-            return Ok(Ok(()));
-        }
-
         let max_frame_raw = out
             .max_frame_size()
             .saturating_sub(CBOR_FRAME_HEADROOM)
@@ -292,16 +280,30 @@ impl BlobResource for LiveBlob {
         let expected_hash = self.handle.hash().to_string();
         let expected_hash_init = expected_hash.clone();
 
-        // 在发送任何数据帧前完成打开、解压器初始化、偏移跳过、首块预读（及单块全量校验），
-        // 确保首帧前损坏统一返回业务错误 BlobError::Corrupted，I/O 打开失败返回 BlobError::Io。
-        let prepared =
-            tokio::task::spawn_blocking(move || -> std::result::Result<PreparedRead, BlobError> {
+        // 在发送任何数据帧前于阻塞线程中统一打开文件、校验存在性并完成预处理：
+        // NotFound 稳定映射为 BlobError::Corrupted，其余打开错误映射为 BlobError::Io，
+        // 避免异步线程同步 I/O 与 TOCTOU 错误分级漂移。
+        let prepared = tokio::task::spawn_blocking(
+            move || -> std::result::Result<Option<PreparedRead>, BlobError> {
                 let file = File::open(&zst_path).map_err(|e| {
-                    BlobError::Io(format!(
-                        "打开 Blob 数据文件 {} 失败: {e}",
-                        zst_path.display()
-                    ))
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        BlobError::Corrupted(format!(
+                            "Blob `{expected_hash_init}` 底层数据文件不存在: {}",
+                            zst_path.display()
+                        ))
+                    } else {
+                        BlobError::Io(format!(
+                            "打开 Blob 数据文件 {} 失败: {e}",
+                            zst_path.display()
+                        ))
+                    }
                 })?;
+
+                // 空区间在确认底层文件存在后直接成功结束（首帧由框架补发 {"ok": null}）
+                if to_read == 0 {
+                    return Ok(None);
+                }
+
                 let mut decoder = zstd::stream::read::Decoder::new(file)
                     .map_err(|e| BlobError::Corrupted(format!("初始化 zstd 解码器失败: {e}")))?;
 
@@ -353,15 +355,16 @@ impl BlobResource for LiveBlob {
                     }
                 }
 
-                Ok(PreparedRead {
+                Ok(Some(PreparedRead {
                     decoder,
                     first_chunk,
                     remaining,
                     hasher,
-                })
-            })
-            .await
-            .map_err(|e| Error::internal(format!("打开读取流阻塞任务失败: {e}")))?;
+                }))
+            },
+        )
+        .await
+        .map_err(|e| Error::internal(format!("打开读取流阻塞任务失败: {e}")))?;
 
         let PreparedRead {
             mut decoder,
@@ -369,7 +372,8 @@ impl BlobResource for LiveBlob {
             mut remaining,
             mut hasher,
         } = match prepared {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(Ok(())),
             Err(err) => return Ok(Err(err)),
         };
 

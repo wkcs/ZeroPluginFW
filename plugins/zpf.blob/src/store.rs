@@ -17,9 +17,16 @@ const META_SCHEMA_VERSION: u32 = 1;
 const PINS_SCHEMA_VERSION: u32 = 1;
 const INSTANCE_TMP_PREFIX: &str = "inst-";
 const ALIVE_LOCK_FILE: &str = ".alive";
+const OPEN_LOCK_FILE: &str = ".open.lock";
 
 /// 进程内全局递增的实例临时子目录序号。
 static NEXT_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 进程内 `BlobStore::open` 串行短锁，配合 `tmp/.open.lock` OS 排他锁消除并发 `open` 的 TOCTOU 窗口。
+fn open_process_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// 进程内当前存活的 `BlobStore` 实例临时子目录集合（存储规范化路径，防止同进程多实例互删）。
 fn live_instance_tmp_dirs() -> &'static Mutex<HashSet<PathBuf>> {
@@ -298,13 +305,39 @@ impl BlobStore {
                 .map_err(|e| BlobError::Io(format!("创建存储目录 {} 失败: {e}", dir.display())))?;
         }
 
-        // 先分配并锁定本实例专属临时子目录，再清理其他已失活实例与顶层崩溃残留
-        let instance_tmp = InstanceTmpDir::acquire(&tmp_dir)?;
-        cleanup_stale_tmp_dir(&tmp_dir)?;
+        // 进程内短锁 + OS 排他短锁包住租约分配、残留扫描与索引恢复，消除同/跨进程并发 open 的 TOCTOU 窗口
+        let (instance_tmp, index) = {
+            let _in_proc_guard = lock_mutex(open_process_lock());
+            let open_lock_path = tmp_dir.join(OPEN_LOCK_FILE);
+            let open_lock_file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&open_lock_path)
+                .map_err(|e| {
+                    BlobError::Io(format!(
+                        "创建或打开并发打开协调锁 {} 失败: {e}",
+                        open_lock_path.display()
+                    ))
+                })?;
+            open_lock_file.lock().map_err(|e| {
+                BlobError::Io(format!(
+                    "获取并发打开协调锁 {} 失败: {e}",
+                    open_lock_path.display()
+                ))
+            })?;
 
-        let mut index = StoreIndex::default();
-        recover_objects(&objects_dir, &mut index)?;
-        recover_pins(&pins_dir, &mut index)?;
+            // 先分配并锁定本实例专属临时子目录，再扫描存活实例与已失活残留
+            let instance_tmp = InstanceTmpDir::acquire(&tmp_dir)?;
+            let has_other_live_instance = cleanup_stale_tmp_dir(&tmp_dir, &instance_tmp.key)?;
+            let allow_destructive_cleanup = !has_other_live_instance;
+
+            let mut index = StoreIndex::default();
+            recover_objects(&objects_dir, &mut index, allow_destructive_cleanup)?;
+            recover_pins(&pins_dir, &mut index, allow_destructive_cleanup)?;
+            (instance_tmp, index)
+        };
 
         Ok(Arc::new(Self {
             cfg,
@@ -599,9 +632,42 @@ impl BlobStore {
         mime: String,
     ) -> Result<BlobHandle, BlobError> {
         let mut idx = lock_mutex(&self.index);
-        if let Some(existing) = idx.entries.get_mut(&hash) {
-            // 内容寻址命中去重：删除重复临时文件，保留既有不可变对象并递增活跃句柄数
-            let _ = fs::remove_file(&tmp_path);
+        let zst_path = self.object_zst_path(&hash);
+        if idx.entries.contains_key(&hash) {
+            // 内容寻址命中去重：若底层 .zst 意外缺失则原子补回并修正 compressed_size，否则丢弃重复临时文件
+            let healed_compressed_size = if !zst_path.is_file() {
+                if let Some(parent) = zst_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        let _ = fs::remove_file(&tmp_path);
+                        BlobError::Io(format!("创建分片目录 {} 失败: {e}", parent.display()))
+                    })?;
+                }
+                fs::rename(&tmp_path, &zst_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    BlobError::Io(format!(
+                        "自愈补回 Blob 文件 {} 失败: {e}",
+                        zst_path.display()
+                    ))
+                })?;
+                Some(compressed_size)
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                None
+            };
+            let existing = idx.entries.get_mut(&hash).expect("已确认索引条目存在");
+            if let Some(new_compressed_size) = healed_compressed_size {
+                existing.compressed_size = new_compressed_size;
+                let disk_meta = DiskMeta {
+                    schema: META_SCHEMA_VERSION,
+                    hash: hash.clone(),
+                    size: existing.size,
+                    mime: existing.mime.clone(),
+                    compressed_size: new_compressed_size,
+                    created_at_ms: existing.created_at_ms,
+                };
+                // 尽量同步持久化修正后的 compressed_size，不阻断已完成的 .zst 自愈
+                let _ = self.write_json_atomic(&self.object_meta_path(&hash), &disk_meta);
+            }
             existing.live_handles += 1;
             let meta = existing.to_meta(&hash);
             return Ok(BlobHandle {
@@ -628,7 +694,6 @@ impl BlobStore {
             }
         }
 
-        let zst_path = self.object_zst_path(&hash);
         let meta_path = self.object_meta_path(&hash);
         if let Some(parent) = zst_path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -942,10 +1007,14 @@ impl Drop for BlobHandle {
     }
 }
 
-fn cleanup_stale_tmp_dir(tmp_root: &Path) -> Result<(), BlobError> {
+fn cleanup_stale_tmp_dir(tmp_root: &Path, self_key: &Path) -> Result<bool, BlobError> {
     let base_key = canonical_or_self(tmp_root);
     let entries = fs::read_dir(tmp_root)
         .map_err(|e| BlobError::Io(format!("读取临时目录 {} 失败: {e}", tmp_root.display())))?;
+    let mut has_other_live_instance = false;
+    let mut stale_dirs = Vec::new();
+    let mut top_level_leftovers = Vec::new();
+
     for entry in entries {
         let entry = entry.map_err(|e| BlobError::Io(format!("遍历临时目录失败: {e}")))?;
         let file_type = entry
@@ -955,11 +1024,20 @@ fn cleanup_stale_tmp_dir(tmp_root: &Path) -> Result<(), BlobError> {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
+        // 跳过协调锁文件本身（严禁 unlink 导致跨进程锁失效）
+        if name_str == OPEN_LOCK_FILE {
+            continue;
+        }
+
         if file_type.is_dir() && name_str.starts_with(INSTANCE_TMP_PREFIX) {
             let key = base_key.join(&name);
-            // 持有进程内锁检查存活集合；同进程活跃实例直接跳过，避免热升级期间互删在途临时文件
+            if key == self_key {
+                continue;
+            }
+            // 持有进程内锁检查存活集合；同进程活跃实例直接跳过，并标记存在其他存活实例
             let is_live_in_process = lock_mutex(live_instance_tmp_dirs()).contains(&key);
             if is_live_in_process {
+                has_other_live_instance = true;
                 continue;
             }
             let alive_path = path.join(ALIVE_LOCK_FILE);
@@ -970,27 +1048,48 @@ fn cleanup_stale_tmp_dir(tmp_root: &Path) -> Result<(), BlobError> {
                         drop(file);
                         true
                     }
-                    Err(TryLockError::WouldBlock) => false,
-                    Err(TryLockError::Error(_)) => false,
+                    Err(TryLockError::WouldBlock) => {
+                        has_other_live_instance = true;
+                        false
+                    }
+                    Err(TryLockError::Error(_)) => {
+                        // 非明确失活时保守视为可能存活，禁止破坏性清理
+                        has_other_live_instance = true;
+                        false
+                    }
                 },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                // 权限等非 NotFound 错误采用保守策略跳过，避免误删可能存活的实例目录
-                Err(_) => false,
+                // 权限等非 NotFound 错误采用保守策略跳过并禁止破坏性清理
+                Err(_) => {
+                    has_other_live_instance = true;
+                    false
+                }
             };
             if can_remove {
-                let _ = fs::remove_dir_all(&path);
+                stale_dirs.push(path);
             }
             continue;
         }
 
-        // 清理 tmp/ 顶层散落的非 inst-* 历史/崩溃残留文件与目录
-        if file_type.is_dir() {
-            let _ = fs::remove_dir_all(&path);
-        } else {
-            let _ = fs::remove_file(&path);
+        // 先暂存顶层非 inst-* 项，待确认无其他存活实例后再统一清理
+        top_level_leftovers.push((path, file_type.is_dir()));
+    }
+
+    for path in stale_dirs {
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    // 仅当不存在其他存活实例时才清理 tmp/ 顶层散落遗留文件，避免误伤并发写入
+    if !has_other_live_instance {
+        for (path, is_dir) in top_level_leftovers {
+            if is_dir {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
-    Ok(())
+    Ok(has_other_live_instance)
 }
 
 fn walk_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), BlobError> {
@@ -1018,7 +1117,11 @@ fn walk_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), BlobError> {
     Ok(())
 }
 
-fn recover_objects(objects_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError> {
+fn recover_objects(
+    objects_dir: &Path,
+    index: &mut StoreIndex,
+    allow_destructive_cleanup: bool,
+) -> Result<(), BlobError> {
     let mut files = Vec::new();
     walk_files(objects_dir, &mut files)?;
 
@@ -1031,18 +1134,24 @@ fn recover_objects(objects_dir: &Path, index: &mut StoreIndex) -> Result<(), Blo
             if validate_hash(hash).is_err()
                 || path != sharded_file_path(objects_dir, hash, ".meta.json")
             {
-                let _ = fs::remove_file(&path);
+                if allow_destructive_cleanup {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             let zst = path.with_file_name(format!("{hash}.zst"));
             match fs::metadata(&zst) {
                 Ok(m) if m.is_file() => {}
                 Ok(_) => {
-                    let _ = fs::remove_file(&path);
+                    if allow_destructive_cleanup {
+                        let _ = fs::remove_file(&path);
+                    }
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let _ = fs::remove_file(&path);
+                    if allow_destructive_cleanup {
+                        let _ = fs::remove_file(&path);
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -1066,7 +1175,9 @@ fn recover_objects(objects_dir: &Path, index: &mut StoreIndex) -> Result<(), Blo
             let parsed: DiskMeta = match serde_json::from_slice::<DiskMeta>(&raw) {
                 Ok(m) if m.schema == META_SCHEMA_VERSION && m.hash == hash => m,
                 _ => {
-                    let _ = fs::remove_file(&path);
+                    if allow_destructive_cleanup {
+                        let _ = fs::remove_file(&path);
+                    }
                     continue;
                 }
             };
@@ -1084,33 +1195,39 @@ fn recover_objects(objects_dir: &Path, index: &mut StoreIndex) -> Result<(), Blo
             );
         } else if name.ends_with(".zst") {
             zst_files.push(path);
-        } else {
-            // 清理残留的 .meta.json.tmp 或未知孤儿文件
+        } else if allow_destructive_cleanup {
+            // 仅在无其他存活实例的冷启动阶段清理残留 .meta.json.tmp 或未知孤儿文件
             let _ = fs::remove_file(&path);
         }
     }
 
-    // 清理缺少对应合法 .meta.json 或分片位置非法的孤儿 .zst 文件
-    for zst in zst_files {
-        let Some(hash) = zst
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_suffix(".zst"))
-        else {
-            let _ = fs::remove_file(&zst);
-            continue;
-        };
-        if validate_hash(hash).is_err()
-            || zst != sharded_file_path(objects_dir, hash, ".zst")
-            || !index.entries.contains_key(hash)
-        {
-            let _ = fs::remove_file(&zst);
+    // 仅在无其他存活实例时清理缺少配对 .meta.json 或分片位置非法的孤儿 .zst 文件
+    if allow_destructive_cleanup {
+        for zst in zst_files {
+            let Some(hash) = zst
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".zst"))
+            else {
+                let _ = fs::remove_file(&zst);
+                continue;
+            };
+            if validate_hash(hash).is_err()
+                || zst != sharded_file_path(objects_dir, hash, ".zst")
+                || !index.entries.contains_key(hash)
+            {
+                let _ = fs::remove_file(&zst);
+            }
         }
     }
     Ok(())
 }
 
-fn recover_pins(pins_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError> {
+fn recover_pins(
+    pins_dir: &Path,
+    index: &mut StoreIndex,
+    allow_destructive_cleanup: bool,
+) -> Result<(), BlobError> {
     let mut files = Vec::new();
     walk_files(pins_dir, &mut files)?;
 
@@ -1120,16 +1237,22 @@ fn recover_pins(pins_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_suffix(".pins.json"))
         else {
-            let _ = fs::remove_file(&path);
+            if allow_destructive_cleanup {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
         if validate_hash(hash).is_err() || path != sharded_file_path(pins_dir, hash, ".pins.json") {
-            let _ = fs::remove_file(&path);
+            if allow_destructive_cleanup {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         let Some(entry) = index.entries.get_mut(hash) else {
-            // 指向不存在 Blob 的孤儿 pin 文件直接清理
-            let _ = fs::remove_file(&path);
+            // 存在其他存活实例时可能是其刚提交并 pin 的对象，严禁误删
+            if allow_destructive_cleanup {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
         let raw = match fs::read(&path) {
@@ -1148,8 +1271,10 @@ fn recover_pins(pins_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError
                 entry.pins.extend(parsed.pins);
             }
             _ => {
-                // 清理损坏或版本不匹配的 .pins.json，不阻断整个存储启动
-                let _ = fs::remove_file(&path);
+                // 仅在冷启动无其他存活实例时清理损坏或版本不匹配的 .pins.json
+                if allow_destructive_cleanup {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }
@@ -1220,12 +1345,13 @@ mod tests {
         store.unpin(&expected_hash, "plugin.a", "s1").unwrap();
         assert_eq!(store.stat(&expected_hash).unwrap().pin_count, 1);
 
-        // 释放全部内存句柄后重启存储引擎：对象与 plugin.b 的 pin 必须完整恢复
+        // 释放全部内存句柄并关闭旧实例以模拟重启存储引擎：对象与 plugin.b 的 pin 必须完整恢复
         drop(h1);
         drop(h2);
         assert_eq!(store.live_handle_count(&expected_hash), 0);
+        drop(store);
 
-        // 制造残留 tmp 文件，验证重启恢复自动清理
+        // 制造残留 tmp 文件，验证冷启动恢复自动清理
         std::fs::write(root.join("tmp/stale.tmp"), b"orphan").unwrap();
         let reopened = BlobStore::open(test_config(&root)).unwrap();
         assert!(!root.join("tmp/stale.tmp").exists());
@@ -1724,13 +1850,16 @@ mod tests {
             !stale_unlocked.exists(),
             "持有未锁定 .alive 的残留目录应被清理"
         );
-        assert!(!stale_top.exists(), "顶层散落残留文件应被清理");
+        assert!(
+            stale_top.exists(),
+            "存在其他存活实例 s1 时不得删除 tmp/ 顶层散落项"
+        );
 
         // s1 的在途写入仍可正常 finish
         let h1 = w1.finish("text/plain").unwrap();
         let hash = h1.hash().to_string();
 
-        // s3 重新打开可读到 s1 已提交对象，且 s1/s2 的临时目录均已由 Drop 回收
+        // s3 重新打开可读到 s1 已提交对象，且冷启动无其他存活实例时会清理 tmp/ 顶层散落项
         let s2_tmp = s2.instance_tmp.path().to_path_buf();
         drop(h1);
         drop(s2);
@@ -1741,6 +1870,98 @@ mod tests {
         assert!(!s1_tmp_gone.exists(), "s1 Drop 后必须清理自身临时目录");
 
         let s3 = BlobStore::open(test_config(&root)).unwrap();
+        assert!(
+            !stale_top.exists(),
+            "冷启动无其他存活实例时顶层散落残留文件应被清理"
+        );
         assert_eq!(s3.stat(&hash).unwrap().size, payload.len() as u64);
+    }
+
+    #[test]
+    fn open_with_live_peer_skips_destructive_cleanup_and_cold_start_reclaims_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+
+        // 活跃实例 s1 存活期间，模拟热升级窗口下的在途未配对文件
+        let s1 = BlobStore::open(test_config(&root)).unwrap();
+
+        let h1 = blake3::hash(b"in-flight-zst-without-meta")
+            .to_hex()
+            .to_string();
+        let h1_zst = sharded_file_path(&root.join("objects"), &h1, ".zst");
+        std::fs::create_dir_all(h1_zst.parent().unwrap()).unwrap();
+        std::fs::write(&h1_zst, b"partial-commit-zst").unwrap();
+
+        let h2 = blake3::hash(b"in-flight-pin-without-index")
+            .to_hex()
+            .to_string();
+        let h2_pins = sharded_file_path(&root.join("pins"), &h2, ".pins.json");
+        std::fs::create_dir_all(h2_pins.parent().unwrap()).unwrap();
+        std::fs::write(
+            &h2_pins,
+            serde_json::to_vec(&DiskPins {
+                schema: PINS_SCHEMA_VERSION,
+                pins: vec![PinKey {
+                    caller: "plugin.a".to_string(),
+                    owner: "job-1".to_string(),
+                }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 打开同目录第二个实例 s2：检测到 s1 存活，严禁破坏性删除在途文件
+        let s2 = BlobStore::open(test_config(&root)).unwrap();
+        assert!(h1_zst.exists(), "活跃实例 s1 存活期间不得删除未配对 .zst");
+        assert!(
+            h2_pins.exists(),
+            "活跃实例 s1 存活期间不得删除未见索引的 .pins.json"
+        );
+        assert!(matches!(s2.stat(&h1), Err(BlobError::NotFound(_))));
+        assert!(matches!(s2.stat(&h2), Err(BlobError::NotFound(_))));
+
+        // 释放全部活跃实例后冷启动 s3：孤儿文件应被正确清理
+        drop(s2);
+        drop(s1);
+        let _s3 = BlobStore::open(test_config(&root)).unwrap();
+        assert!(!h1_zst.exists(), "冷启动无其他存活实例时应清理孤儿 .zst");
+        assert!(
+            !h2_pins.exists(),
+            "冷启动无其他存活实例时应清理孤儿 .pins.json"
+        );
+    }
+
+    #[test]
+    fn commit_written_heals_missing_zst_on_dedup_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        let payload = b"dedup-heal-payload".to_vec();
+        let mut w1 = store.begin_write().unwrap();
+        w1.write_chunk(&payload).unwrap();
+        let h1 = w1.finish("text/plain").unwrap();
+        let hash = h1.hash().to_string();
+        let zst_path = h1.object_path();
+        drop(h1);
+
+        // 模拟底层 .zst 意外缺失后再次写入相同内容
+        std::fs::remove_file(&zst_path).unwrap();
+        assert!(!zst_path.exists());
+
+        let mut w2 = store.begin_write().unwrap();
+        w2.write_chunk(&payload).unwrap();
+        let h2 = w2.finish("application/octet-stream").unwrap();
+        assert_eq!(h2.hash(), hash);
+        assert!(zst_path.is_file(), "去重命中时若 .zst 缺失应原子补回");
+        let disk_len = std::fs::metadata(&zst_path).unwrap().len();
+        assert_eq!(h2.meta().compressed_size, disk_len);
+        assert_eq!(store.stat(&hash).unwrap().compressed_size, disk_len);
+
+        let file = std::fs::File::open(&zst_path).unwrap();
+        let mut decoder = zstd::stream::read::Decoder::new(file).unwrap();
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
     }
 }

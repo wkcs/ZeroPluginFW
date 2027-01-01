@@ -1155,7 +1155,7 @@ loader = "native"
         }
         assert!(saw_err, "多块磁盘内容被篡改时全量流式读取必须报错终止");
 
-        // 6) 底层文件在首帧前缺失，必须通过首帧返回业务错误 BlobError::Corrupted
+        // 6) 底层文件在首帧前缺失（含空区间 to_read == 0），必须通过首帧返回业务错误 BlobError::Corrupted
         std::fs::remove_file(&small_zst_path).unwrap();
         let missing_err = small_blob
             .read(0, None, InvokeOpts::default())
@@ -1165,6 +1165,15 @@ loader = "native"
         assert!(
             matches!(missing_err, BlobError::Corrupted(_)),
             "期望 Corrupted，实际: {missing_err:?}"
+        );
+        let missing_empty_err = small_blob
+            .read(small_data.len() as u64, Some(0), InvokeOpts::default())
+            .await
+            .expect("空区间底层文件缺失不应上升为传输层故障")
+            .expect_err("空区间底层文件缺失也应返回 BlobError::Corrupted");
+        assert!(
+            matches!(missing_empty_err, BlobError::Corrupted(_)),
+            "空区间缺失期望 Corrupted，实际: {missing_empty_err:?}"
         );
 
         drop(small_blob);
