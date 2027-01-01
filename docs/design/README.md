@@ -43,6 +43,7 @@ zpf 是一个基于 Rust 的通用插件框架，代码仓库目录为 ZeroPlugi
 | [08-契约IDL与绑定生成](08-契约IDL与绑定生成.md) | WIT 契约包、CBOR 规范映射、`zpf-bindgen`、兼容性检查 |
 | [09-场景示例-Agent](09-场景示例-Agent.md) | 用 zero.llm、zero.agent、zero.tool、zero.acp 等插件组装一个 Agent |
 | [10-工程结构与路线图](10-工程结构与路线图.md) | crate 划分、里程碑、测试体系、ADR 待决问题 |
+| [11-v2-开放生态与双安全模式重构总设计](11-v2-开放生态与双安全模式重构总设计.md) | ZPF v2 总体架构、`PluginOrigin`、`strict`/`permissive`/`dev` 双安全模式、三轨清单、EffectScope、`EmbeddedKernel`、`zpf-installer`（npm/Cargo/GitHub）与现代 JS 加载器 |
 
 架构决策记录（ADR）单独放在 [`docs/adr/`](../adr/README.md) 中，包括每条决策的选项、判定标准和理由。
 
