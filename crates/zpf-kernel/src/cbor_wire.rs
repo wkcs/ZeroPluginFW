@@ -1,4 +1,4 @@
-//! 内置元契约（`zpf:kernel@1.0.0`）的确定性 CBOR 编解码（RFC 8949 第 4.2 节）。
+//! 内置元契约（`zpf:kernel@1.0.0` / `@2.0.0`）的确定性 CBOR 编解码（RFC 8949 第 4.2 节）。
 //!
 //! 编码规则与 `zpf-codec` 严格保持逐字节一致：
 //! - 整数与长度采用最短编码，不使用不定长；
@@ -1926,5 +1926,784 @@ mod tests {
                 assert_eq!(tuple.len(), 2);
             }
         }
+    }
+
+    #[test]
+    fn decode_opt_handle_slot_boundary_cases() {
+        // 1. 字段缺失时返回 Ok(None)
+        assert_eq!(decode_opt_handle_slot(&[], "s").unwrap(), None);
+
+        // 2. 字段显式为 null 时返回 Ok(None)
+        let with_null = vec![("s".to_string(), CValue::Null)];
+        assert_eq!(decode_opt_handle_slot(&with_null, "s").unwrap(), None);
+
+        // 3. 合法 Tag(40101) 返回 Ok(Some(idx))
+        for idx in [0u32, 7, 256] {
+            let val = decode_cval(&handle_slot_bytes(idx));
+            let fields = vec![("s".to_string(), val)];
+            assert_eq!(decode_opt_handle_slot(&fields, "s").unwrap(), Some(idx));
+        }
+
+        // 4. 错误标签号必须拒绝
+        let mut wrong_tag = Vec::new();
+        write_head(&mut wrong_tag, 6, 40102);
+        write_head(&mut wrong_tag, 0, 0);
+        let with_wrong_tag = vec![("s".to_string(), decode_cval(&wrong_tag))];
+        assert!(decode_opt_handle_slot(&with_wrong_tag, "s").is_err());
+
+        // 5. 非标签值（裸整数、字符串等）必须拒绝
+        let with_bare_int = vec![("s".to_string(), decode_cval(&u64_bytes(0)))];
+        assert!(decode_opt_handle_slot(&with_bare_int, "s").is_err());
+        let with_text = vec![("s".to_string(), decode_cval(&text_bytes("0")))];
+        assert!(decode_opt_handle_slot(&with_text, "s").is_err());
+    }
+
+    #[test]
+    fn byte_for_byte_equivalence_with_zpf_codec_for_kernel_v2() {
+        use zpf_codec::handle_scope::{self, Scoped};
+        use zpf_codec::serde::{Deserialize, Serialize};
+        use zpf_codec::serde_support::{serde_bytes, to_vec};
+        use zpf_codec::{HandleIndex, WitResult};
+
+        // 按 zpf-bindgen 规则声明的等价 serde 类型（字段按编码键字节序排列）
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecKernelError {
+            #[serde(rename = "code")]
+            code: u32,
+            #[serde(rename = "details")]
+            details: Option<serde_bytes::ByteBuf>,
+            #[serde(rename = "message")]
+            message: String,
+            #[serde(rename = "retryable")]
+            retryable: bool,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecKeyValue {
+            #[serde(rename = "key")]
+            key: String,
+            #[serde(rename = "value")]
+            value: String,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecRootArgs {
+            #[serde(rename = "label")]
+            label: Option<String>,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecChildArgs {
+            #[serde(rename = "label")]
+            label: String,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecBindRegistrationArgs {
+            #[serde(rename = "registration")]
+            registration: u64,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        enum CodecHookMode {
+            #[serde(rename = "observe")]
+            Observe,
+            #[serde(rename = "transform")]
+            Transform,
+            #[serde(rename = "gate")]
+            Gate,
+            #[serde(rename = "collect")]
+            Collect,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        enum CodecFailPolicy {
+            #[serde(rename = "open")]
+            Open,
+            #[serde(rename = "closed")]
+            Closed,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        enum CodecDecision {
+            #[serde(rename = "allow")]
+            Allow,
+            #[serde(rename = "ask")]
+            Ask,
+            #[serde(rename = "defer")]
+            Defer,
+            #[serde(rename = "deny")]
+            Deny,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecHookPoint {
+            #[serde(rename = "id")]
+            id: String,
+            #[serde(rename = "doc")]
+            doc: String,
+            #[serde(rename = "fail")]
+            fail: CodecFailPolicy,
+            #[serde(rename = "mode")]
+            mode: CodecHookMode,
+            #[serde(rename = "aliases")]
+            aliases: Vec<String>,
+            #[serde(rename = "timeout-ms")]
+            timeout_ms: Option<u64>,
+            #[serde(rename = "payload-type")]
+            payload_type: String,
+            #[serde(rename = "matcher-field")]
+            matcher_field: Option<String>,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecSubscription {
+            #[serde(rename = "point")]
+            point: String,
+            #[serde(rename = "filter")]
+            filter: Vec<CodecKeyValue>,
+            #[serde(rename = "handler")]
+            handler: String,
+            #[serde(rename = "matcher")]
+            matcher: Option<String>,
+            #[serde(rename = "priority")]
+            priority: i32,
+            #[serde(rename = "timeout-ms")]
+            timeout_ms: Option<u64>,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecSubscriptionInfo {
+            #[serde(rename = "id")]
+            id: u64,
+            #[serde(rename = "sub")]
+            sub: CodecSubscription,
+            #[serde(rename = "dormant")]
+            dormant: bool,
+            #[serde(rename = "subscriber")]
+            subscriber: String,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecContributionInfo {
+            #[serde(rename = "id")]
+            id: u64,
+            #[serde(rename = "owner")]
+            owner: String,
+            #[serde(rename = "point")]
+            point: String,
+            #[serde(rename = "descriptor", with = "serde_bytes")]
+            descriptor: Vec<u8>,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecFireContext {
+            #[serde(rename = "attrs")]
+            attrs: Vec<CodecKeyValue>,
+            #[serde(rename = "await-observers")]
+            await_observers: bool,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecDecisionOutcome {
+            #[serde(rename = "kind")]
+            kind: CodecDecision,
+            #[serde(rename = "reason")]
+            reason: Option<String>,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecHookOutcome {
+            #[serde(rename = "halt")]
+            halt: Option<String>,
+            #[serde(rename = "patch")]
+            patch: Option<String>,
+            #[serde(rename = "context")]
+            context: Vec<serde_bytes::ByteBuf>,
+            #[serde(rename = "message")]
+            message: Option<String>,
+            #[serde(rename = "replace")]
+            replace: Option<serde_bytes::ByteBuf>,
+            #[serde(rename = "decision")]
+            decision: Option<CodecDecisionOutcome>,
+            #[serde(rename = "updated-input")]
+            updated_input: Option<serde_bytes::ByteBuf>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        enum CodecExtEvent {
+            #[serde(rename = "point-declared")]
+            PointDeclared(CodecHookPoint),
+            #[serde(rename = "point-removed")]
+            PointRemoved(String),
+            #[serde(rename = "subscribed")]
+            Subscribed((u64, String)),
+            #[serde(rename = "unsubscribed")]
+            Unsubscribed(u64),
+            #[serde(rename = "contributed")]
+            Contributed((u64, String)),
+            #[serde(rename = "withdrawn")]
+            Withdrawn(u64),
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecDeclarePointArgs {
+            #[serde(rename = "p")]
+            p: CodecHookPoint,
+            #[serde(rename = "s")]
+            s: Option<Scoped<String>>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecSubscribeArgs {
+            #[serde(rename = "s")]
+            s: Option<Scoped<String>>,
+            #[serde(rename = "sub")]
+            sub: CodecSubscription,
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecDeclareExtensionPointArgs {
+            #[serde(rename = "s")]
+            s: Option<Scoped<String>>,
+            #[serde(rename = "id")]
+            id: String,
+            #[serde(rename = "doc")]
+            doc: String,
+            #[serde(rename = "schema")]
+            schema: Option<String>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecContributeArgs {
+            #[serde(rename = "s")]
+            s: Option<Scoped<String>>,
+            #[serde(rename = "point")]
+            point: String,
+            #[serde(rename = "descriptor", with = "serde_bytes")]
+            descriptor: Vec<u8>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecFireArgs {
+            #[serde(rename = "ctx")]
+            ctx: CodecFireContext,
+            #[serde(rename = "point")]
+            point: String,
+            #[serde(rename = "payload", with = "serde_bytes")]
+            payload: Vec<u8>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(crate = "::zpf_codec::serde")]
+        struct CodecHookHandleArgs {
+            #[serde(rename = "ctx")]
+            ctx: CodecFireContext,
+            #[serde(rename = "point")]
+            point: String,
+            #[serde(rename = "handler")]
+            handler: String,
+            #[serde(rename = "payload", with = "serde_bytes")]
+            payload: Vec<u8>,
+        }
+
+        // 1. scope@2.0.0：Tag(40101) 句柄、handle_scope 收集与解码、root/child/bind-registration
+        for idx in [0u32, 1, 24, 300] {
+            let codec_bytes = to_vec(&HandleIndex(idx)).unwrap();
+            assert_eq!(encode_handle_slot(idx).as_ref(), codec_bytes.as_slice());
+            assert_eq!(
+                decode_handle_slot_value(&decode_cval(&codec_bytes), "s").unwrap(),
+                idx
+            );
+        }
+
+        let ((scoped_res, collected), (none_res, collected_empty)) = (
+            handle_scope::with_encode(|| to_vec(&Scoped("scope-a".to_string()))).unwrap(),
+            handle_scope::with_encode(|| to_vec(&Option::<Scoped<String>>::None)).unwrap(),
+        );
+        let scoped_bytes = scoped_res.unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(scoped_bytes, handle_slot_bytes(0));
+        assert_eq!(none_res.unwrap(), null_bytes());
+        assert!(collected_empty.is_empty());
+
+        let root_none_bytes = to_vec(&CodecRootArgs { label: None }).unwrap();
+        assert_eq!(decode_scope_root_args(&root_none_bytes).unwrap(), None);
+        let root_some_bytes = to_vec(&CodecRootArgs {
+            label: Some("session-1".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            decode_scope_root_args(&root_some_bytes).unwrap(),
+            Some("session-1".into())
+        );
+
+        let child_bytes = to_vec(&CodecChildArgs {
+            label: "child-1".into(),
+        })
+        .unwrap();
+        assert_eq!(decode_scope_child_args(&child_bytes).unwrap(), "child-1");
+
+        let bind_bytes = to_vec(&CodecBindRegistrationArgs { registration: 99 }).unwrap();
+        assert_eq!(
+            decode_scope_bind_registration_args(&bind_bytes).unwrap(),
+            99
+        );
+
+        let unit_ok_bytes = to_vec(&WitResult::<(), CodecKernelError>::Ok(())).unwrap();
+        assert_eq!(
+            encode_unit_result(&Ok(())).as_ref(),
+            unit_ok_bytes.as_slice()
+        );
+
+        let sample_err = ZpfError::new(ErrorCode::PermissionDenied, "越权访问")
+            .with_details(Bytes::from_static(b"extra"))
+            .with_retryable(true);
+        let codec_err = CodecKernelError {
+            code: sample_err.code.as_u32(),
+            details: Some(serde_bytes::ByteBuf::from(b"extra".to_vec())),
+            message: "越权访问".into(),
+            retryable: true,
+        };
+        assert_eq!(
+            encode_kernel_error_bytes(&sample_err),
+            to_vec(&codec_err).unwrap()
+        );
+        let unit_err_bytes = to_vec(&WitResult::<(), CodecKernelError>::Err(codec_err)).unwrap();
+        assert_eq!(
+            encode_unit_result(&Err(sample_err.clone())).as_ref(),
+            unit_err_bytes.as_slice()
+        );
+
+        // 2. ext@2.0.0：枚举、记录、参数（含 handle_scope）与事件逐字节比对
+        for (wire, codec) in [
+            (WireHookMode::Observe, CodecHookMode::Observe),
+            (WireHookMode::Transform, CodecHookMode::Transform),
+            (WireHookMode::Gate, CodecHookMode::Gate),
+            (WireHookMode::Collect, CodecHookMode::Collect),
+        ] {
+            let codec_bytes = to_vec(&codec).unwrap();
+            assert_eq!(text_bytes(encode_hook_mode_str(wire)), codec_bytes);
+            assert_eq!(
+                decode_hook_mode_str(std::str::from_utf8(&codec_bytes[1..]).unwrap()).unwrap(),
+                wire
+            );
+        }
+
+        for (wire, codec) in [
+            (WireFailPolicy::Open, CodecFailPolicy::Open),
+            (WireFailPolicy::Closed, CodecFailPolicy::Closed),
+        ] {
+            let codec_bytes = to_vec(&codec).unwrap();
+            assert_eq!(text_bytes(encode_fail_policy_str(wire)), codec_bytes);
+            assert_eq!(
+                decode_fail_policy_str(std::str::from_utf8(&codec_bytes[1..]).unwrap()).unwrap(),
+                wire
+            );
+        }
+
+        for (wire, codec) in [
+            (WireDecision::Allow, CodecDecision::Allow),
+            (WireDecision::Ask, CodecDecision::Ask),
+            (WireDecision::Defer, CodecDecision::Defer),
+            (WireDecision::Deny, CodecDecision::Deny),
+        ] {
+            let codec_bytes = to_vec(&codec).unwrap();
+            assert_eq!(text_bytes(encode_decision_str(wire)), codec_bytes);
+            assert_eq!(
+                decode_decision_str(std::str::from_utf8(&codec_bytes[1..]).unwrap()).unwrap(),
+                wire
+            );
+        }
+
+        let wire_point = WireHookPoint {
+            id: "tool.before".into(),
+            mode: WireHookMode::Gate,
+            payload_type: "tool-call".into(),
+            matcher_field: Some("tool".into()),
+            timeout_ms: Some(1500),
+            fail: WireFailPolicy::Closed,
+            aliases: vec!["pre-tool".into(), "before-tool".into()],
+            doc: "工具执行前闸门".into(),
+        };
+        let codec_point = || CodecHookPoint {
+            id: "tool.before".into(),
+            doc: "工具执行前闸门".into(),
+            fail: CodecFailPolicy::Closed,
+            mode: CodecHookMode::Gate,
+            aliases: vec!["pre-tool".into(), "before-tool".into()],
+            timeout_ms: Some(1500),
+            payload_type: "tool-call".into(),
+            matcher_field: Some("tool".into()),
+        };
+        let codec_point_bytes = to_vec(&codec_point()).unwrap();
+        assert_eq!(encode_hook_point_bytes(&wire_point), codec_point_bytes);
+        assert_eq!(
+            decode_hook_point_value(&decode_cval(&codec_point_bytes)).unwrap(),
+            wire_point
+        );
+        assert_eq!(
+            encode_hook_point_list(std::slice::from_ref(&wire_point)).as_ref(),
+            to_vec(&vec![codec_point()]).unwrap().as_slice()
+        );
+
+        let (declare_some_res, declare_handles) = handle_scope::with_encode(|| {
+            to_vec(&CodecDeclarePointArgs {
+                p: codec_point(),
+                s: Some(Scoped("s0".into())),
+            })
+        })
+        .unwrap();
+        let declare_some_bytes = declare_some_res.unwrap();
+        assert_eq!(declare_handles.len(), 1);
+        assert_eq!(
+            encode_declare_point_args(&wire_point, Some(0)).as_ref(),
+            declare_some_bytes.as_slice()
+        );
+        assert_eq!(
+            decode_declare_point_args(&declare_some_bytes).unwrap(),
+            (wire_point.clone(), Some(0))
+        );
+        let declare_none_bytes = to_vec(&CodecDeclarePointArgs {
+            p: codec_point(),
+            s: None,
+        })
+        .unwrap();
+        assert_eq!(
+            encode_declare_point_args(&wire_point, None).as_ref(),
+            declare_none_bytes.as_slice()
+        );
+
+        let wire_sub = WireSubscription {
+            point: "tool.*".into(),
+            handler: "guard".into(),
+            matcher: Some("bash".into()),
+            filter: vec![("env".into(), "prod".into())],
+            priority: -50,
+            timeout_ms: Some(800),
+        };
+        let codec_sub = || CodecSubscription {
+            point: "tool.*".into(),
+            filter: vec![CodecKeyValue {
+                key: "env".into(),
+                value: "prod".into(),
+            }],
+            handler: "guard".into(),
+            matcher: Some("bash".into()),
+            priority: -50,
+            timeout_ms: Some(800),
+        };
+        let codec_sub_bytes = to_vec(&codec_sub()).unwrap();
+        assert_eq!(encode_subscription_bytes(&wire_sub), codec_sub_bytes);
+        assert_eq!(
+            decode_subscription_value(&decode_cval(&codec_sub_bytes)).unwrap(),
+            wire_sub
+        );
+
+        let (sub_args_res, _) = handle_scope::with_encode(|| {
+            to_vec(&CodecSubscribeArgs {
+                s: Some(Scoped("s0".into())),
+                sub: codec_sub(),
+            })
+        })
+        .unwrap();
+        let sub_args_bytes = sub_args_res.unwrap();
+        assert_eq!(
+            encode_subscribe_args(&wire_sub, Some(0)).as_ref(),
+            sub_args_bytes.as_slice()
+        );
+        assert_eq!(
+            decode_subscribe_args(&sub_args_bytes).unwrap(),
+            (wire_sub.clone(), Some(0))
+        );
+
+        let wire_sub_info = WireSubscriptionInfo {
+            id: 11,
+            subscriber: "plug-a".into(),
+            sub: wire_sub.clone(),
+            dormant: false,
+        };
+        let codec_sub_info = CodecSubscriptionInfo {
+            id: 11,
+            sub: codec_sub(),
+            dormant: false,
+            subscriber: "plug-a".into(),
+        };
+        assert_eq!(
+            encode_subscription_info_list(&[wire_sub_info]).as_ref(),
+            to_vec(&vec![codec_sub_info]).unwrap().as_slice()
+        );
+
+        let wire_contrib_info = WireContributionInfo {
+            id: 22,
+            owner: "plug-b".into(),
+            point: "tools".into(),
+            descriptor: Bytes::from_static(b"\x01\x02desc"),
+        };
+        let codec_contrib_info = CodecContributionInfo {
+            id: 22,
+            owner: "plug-b".into(),
+            point: "tools".into(),
+            descriptor: b"\x01\x02desc".to_vec(),
+        };
+        assert_eq!(
+            encode_contribution_info_list(&[wire_contrib_info]).as_ref(),
+            to_vec(&vec![codec_contrib_info]).unwrap().as_slice()
+        );
+
+        let (decl_ext_res, _) = handle_scope::with_encode(|| {
+            to_vec(&CodecDeclareExtensionPointArgs {
+                s: Some(Scoped("s0".into())),
+                id: "tools".into(),
+                doc: "工具扩展点".into(),
+                schema: Some("{}".into()),
+            })
+        })
+        .unwrap();
+        let decl_ext_bytes = decl_ext_res.unwrap();
+        assert_eq!(
+            encode_declare_extension_point_args("tools", Some("{}"), "工具扩展点", Some(0))
+                .as_ref(),
+            decl_ext_bytes.as_slice()
+        );
+        assert_eq!(
+            decode_declare_extension_point_args(&decl_ext_bytes).unwrap(),
+            (
+                "tools".into(),
+                Some("{}".into()),
+                "工具扩展点".into(),
+                Some(0)
+            )
+        );
+
+        let (contrib_res, _) = handle_scope::with_encode(|| {
+            to_vec(&CodecContributeArgs {
+                s: Some(Scoped("s0".into())),
+                point: "tools".into(),
+                descriptor: b"cfg".to_vec(),
+            })
+        })
+        .unwrap();
+        let contrib_bytes = contrib_res.unwrap();
+        assert_eq!(
+            encode_contribute_args("tools", b"cfg", Some(0)).as_ref(),
+            contrib_bytes.as_slice()
+        );
+        assert_eq!(
+            decode_contribute_args(&contrib_bytes).unwrap(),
+            ("tools".into(), Bytes::from_static(b"cfg"), Some(0))
+        );
+
+        let wire_ctx = WireFireContext {
+            attrs: vec![
+                ("session".into(), "s1".into()),
+                ("user".into(), "u1".into()),
+            ],
+            await_observers: true,
+        };
+        let codec_ctx = || CodecFireContext {
+            attrs: vec![
+                CodecKeyValue {
+                    key: "session".into(),
+                    value: "s1".into(),
+                },
+                CodecKeyValue {
+                    key: "user".into(),
+                    value: "u1".into(),
+                },
+            ],
+            await_observers: true,
+        };
+        let codec_ctx_bytes = to_vec(&codec_ctx()).unwrap();
+        assert_eq!(encode_fire_context_bytes(&wire_ctx), codec_ctx_bytes);
+        assert_eq!(
+            decode_fire_context_value(&decode_cval(&codec_ctx_bytes)).unwrap(),
+            wire_ctx
+        );
+
+        let codec_fire_bytes = to_vec(&CodecFireArgs {
+            ctx: codec_ctx(),
+            point: "tool.before".into(),
+            payload: vec![1, 2, 255],
+        })
+        .unwrap();
+        assert_eq!(
+            encode_fire_args("tool.before", &[1, 2, 255], &wire_ctx).as_ref(),
+            codec_fire_bytes.as_slice()
+        );
+        assert_eq!(
+            decode_fire_args(&codec_fire_bytes).unwrap(),
+            (
+                "tool.before".into(),
+                Bytes::from_static(&[1, 2, 255]),
+                wire_ctx.clone()
+            )
+        );
+
+        let wire_outcome = WireHookOutcome {
+            decision: Some(WireDecisionOutcome {
+                kind: WireDecision::Ask,
+                reason: Some("需确认".into()),
+            }),
+            replace: Some(Bytes::from_static(b"replaced")),
+            patch: Some(r#"[{"op":"add"}]"#.into()),
+            updated_input: Some(Bytes::from_static(b"{}")),
+            context: vec![Bytes::from_static(b"ctx-1"), Bytes::from_static(b"ctx-2")],
+            halt: Some("stopped".into()),
+            message: Some("note".into()),
+        };
+        let codec_outcome = || CodecHookOutcome {
+            halt: Some("stopped".into()),
+            patch: Some(r#"[{"op":"add"}]"#.into()),
+            context: vec![
+                serde_bytes::ByteBuf::from(b"ctx-1".to_vec()),
+                serde_bytes::ByteBuf::from(b"ctx-2".to_vec()),
+            ],
+            message: Some("note".into()),
+            replace: Some(serde_bytes::ByteBuf::from(b"replaced".to_vec())),
+            decision: Some(CodecDecisionOutcome {
+                kind: CodecDecision::Ask,
+                reason: Some("需确认".into()),
+            }),
+            updated_input: Some(serde_bytes::ByteBuf::from(b"{}".to_vec())),
+        };
+        let codec_outcome_bytes = to_vec(&codec_outcome()).unwrap();
+        assert_eq!(
+            encode_hook_outcome_bytes(&wire_outcome),
+            codec_outcome_bytes
+        );
+        assert_eq!(
+            decode_hook_outcome_value(&decode_cval(&codec_outcome_bytes)).unwrap(),
+            wire_outcome
+        );
+
+        // 也检查全空选项的 HookOutcome 逐字节一致
+        let empty_wire_outcome = WireHookOutcome {
+            decision: None,
+            replace: None,
+            patch: None,
+            updated_input: None,
+            context: Vec::new(),
+            halt: None,
+            message: None,
+        };
+        let empty_codec_outcome = CodecHookOutcome {
+            halt: None,
+            patch: None,
+            context: Vec::new(),
+            message: None,
+            replace: None,
+            decision: None,
+            updated_input: None,
+        };
+        assert_eq!(
+            encode_hook_outcome_bytes(&empty_wire_outcome),
+            to_vec(&empty_codec_outcome).unwrap()
+        );
+
+        // ExtEventWire 全部分支逐字节比对
+        let event_pairs = [
+            (
+                WireExtEvent::PointDeclared(wire_point.clone()),
+                CodecExtEvent::PointDeclared(codec_point()),
+            ),
+            (
+                WireExtEvent::PointRemoved("p".into()),
+                CodecExtEvent::PointRemoved("p".into()),
+            ),
+            (
+                WireExtEvent::Subscribed(9, "plug-a".into()),
+                CodecExtEvent::Subscribed((9, "plug-a".into())),
+            ),
+            (
+                WireExtEvent::Unsubscribed(9),
+                CodecExtEvent::Unsubscribed(9),
+            ),
+            (
+                WireExtEvent::Contributed(10, "ext".into()),
+                CodecExtEvent::Contributed((10, "ext".into())),
+            ),
+            (WireExtEvent::Withdrawn(10), CodecExtEvent::Withdrawn(10)),
+        ];
+        for (wire_ev, codec_ev) in event_pairs {
+            assert_eq!(
+                encode_ext_event(&wire_ev).as_ref(),
+                to_vec(&codec_ev).unwrap().as_slice()
+            );
+        }
+
+        // 3. hook-handler@2.0.0：zpf-hook-handle 参数与 result<hook-outcome, kernel-error>
+        let codec_hook_args = to_vec(&CodecHookHandleArgs {
+            ctx: codec_ctx(),
+            point: "tool.before".into(),
+            handler: "guard".into(),
+            payload: b"bin-payload".to_vec(),
+        })
+        .unwrap();
+        assert_eq!(
+            encode_hook_handle_args("tool.before", "guard", b"bin-payload", &wire_ctx).as_ref(),
+            codec_hook_args.as_slice()
+        );
+        assert_eq!(
+            decode_hook_handle_args(&codec_hook_args).unwrap(),
+            (
+                "tool.before".into(),
+                "guard".into(),
+                Bytes::from_static(b"bin-payload"),
+                wire_ctx
+            )
+        );
+
+        let res_ok_codec = to_vec(&WitResult::<CodecHookOutcome, CodecKernelError>::Ok(
+            codec_outcome(),
+        ))
+        .unwrap();
+        assert_eq!(
+            encode_hook_outcome_result(&Ok(wire_outcome.clone())).as_ref(),
+            res_ok_codec.as_slice()
+        );
+        assert_eq!(
+            decode_hook_outcome_result(&res_ok_codec).unwrap(),
+            Ok(wire_outcome)
+        );
+
+        let res_err_codec = to_vec(&WitResult::<CodecHookOutcome, CodecKernelError>::Err(
+            CodecKernelError {
+                code: sample_err.code.as_u32(),
+                details: Some(serde_bytes::ByteBuf::from(b"extra".to_vec())),
+                message: "越权访问".into(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            encode_hook_outcome_result(&Err(sample_err.clone())).as_ref(),
+            res_err_codec.as_slice()
+        );
+        assert_eq!(
+            decode_hook_outcome_result(&res_err_codec).unwrap(),
+            Err(sample_err)
+        );
     }
 }

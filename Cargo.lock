@@ -4223,6 +4223,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "zpf-abi",
+ "zpf-codec",
  "zpf-sdk",
 ]
 
