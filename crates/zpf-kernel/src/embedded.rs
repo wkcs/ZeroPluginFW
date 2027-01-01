@@ -1549,7 +1549,7 @@ attributes = { kind = "js" }
 
         let tmp = tempdir().unwrap();
 
-        // 插件 A：清单声明了 dyn.a，使用默认 install_dir（空 kernel_grants）应被权限拒绝
+        // 插件 A：清单声明了 demo.dyn-no-grant，使用默认 install_dir（空 kernel_grants）应被权限拒绝
         let dir_no_grant = tmp.path().join("plug-no-grant");
         fs::create_dir_all(&dir_no_grant).unwrap();
         fs::write(dir_no_grant.join("index.js"), "export default {}").unwrap();
@@ -1557,7 +1557,7 @@ attributes = { kind = "js" }
             dir_no_grant.join("zpf.toml"),
             r#"schema = 2
 [plugin]
-name = "dyn.no-grant"
+name = "demo.dyn-no-grant"
 version = "1.0.0"
 origin = "npm:@demo/no-grant"
 
@@ -1605,7 +1605,7 @@ handler = "h"
             dir_granted.join("zpf.toml"),
             r#"schema = 2
 [plugin]
-name = "dyn.granted"
+name = "demo.dyn-granted"
 version = "1.0.0"
 origin = "npm:@demo/granted"
 
@@ -1647,11 +1647,11 @@ handler = "h"
             )
             .await
             .unwrap();
-        assert_eq!(installed, "dyn.granted");
+        assert_eq!(installed, "demo.dyn-granted");
         assert_eq!(ek.ext().list_points(Some("dyn.granted.")).len(), 1);
         assert_eq!(ek.ext().list_subscriptions("dyn.granted.evt").len(), 1);
 
-        // 插件 C：授予权限超出清单声明（清单未声明 dyn.c.evt） -> 交集为空仍应拒绝
+        // 插件 C：授予权限超出清单声明（清单未声明 demo.dyn-undeclared 的权限） -> 交集为空仍应拒绝
         let dir_undeclared = tmp.path().join("plug-undeclared");
         fs::create_dir_all(&dir_undeclared).unwrap();
         fs::write(dir_undeclared.join("index.js"), "export default {}").unwrap();
@@ -1659,7 +1659,7 @@ handler = "h"
             dir_undeclared.join("zpf.toml"),
             r#"schema = 2
 [plugin]
-name = "dyn.undeclared"
+name = "demo.dyn-undeclared"
 version = "1.0.0"
 origin = "npm:@demo/undeclared"
 

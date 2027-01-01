@@ -2087,13 +2087,16 @@ impl Inner {
         }
 
         if !self.activate(new_node) {
+            let msg = match self.node(new_node).runtime.lock().unwrap().reason.clone() {
+                Some(reason) => {
+                    format!("无状态热升级新实例激活失败（旧实例保持继续服务）: {reason}")
+                }
+                None => "无状态热升级新实例激活后立即发生故障（旧实例保持继续服务）".to_string(),
+            };
             self.node(new_node).runtime.lock().unwrap().retired = true;
             self.unload_failed(new_node);
             let _ = self.try_acquire_stdio_allowing(old_node, None);
-            return Err(ZpfError::new(
-                ErrorCode::PluginFault,
-                "无状态热升级新实例激活后立即发生故障（旧实例保持继续服务）",
-            ));
+            return Err(ZpfError::new(ErrorCode::PluginFault, msg));
         }
 
         // 新实例已进入 Active 并发布能力，现在让旧实例进入 Stopping、撤回能力并排空销毁
@@ -2169,8 +2172,6 @@ impl Inner {
             }
             if self.state_of(new_node) != PluginState::Failed {
                 self.fail(new_node, why.clone());
-            } else {
-                self.cleanup_failed(new_node, &why);
             }
             self.node(new_node).runtime.lock().unwrap().retired = true;
             self.unload_failed(new_node);
@@ -2223,7 +2224,15 @@ impl Inner {
 
         // 第四阶段：原子提交新实例、放行排队调用，随后停止并卸载旧实例
         if !self.activate(new_node) {
-            return rollback("新实例进入 Active 时检测到挂起故障".into());
+            let reason = self
+                .node(new_node)
+                .runtime
+                .lock()
+                .unwrap()
+                .reason
+                .clone()
+                .unwrap_or_else(|| "新实例进入 Active 时检测到挂起故障".into());
+            return rollback(reason);
         }
         old.runtime.lock().unwrap().retired = true;
         if let Some(g) = gate.take() {
@@ -5521,7 +5530,7 @@ when = "lazy"
         );
         assert_eq!(bob_f.hook_calls.load(SeqCst), 1);
 
-        // 6. 打开长驻 ext.watch 流并在 host 根作用域登记清理回调，验证 shutdown 干净收尾不卡死
+        // 6. 打开长驻 ext.watch 流并在 host 根作用域登记清理回调，验证 shutdown 触发根作用域清理并取消内置流
         let host_ctx = kernel.host_context();
         let host_root = kernel.scopes().root_of(host_ctx.instance_id());
         let host_cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5538,7 +5547,7 @@ when = "lazy"
         let host_ext_svc = host_ctx
             .lookup_one("zpf.kernel/ext@^2", None, BindMode::Rebindable)
             .unwrap();
-        let _watch_stream = host_ctx
+        let mut watch_stream = host_ctx
             .open_stream(
                 host_ext_svc,
                 "watch",
@@ -5551,10 +5560,27 @@ when = "lazy"
 
         tokio::time::timeout(Duration::from_secs(3), kernel.shutdown())
             .await
-            .expect("存在长驻 ext.watch 流时 shutdown 必须干净退出不得挂死");
+            .expect("shutdown 必须及时完成");
         assert!(
             host_cleaned.load(SeqCst),
             "shutdown 必须触发 host_instance_id 根作用域清理回调"
+        );
+        let terminal = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match watch_stream.rx.recv().await {
+                    Some(crate::stream::Frame::Data(_)) => continue,
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("shutdown 后长驻 ext.watch 流必须及时收到结束通知");
+        assert!(
+            matches!(
+                terminal,
+                None | Some(crate::stream::Frame::End | crate::stream::Frame::Error(_))
+            ),
+            "shutdown 后 ext.watch 流应返回 None / Frame::End / Frame::Error，实际收到: {terminal:?}"
         );
     }
 
@@ -5981,5 +6007,275 @@ handler = "denied-gate"
             "未触发的懒插件不应在停机时加载"
         );
         assert!(kernel.ext().list_points(Some("unused.")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn manifest_static_ext_upgrade_stateless_failure_propagates_reason_and_keeps_old_active()
+    {
+        use crate::grants::HookPermissions;
+
+        let log = new_log();
+        let v10_extra = r#"
+[[provides]]
+interface = "demo.upg-stateless/echo@1.0.0"
+"#;
+        let v10_f = HookResponderFactory::new("demo.upg-stateless", &log, None, None)
+            .with_register_iface("demo.upg-stateless/echo@1.0.0");
+
+        // 新版本试图越权声明外部命名空间 hook 点，但仅拥有自身前缀的声明权限
+        let v11_manifest = Manifest::parse(
+            &manifest_toml(
+                "demo.upg-stateless",
+                "1.1.0",
+                r#"
+[[provides]]
+interface = "demo.upg-stateless/echo@1.1.0"
+
+[[hook_points]]
+id = "foreign.evil.point"
+mode = "observe"
+"#,
+            ),
+            "t.toml",
+        )
+        .unwrap();
+        let v11_f = HookResponderFactory::new("demo.upg-stateless", &log, None, None)
+            .with_register_iface("demo.upg-stateless/echo@1.1.0");
+        let v11_perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["demo.upg-stateless.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let kernel = Kernel::builder()
+            .plugin(PluginSpec::new(
+                manifest("demo.upg-stateless", v10_extra),
+                v10_f.clone(),
+            ))
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("demo.upg-stateless"), Some(Active));
+        let old_inst_id = v10_f.host().instance_id();
+
+        let mut audit_rx = kernel.subscribe_audit();
+        let err = kernel
+            .upgrade_with_spec(
+                "demo.upg-stateless",
+                PluginSpec::new(v11_manifest, v11_f).with_kernel_permissions(v11_perms),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault);
+        assert!(
+            err.message.contains("发布静态扩展清单失败")
+                && err.message.contains("PermissionDenied"),
+            "无状态热升级失败必须透传真实 publish_manifest_ext 原因，实际为: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("挂起故障"),
+            "不应误报挂起故障: {}",
+            err.message
+        );
+
+        let mut saw_audit_reason = false;
+        while let Ok(ev) = audit_rx.try_recv() {
+            if let AuditEvent::ManagementOp(msg) = ev {
+                if msg.contains("op=upgrade")
+                    && msg.contains("outcome=rolled_back")
+                    && msg.contains("发布静态扩展清单失败")
+                    && msg.contains("PermissionDenied")
+                {
+                    saw_audit_reason = true;
+                }
+            }
+        }
+        assert!(saw_audit_reason, "审计日志必须包含真实失败原因");
+
+        assert_eq!(kernel.state("demo.upg-stateless"), Some(Active));
+        assert_eq!(v10_f.host().instance_id(), old_inst_id);
+        assert!(kernel.ext().list_points(Some("foreign.")).is_empty());
+        let published: Vec<_> = kernel
+            .inner
+            .registry
+            .list()
+            .into_iter()
+            .filter(|e| e.plugin.name == "demo.upg-stateless")
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(
+            published[0].interface.to_string(),
+            "demo.upg-stateless/echo@1.0.0"
+        );
+        assert_eq!(published[0].instance_id(), old_inst_id);
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "stop:demo.upg-stateless"),
+            "旧实例未停机，应持续保持服务"
+        );
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manifest_static_ext_upgrade_stateful_rollback_propagates_reason_and_keeps_old_active()
+    {
+        use crate::grants::HookPermissions;
+
+        let log = new_log();
+        let v10_extra = r#"
+[runtime.lifecycle]
+upgrade = "stateful"
+
+[[provides]]
+interface = "demo.upg-stateful/echo@1.0.0"
+"#;
+        let v10_f = HookResponderFactory::new("demo.upg-stateful", &log, None, None)
+            .with_register_iface("demo.upg-stateful/echo@1.0.0");
+
+        // 新版本试图无权限订阅受保护的 hook 点（只有 observe 权，没有 gate 权）
+        let v11_manifest = Manifest::parse(
+            &manifest_toml(
+                "demo.upg-stateful",
+                "1.1.0",
+                r#"
+[runtime.lifecycle]
+upgrade = "stateful"
+
+[[provides]]
+interface = "demo.upg-stateful/echo@1.1.0"
+
+[[hooks]]
+point = "host.guard"
+handler = "unauthorized-gate"
+"#,
+            ),
+            "t.toml",
+        )
+        .unwrap();
+        let v11_f = HookResponderFactory::new("demo.upg-stateful", &log, None, None)
+            .with_register_iface("demo.upg-stateful/echo@1.1.0");
+        let v11_perms = KernelPermissions {
+            hooks: HookPermissions {
+                observe: vec!["host.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let kernel = Kernel::builder()
+            .plugin(PluginSpec::new(
+                manifest("demo.upg-stateful", v10_extra),
+                v10_f.clone(),
+            ))
+            .build()
+            .unwrap();
+
+        let host_ctx = kernel.host_context();
+        let host_root = kernel.scopes().root_of(host_ctx.instance_id());
+        kernel
+            .ext()
+            .declare_point(
+                host_ctx.caller(),
+                host_root,
+                crate::ext::HookPointSpec {
+                    id: "host.guard".into(),
+                    mode: crate::ext::HookMode::Gate,
+                    payload_type: String::new(),
+                    matcher_field: None,
+                    timeout_ms: Some(1000),
+                    fail: crate::ext::FailPolicy::Closed,
+                    aliases: Vec::new(),
+                    doc: "宿主闸门".into(),
+                },
+                true,
+                &KernelPermissions::full_host(),
+            )
+            .unwrap();
+
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("demo.upg-stateful"), Some(Active));
+        let old_inst_id = v10_f.host().instance_id();
+
+        let mut ev_rx = kernel.subscribe();
+        let mut audit_rx = kernel.subscribe_audit();
+        let err = kernel
+            .upgrade_with_spec(
+                "demo.upg-stateful",
+                PluginSpec::new(v11_manifest, v11_f).with_kernel_permissions(v11_perms),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PluginFault);
+        assert!(
+            err.message.contains("发布静态扩展清单失败")
+                && err.message.contains("PermissionDenied"),
+            "有状态热升级失败必须透传真实 publish_manifest_ext 原因，实际为: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("挂起故障"),
+            "不应误报挂起故障: {}",
+            err.message
+        );
+
+        let rollback_ev = drain_events(&mut ev_rx)
+            .into_iter()
+            .find(|e| e.plugin == "demo.upg-stateful" && e.from == Stopping && e.to == Active)
+            .expect("有状态热升级回滚必须发出 Stopping -> Active 事件");
+        let ev_reason = rollback_ev.reason.unwrap_or_default();
+        assert!(
+            ev_reason.contains("发布静态扩展清单失败") && ev_reason.contains("PermissionDenied"),
+            "回滚事件必须携带真实原因，实际为: {ev_reason}"
+        );
+        assert!(
+            !ev_reason.contains("挂起故障"),
+            "回滚事件不应误报挂起故障: {ev_reason}"
+        );
+
+        let mut saw_audit_reason = false;
+        while let Ok(ev) = audit_rx.try_recv() {
+            if let AuditEvent::ManagementOp(msg) = ev {
+                if msg.contains("op=upgrade")
+                    && msg.contains("outcome=rolled_back")
+                    && msg.contains("发布静态扩展清单失败")
+                    && msg.contains("PermissionDenied")
+                {
+                    saw_audit_reason = true;
+                }
+            }
+        }
+        assert!(saw_audit_reason, "审计日志必须包含真实失败原因");
+
+        assert_eq!(kernel.state("demo.upg-stateful"), Some(Active));
+        assert_eq!(v10_f.host().instance_id(), old_inst_id);
+        assert!(kernel.ext().list_subscriptions("host.guard").is_empty());
+        let published: Vec<_> = kernel
+            .inner
+            .registry
+            .list()
+            .into_iter()
+            .filter(|e| e.plugin.name == "demo.upg-stateful")
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(
+            published[0].interface.to_string(),
+            "demo.upg-stateful/echo@1.0.0"
+        );
+        assert_eq!(published[0].instance_id(), old_inst_id);
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "stop:demo.upg-stateful"),
+            "有状态升级回滚后旧实例不得被 stop 销毁"
+        );
+
+        kernel.shutdown().await;
     }
 }
