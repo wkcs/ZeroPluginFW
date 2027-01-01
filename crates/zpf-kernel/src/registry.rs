@@ -493,6 +493,22 @@ impl Registry {
         added
     }
 
+    /// 判断指定注册号当前是否归属于 `instance`（同时覆盖待发布与已发布状态）。
+    pub(crate) fn owns_registration(&self, instance: InstanceId, id: RegistrationId) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let in_pending = inner
+            .pending
+            .get(&instance)
+            .is_some_and(|list| list.iter().any(|p| p.id == id));
+        if in_pending {
+            return true;
+        }
+        inner
+            .published
+            .iter()
+            .any(|e| e.reg_id == id && e.instance_id() == instance)
+    }
+
     /// 撤回该实例名下的一条注册。
     ///
     /// 待发布表和已发布索引都会删掉这一条，查找不再返回它；同实例的其他注册保留。

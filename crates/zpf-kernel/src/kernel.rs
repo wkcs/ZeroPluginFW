@@ -46,6 +46,7 @@ use crate::registry::Registry;
 use crate::registry_svc::RegistrySystemService;
 use crate::resolve::{resolve, ResolvedPlugin};
 use crate::router::{Caller, Router};
+use crate::scope::ScopeTree;
 use crate::selector::Selector;
 use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
 use crate::source::{dir_from_spec, Candidate, DirSource};
@@ -301,6 +302,7 @@ impl KernelBuilder {
         let registry = Arc::new(Registry::new());
         let loaders = Arc::new(LoaderTable::new());
         let ext = Arc::new(ExtRegistry::new());
+        let scopes = Arc::new(ScopeTree::new(registry.clone()));
         let (fault_tx, fault_rx) = mpsc::unbounded_channel();
         let router = Arc::new(Router::new(registry.clone(), self.config.limits, fault_tx));
         let default_plugin_limits = self.config.plugin_limits;
@@ -331,6 +333,7 @@ impl KernelBuilder {
             contracts: self.contracts.unwrap_or_else(|| Arc::new(NoContracts)),
             loaders,
             ext,
+            scopes,
             host_requires: Arc::new(self.host_requires),
             host_contract_packages,
             synthetic_manifest,
@@ -357,6 +360,7 @@ impl KernelBuilder {
             builtin_lifecycle_slot: OnceLock::new(),
             builtin_registry_slot: OnceLock::new(),
             builtin_tty_slot: OnceLock::new(),
+            builtin_scope_slot: OnceLock::new(),
         });
 
         let kernel_plugin_id = PluginId {
@@ -495,6 +499,7 @@ pub(crate) struct Inner {
     contracts: Arc<dyn ContractRegistry>,
     loaders: Arc<LoaderTable>,
     ext: Arc<ExtRegistry>,
+    scopes: Arc<ScopeTree>,
     host_requires: Arc<Vec<(String, InterfaceReq)>>,
     host_contract_packages: Arc<BTreeSet<String>>,
     synthetic_manifest: Arc<Manifest>,
@@ -523,6 +528,7 @@ pub(crate) struct Inner {
     builtin_lifecycle_slot: OnceLock<Arc<InstanceSlot>>,
     builtin_registry_slot: OnceLock<Arc<InstanceSlot>>,
     builtin_tty_slot: OnceLock<Arc<InstanceSlot>>,
+    builtin_scope_slot: OnceLock<Arc<InstanceSlot>>,
 }
 
 #[derive(Clone)]
@@ -727,6 +733,17 @@ impl Inner {
             .get()
             .cloned()
             .ok_or_else(|| ZpfError::new(ErrorCode::Internal, "内置 registry 服务槽位未初始化"))
+    }
+
+    pub(crate) fn scopes(&self) -> &Arc<ScopeTree> {
+        &self.scopes
+    }
+
+    pub(crate) fn builtin_scope_slot(&self) -> Result<Arc<InstanceSlot>> {
+        self.builtin_scope_slot
+            .get()
+            .cloned()
+            .ok_or_else(|| ZpfError::new(ErrorCode::Internal, "内置 scope 服务槽位未初始化"))
     }
 
     /// 根据入站调用元数据中的 `caller` 身份还原其真实的 [`HostCtx`] 与是否具备全局只读可见性（`kernel.manage` 或内核内部上下文）。

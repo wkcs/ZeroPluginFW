@@ -26,6 +26,8 @@ pub mod registry;
 pub(crate) mod registry_svc;
 pub mod resolve;
 pub mod router;
+pub mod scope;
+pub(crate) mod scope_svc;
 pub mod security;
 pub mod selector;
 pub mod slot;

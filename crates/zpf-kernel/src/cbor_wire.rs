@@ -57,6 +57,107 @@ pub(crate) fn null_bytes() -> Vec<u8> {
     vec![0xf6]
 }
 
+/// 句柄槽位 CBOR 标签号（ADR-006，与 `zpf_codec::serde_support::HANDLE_TAG` 一致）。
+pub(crate) const HANDLE_TAG: u64 = 40101;
+
+/// 将有符号 64 位整数编码为确定性 CBOR（负数走 major 1）。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn i64_bytes(v: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    if v >= 0 {
+        write_head(&mut out, 0, v as u64);
+    } else {
+        write_head(&mut out, 1, (-1 - i128::from(v)) as u64);
+    }
+    out
+}
+
+/// 将有符号 32 位整数编码为确定性 CBOR（负数走 major 1）。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn i32_bytes(v: i32) -> Vec<u8> {
+    i64_bytes(i64::from(v))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn opt_u64_bytes(opt: Option<u64>) -> Vec<u8> {
+    match opt {
+        Some(v) => u64_bytes(v),
+        None => null_bytes(),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn opt_bytes_val(opt: Option<&[u8]>) -> Vec<u8> {
+    match opt {
+        Some(b) => byte_string_bytes(b),
+        None => null_bytes(),
+    }
+}
+
+/// 将句柄下标编码为 CBOR Tag `40101` 包裹的 `u32`（`index == 0` 时为 `d9 9c a5 00`）。
+pub(crate) fn handle_slot_bytes(index: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    write_head(&mut out, 6, HANDLE_TAG);
+    write_head(&mut out, 0, u64::from(index));
+    out
+}
+
+pub(crate) fn encode_handle_slot(index: u32) -> Bytes {
+    Bytes::from(handle_slot_bytes(index))
+}
+
+pub(crate) fn encode_text_val(s: &str) -> Bytes {
+    Bytes::from(text_bytes(s))
+}
+
+/// 将 `serde_json::Value` 递归按键 UTF-8 字典序规范化并编码为紧凑 JSON 字节（无多余空白）。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_json_value_canonical(value: &serde_json::Value) -> Vec<u8> {
+    fn write_val(v: &serde_json::Value, out: &mut Vec<u8>) {
+        match v {
+            serde_json::Value::Null => out.extend_from_slice(b"null"),
+            serde_json::Value::Bool(b) => {
+                out.extend_from_slice(if *b { b"true" } else { b"false" });
+            }
+            serde_json::Value::Number(n) => {
+                serde_json::to_writer(&mut *out, n).expect("serde_json::Number 序列化不会失败");
+            }
+            serde_json::Value::String(s) => {
+                serde_json::to_writer(&mut *out, s).expect("字符串序列化为 JSON 不会失败");
+            }
+            serde_json::Value::Array(items) => {
+                out.push(b'[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    write_val(item, out);
+                }
+                out.push(b']');
+            }
+            serde_json::Value::Object(map) => {
+                // 显式按 UTF-8 字节字典序排序，确保即使上游启用 preserve_order 也能输出确定性字节
+                let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                out.push(b'{');
+                for (idx, (k, val)) in entries.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k).expect("键序列化为 JSON 不会失败");
+                    out.push(b':');
+                    write_val(val, out);
+                }
+                out.push(b'}');
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    write_val(value, &mut out);
+    out
+}
+
 pub(crate) fn byte_string_bytes(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len() + 5);
     write_head(&mut out, 2, b.len() as u64);
@@ -228,13 +329,7 @@ pub(crate) fn require_str_field(fields: &[(String, CValue)], name: &str) -> Resu
     }
 }
 
-pub(crate) fn require_bytes_field(fields: &[(String, CValue)], name: &str) -> Result<Bytes> {
-    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
-        return Err(ZpfError::new(
-            ErrorCode::InvalidArgument,
-            format!("缺少必需参数 `{name}`"),
-        ));
-    };
+pub(crate) fn decode_bytes_value(val: &CValue, name: &str) -> Result<Bytes> {
     match val {
         CValue::Bytes(b) => Ok(Bytes::copy_from_slice(b)),
         CValue::Array(items) => {
@@ -262,6 +357,16 @@ pub(crate) fn require_bytes_field(fields: &[(String, CValue)], name: &str) -> Re
             format!("参数 `{name}` 必须是字节串或 u8 数组"),
         )),
     }
+}
+
+pub(crate) fn require_bytes_field(fields: &[(String, CValue)], name: &str) -> Result<Bytes> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    decode_bytes_value(val, name)
 }
 
 pub(crate) fn decode_empty_args(bytes: &[u8]) -> Result<()> {
@@ -494,5 +599,1332 @@ pub(crate) fn decode_interface_req_args(bytes: &[u8]) -> Result<String> {
             ErrorCode::InvalidArgument,
             "参数 `interface-req` 必须是字符串或 null",
         )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 通用字段解码辅助与 zpf:kernel@2.0.0（scope / ext / hook-handler）确定性 CBOR 编解码
+// ---------------------------------------------------------------------------
+
+pub(crate) fn opt_str_field(fields: &[(String, CValue)], name: &str) -> Result<Option<String>> {
+    match fields.iter().find(|(k, _)| k == name) {
+        None | Some((_, CValue::Null)) => Ok(None),
+        Some((_, CValue::Text(s))) => Ok(Some(s.clone())),
+        Some(_) => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是字符串或 null"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn opt_bytes_field(fields: &[(String, CValue)], name: &str) -> Result<Option<Bytes>> {
+    match fields.iter().find(|(k, _)| k == name) {
+        None | Some((_, CValue::Null)) => Ok(None),
+        Some((_, val)) => Ok(Some(decode_bytes_value(val, name)?)),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn opt_u64_field(fields: &[(String, CValue)], name: &str) -> Result<Option<u64>> {
+    match fields.iter().find(|(k, _)| k == name) {
+        None | Some((_, CValue::Null)) => Ok(None),
+        Some((_, CValue::Integer(int))) => {
+            u64::try_from(i128::from(*int)).map(Some).map_err(|_| {
+                ZpfError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("参数 `{name}` 超出 u64 范围"),
+                )
+            })
+        }
+        Some(_) => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是无符号整数或 null"),
+        )),
+    }
+}
+
+pub(crate) fn require_u64_field(fields: &[(String, CValue)], name: &str) -> Result<u64> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    let CValue::Integer(int) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是无符号整数"),
+        ));
+    };
+    u64::try_from(i128::from(*int)).map_err(|_| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 超出 u64 范围"),
+        )
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn require_u32_field(fields: &[(String, CValue)], name: &str) -> Result<u32> {
+    let raw = require_u64_field(fields, name)?;
+    u32::try_from(raw).map_err(|_| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 超出 u32 范围: {raw}"),
+        )
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn require_i32_field(fields: &[(String, CValue)], name: &str) -> Result<i32> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    let CValue::Integer(int) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是 s32 整数"),
+        ));
+    };
+    i32::try_from(i128::from(*int)).map_err(|_| {
+        ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 超出 i32 范围: {}", i128::from(*int)),
+        )
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn require_bool_field(fields: &[(String, CValue)], name: &str) -> Result<bool> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    match val {
+        CValue::Bool(b) => Ok(*b),
+        _ => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是布尔值"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn parse_cbor_sub_map(val: &CValue, name: &str) -> Result<Vec<(String, CValue)>> {
+    let CValue::Map(entries) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是 CBOR Map"),
+        ));
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let CValue::Text(key) = k else {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("参数 `{name}` 的 Map 键必须是字符串"),
+            ));
+        };
+        out.push((key.clone(), v.clone()));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_handle_slot_value(val: &CValue, name: &str) -> Result<u32> {
+    match val {
+        CValue::Tag(tag, inner) if *tag == HANDLE_TAG => match inner.as_ref() {
+            CValue::Integer(int) => u32::try_from(i128::from(*int)).map_err(|_| {
+                ZpfError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("句柄参数 `{name}` 的槽位下标超出 u32 范围"),
+                )
+            }),
+            _ => Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("句柄参数 `{name}` 的标签载荷必须是 u32 整数"),
+            )),
+        },
+        CValue::Tag(tag, _) => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("句柄参数 `{name}` 的标签号必须是 {HANDLE_TAG}，实际是 {tag}"),
+        )),
+        _ => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("句柄参数 `{name}` 必须带 CBOR 标签 {HANDLE_TAG}"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_opt_handle_slot(
+    fields: &[(String, CValue)],
+    name: &str,
+) -> Result<Option<u32>> {
+    match fields.iter().find(|(k, _)| k == name) {
+        None | Some((_, CValue::Null)) => Ok(None),
+        Some((_, val)) => Ok(Some(decode_handle_slot_value(val, name)?)),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_string_list_field(
+    fields: &[(String, CValue)],
+    name: &str,
+) -> Result<Vec<String>> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    let CValue::Array(items) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是字符串数组"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let CValue::Text(s) = item else {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("参数 `{name}[{idx}]` 必须是字符串"),
+            ));
+        };
+        out.push(s.clone());
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_kv_list_field(
+    fields: &[(String, CValue)],
+    name: &str,
+) -> Result<Vec<(String, String)>> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    let CValue::Array(items) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是 key-value 数组"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let pair = parse_cbor_sub_map(item, &format!("{name}[{idx}]"))?;
+        let k = require_str_field(&pair, "key")?;
+        let v = require_str_field(&pair, "value")?;
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_bytes_list_field(
+    fields: &[(String, CValue)],
+    name: &str,
+) -> Result<Vec<Bytes>> {
+    let Some((_, val)) = fields.iter().find(|(k, _)| k == name) else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("缺少必需参数 `{name}`"),
+        ));
+    };
+    let CValue::Array(items) = val else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{name}` 必须是字节串数组"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        out.push(decode_bytes_value(item, &format!("{name}[{idx}]"))?);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_string_list_bytes(items: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, items.len() as u64);
+    for item in items {
+        out.extend_from_slice(&text_bytes(item));
+    }
+    out
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_kv_list_bytes(items: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, items.len() as u64);
+    for (k, v) in items {
+        let rec = sorted_map_bytes(vec![
+            (text_bytes("key"), text_bytes(k)),
+            (text_bytes("value"), text_bytes(v)),
+        ]);
+        out.extend_from_slice(&rec);
+    }
+    out
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_bytes_list_bytes(items: &[Bytes]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, items.len() as u64);
+    for item in items {
+        out.extend_from_slice(&byte_string_bytes(item));
+    }
+    out
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_kernel_error_value(val: &CValue) -> Result<ZpfError> {
+    let fields = parse_cbor_sub_map(val, "kernel-error")?;
+    let code_num = require_u32_field(&fields, "code")?;
+    let code = ErrorCode::from_u32(code_num).unwrap_or(ErrorCode::Internal);
+    let message = require_str_field(&fields, "message")?;
+    let details = opt_bytes_field(&fields, "details")?;
+    let retryable = require_bool_field(&fields, "retryable")?;
+    let mut err = ZpfError::new(code, message).with_retryable(retryable);
+    if let Some(d) = details {
+        err = err.with_details(d);
+    }
+    Ok(err)
+}
+
+// --- zpf:kernel/scope@2.0.0 ---
+
+pub(crate) fn decode_scope_root_args(bytes: &[u8]) -> Result<Option<String>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let fields = parse_cbor_map(bytes)?;
+    opt_str_field(&fields, "label")
+}
+
+pub(crate) fn decode_scope_child_args(bytes: &[u8]) -> Result<String> {
+    let fields = parse_cbor_map(bytes)?;
+    require_str_field(&fields, "label")
+}
+
+pub(crate) fn decode_scope_bind_registration_args(bytes: &[u8]) -> Result<u64> {
+    let fields = parse_cbor_map(bytes)?;
+    require_u64_field(&fields, "registration")
+}
+
+// --- zpf:kernel/ext@2.0.0 与 zpf:kernel/hook-handler@2.0.0 ---
+
+/// 对应 `zpf:kernel/ext@2.0.0.hook-mode`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireHookMode {
+    Observe,
+    Transform,
+    Gate,
+    Collect,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.fail-policy`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireFailPolicy {
+    Open,
+    Closed,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.hook-point`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireHookPoint {
+    pub(crate) id: String,
+    pub(crate) mode: WireHookMode,
+    pub(crate) payload_type: String,
+    pub(crate) matcher_field: Option<String>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) fail: WireFailPolicy,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) doc: String,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.subscription`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireSubscription {
+    pub(crate) point: String,
+    pub(crate) handler: String,
+    pub(crate) matcher: Option<String>,
+    pub(crate) filter: Vec<(String, String)>,
+    pub(crate) priority: i32,
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.subscription-info`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireSubscriptionInfo {
+    pub(crate) id: u64,
+    pub(crate) subscriber: String,
+    pub(crate) sub: WireSubscription,
+    pub(crate) dormant: bool,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.contribution-info`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireContributionInfo {
+    pub(crate) id: u64,
+    pub(crate) owner: String,
+    pub(crate) point: String,
+    pub(crate) descriptor: Bytes,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.fire-context`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireFireContext {
+    pub(crate) attrs: Vec<(String, String)>,
+    pub(crate) await_observers: bool,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.decision`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireDecision {
+    Allow,
+    Ask,
+    Defer,
+    Deny,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.decision-outcome`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireDecisionOutcome {
+    pub(crate) kind: WireDecision,
+    pub(crate) reason: Option<String>,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.hook-outcome`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireHookOutcome {
+    pub(crate) decision: Option<WireDecisionOutcome>,
+    pub(crate) replace: Option<Bytes>,
+    pub(crate) patch: Option<String>,
+    pub(crate) updated_input: Option<Bytes>,
+    pub(crate) context: Vec<Bytes>,
+    pub(crate) halt: Option<String>,
+    pub(crate) message: Option<String>,
+}
+
+/// 对应 `zpf:kernel/ext@2.0.0.ext-event`。
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WireExtEvent {
+    PointDeclared(WireHookPoint),
+    PointRemoved(String),
+    Subscribed(u64, String),
+    Unsubscribed(u64),
+    Contributed(u64, String),
+    Withdrawn(u64),
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_hook_mode_str(mode: WireHookMode) -> &'static str {
+    match mode {
+        WireHookMode::Observe => "observe",
+        WireHookMode::Transform => "transform",
+        WireHookMode::Gate => "gate",
+        WireHookMode::Collect => "collect",
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_hook_mode_str(raw: &str) -> Result<WireHookMode> {
+    match raw {
+        "observe" => Ok(WireHookMode::Observe),
+        "transform" => Ok(WireHookMode::Transform),
+        "gate" => Ok(WireHookMode::Gate),
+        "collect" => Ok(WireHookMode::Collect),
+        other => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("未知的 hook-mode `{other}`（支持 observe、transform、gate、collect）"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_fail_policy_str(fail: WireFailPolicy) -> &'static str {
+    match fail {
+        WireFailPolicy::Open => "open",
+        WireFailPolicy::Closed => "closed",
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_fail_policy_str(raw: &str) -> Result<WireFailPolicy> {
+    match raw {
+        "open" => Ok(WireFailPolicy::Open),
+        "closed" => Ok(WireFailPolicy::Closed),
+        other => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("未知的 fail-policy `{other}`（支持 open、closed）"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_decision_str(d: WireDecision) -> &'static str {
+    match d {
+        WireDecision::Allow => "allow",
+        WireDecision::Ask => "ask",
+        WireDecision::Defer => "defer",
+        WireDecision::Deny => "deny",
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_decision_str(raw: &str) -> Result<WireDecision> {
+    match raw {
+        "allow" => Ok(WireDecision::Allow),
+        "ask" => Ok(WireDecision::Ask),
+        "defer" => Ok(WireDecision::Defer),
+        "deny" => Ok(WireDecision::Deny),
+        other => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("未知的 decision `{other}`（支持 allow、ask、defer、deny）"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_hook_point_bytes(p: &WireHookPoint) -> Vec<u8> {
+    sorted_map_bytes(vec![
+        (text_bytes("id"), text_bytes(&p.id)),
+        (text_bytes("mode"), text_bytes(encode_hook_mode_str(p.mode))),
+        (text_bytes("payload-type"), text_bytes(&p.payload_type)),
+        (
+            text_bytes("matcher-field"),
+            opt_text_bytes(p.matcher_field.as_deref()),
+        ),
+        (text_bytes("timeout-ms"), opt_u64_bytes(p.timeout_ms)),
+        (
+            text_bytes("fail"),
+            text_bytes(encode_fail_policy_str(p.fail)),
+        ),
+        (text_bytes("aliases"), encode_string_list_bytes(&p.aliases)),
+        (text_bytes("doc"), text_bytes(&p.doc)),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_hook_point_value(val: &CValue) -> Result<WireHookPoint> {
+    let fields = parse_cbor_sub_map(val, "hook-point")?;
+    let id = require_str_field(&fields, "id")?;
+    let mode = decode_hook_mode_str(&require_str_field(&fields, "mode")?)?;
+    let payload_type = require_str_field(&fields, "payload-type")?;
+    let matcher_field = opt_str_field(&fields, "matcher-field")?;
+    let timeout_ms = opt_u64_field(&fields, "timeout-ms")?;
+    let fail = decode_fail_policy_str(&require_str_field(&fields, "fail")?)?;
+    let aliases = decode_string_list_field(&fields, "aliases")?;
+    let doc = require_str_field(&fields, "doc")?;
+    Ok(WireHookPoint {
+        id,
+        mode,
+        payload_type,
+        matcher_field,
+        timeout_ms,
+        fail,
+        aliases,
+        doc,
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_subscription_bytes(sub: &WireSubscription) -> Vec<u8> {
+    sorted_map_bytes(vec![
+        (text_bytes("point"), text_bytes(&sub.point)),
+        (text_bytes("handler"), text_bytes(&sub.handler)),
+        (
+            text_bytes("matcher"),
+            opt_text_bytes(sub.matcher.as_deref()),
+        ),
+        (text_bytes("filter"), encode_kv_list_bytes(&sub.filter)),
+        (text_bytes("priority"), i32_bytes(sub.priority)),
+        (text_bytes("timeout-ms"), opt_u64_bytes(sub.timeout_ms)),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_subscription_value(val: &CValue) -> Result<WireSubscription> {
+    let fields = parse_cbor_sub_map(val, "subscription")?;
+    let point = require_str_field(&fields, "point")?;
+    let handler = require_str_field(&fields, "handler")?;
+    let matcher = opt_str_field(&fields, "matcher")?;
+    let filter = decode_kv_list_field(&fields, "filter")?;
+    let priority = require_i32_field(&fields, "priority")?;
+    let timeout_ms = opt_u64_field(&fields, "timeout-ms")?;
+    Ok(WireSubscription {
+        point,
+        handler,
+        matcher,
+        filter,
+        priority,
+        timeout_ms,
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_subscription_info_bytes(info: &WireSubscriptionInfo) -> Vec<u8> {
+    sorted_map_bytes(vec![
+        (text_bytes("id"), u64_bytes(info.id)),
+        (text_bytes("subscriber"), text_bytes(&info.subscriber)),
+        (text_bytes("sub"), encode_subscription_bytes(&info.sub)),
+        (text_bytes("dormant"), bool_bytes(info.dormant)),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_subscription_info_list(list: &[WireSubscriptionInfo]) -> Bytes {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, list.len() as u64);
+    for item in list {
+        out.extend_from_slice(&encode_subscription_info_bytes(item));
+    }
+    Bytes::from(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_contribution_info_bytes(info: &WireContributionInfo) -> Vec<u8> {
+    sorted_map_bytes(vec![
+        (text_bytes("id"), u64_bytes(info.id)),
+        (text_bytes("owner"), text_bytes(&info.owner)),
+        (text_bytes("point"), text_bytes(&info.point)),
+        (
+            text_bytes("descriptor"),
+            byte_string_bytes(&info.descriptor),
+        ),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_contribution_info_list(list: &[WireContributionInfo]) -> Bytes {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, list.len() as u64);
+    for item in list {
+        out.extend_from_slice(&encode_contribution_info_bytes(item));
+    }
+    Bytes::from(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_fire_context_bytes(ctx: &WireFireContext) -> Vec<u8> {
+    sorted_map_bytes(vec![
+        (text_bytes("attrs"), encode_kv_list_bytes(&ctx.attrs)),
+        (
+            text_bytes("await-observers"),
+            bool_bytes(ctx.await_observers),
+        ),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_fire_context_value(val: &CValue) -> Result<WireFireContext> {
+    let fields = parse_cbor_sub_map(val, "fire-context")?;
+    let attrs = decode_kv_list_field(&fields, "attrs")?;
+    let await_observers = require_bool_field(&fields, "await-observers")?;
+    Ok(WireFireContext {
+        attrs,
+        await_observers,
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_decision_outcome_bytes(d: &WireDecisionOutcome) -> Vec<u8> {
+    sorted_map_bytes(vec![
+        (text_bytes("kind"), text_bytes(encode_decision_str(d.kind))),
+        (text_bytes("reason"), opt_text_bytes(d.reason.as_deref())),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_decision_outcome_value(val: &CValue) -> Result<WireDecisionOutcome> {
+    let fields = parse_cbor_sub_map(val, "decision-outcome")?;
+    let kind = decode_decision_str(&require_str_field(&fields, "kind")?)?;
+    let reason = opt_str_field(&fields, "reason")?;
+    Ok(WireDecisionOutcome { kind, reason })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_hook_outcome_bytes(outcome: &WireHookOutcome) -> Vec<u8> {
+    let decision = match &outcome.decision {
+        Some(d) => encode_decision_outcome_bytes(d),
+        None => null_bytes(),
+    };
+    sorted_map_bytes(vec![
+        (text_bytes("decision"), decision),
+        (
+            text_bytes("replace"),
+            opt_bytes_val(outcome.replace.as_deref()),
+        ),
+        (
+            text_bytes("patch"),
+            opt_text_bytes(outcome.patch.as_deref()),
+        ),
+        (
+            text_bytes("updated-input"),
+            opt_bytes_val(outcome.updated_input.as_deref()),
+        ),
+        (
+            text_bytes("context"),
+            encode_bytes_list_bytes(&outcome.context),
+        ),
+        (text_bytes("halt"), opt_text_bytes(outcome.halt.as_deref())),
+        (
+            text_bytes("message"),
+            opt_text_bytes(outcome.message.as_deref()),
+        ),
+    ])
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_hook_outcome_value(val: &CValue) -> Result<WireHookOutcome> {
+    let fields = parse_cbor_sub_map(val, "hook-outcome")?;
+    let decision = match fields.iter().find(|(k, _)| k == "decision") {
+        None | Some((_, CValue::Null)) => None,
+        Some((_, dval)) => Some(decode_decision_outcome_value(dval)?),
+    };
+    let replace = opt_bytes_field(&fields, "replace")?;
+    let patch = opt_str_field(&fields, "patch")?;
+    let updated_input = opt_bytes_field(&fields, "updated-input")?;
+    let context = decode_bytes_list_field(&fields, "context")?;
+    let halt = opt_str_field(&fields, "halt")?;
+    let message = opt_str_field(&fields, "message")?;
+    Ok(WireHookOutcome {
+        decision,
+        replace,
+        patch,
+        updated_input,
+        context,
+        halt,
+        message,
+    })
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_hook_outcome_result(res: &Result<WireHookOutcome>) -> Bytes {
+    let map = match res {
+        Ok(outcome) => {
+            sorted_map_bytes(vec![(text_bytes("ok"), encode_hook_outcome_bytes(outcome))])
+        }
+        Err(e) => sorted_map_bytes(vec![(text_bytes("err"), encode_kernel_error_bytes(e))]),
+    };
+    Bytes::from(map)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_hook_outcome_result(bytes: &[u8]) -> Result<Result<WireHookOutcome>> {
+    let fields = parse_cbor_map(bytes)?;
+    if fields.len() != 1 {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "result<hook-outcome, kernel-error> 必须恰好包含 1 个键，实际 {} 个",
+                fields.len()
+            ),
+        ));
+    }
+    match fields[0].0.as_str() {
+        "ok" => Ok(Ok(decode_hook_outcome_value(&fields[0].1)?)),
+        "err" => Ok(Err(decode_kernel_error_value(&fields[0].1)?)),
+        other => Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            format!("result 键必须是 ok 或 err，实际是 `{other}`"),
+        )),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_hook_point_list(list: &[WireHookPoint]) -> Bytes {
+    let mut out = Vec::new();
+    write_head(&mut out, 4, list.len() as u64);
+    for item in list {
+        out.extend_from_slice(&encode_hook_point_bytes(item));
+    }
+    Bytes::from(out)
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_ext_event(ev: &WireExtEvent) -> Bytes {
+    let map = match ev {
+        WireExtEvent::PointDeclared(p) => sorted_map_bytes(vec![(
+            text_bytes("point-declared"),
+            encode_hook_point_bytes(p),
+        )]),
+        WireExtEvent::PointRemoved(id) => {
+            sorted_map_bytes(vec![(text_bytes("point-removed"), text_bytes(id))])
+        }
+        WireExtEvent::Subscribed(id, subscriber) => {
+            let mut tuple = Vec::new();
+            write_head(&mut tuple, 4, 2);
+            tuple.extend_from_slice(&u64_bytes(*id));
+            tuple.extend_from_slice(&text_bytes(subscriber));
+            sorted_map_bytes(vec![(text_bytes("subscribed"), tuple)])
+        }
+        WireExtEvent::Unsubscribed(id) => {
+            sorted_map_bytes(vec![(text_bytes("unsubscribed"), u64_bytes(*id))])
+        }
+        WireExtEvent::Contributed(id, point) => {
+            let mut tuple = Vec::new();
+            write_head(&mut tuple, 4, 2);
+            tuple.extend_from_slice(&u64_bytes(*id));
+            tuple.extend_from_slice(&text_bytes(point));
+            sorted_map_bytes(vec![(text_bytes("contributed"), tuple)])
+        }
+        WireExtEvent::Withdrawn(id) => {
+            sorted_map_bytes(vec![(text_bytes("withdrawn"), u64_bytes(*id))])
+        }
+    };
+    Bytes::from(map)
+}
+
+fn opt_handle_slot_bytes(slot: Option<u32>) -> Vec<u8> {
+    match slot {
+        Some(idx) => handle_slot_bytes(idx),
+        None => null_bytes(),
+    }
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_declare_point_args(p: &WireHookPoint, scope_slot: Option<u32>) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("p"), encode_hook_point_bytes(p)),
+        (text_bytes("s"), opt_handle_slot_bytes(scope_slot)),
+    ]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_declare_point_args(bytes: &[u8]) -> Result<(WireHookPoint, Option<u32>)> {
+    let fields = parse_cbor_map(bytes)?;
+    let Some((_, pval)) = fields.iter().find(|(k, _)| k == "p") else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "缺少必需参数 `p`",
+        ));
+    };
+    let point = decode_hook_point_value(pval)?;
+    let scope_slot = decode_opt_handle_slot(&fields, "s")?;
+    Ok((point, scope_slot))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_subscribe_args(sub: &WireSubscription, scope_slot: Option<u32>) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("sub"), encode_subscription_bytes(sub)),
+        (text_bytes("s"), opt_handle_slot_bytes(scope_slot)),
+    ]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_subscribe_args(bytes: &[u8]) -> Result<(WireSubscription, Option<u32>)> {
+    let fields = parse_cbor_map(bytes)?;
+    let Some((_, sval)) = fields.iter().find(|(k, _)| k == "sub") else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "缺少必需参数 `sub`",
+        ));
+    };
+    let sub = decode_subscription_value(sval)?;
+    let scope_slot = decode_opt_handle_slot(&fields, "s")?;
+    Ok((sub, scope_slot))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_id_args(id: u64) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![(text_bytes("id"), u64_bytes(id))]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_id_args(bytes: &[u8]) -> Result<u64> {
+    let fields = parse_cbor_map(bytes)?;
+    require_u64_field(&fields, "id")
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_fire_args(point: &str, payload: &[u8], ctx: &WireFireContext) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("point"), text_bytes(point)),
+        (text_bytes("payload"), byte_string_bytes(payload)),
+        (text_bytes("ctx"), encode_fire_context_bytes(ctx)),
+    ]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_fire_args(bytes: &[u8]) -> Result<(String, Bytes, WireFireContext)> {
+    let fields = parse_cbor_map(bytes)?;
+    let point = require_str_field(&fields, "point")?;
+    let payload = require_bytes_field(&fields, "payload")?;
+    let Some((_, cval)) = fields.iter().find(|(k, _)| k == "ctx") else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "缺少必需参数 `ctx`",
+        ));
+    };
+    let ctx = decode_fire_context_value(cval)?;
+    Ok((point, payload, ctx))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_declare_extension_point_args(
+    id: &str,
+    schema: Option<&str>,
+    doc: &str,
+    scope_slot: Option<u32>,
+) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("id"), text_bytes(id)),
+        (text_bytes("schema"), opt_text_bytes(schema)),
+        (text_bytes("doc"), text_bytes(doc)),
+        (text_bytes("s"), opt_handle_slot_bytes(scope_slot)),
+    ]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_declare_extension_point_args(
+    bytes: &[u8],
+) -> Result<(String, Option<String>, String, Option<u32>)> {
+    let fields = parse_cbor_map(bytes)?;
+    let id = require_str_field(&fields, "id")?;
+    let schema = opt_str_field(&fields, "schema")?;
+    let doc = require_str_field(&fields, "doc")?;
+    let scope_slot = decode_opt_handle_slot(&fields, "s")?;
+    Ok((id, schema, doc, scope_slot))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_contribute_args(
+    point: &str,
+    descriptor: &[u8],
+    scope_slot: Option<u32>,
+) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("point"), text_bytes(point)),
+        (text_bytes("descriptor"), byte_string_bytes(descriptor)),
+        (text_bytes("s"), opt_handle_slot_bytes(scope_slot)),
+    ]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_contribute_args(bytes: &[u8]) -> Result<(String, Bytes, Option<u32>)> {
+    let fields = parse_cbor_map(bytes)?;
+    let point = require_str_field(&fields, "point")?;
+    let descriptor = require_bytes_field(&fields, "descriptor")?;
+    let scope_slot = decode_opt_handle_slot(&fields, "s")?;
+    Ok((point, descriptor, scope_slot))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_opt_prefix_args(prefix: Option<&str>) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![(
+        text_bytes("prefix"),
+        opt_text_bytes(prefix),
+    )]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_opt_prefix_args(bytes: &[u8]) -> Result<Option<String>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let fields = parse_cbor_map(bytes)?;
+    opt_str_field(&fields, "prefix")
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_point_args(point: &str) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![(
+        text_bytes("point"),
+        text_bytes(point),
+    )]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_point_args(bytes: &[u8]) -> Result<String> {
+    let fields = parse_cbor_map(bytes)?;
+    require_str_field(&fields, "point")
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn encode_hook_handle_args(
+    point: &str,
+    handler: &str,
+    payload: &[u8],
+    ctx: &WireFireContext,
+) -> Bytes {
+    Bytes::from(sorted_map_bytes(vec![
+        (text_bytes("point"), text_bytes(point)),
+        (text_bytes("handler"), text_bytes(handler)),
+        (text_bytes("payload"), byte_string_bytes(payload)),
+        (text_bytes("ctx"), encode_fire_context_bytes(ctx)),
+    ]))
+}
+
+#[allow(dead_code)] // 供后续 Task 6 ext_svc 使用
+pub(crate) fn decode_hook_handle_args(
+    bytes: &[u8],
+) -> Result<(String, String, Bytes, WireFireContext)> {
+    let fields = parse_cbor_map(bytes)?;
+    let point = require_str_field(&fields, "point")?;
+    let handler = require_str_field(&fields, "handler")?;
+    let payload = require_bytes_field(&fields, "payload")?;
+    let Some((_, cval)) = fields.iter().find(|(k, _)| k == "ctx") else {
+        return Err(ZpfError::new(
+            ErrorCode::InvalidArgument,
+            "缺少必需参数 `ctx`",
+        ));
+    };
+    let ctx = decode_fire_context_value(cval)?;
+    Ok((point, handler, payload, ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_cval(bytes: &[u8]) -> CValue {
+        let mut rest = bytes;
+        let cv: CValue = ciborium::de::from_reader(&mut rest).unwrap();
+        assert!(rest.is_empty(), "存在多余字节: {}", rest.len());
+        cv
+    }
+
+    fn key_order(bytes: &[u8]) -> Vec<String> {
+        let CValue::Map(entries) = decode_cval(bytes) else {
+            panic!("预期 CBOR Map");
+        };
+        entries
+            .into_iter()
+            .map(|(k, _)| match k {
+                CValue::Text(s) => s,
+                other => panic!("预期文本键，实际 {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handle_slot_and_signed_ints_match_rfc8949_and_ciborium() {
+        assert_eq!(encode_handle_slot(0).as_ref(), &[0xd9, 0x9c, 0xa5, 0x00]);
+        assert_eq!(encode_handle_slot(3).as_ref(), &[0xd9, 0x9c, 0xa5, 0x03]);
+
+        // 与 ciborium::tag::Required::<u32, 40101> 逐字节一致
+        for idx in [0u32, 23, 24, 255, 256, 65536] {
+            let mut cib = Vec::new();
+            ciborium::ser::into_writer(&ciborium::tag::Required::<u32, HANDLE_TAG>(idx), &mut cib)
+                .unwrap();
+            assert_eq!(handle_slot_bytes(idx), cib);
+            assert_eq!(
+                decode_handle_slot_value(&decode_cval(&cib), "s").unwrap(),
+                idx
+            );
+        }
+
+        // 错误标签号与非标签值必须拒绝
+        let mut wrong_tag = Vec::new();
+        write_head(&mut wrong_tag, 6, 40102);
+        write_head(&mut wrong_tag, 0, 0);
+        assert!(decode_handle_slot_value(&decode_cval(&wrong_tag), "s").is_err());
+        assert!(decode_handle_slot_value(&decode_cval(&u64_bytes(0)), "s").is_err());
+
+        // s32 负数走 CBOR major 1，逐字节比对 ciborium
+        for v in [
+            0i32,
+            1,
+            23,
+            24,
+            1000,
+            -1,
+            -24,
+            -25,
+            -100,
+            i32::MIN,
+            i32::MAX,
+        ] {
+            let mut cib = Vec::new();
+            ciborium::ser::into_writer(&v, &mut cib).unwrap();
+            assert_eq!(i32_bytes(v), cib, "i32={v}");
+        }
+        assert_eq!(i32_bytes(-1), vec![0x20]);
+        assert_eq!(i32_bytes(-100), vec![0x38, 0x63]);
+        assert_eq!(
+            i64_bytes(i64::MIN),
+            vec![0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+    }
+
+    #[test]
+    fn canonical_json_sorts_object_keys_recursively_without_whitespace() {
+        let v = serde_json::json!({
+            "z": 1,
+            "a": { "d": [true, null, "x"], "b": -2 },
+            "m": "hi"
+        });
+        assert_eq!(
+            String::from_utf8(encode_json_value_canonical(&v)).unwrap(),
+            r#"{"a":{"b":-2,"d":[true,null,"x"]},"m":"hi","z":1}"#
+        );
+    }
+
+    #[test]
+    fn scope_v2_arg_codecs_round_trip() {
+        assert_eq!(decode_scope_root_args(&[]).unwrap(), None);
+        let root_none = sorted_map_bytes(vec![(text_bytes("label"), null_bytes())]);
+        assert_eq!(decode_scope_root_args(&root_none).unwrap(), None);
+        let root_some = sorted_map_bytes(vec![(text_bytes("label"), text_bytes("sess"))]);
+        assert_eq!(
+            decode_scope_root_args(&root_some).unwrap(),
+            Some("sess".into())
+        );
+        let root_bad = sorted_map_bytes(vec![(text_bytes("label"), u64_bytes(1))]);
+        assert!(decode_scope_root_args(&root_bad).is_err());
+
+        let child = sorted_map_bytes(vec![(text_bytes("label"), text_bytes("sub"))]);
+        assert_eq!(decode_scope_child_args(&child).unwrap(), "sub");
+        assert!(decode_scope_child_args(&[]).is_err());
+
+        let bind = sorted_map_bytes(vec![(text_bytes("registration"), u64_bytes(42))]);
+        assert_eq!(decode_scope_bind_registration_args(&bind).unwrap(), 42);
+        assert!(decode_scope_bind_registration_args(&[]).is_err());
+    }
+
+    #[test]
+    fn ext_and_hook_handler_v2_codecs_round_trip_and_sort_keys_canonically() {
+        let point = WireHookPoint {
+            id: "tool.before".into(),
+            mode: WireHookMode::Gate,
+            payload_type: "tool-call".into(),
+            matcher_field: Some("tool".into()),
+            timeout_ms: Some(1500),
+            fail: WireFailPolicy::Closed,
+            aliases: vec!["pre-tool".into()],
+            doc: "工具执行前闸门".into(),
+        };
+        let point_bytes = encode_hook_point_bytes(&point);
+        assert_eq!(
+            key_order(&point_bytes),
+            vec![
+                "id",
+                "doc",
+                "fail",
+                "mode",
+                "aliases",
+                "timeout-ms",
+                "payload-type",
+                "matcher-field"
+            ]
+        );
+        assert_eq!(
+            decode_hook_point_value(&decode_cval(&point_bytes)).unwrap(),
+            point
+        );
+
+        let (dec_p, dec_s) =
+            decode_declare_point_args(&encode_declare_point_args(&point, Some(0))).unwrap();
+        assert_eq!(dec_p, point);
+        assert_eq!(dec_s, Some(0));
+        let (_, dec_s_none) =
+            decode_declare_point_args(&encode_declare_point_args(&point, None)).unwrap();
+        assert_eq!(dec_s_none, None);
+
+        let sub = WireSubscription {
+            point: "tool.*".into(),
+            handler: "guard".into(),
+            matcher: Some("bash".into()),
+            filter: vec![("env".into(), "prod".into())],
+            priority: -50,
+            timeout_ms: Some(800),
+        };
+        let sub_bytes = encode_subscription_bytes(&sub);
+        assert_eq!(
+            key_order(&sub_bytes),
+            vec![
+                "point",
+                "filter",
+                "handler",
+                "matcher",
+                "priority",
+                "timeout-ms"
+            ]
+        );
+        assert_eq!(
+            decode_subscription_value(&decode_cval(&sub_bytes)).unwrap(),
+            sub
+        );
+        let (dec_sub, dec_sub_s) =
+            decode_subscribe_args(&encode_subscribe_args(&sub, Some(1))).unwrap();
+        assert_eq!(dec_sub, sub);
+        assert_eq!(dec_sub_s, Some(1));
+
+        // 兼容 u8 数组形式解码 list<u8>
+        let ctx = WireFireContext {
+            attrs: vec![("session".into(), "s1".into())],
+            await_observers: true,
+        };
+        let fire_bytes = encode_fire_args("tool.before", &[1, 2, 255], &ctx);
+        assert_eq!(key_order(&fire_bytes), vec!["ctx", "point", "payload"]);
+        let (fp, fpayload, fctx) = decode_fire_args(&fire_bytes).unwrap();
+        assert_eq!(fp, "tool.before");
+        assert_eq!(fpayload.as_ref(), &[1, 2, 255]);
+        assert_eq!(fctx, ctx);
+
+        let fire_with_u8_array = sorted_map_bytes(vec![
+            (text_bytes("point"), text_bytes("p")),
+            (text_bytes("payload"), vec![0x83, 0x01, 0x02, 0x18, 0xff]),
+            (text_bytes("ctx"), encode_fire_context_bytes(&ctx)),
+        ]);
+        let (_, arr_payload, _) = decode_fire_args(&fire_with_u8_array).unwrap();
+        assert_eq!(arr_payload.as_ref(), &[1, 2, 255]);
+
+        let outcome = WireHookOutcome {
+            decision: Some(WireDecisionOutcome {
+                kind: WireDecision::Ask,
+                reason: Some("需确认".into()),
+            }),
+            replace: Some(Bytes::from_static(b"replaced")),
+            patch: Some(r#"[{"op":"add"}]"#.into()),
+            updated_input: Some(Bytes::from_static(b"{}")),
+            context: vec![Bytes::from_static(b"ctx-1"), Bytes::from_static(b"ctx-2")],
+            halt: Some("stopped".into()),
+            message: Some("note".into()),
+        };
+        let outcome_bytes = encode_hook_outcome_bytes(&outcome);
+        assert_eq!(
+            key_order(&outcome_bytes),
+            vec![
+                "halt",
+                "patch",
+                "context",
+                "message",
+                "replace",
+                "decision",
+                "updated-input"
+            ]
+        );
+        assert_eq!(
+            decode_hook_outcome_value(&decode_cval(&outcome_bytes)).unwrap(),
+            outcome
+        );
+        assert_eq!(
+            decode_hook_outcome_result(&encode_hook_outcome_result(&Ok(outcome.clone()))).unwrap(),
+            Ok(outcome)
+        );
+        let kerr = ZpfError::new(ErrorCode::PermissionDenied, "无权限")
+            .with_details(Bytes::from_static(b"d"))
+            .with_retryable(false);
+        assert_eq!(
+            decode_hook_outcome_result(&encode_hook_outcome_result(&Err(kerr.clone()))).unwrap(),
+            Err(kerr)
+        );
+
+        let (hp, hh, hpayload, hctx) =
+            decode_hook_handle_args(&encode_hook_handle_args("p", "h", b"bin", &ctx)).unwrap();
+        assert_eq!(
+            (hp.as_str(), hh.as_str(), hpayload.as_ref(), &hctx),
+            ("p", "h", b"bin".as_slice(), &ctx)
+        );
+
+        let (eid, eschema, edoc, eslot) = decode_declare_extension_point_args(
+            &encode_declare_extension_point_args("tools", Some("{}"), "工具", Some(2)),
+        )
+        .unwrap();
+        assert_eq!(
+            (eid.as_str(), eschema.as_deref(), edoc.as_str(), eslot),
+            ("tools", Some("{}"), "工具", Some(2))
+        );
+
+        let (cp, cd, cs) =
+            decode_contribute_args(&encode_contribute_args("tools", b"desc", None)).unwrap();
+        assert_eq!(
+            (cp.as_str(), cd.as_ref(), cs),
+            ("tools", b"desc".as_slice(), None)
+        );
+
+        assert_eq!(decode_id_args(&encode_id_args(77)).unwrap(), 77);
+        assert_eq!(
+            decode_point_args(&encode_point_args("tools")).unwrap(),
+            "tools"
+        );
+        assert_eq!(
+            decode_opt_prefix_args(&encode_opt_prefix_args(Some("tool."))).unwrap(),
+            Some("tool.".into())
+        );
+        assert_eq!(
+            decode_opt_prefix_args(&encode_opt_prefix_args(None)).unwrap(),
+            None
+        );
+
+        // list 与 ext-event 验证（含 tuple 2 元数组与 kebab-case 分支名）
+        let sub_infos = encode_subscription_info_list(&[WireSubscriptionInfo {
+            id: 1,
+            subscriber: "plug-a".into(),
+            sub: sub.clone(),
+            dormant: true,
+        }]);
+        let CValue::Array(arr) = decode_cval(&sub_infos) else {
+            panic!("预期数组");
+        };
+        assert_eq!(arr.len(), 1);
+
+        let contrib_infos = encode_contribution_info_list(&[WireContributionInfo {
+            id: 2,
+            owner: "plug-a".into(),
+            point: "tools".into(),
+            descriptor: Bytes::from_static(b"d"),
+        }]);
+        let CValue::Array(arr) = decode_cval(&contrib_infos) else {
+            panic!("预期数组");
+        };
+        assert_eq!(arr.len(), 1);
+
+        let points_list = encode_hook_point_list(std::slice::from_ref(&point));
+        let CValue::Array(arr) = decode_cval(&points_list) else {
+            panic!("预期数组");
+        };
+        assert_eq!(decode_hook_point_value(&arr[0]).unwrap(), point);
+
+        let events = [
+            (WireExtEvent::PointDeclared(point), "point-declared"),
+            (WireExtEvent::PointRemoved("p".into()), "point-removed"),
+            (WireExtEvent::Subscribed(9, "a".into()), "subscribed"),
+            (WireExtEvent::Unsubscribed(9), "unsubscribed"),
+            (WireExtEvent::Contributed(10, "ext".into()), "contributed"),
+            (WireExtEvent::Withdrawn(10), "withdrawn"),
+        ];
+        for (ev, key) in events {
+            let enc = encode_ext_event(&ev);
+            assert_eq!(key_order(&enc), vec![key]);
+            if matches!(
+                ev,
+                WireExtEvent::Subscribed(..) | WireExtEvent::Contributed(..)
+            ) {
+                let CValue::Map(entries) = decode_cval(&enc) else {
+                    panic!("预期单键 Map");
+                };
+                let CValue::Array(tuple) = &entries[0].1 else {
+                    panic!("tuple 必须是 CBOR Array");
+                };
+                assert_eq!(tuple.len(), 2);
+            }
+        }
     }
 }
