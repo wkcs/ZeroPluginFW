@@ -14,7 +14,9 @@ use crate::ext::{
     ExtRegistry, HookPointSpec, NativeHookHandler, PayloadValidator, SubscriptionSpec,
 };
 use crate::grants::{compute_kernel_permissions, KernelPermissions};
+use crate::ids::InterfaceReq;
 use crate::kernel::{Kernel, KernelConfig, PluginSpec, UnloadPolicy};
+use crate::loopback::LoopbackApprover;
 use crate::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use crate::scope::ScopeTree;
 use crate::security::{SecurityMode, SecurityPolicy, TrustLevel};
@@ -34,6 +36,9 @@ pub struct EmbeddedKernelBuilder {
     hook_points: Vec<HookPointSpec>,
     native_subs: Vec<(SubscriptionSpec, NativeHookHandler)>,
     payload_validator: Option<Arc<dyn PayloadValidator>>,
+    loopback_approver: Option<Arc<dyn LoopbackApprover>>,
+    extra_specs: Vec<PluginSpec>,
+    host_requires: Vec<(String, InterfaceReq)>,
     core_plugins: Vec<(&'static StaticPlugin, Option<Bytes>)>,
     loader_plugins: Vec<(&'static StaticPlugin, Option<Bytes>)>,
 }
@@ -123,6 +128,24 @@ impl EmbeddedKernelBuilder {
         self
     }
 
+    /// 注册宿主侧一次性回环捕获审批回调（ADR-021）。
+    pub fn loopback_approver(mut self, approver: Arc<dyn LoopbackApprover>) -> Self {
+        self.loopback_approver = Some(approver);
+        self
+    }
+
+    /// 注入自定义或宿主侧 `PluginSpec`（如官方 `zpf.loopback` 或带内核权限的内置插件）。
+    pub fn plugin_spec(mut self, spec: PluginSpec) -> Self {
+        self.extra_specs.push(spec);
+        self
+    }
+
+    /// 配置嵌入式宿主 `kernel().host_context()` 允许查找的接口清单。
+    pub fn host_requires(mut self, requires: Vec<(String, InterfaceReq)>) -> Self {
+        self.host_requires = requires;
+        self
+    }
+
     pub fn static_core_plugin(mut self, plugin: &'static StaticPlugin) -> Self {
         self.core_plugins.push((plugin, None));
         self
@@ -154,9 +177,21 @@ impl EmbeddedKernelBuilder {
     }
 
     pub async fn build(self) -> Result<EmbeddedKernel> {
-        let mut kb = Kernel::builder().config(self.kernel_config);
+        let policy = self
+            .policy
+            .unwrap_or_else(SecurityPolicy::permissive_default);
+        let mut kb = Kernel::builder()
+            .config(self.kernel_config)
+            .with_host_requires(self.host_requires)
+            .with_security_policy(policy.clone());
+        if let Some(approver) = self.loopback_approver {
+            kb = kb.with_loopback_approver(approver);
+        }
         if let Some(c) = self.contracts {
             kb = kb.contracts(c);
+        }
+        for spec in self.extra_specs {
+            kb = kb.plugin(spec);
         }
         let mut core_names = BTreeSet::new();
         let mut protected_names = BTreeSet::new();
@@ -191,9 +226,6 @@ impl EmbeddedKernelBuilder {
             )
         })?;
 
-        let policy = self
-            .policy
-            .unwrap_or_else(SecurityPolicy::permissive_default);
         if let Some(validator) = self.payload_validator {
             let sample_every = match policy.mode {
                 SecurityMode::Strict | SecurityMode::Dev => 1,

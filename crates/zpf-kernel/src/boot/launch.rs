@@ -33,9 +33,11 @@ use crate::contract::ContractRegistry;
 use crate::error::{ConfigError, ErrorCode, ZpfError};
 use crate::grants::{compute_kernel_permissions, effective_permissions_toml, grant_for, paths_for};
 use crate::kernel::{Kernel, KernelBuilder, KernelConfig, KernelError, PluginSpec};
+use crate::loopback::LoopbackApprover;
 use crate::manifest::{LoaderKind, Manifest};
 use crate::profile::{AppProfile, KernelSection, PluginRequest};
 use crate::resolve::{resolve, ResolvedPlugin};
+use crate::security::SecurityPolicy;
 use crate::slot::PluginLimits;
 use crate::source::{dir_from_spec, Candidate, DirSource, SourceError};
 use crate::stream::StreamLimits;
@@ -91,6 +93,8 @@ pub struct Boot {
     profile: Option<PathBuf>,
     pre_resolved: Option<PreResolvedPlan>,
     contracts: Option<Arc<dyn ContractRegistry>>,
+    security_policy: Option<SecurityPolicy>,
+    loopback_approver: Option<Arc<dyn LoopbackApprover>>,
     retained_images: RetainedImages,
 }
 
@@ -150,6 +154,18 @@ impl Boot {
         self
     }
 
+    /// 设置内核生效安全策略（ADR-021）。
+    pub fn security_policy(mut self, policy: SecurityPolicy) -> Self {
+        self.security_policy = Some(policy);
+        self
+    }
+
+    /// 注册宿主侧一次性回环捕获审批回调（`permissive` 模式下每次打开监听必经确认，ADR-021）。
+    pub fn loopback_approver(mut self, approver: Arc<dyn LoopbackApprover>) -> Self {
+        self.loopback_approver = Some(approver);
+        self
+    }
+
     /// 构建内核。失败语义见模块文档。
     ///
     /// 必须在 tokio 运行时内调用，否则对象的 `$release` 不会发出。见 [`KernelBuilder::build`](crate::kernel::KernelBuilder::build)。
@@ -206,6 +222,12 @@ impl Boot {
                     Err(reason) => builder = builder.reject(name, reason),
                 }
             }
+            builder = attach_loopback_opts(
+                builder,
+                &profile,
+                self.security_policy,
+                self.loopback_approver,
+            );
             builder = builder.with_install_context(crate::kernel::RuntimeInstallContext {
                 profile,
                 config_dir: base.to_path_buf(),
@@ -278,6 +300,12 @@ impl Boot {
                 Err(reason) => builder = builder.reject(name, reason),
             }
         }
+        builder = attach_loopback_opts(
+            builder,
+            &profile,
+            self.security_policy,
+            self.loopback_approver,
+        );
         builder = builder.with_install_context(crate::kernel::RuntimeInstallContext {
             profile,
             config_dir: base.to_path_buf(),
@@ -285,6 +313,32 @@ impl Boot {
         });
         Ok(builder)
     }
+}
+
+fn attach_loopback_opts(
+    mut builder: KernelBuilder,
+    profile: &AppProfile,
+    policy: Option<SecurityPolicy>,
+    approver: Option<Arc<dyn LoopbackApprover>>,
+) -> KernelBuilder {
+    if profile.app.mode == crate::profile::AppMode::Production
+        && profile
+            .grants
+            .values()
+            .any(|g| crate::grants::has_named_perm(g, "loopback", "capture"))
+    {
+        tracing::warn!(
+            app = %profile.app.name,
+            "安全警示：生产环境应用配置经显式审批授予了 loopback.capture 权限（仅允许回环一次性回调捕获，ADR-021）"
+        );
+    }
+    if let Some(p) = policy {
+        builder = builder.with_security_policy(p);
+    }
+    if let Some(a) = approver {
+        builder = builder.with_loopback_approver(a);
+    }
+    builder
 }
 
 /// `[kernel]` 段到 [`KernelConfig`] 的映射。

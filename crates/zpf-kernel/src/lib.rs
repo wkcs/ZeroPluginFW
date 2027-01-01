@@ -19,6 +19,7 @@ pub mod instance;
 pub mod kernel;
 pub(crate) mod lifecycle_svc;
 pub mod loader;
+pub mod loopback;
 pub mod manifest;
 pub mod manifest_loader;
 pub mod native;

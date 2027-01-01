@@ -56,6 +56,7 @@ pub struct HostCtx {
     router: Arc<Router>,
     contracts: Arc<dyn ContractRegistry>,
     loaders: Arc<LoaderTable>,
+    loopback: Option<Arc<crate::loopback::LoopbackController>>,
 }
 
 impl HostCtx {
@@ -77,6 +78,7 @@ impl HostCtx {
             contracts: Arc::new(NoContracts),
             // 单元测试直接 `HostCtx::new` 时用一张空表；内核启动会用 `with_loaders` 换上进程内那张。
             loaders: Arc::new(LoaderTable::new()),
+            loopback: None,
         }
     }
 
@@ -129,6 +131,56 @@ impl HostCtx {
     pub(crate) fn with_loaders(mut self, loaders: Arc<LoaderTable>) -> Self {
         self.loaders = loaders;
         self
+    }
+
+    /// 绑定内核持有的回环捕获策略、审批回调与审计控制器（ADR-021）。
+    pub(crate) fn with_loopback_controller(
+        mut self,
+        controller: Arc<crate::loopback::LoopbackController>,
+    ) -> Self {
+        self.loopback = Some(controller);
+        self
+    }
+
+    fn ensure_loopback_provider(&self) -> Result<&Arc<crate::loopback::LoopbackController>> {
+        if !self.is_kernel_internal && self.manifest.plugin.name != acl::LOOPBACK_PACKAGE {
+            return Err(ZpfError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "插件 `{}` 无权调用宿主侧回环门禁或写入回环审计（仅限 `{}`）",
+                    self.manifest.plugin.name,
+                    acl::LOOPBACK_PACKAGE
+                ),
+            ));
+        }
+        self.loopback.as_ref().ok_or_else(|| {
+            ZpfError::new(
+                ErrorCode::Unavailable,
+                "当前 HostCtx 未绑定内核 LoopbackController",
+            )
+        })
+    }
+
+    /// 仅供官方宿主侧 `zpf.loopback` 插件调用：读取当前内核生效安全模式标签（`"strict"` / `"permissive"` / `"dev"`）。
+    pub fn loopback_security_mode(&self) -> Result<&'static str> {
+        let ctrl = self.ensure_loopback_provider()?;
+        Ok(ctrl.mode_label())
+    }
+
+    /// 仅供官方宿主侧 `zpf.loopback` 插件调用：执行 ADR-021 权限、三档安全模式与宿主审批回调门禁。
+    pub async fn authorize_loopback_capture(
+        &self,
+        req: &crate::loopback::LoopbackApprovalRequest,
+    ) -> Result<()> {
+        let ctrl = self.ensure_loopback_provider()?;
+        ctrl.authorize(req).await
+    }
+
+    /// 仅供官方宿主侧 `zpf.loopback` 插件调用：向内核审计流写入 `AuditEvent::LoopbackCapture`。
+    pub fn emit_loopback_audit(&self, detail: impl Into<String>) -> Result<()> {
+        let ctrl = self.ensure_loopback_provider()?;
+        ctrl.emit_audit(detail.into());
+        Ok(())
     }
 
     /// 加载器在 `init` 里登记 kind，延迟工厂在 `create` 时按 kind 查找。

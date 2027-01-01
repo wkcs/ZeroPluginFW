@@ -42,6 +42,7 @@ use crate::ids::{short_fingerprint, InterfaceId, InterfaceReq, PluginId};
 use crate::instance::{Call, Instance, Reply};
 use crate::lifecycle_svc::LifecycleSystemService;
 use crate::loader::LoaderTable;
+use crate::loopback::{LoopbackApprover, LoopbackController};
 use crate::manifest::{ActivationMode, FailPolicyDecl, HookModeDecl, LoaderKind, Manifest, When};
 use crate::profile::{AppProfile, PluginRequest};
 use crate::registry::Registry;
@@ -50,6 +51,7 @@ use crate::resolve::{resolve, ResolvedPlugin};
 use crate::router::{Caller, Router};
 use crate::scope::ScopeTree;
 use crate::scope_svc::ScopeSystemService;
+use crate::security::SecurityPolicy;
 use crate::selector::Selector;
 use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
 use crate::source::{dir_from_spec, Candidate, DirSource};
@@ -232,6 +234,8 @@ pub struct KernelBuilder {
     host_requires: Vec<(String, InterfaceReq)>,
     install_ctx: Option<RuntimeInstallContext>,
     package_resolver: Option<Arc<dyn RuntimePackageResolver>>,
+    security_policy: Option<SecurityPolicy>,
+    loopback_approver: Option<Arc<dyn LoopbackApprover>>,
 }
 
 impl KernelBuilder {
@@ -260,6 +264,18 @@ impl KernelBuilder {
     /// 注入运行期包获取与解包钩子（例如验证 `.zpk` 签名并解包到 CAS）。
     pub fn with_package_resolver(mut self, resolver: Arc<dyn RuntimePackageResolver>) -> Self {
         self.package_resolver = Some(resolver);
+        self
+    }
+
+    /// 设置内核生效安全策略（未设置时默认 `SecurityPolicy::permissive_default()`）。
+    pub fn with_security_policy(mut self, policy: SecurityPolicy) -> Self {
+        self.security_policy = Some(policy);
+        self
+    }
+
+    /// 注册宿主侧一次性回环捕获审批回调（`permissive` 模式下每次打开监听必经此回调确认，ADR-021）。
+    pub fn with_loopback_approver(mut self, approver: Arc<dyn LoopbackApprover>) -> Self {
+        self.loopback_approver = Some(approver);
         self
     }
 
@@ -337,6 +353,9 @@ impl KernelBuilder {
             })),
         ));
         let host_contract_packages = Arc::new(self.config.host_contract_packages.clone());
+        let policy = self
+            .security_policy
+            .unwrap_or_else(SecurityPolicy::permissive_default);
         let inner = Arc::new(Inner {
             cfg: self.config,
             registry,
@@ -350,6 +369,8 @@ impl KernelBuilder {
             synthetic_manifest,
             host_instance_id: InstanceId::next(),
             kernel_instance_id: InstanceId::next(),
+            security_policy: policy.clone(),
+            loopback_controller: OnceLock::new(),
             stdio_owner: Mutex::new(None),
             tty_owner: Mutex::new(None),
             tty_hub: TtyHub::new(),
@@ -374,6 +395,13 @@ impl KernelBuilder {
             builtin_scope_slot: OnceLock::new(),
             builtin_ext_slot: OnceLock::new(),
         });
+        let _ = inner
+            .loopback_controller
+            .set(Arc::new(LoopbackController::new(
+                Arc::downgrade(&inner),
+                policy,
+                self.loopback_approver,
+            )));
 
         let kernel_plugin_id = PluginId {
             name: "zpf.kernel".to_string(),
@@ -556,6 +584,8 @@ pub(crate) struct Inner {
     synthetic_manifest: Arc<Manifest>,
     host_instance_id: InstanceId,
     kernel_instance_id: InstanceId,
+    security_policy: SecurityPolicy,
+    loopback_controller: OnceLock<Arc<LoopbackController>>,
     stdio_owner: Mutex<Option<(InstanceId, String)>>,
     tty_owner: Mutex<Option<(InstanceId, String)>>,
     tty_hub: TtyHub,
@@ -617,6 +647,11 @@ impl Kernel {
         &self.inner.scopes
     }
 
+    /// 获取当前内核生效的安全策略。
+    pub fn security_policy(&self) -> &SecurityPolicy {
+        &self.inner.security_policy
+    }
+
     /// 当前持有 `host.tty` 独占权限的活跃插件名称。
     pub fn tty_owner(&self) -> Option<String> {
         self.inner
@@ -676,6 +711,7 @@ impl Kernel {
         .with_kernel_permissions(KernelPermissions::default())
         .with_contracts(self.inner.contracts.clone())
         .with_loaders(self.inner.loaders.clone())
+        .with_loopback_controller(self.inner.loopback_controller())
     }
 
     /// 获取内核自身内部特权上下文（唯一允许查找与调用 `zpf.kernel/loader`、`zpf.kernel/source`、`zpf.kernel/hook-handler` 的上下文，07 章第 4 节）。
@@ -697,6 +733,7 @@ impl Kernel {
         .with_host_contract_packages(self.inner.host_contract_packages.clone())
         .with_contracts(self.inner.contracts.clone())
         .with_loaders(self.inner.loaders.clone())
+        .with_loopback_controller(self.inner.loopback_controller())
     }
 
     pub fn state(&self, name: &str) -> Option<PluginState> {
@@ -798,6 +835,24 @@ impl Inner {
 
     pub(crate) fn ext(&self) -> &Arc<ExtRegistry> {
         &self.ext
+    }
+
+    pub(crate) fn loopback_controller(&self) -> Arc<LoopbackController> {
+        self.loopback_controller
+            .get()
+            .expect("loopback_controller 已在 KernelBuilder::build 中初始化")
+            .clone()
+    }
+
+    pub(crate) fn has_loopback_capture_permission(&self, caller: &PluginId) -> bool {
+        if caller.name == "zpf.kernel" && caller.publisher.is_empty() {
+            return true;
+        }
+        self.nodes_snapshot().into_iter().any(|node| {
+            node.manifest.identity() == *caller
+                && !node.runtime.lock().unwrap().retired
+                && node.kernel_perms.loopback_capture
+        })
     }
 
     pub(crate) fn builtin_scope_slot(&self) -> Result<Arc<InstanceSlot>> {
@@ -904,7 +959,8 @@ impl Inner {
             .with_host_requires(self.host_requires.clone())
             .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
-            .with_loaders(self.loaders.clone());
+            .with_loaders(self.loaders.clone())
+            .with_loopback_controller(self.loopback_controller());
             return Ok((ctx, false));
         }
         if pid.name == "zpf.kernel" && pid.publisher.is_empty() {
@@ -920,7 +976,8 @@ impl Inner {
             .into_kernel_internal()
             .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
-            .with_loaders(self.loaders.clone());
+            .with_loaders(self.loaders.clone())
+            .with_loopback_controller(self.loopback_controller());
             return Ok((ctx, true));
         }
         let nodes = self.nodes_snapshot();
@@ -945,7 +1002,8 @@ impl Inner {
             )
             .with_host_contract_packages(self.host_contract_packages.clone())
             .with_contracts(self.contracts.clone())
-            .with_loaders(self.loaders.clone());
+            .with_loaders(self.loaders.clone())
+            .with_loopback_controller(self.loopback_controller());
             return Ok((ctx, node.kernel_perms.kernel_manage));
         }
         Err(ZpfError::new(
@@ -2312,7 +2370,8 @@ impl Inner {
             .with_host_contract_packages(self.host_contract_packages.clone())
             .with_kernel_permissions(n.kernel_perms.clone())
             .with_contracts(self.contracts.clone())
-            .with_loaders(self.loaders.clone());
+            .with_loaders(self.loaders.clone())
+            .with_loopback_controller(self.loopback_controller());
             let created = self
                 .run_callback("装入", async {
                     instance = Some(factory.create(host).await?);
@@ -2447,7 +2506,8 @@ impl Inner {
             .with_permissions_override(n.pending_grants.lock().unwrap().clone())
             .with_kernel_permissions(n.kernel_perms.clone())
             .with_contracts(self.contracts.clone())
-            .with_loaders(self.loaders.clone());
+            .with_loaders(self.loaders.clone())
+            .with_loopback_controller(self.loopback_controller());
 
             let created = self
                 .run_callback("装入", async {
@@ -3291,7 +3351,8 @@ impl Inner {
         .with_permissions_override(n.pending_grants.lock().unwrap().clone())
         .with_kernel_permissions(n.kernel_perms.clone())
         .with_contracts(self.contracts.clone())
-        .with_loaders(self.loaders.clone());
+        .with_loaders(self.loaders.clone())
+        .with_loopback_controller(self.loopback_controller());
 
         let mut real_opt: Option<Arc<dyn Instance>> = None;
         if let Err(reason) = self
