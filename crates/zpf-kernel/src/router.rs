@@ -946,7 +946,41 @@ impl Router {
         codec: Codec,
         opts: InvokeOpts,
     ) -> Result<Reply> {
-        let parent_cancel = self.validate_invoke_common(caller, method, &opts)?;
+        self.invoke_slot_inner(caller, slot, method, payload, codec, opts, false)
+            .await
+    }
+
+    /// 直接调用指定目标槽位并脱离上游入站调用的级联取消（如 `Observe` 后台派发），
+    /// 同时完整保留 `origin` 链以维持 `MAX_CALL_DEPTH` 环路熔断。
+    ///
+    /// 使用独立内核方法而非在公开 `InvokeOpts` 上新增 `pub(crate)` 字段，以避免破坏外部调用方的
+    /// `InvokeOpts { ..Default::default() }` 结构体更新语法（E0451），并防止外部误用或绕过级联取消。
+    pub(crate) async fn invoke_slot_detached(
+        &self,
+        caller: &Caller,
+        slot: &Arc<InstanceSlot>,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+    ) -> Result<Reply> {
+        self.invoke_slot_inner(caller, slot, method, payload, codec, opts, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_slot_inner(
+        &self,
+        caller: &Caller,
+        slot: &Arc<InstanceSlot>,
+        method: &str,
+        payload: Bytes,
+        codec: Codec,
+        opts: InvokeOpts,
+        detach_parent_cancel: bool,
+    ) -> Result<Reply> {
+        let parent_cancel =
+            self.validate_invoke_common(caller, method, &opts, detach_parent_cancel)?;
         let guard = slot.enter()?;
         let prepared = self.finish_prepare(
             caller,
@@ -1122,6 +1156,7 @@ impl Router {
         caller: &Caller,
         method: &str,
         opts: &InvokeOpts,
+        detach_parent_cancel: bool,
     ) -> Result<Option<CancellationToken>> {
         if method.starts_with('$') {
             return Err(ZpfError::new(
@@ -1141,7 +1176,11 @@ impl Router {
                 "发起调用时 deadline 已经过期",
             ));
         }
-        let parent_cancel = self.lookup_parent_cancel(caller.instance, opts);
+        let parent_cancel = if detach_parent_cancel {
+            None
+        } else {
+            self.lookup_parent_cancel(caller.instance, opts)
+        };
         if parent_cancel
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -1165,7 +1204,7 @@ impl Router {
         opts: InvokeOpts,
         is_stream: bool,
     ) -> Result<Prepared> {
-        let parent_cancel = self.validate_invoke_common(caller, method, &opts)?;
+        let parent_cancel = self.validate_invoke_common(caller, method, &opts, false)?;
         let Admitted {
             slot,
             guard,
@@ -3730,5 +3769,50 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Cancelled);
         assert_eq!(slow_mock.cancelled.load(SeqCst), 3);
         assert_eq!(slow_slot.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn invoke_slot_detach_parent_cancel_preserves_origin_without_cancelling() {
+        let h = harness();
+        let (_mk, caller_slot) = publish(&h, MockInstance::new("zpf.kernel"));
+        let (target_mock, target_slot) = publish(
+            &h,
+            MockInstance::new("test.bg").with_delay(Duration::from_millis(60)),
+        );
+        let caller_k = as_caller(&caller_slot);
+
+        let parent_tp = "00-22222222222222222222222222222222-3333333333333333-01".to_string();
+        let inbound_guard = h
+            .router
+            .register_inbound_scope(caller_k.instance, &parent_tp);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            drop(inbound_guard);
+        });
+
+        // invoke_slot_detached 时即使入站取消已触发且 origin 非空，也不取消下游调用，
+        // 且仍完整透传 origin 链并追加 caller。
+        let reply = h
+            .router
+            .invoke_slot_detached(
+                &caller_k,
+                &target_slot,
+                "zpf-hook-handle",
+                Bytes::from_static(b"bg"),
+                Codec::Cbor,
+                InvokeOpts {
+                    origin: vec![plugin_id("test.root")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        cancel_task.await.unwrap();
+        assert_eq!(text(&reply), "test.bg:bg");
+        assert_eq!(target_mock.cancelled.load(SeqCst), 0);
+        let seen = target_mock.last_call.lock().unwrap().clone().unwrap();
+        let chain: Vec<&str> = seen.meta.origin.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(chain, ["test.root", "zpf.kernel"]);
+        assert_eq!(target_slot.inflight(), 0);
     }
 }

@@ -748,18 +748,32 @@ fn json_number_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
         return x == y;
     }
     if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
-        // 避免 u64/i64 超出 2^53 精度损失导致误判相等
+        // 避免 u64/i64 超出 2^53 精度损失，以及强转 f64 as i64/u64 时在边界发生饱和截断误判
+        let eq_i64 = |f: f64, i: i64| {
+            f.fract() == 0.0
+                && f >= -(2.0_f64).powi(63)
+                && f < (2.0_f64).powi(63)
+                && (i as f64) == f
+                && (f as i64) == i
+        };
+        let eq_u64 = |f: f64, u: u64| {
+            f.fract() == 0.0
+                && f >= 0.0
+                && f < (2.0_f64).powi(64)
+                && (u as f64) == f
+                && (f as u64) == u
+        };
         if let Some(ai) = a.as_i64() {
-            return y.fract() == 0.0 && (ai as f64) == y && (y as i64) == ai;
+            return eq_i64(y, ai);
         }
         if let Some(au) = a.as_u64() {
-            return y.fract() == 0.0 && y >= 0.0 && (au as f64) == y && (y as u64) == au;
+            return eq_u64(y, au);
         }
         if let Some(bi) = b.as_i64() {
-            return x.fract() == 0.0 && (bi as f64) == x && (x as i64) == bi;
+            return eq_i64(x, bi);
         }
         if let Some(bu) = b.as_u64() {
-            return x.fract() == 0.0 && x >= 0.0 && (bu as f64) == x && (x as u64) == bu;
+            return eq_u64(x, bu);
         }
         return x == y;
     }
@@ -1106,6 +1120,15 @@ impl ExtRegistry {
             self.inner
                 .emit_audit(AuditEvent::AclDenied(err.message.clone()));
             return Err(err);
+        }
+        for alias in &spec.aliases {
+            if let Err(err) =
+                acl::check_hook_declare(&owner.plugin.name, perms, is_kernel_internal, alias)
+            {
+                self.inner
+                    .emit_audit(AuditEvent::AclDenied(err.message.clone()));
+                return Err(err);
+            }
         }
         self.inner.scopes.verify_owner(scope, owner.instance)?;
 
@@ -1605,7 +1628,8 @@ impl ExtRegistry {
         deadline: Option<Instant>,
     ) -> Result<HookOutcome> {
         if !ctx.await_observers {
-            // 后台并发派发：严禁继承本次 fire 的 traceparent / origin(parent_cancel) / fire_deadline，
+            // 后台并发派发：脱离本次 fire 的 traceparent / parent_cancel / fire_deadline，
+            // 但完整保留 origin 链以维持 MAX_CALL_DEPTH = 32 环路熔断；
             // 仅受 min(point.timeout_ms, sub.timeout_ms) 与目标 slot.cancel_token() 约束。
             for s in subscribers {
                 let inner = self.inner.clone();
@@ -1614,6 +1638,7 @@ impl ExtRegistry {
                 let point_timeout = point_spec.timeout_ms;
                 let payload = payload.clone();
                 let ctx = ctx.clone();
+                let origin = origin.clone();
                 tokio::spawn(async move {
                     let eff_deadline = effective_timeout_ms(point_timeout, s.sub.timeout_ms)
                         .map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -1624,9 +1649,10 @@ impl ExtRegistry {
                         &s,
                         payload,
                         ctx,
-                        Vec::new(),
+                        origin,
                         None,
                         eff_deadline,
+                        true,
                     )
                     .await;
                     if let Err(err) = res {
@@ -1666,6 +1692,7 @@ impl ExtRegistry {
                     origin,
                     traceparent,
                     eff_deadline,
+                    false,
                 )
                 .await;
                 (s, res)
@@ -1726,6 +1753,7 @@ impl ExtRegistry {
                 origin.clone(),
                 traceparent.clone(),
                 eff_deadline,
+                false,
             )
             .await;
 
@@ -1824,6 +1852,7 @@ impl ExtRegistry {
                 origin.clone(),
                 traceparent.clone(),
                 eff_deadline,
+                false,
             )
             .await;
 
@@ -1861,11 +1890,13 @@ impl ExtRegistry {
                             messages.push(m);
                         }
                     }
-                    if let Some(upd) = out.updated_input {
+                    if let Some(new_input) = out.updated_input {
+                        // 仅采纳最高优先级的首次改写，并将该生效改写传给后续低优先级 gate 复核，
+                        // 确保审查载荷与最终返回执行的 updated_input 完全一致。
                         if first_updated_input.is_none() {
-                            first_updated_input = Some(upd.clone());
+                            current_payload = new_input.clone();
+                            first_updated_input = Some(new_input);
                         }
-                        current_payload = upd;
                     }
                     if let Some(d) = out.decision {
                         let is_deny = d.kind == Decision::Deny;
@@ -1943,6 +1974,7 @@ impl ExtRegistry {
                     origin,
                     traceparent,
                     eff_deadline,
+                    false,
                 )
                 .await;
                 (idx, s, res)
@@ -1995,8 +2027,10 @@ impl ExtRegistry {
                     if first_halt.is_none() && out.halt.is_some() {
                         first_halt = out.halt;
                     }
-                    if first_message.is_none() && out.message.is_some() {
-                        first_message = out.message;
+                    if first_message.is_none() {
+                        if let Some(m) = out.message.filter(|m| !m.is_empty()) {
+                            first_message = Some(m);
+                        }
                     }
                 }
             }
@@ -2011,13 +2045,16 @@ impl ExtRegistry {
     }
 
     /// 声明一个扩展点，绑定到指定 `scope`。
+    #[allow(clippy::too_many_arguments)]
     pub fn declare_extension_point(
         &self,
-        owner: InstanceId,
+        owner: &Caller,
         scope: ScopeId,
         id: String,
         schema: Option<String>,
         doc: String,
+        is_kernel_internal: bool,
+        perms: &KernelPermissions,
     ) -> Result<()> {
         if id.trim().is_empty() {
             return Err(ZpfError::new(
@@ -2025,7 +2062,14 @@ impl ExtRegistry {
                 "扩展点 ID 不能为空",
             ));
         }
-        self.inner.scopes.verify_owner(scope, owner)?;
+        if let Err(err) =
+            acl::check_hook_declare(&owner.plugin.name, perms, is_kernel_internal, &id)
+        {
+            self.inner
+                .emit_audit(AuditEvent::AclDenied(err.message.clone()));
+            return Err(err);
+        }
+        self.inner.scopes.verify_owner(scope, owner.instance)?;
 
         let decl_id = self.inner.alloc_id();
         {
@@ -2044,7 +2088,7 @@ impl ExtRegistry {
                 id.clone(),
                 RegisteredExtensionPoint {
                     decl_id,
-                    owner,
+                    owner: owner.instance,
                     schema,
                     doc,
                 },
@@ -2055,7 +2099,7 @@ impl ExtRegistry {
         let cleanup_id = id.clone();
         if let Err(err) = self.inner.scopes.register_cleanup(
             scope,
-            owner,
+            owner.instance,
             Box::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     inner.remove_extension_point_if_matches(&cleanup_id, decl_id);
@@ -2277,6 +2321,12 @@ fn validate_hook_point_spec(spec: &HookPointSpec) -> Result<()> {
                 "Hook 点别名不能为空",
             ));
         }
+        if is_wildcard_pattern(alias) {
+            return Err(ZpfError::new(
+                ErrorCode::InvalidArgument,
+                format!("Hook 点别名 `{alias}` 不得包含通配符（`*`、`>`、`#`）"),
+            ));
+        }
         if alias == &spec.id {
             return Err(ZpfError::new(
                 ErrorCode::InvalidArgument,
@@ -2366,9 +2416,19 @@ async fn invoke_subscriber(
     origin: Vec<PluginId>,
     traceparent: Option<String>,
     call_deadline: Option<Instant>,
+    detach_parent_cancel: bool,
 ) -> Result<HookOutcome> {
     match &sub.target {
         SubscriberTarget::Native(handler) => {
+            if call_deadline.is_some_and(|dl| dl <= Instant::now()) {
+                return Err(ZpfError::new(
+                    ErrorCode::DeadlineExceeded,
+                    format!(
+                        "原生 Hook 处理器 `{}`（{}）在点 `{canonical_point}` 调用前已超过 deadline",
+                        sub.sub.handler, sub.subscriber
+                    ),
+                ));
+            }
             let inv = HookInvocation {
                 point: canonical_point.to_string(),
                 handler: sub.sub.handler.clone(),
@@ -2405,9 +2465,15 @@ async fn invoke_subscriber(
                 origin,
                 ..InvokeOpts::default()
             };
-            let reply = router
-                .invoke_slot(caller, slot, HOOK_HANDLE_METHOD, args, Codec::Cbor, opts)
-                .await?;
+            let reply = if detach_parent_cancel {
+                router
+                    .invoke_slot_detached(caller, slot, HOOK_HANDLE_METHOD, args, Codec::Cbor, opts)
+                    .await?
+            } else {
+                router
+                    .invoke_slot(caller, slot, HOOK_HANDLE_METHOD, args, Codec::Cbor, opts)
+                    .await?
+            };
             let decoded = cbor_wire::decode_hook_outcome_result(&reply.payload)?;
             decoded.map(HookOutcome::from_wire)
         }
@@ -3106,7 +3172,7 @@ mod tests {
             )
             .unwrap();
 
-        // P3: 看到 v2，返回 Defer（优先级低于 Ask，不覆盖 Ask）
+        // P3: 看到生效的首次改写 v1（而非 P2 被忽略的 v2），返回 Defer（优先级低于 Ask，不覆盖 Ask）
         env.ext
             .subscribe_native(
                 &host,
@@ -3157,8 +3223,8 @@ mod tests {
         );
         assert_eq!(
             decode_cbor_json(&p3_seen.lock().unwrap()),
-            serde_json::json!({"cmd": "v2"}),
-            "P3 必须看到 P2 改写后的输入"
+            serde_json::json!({"cmd": "v1"}),
+            "P3 必须看到生效的首次改写 v1，不得看到被忽略的 P2 改写 v2"
         );
         assert_eq!(
             decode_cbor_json(out.updated_input.as_deref().unwrap()),
@@ -3311,6 +3377,23 @@ mod tests {
                 point_spec("demo.collect", HookMode::Collect),
                 true,
                 &perms,
+            )
+            .unwrap();
+
+        // 优先级 5 返回空字符串 message，应被 Collect 过滤掉
+        env.ext
+            .subscribe_native(
+                &host,
+                root,
+                sub_spec("demo.collect", "c-empty-msg", 5),
+                Arc::new(|_| {
+                    Box::pin(async move {
+                        Ok(HookOutcome {
+                            message: Some(String::new()),
+                            ..HookOutcome::default()
+                        })
+                    })
+                }),
             )
             .unwrap();
 
@@ -3902,20 +3985,24 @@ mod tests {
         // 扩展点与贡献 + 跨实例 withdraw 拒绝
         env.ext
             .declare_extension_point(
-                host.instance,
+                &host,
                 host_root,
                 "demo.tools".into(),
                 Some(r#"{"type":"object"}"#.into()),
                 "工具扩展点".into(),
+                true,
+                &full,
             )
             .unwrap();
         env.ext
             .declare_extension_point(
-                host.instance,
+                &host,
                 host_root,
                 "other.tools".into(),
                 None,
                 "不匹配前缀的扩展点".into(),
+                true,
+                &full,
             )
             .unwrap();
 
@@ -4018,5 +4105,326 @@ mod tests {
         assert_eq!(events[3], ExtEvent::Unsubscribed(sub_id));
         assert_eq!(events[4], ExtEvent::PointRemoved("demo.conc".into()));
         assert_eq!(events[5], ExtEvent::Withdrawn(cid));
+    }
+
+    #[test]
+    fn json_number_equal_prevents_f64_saturation_false_positive() {
+        let i64_max = serde_json::Number::from(i64::MAX);
+        let two_pow_63 = serde_json::Number::from_f64((2.0_f64).powi(63)).unwrap();
+        assert!(!json_number_equal(&i64_max, &two_pow_63));
+        assert!(!json_number_equal(&two_pow_63, &i64_max));
+
+        let i64_min = serde_json::Number::from(i64::MIN);
+        let neg_two_pow_63 = serde_json::Number::from_f64(-(2.0_f64).powi(63)).unwrap();
+        assert!(json_number_equal(&i64_min, &neg_two_pow_63));
+        assert!(json_number_equal(&neg_two_pow_63, &i64_min));
+
+        let u64_max = serde_json::Number::from(u64::MAX);
+        let two_pow_64 = serde_json::Number::from_f64((2.0_f64).powi(64)).unwrap();
+        assert!(!json_number_equal(&u64_max, &two_pow_64));
+        assert!(!json_number_equal(&two_pow_64, &u64_max));
+
+        let one_int = serde_json::Number::from(1);
+        let one_flt = serde_json::Number::from_f64(1.0).unwrap();
+        assert!(json_number_equal(&one_int, &one_flt));
+    }
+
+    #[tokio::test]
+    async fn declare_point_alias_wildcard_and_namespace_acl() {
+        let env = setup_env();
+        let plug_a = make_caller("alpha");
+        let root_a = env.scopes.root_of(plug_a.instance);
+        let empty = KernelPermissions::default();
+        let declare_all = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["*".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. 含通配符（*、>、#）的 alias 必须被拒绝
+        for bad_alias in ["legacy:*", "legacy.>", "legacy.#"] {
+            let mut spec = point_spec("alpha.bad-alias", HookMode::Observe);
+            spec.aliases = vec![bad_alias.into()];
+            assert_eq!(
+                env.ext
+                    .declare_point(&plug_a, root_a, spec, false, &declare_all)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "alias={bad_alias}"
+            );
+        }
+
+        // 2. 无权插件试图通过 aliases 抢占他人命名空间点，必须拒绝并写 AclDenied 审计
+        env.audits.lock().unwrap().clear();
+        let mut hijack = point_spec("alpha.ev", HookMode::Observe);
+        hijack.aliases = vec!["beta.secret".into()];
+        assert_eq!(
+            env.ext
+                .declare_point(&plug_a, root_a, hijack, false, &empty)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(
+            env.audits
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| matches!(a, AuditEvent::AclDenied(_))),
+            "别名命名空间越权必须产出 AclDenied 审计"
+        );
+        assert!(env.ext.list_points(None).is_empty());
+
+        // 3. 持有 hooks.declare = ["*"] 的插件仍可声明外部别名（如 legacy:PreTool）
+        let mut ok_spec = point_spec("alpha.ok", HookMode::Observe);
+        ok_spec.aliases = vec!["legacy:PreTool".into()];
+        env.ext
+            .declare_point(&plug_a, root_a, ok_spec, false, &declare_all)
+            .unwrap();
+        assert_eq!(env.ext.list_points(Some("alpha.ok")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn declare_extension_point_enforces_namespace_acl() {
+        let env = setup_env();
+        let plug_a = make_caller("alpha");
+        let root_a = env.scopes.root_of(plug_a.instance);
+        let empty = KernelPermissions::default();
+        let declare_beta = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["beta.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 自身命名空间默认放行
+        env.ext
+            .declare_extension_point(
+                &plug_a,
+                root_a,
+                "alpha.tools".into(),
+                None,
+                "自身扩展点".into(),
+                false,
+                &empty,
+            )
+            .unwrap();
+
+        // 普通插件试图抢占他人扩展点被拒并产出审计
+        env.audits.lock().unwrap().clear();
+        assert_eq!(
+            env.ext
+                .declare_extension_point(
+                    &plug_a,
+                    root_a,
+                    "beta.tools".into(),
+                    None,
+                    "越权扩展点".into(),
+                    false,
+                    &empty,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(
+            env.audits
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| matches!(a, AuditEvent::AclDenied(_))),
+            "扩展点命名空间越权必须产出 AclDenied 审计"
+        );
+
+        // 持有 hooks.declare 授权时允许声明对应外部扩展点
+        env.ext
+            .declare_extension_point(
+                &plug_a,
+                root_a,
+                "beta.tools".into(),
+                None,
+                "授权扩展点".into(),
+                false,
+                &declare_beta,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn observe_background_preserves_origin_and_breaks_recursive_fire_cycle() {
+        let env = setup_env();
+        let host = make_caller("demo");
+        let host_root = env.scopes.root_of(host.instance);
+        let full = KernelPermissions::full_host();
+
+        env.ext
+            .declare_point(
+                &host,
+                host_root,
+                point_spec("demo.ev.loop", HookMode::Observe),
+                true,
+                &full,
+            )
+            .unwrap();
+
+        let depths = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let terminal_err = Arc::new(Mutex::new(None::<ErrorCode>));
+        let finished = Arc::new(Notify::new());
+
+        let ext_cell: Arc<std::sync::OnceLock<Arc<ExtRegistry>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let _ = ext_cell.set(env.ext.clone());
+
+        let depths_in = depths.clone();
+        let err_in = terminal_err.clone();
+        let done_in = finished.clone();
+        let ext_in = ext_cell.clone();
+        let full_in = full.clone();
+        let (loop_caller, loop_slot, _) = make_slot_plugin(
+            &env.router,
+            "obs.loop",
+            Arc::new(move |call| {
+                let depths_in = depths_in.clone();
+                let err_in = err_in.clone();
+                let done_in = done_in.clone();
+                let ext = ext_in.get().unwrap().clone();
+                let full_in = full_in.clone();
+                Box::pin(async move {
+                    depths_in.lock().unwrap().push(call.meta.origin.len());
+                    let next_caller = Caller {
+                        plugin: plugin_id("obs.loop"),
+                        instance: InstanceId::next(),
+                    };
+                    if let Err(err) = ext
+                        .fire(
+                            &next_caller,
+                            &full_in,
+                            true,
+                            "demo.ev.loop",
+                            cbor_json(serde_json::json!({"hop": 1})),
+                            FireContext {
+                                attrs: Vec::new(),
+                                await_observers: false,
+                            },
+                            call.meta.origin,
+                            call.meta.traceparent,
+                            None,
+                        )
+                        .await
+                    {
+                        *err_in.lock().unwrap() = Some(err.code);
+                        done_in.notify_one();
+                    }
+                    Ok(encode_ok_outcome(cbor_wire::WireHookOutcome {
+                        decision: None,
+                        replace: None,
+                        patch: None,
+                        updated_input: None,
+                        context: Vec::new(),
+                        halt: None,
+                        message: None,
+                    }))
+                })
+            }),
+        );
+        let loop_root = env.scopes.root_of(loop_caller.instance);
+        env.ext
+            .subscribe_slot(
+                &loop_caller,
+                loop_root,
+                loop_slot,
+                sub_spec("demo.ev.loop", "self-loop", 10),
+                true,
+                &full,
+            )
+            .unwrap();
+
+        env.ext
+            .fire(
+                &host,
+                &full,
+                true,
+                "demo.ev.loop",
+                cbor_json(serde_json::json!({"hop": 0})),
+                FireContext {
+                    attrs: Vec::new(),
+                    await_observers: false,
+                },
+                vec![plugin_id("root.entry")],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), finished.notified())
+            .await
+            .expect("后台观察者递归 fire 必须在达到 MAX_CALL_DEPTH 时熔断");
+        assert_eq!(
+            *terminal_err.lock().unwrap(),
+            Some(ErrorCode::PermissionDenied)
+        );
+        let recorded = depths.lock().unwrap().clone();
+        let expected: Vec<usize> = (2..=acl::MAX_CALL_DEPTH).collect();
+        assert_eq!(
+            recorded, expected,
+            "后台派发必须完整保留并累加 origin 链长度"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_subscriber_skips_closure_when_deadline_already_expired() {
+        let env = setup_env();
+        let host = make_caller("demo");
+        let root = env.scopes.root_of(host.instance);
+        let perms = KernelPermissions::full_host();
+
+        let mut expired_spec = point_spec("demo.native.expired", HookMode::Transform);
+        expired_spec.fail = FailPolicy::Closed;
+        env.ext
+            .declare_point(&host, root, expired_spec, true, &perms)
+            .unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_in = entered.clone();
+        env.ext
+            .subscribe_native(
+                &host,
+                root,
+                sub_spec("demo.native.expired", "should-skip", 10),
+                Arc::new(move |_| {
+                    let entered_in = entered_in.clone();
+                    Box::pin(async move {
+                        entered_in.fetch_add(1, Ordering::SeqCst);
+                        Ok(HookOutcome::default())
+                    })
+                }),
+            )
+            .unwrap();
+
+        let err = env
+            .ext
+            .fire(
+                &host,
+                &perms,
+                true,
+                "demo.native.expired",
+                cbor_json(serde_json::json!({})),
+                FireContext::default(),
+                Vec::new(),
+                None,
+                Some(Instant::now() - Duration::from_millis(1)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            0,
+            "deadline 已过时不得进入原生闭包"
+        );
     }
 }

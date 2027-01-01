@@ -312,11 +312,13 @@ impl Instance for ExtSystemService {
                 let res = Self::resolve_scope(&deps, rc.caller.instance, &call.handles, scope_idx)
                     .and_then(|scope_id| {
                         deps.ext.declare_extension_point(
-                            rc.caller.instance,
+                            &rc.caller,
                             scope_id,
                             id,
                             schema,
                             doc,
+                            rc.is_kernel_internal,
+                            &rc.perms,
                         )
                     });
                 cbor_wire::encode_unit_result(&res)
@@ -417,6 +419,11 @@ impl Instance for ExtSystemService {
             loop {
                 tokio::select! {
                     biased;
+                    inbound = end.rx.recv() => {
+                        if matches!(inbound, None | Some(Frame::End) | Some(Frame::Error(_))) {
+                            break;
+                        }
+                    }
                     ev = watch.next() => match ev {
                         Some(event) => {
                             let wire_ev = event.to_wire();
@@ -430,11 +437,6 @@ impl Instance for ExtSystemService {
                             break;
                         }
                     },
-                    inbound = end.rx.recv() => {
-                        if matches!(inbound, None | Some(Frame::End) | Some(Frame::Error(_))) {
-                            break;
-                        }
-                    }
                 }
             }
         });
@@ -601,7 +603,7 @@ mod tests {
                 slot: alice_slot.clone(),
                 perms: KernelPermissions {
                     hooks: HookPermissions {
-                        declare: vec!["other.>".into()],
+                        declare: vec!["other.>".into(), "legacy:tool".into()],
                         fire: vec!["alice.>".into()],
                         observe: vec!["*".into()],
                         ..Default::default()
@@ -1109,7 +1111,7 @@ mod tests {
             Err(ErrorCode::InvalidArgument)
         );
 
-        // 4. bob 无权限声明外部命名空间点返回 result.err(PermissionDenied)
+        // 4. bob 无权限声明外部命名空间 Hook 点与扩展点均返回 result.err(PermissionDenied)
         let foreign_decl = env
             .router
             .invoke(
@@ -1124,6 +1126,22 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_unit_result(&foreign_decl.payload),
+            Err(ErrorCode::PermissionDenied)
+        );
+        let foreign_ep = env
+            .router
+            .invoke(
+                &env.bob_caller,
+                env.bob_ext_handle,
+                "declare-extension-point",
+                cbor_wire::encode_declare_extension_point_args("alice.hijack", None, "", None),
+                Codec::Cbor,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            decode_unit_result(&foreign_ep.payload),
             Err(ErrorCode::PermissionDenied)
         );
 

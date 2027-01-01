@@ -161,11 +161,13 @@ impl EmbeddedKernelBuilder {
         let host_perms = KernelPermissions::full_host();
         for (name, schema) in self.ext_points {
             kernel.ext().declare_extension_point(
-                host_ctx.instance_id(),
+                host_ctx.caller(),
                 host_root,
                 name,
                 schema.map(|v| v.to_string()),
                 String::new(),
+                true,
+                &host_perms,
             )?;
         }
         for spec in self.hook_points {

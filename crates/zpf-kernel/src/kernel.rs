@@ -4965,12 +4965,15 @@ interface = "demo.lazy-tool/run@^1"
         let host_ctx = kernel.host_context();
         let host_root = kernel.scopes().root_of(host_ctx.instance_id());
         let ext = kernel.ext();
+        let host_perms = KernelPermissions::full_host();
         ext.declare_extension_point(
-            host_ctx.instance_id(),
+            host_ctx.caller(),
             host_root,
             "tool".into(),
             None,
             "工具扩展点".into(),
+            true,
+            &host_perms,
         )
         .unwrap();
         let desc = crate::cbor_wire::encode_json_value_canonical(
