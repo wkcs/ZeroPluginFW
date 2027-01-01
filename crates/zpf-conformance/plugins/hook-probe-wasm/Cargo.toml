@@ -1,0 +1,15 @@
+# 独立于根工作区：专用于编译为 wasm32-wasip2 组件的跨运行时 Hook 探针插件。
+[workspace]
+
+[package]
+name = "hook-probe-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "使用 zpf-sdk-wasm 注册 collect/gate/observe 与嵌套 scope.child 的跨运行时测试组件"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zpf-sdk = { package = "zpf-sdk-wasm", path = "../../../zpf-sdk-wasm" }

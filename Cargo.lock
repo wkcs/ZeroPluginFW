@@ -1225,6 +1225,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hook-probe"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "tokio",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4111,6 +4122,7 @@ dependencies = [
  "libc",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "zpf-abi",
  "zpf-bindgen",
  "zpf-codec",
@@ -4119,6 +4131,7 @@ dependencies = [
  "zpf-loader-js",
  "zpf-loader-proc",
  "zpf-loader-wasm",
+ "zpf-sdk",
  "zpf-zpp",
 ]
 

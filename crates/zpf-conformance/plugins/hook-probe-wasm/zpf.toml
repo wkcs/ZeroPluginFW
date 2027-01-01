@@ -1,0 +1,22 @@
+schema = 2
+
+[plugin]
+name = "test.probe.wasm"
+version = "1.0.0"
+origin = "local:hook-probe-wasm"
+
+[runtime]
+loader = "wasm"
+entry = "artifacts/hook_probe_wasm.wasm"
+
+[runtime.lifecycle]
+restart = "never"
+
+[permissions.hooks]
+declare = ["test.probe.wasm.>"]
+gate = ["test.cross.>"]
+collect = ["test.cross.>"]
+observe = ["test.cross.>"]
+
+[[provides]]
+interface = "test.cross.probe/ctrl@1.0.0"

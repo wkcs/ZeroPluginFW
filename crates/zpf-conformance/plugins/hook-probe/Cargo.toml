@@ -1,0 +1,22 @@
+[package]
+name = "hook-probe"
+description = "zpf 跨运行时 Hook 与层级 EffectScope 一致性测试插件（同时支撑 native 动态库与 proc 子进程）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# 与 #[zpf_plugin] 约定一致：默认关闭，构建动态库时由测试显式启用
+zpf_export = []
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true

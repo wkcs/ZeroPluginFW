@@ -1,0 +1,22 @@
+schema = 2
+
+[plugin]
+name = "test.probe.js"
+version = "1.0.0"
+origin = "npm:@test/js-hook-probe"
+
+[runtime]
+loader = "js"
+entry = "index.mjs"
+
+[runtime.lifecycle]
+restart = "never"
+
+[permissions.hooks]
+declare = ["test.probe.js.>"]
+gate = ["test.cross.>"]
+collect = ["test.cross.>"]
+observe = ["test.cross.>"]
+
+[[provides]]
+interface = "test.cross.probe/ctrl@1.0.0"

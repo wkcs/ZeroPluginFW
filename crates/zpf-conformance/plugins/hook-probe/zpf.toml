@@ -1,0 +1,24 @@
+schema = 1
+
+[plugin]
+name = "test.probe.native"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libhook_probe"
+
+[runtime.lifecycle]
+restart = "never"
+
+[permissions.hooks]
+declare = ["test.probe.>"]
+gate = ["test.cross.>"]
+collect = ["test.cross.>"]
+observe = ["test.cross.>"]
+
+[[provides]]
+interface = "test.cross.probe/ctrl@1.0.0"

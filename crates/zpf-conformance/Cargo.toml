@@ -21,12 +21,14 @@ futures-util.workspace = true
 libc.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+toml.workspace = true
 zpf-bindgen = { path = "../zpf-bindgen" }
 zpf-codec = { workspace = true, features = ["dynamic"] }
 zpf-contract.workspace = true
 zpf-loader-js = { path = "../zpf-loader-js" }
 zpf-loader-proc = { path = "../zpf-loader-proc" }
 zpf-loader-wasm = { path = "../zpf-loader-wasm" }
+zpf-sdk.workspace = true
 zpf-zpp.workspace = true
 
 [[bench]]
