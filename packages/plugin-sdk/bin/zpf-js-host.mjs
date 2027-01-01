@@ -102,10 +102,36 @@ function parseExtraModules(raw) {
   return map;
 }
 
-async function initModuleResolvers() {
+// 包根由加载器传入。直接启动时仅处理入口目录，不能凭祖先目录名扩大模块格式修正范围。
+function pluginPackageRoot(entry, root) {
+  const dir = path.dirname(path.resolve(stripWindowsVerbatimPrefix(entry)));
+  if (!root) return dir;
+  const candidate = path.resolve(stripWindowsVerbatimPrefix(root));
+  return candidate !== path.dirname(candidate) && isInsidePlugin(candidate, dir) ? candidate : dir;
+}
+
+function isInsidePlugin(root, file) {
+  const rel = path.relative(root, file);
+  return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`);
+}
+
+function shouldUsePluginEsm(root, url) {
+  const file = fileURLToPath(url);
+  if (!file.endsWith(".ts") || file.split(path.sep).includes("node_modules")) return false;
+  if (!isInsidePlugin(root, file) || !process.permission.has("fs.read", file)) return false;
+  // Node 23.11 可能继承包外祖先目录的 CommonJS 声明，即使该目录不可读。
+  // 无论是否能看到祖先清单，只保留插件包内的显式声明。
+  const manifest = Module.findPackageJSON(url);
+  return !manifest || !isInsidePlugin(root, manifest);
+}
+
+async function initModuleResolvers(entry = null, root = null) {
   const extraModules = parseExtraModules(process.env.ZPF_JS_EXTRA_MODULES);
 
   if (typeof Module.registerHooks === "function") {
+    const pluginRoot = entry && process.permission && !globalThis.Bun && !globalThis.Deno
+      ? pluginPackageRoot(entry, root)
+      : null;
     Module.registerHooks({
       resolve(specifier, context, nextResolve) {
         if (specifier === "@zpf/plugin-sdk") {
@@ -115,7 +141,17 @@ async function initModuleResolvers() {
         if (extra) {
           return { url: extra.fileUrl, shortCircuit: true };
         }
-        return nextResolve(specifier, context);
+        const resolved = nextResolve(specifier, context);
+        if (
+          pluginRoot &&
+          resolved.format === "commonjs-typescript" &&
+          resolved.url.startsWith("file:") &&
+          typeof Module.findPackageJSON === "function" &&
+          shouldUsePluginEsm(pluginRoot, resolved.url)
+        ) {
+          return { ...resolved, format: "module-typescript" };
+        }
+        return resolved;
       },
     });
   } else if (typeof globalThis.Bun?.plugin === "function") {
@@ -162,6 +198,7 @@ function parseArgs(argv) {
   const opts = {
     pluginId: "",
     entry: "",
+    pluginRoot: "",
     socket: "",
     groupControl: "",
     codec: process.env.ZPF_ZPP_CODEC === "json" ? "json" : "msgpack",
@@ -171,6 +208,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--plugin-id" && i + 1 < argv.length) opts.pluginId = argv[++i];
     else if (a === "--entry" && i + 1 < argv.length) opts.entry = argv[++i];
+    else if (a === "--plugin-root" && i + 1 < argv.length) opts.pluginRoot = argv[++i];
     else if (a === "--socket" && i + 1 < argv.length) opts.socket = argv[++i];
     else if (a === "--group-control" && i + 1 < argv.length) opts.groupControl = argv[++i];
     else if (a === "--codec" && i + 1 < argv.length) opts.codec = argv[++i];
@@ -392,7 +430,7 @@ async function main() {
   const stdioStreams = args.socket ? null : getStdioStreams();
   let preLoadError = null;
   try {
-    await initModuleResolvers();
+    await initModuleResolvers(args.entry, args.pluginRoot);
   } catch (err) {
     preLoadError =
       err instanceof ZpfError

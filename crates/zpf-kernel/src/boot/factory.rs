@@ -16,7 +16,7 @@ use crate::security::{SecurityPolicy, TrustLevel};
 pub struct PluginFactoryBuilder;
 
 /// 将隔离运行时入口解析为插件根目录内已存在的普通文件，并固化为真实规范路径（防止符号链接逃逸）。
-fn resolve_entry_path(plugin_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
+pub(super) fn resolve_entry_path(plugin_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
     let entry = manifest
         .runtime
         .entry

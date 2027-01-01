@@ -27,7 +27,7 @@ use bytes::Bytes;
 use zpf_abi::StaticPlugin;
 
 use super::deferred::DeferredLoaderFactory;
-use super::dynamic::{artifact_path, DynamicFactory};
+use super::dynamic::{artifact_path, DynamicFactory, RetainedImages};
 use super::HOST_TARGET;
 use crate::contract::ContractRegistry;
 use crate::error::{ConfigError, ErrorCode, ZpfError};
@@ -91,11 +91,21 @@ pub struct Boot {
     profile: Option<PathBuf>,
     pre_resolved: Option<PreResolvedPlan>,
     contracts: Option<Arc<dyn ContractRegistry>>,
+    retained_images: RetainedImages,
 }
 
 impl Boot {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 仅供预研测量。引导时立即激活且逻辑卸载的原生库逐份装入，常驻至进程退出。
+    /// 调用方须提供不同的文件拷贝，同一文件可能仍被系统加载器复用。
+    /// 此选项不影响懒激活、物理卸载或运行时安装。
+    #[cfg(feature = "independent-native-images")]
+    pub fn with_independent_eager_native_images(mut self) -> Self {
+        self.retained_images = RetainedImages::Independent;
+        self
     }
 
     /// 登记一个静态链接的插件（`#[zpf_plugin]` 生成的 `PLUGIN`）。
@@ -184,7 +194,14 @@ impl Boot {
             }
             for plugin in resolved {
                 let name = plugin.manifest.plugin.name.clone();
-                match plugin_spec(&plugin, &static_plugins, &profile, base, base_plugin_limits) {
+                match plugin_spec_with_images(
+                    &plugin,
+                    &static_plugins,
+                    &profile,
+                    base,
+                    base_plugin_limits,
+                    self.retained_images,
+                ) {
                     Ok(spec) => builder = builder.plugin(spec),
                     Err(reason) => builder = builder.reject(name, reason),
                 }
@@ -249,7 +266,14 @@ impl Boot {
 
         for plugin in resolved {
             let name = plugin.manifest.plugin.name.clone();
-            match plugin_spec(&plugin, &static_plugins, &profile, base, base_plugin_limits) {
+            match plugin_spec_with_images(
+                &plugin,
+                &static_plugins,
+                &profile,
+                base,
+                base_plugin_limits,
+                self.retained_images,
+            ) {
                 Ok(spec) => builder = builder.plugin(spec),
                 Err(reason) => builder = builder.reject(name, reason),
             }
@@ -348,6 +372,24 @@ pub(crate) fn plugin_spec(
     config_dir: &Path,
     base_limits: PluginLimits,
 ) -> Result<PluginSpec, String> {
+    plugin_spec_with_images(
+        plugin,
+        static_plugins,
+        profile,
+        config_dir,
+        base_limits,
+        RetainedImages::ShareByContent,
+    )
+}
+
+fn plugin_spec_with_images(
+    plugin: &ResolvedPlugin,
+    static_plugins: &[&'static StaticPlugin],
+    profile: &AppProfile,
+    config_dir: &Path,
+    base_limits: PluginLimits,
+    images: RetainedImages,
+) -> Result<PluginSpec, String> {
     let identity = plugin.manifest.identity();
     let context = |why: String| format!("装入插件 {identity} 失败: {why}");
 
@@ -400,7 +442,7 @@ pub(crate) fn plugin_spec(
                     })?;
                     DynamicFactory::deferred_with_policy(absolute, unload_safe)
                 } else {
-                    DynamicFactory::load_with_policy(&path, unload_safe)
+                    DynamicFactory::load_eager(&path, unload_safe, images)
                         .map_err(|e| context(e.to_string()))?
                         .into_factory()
                 };
@@ -413,20 +455,27 @@ pub(crate) fn plugin_spec(
                 .root
                 .as_deref()
                 .ok_or_else(|| context("静态插件的加载器必须是 native".into()))?;
-            let relative = match loader {
-                LoaderKind::Proc => proc_artifact_relative(&manifest).map_err(context)?,
-                _ => manifest
-                    .runtime
-                    .entry
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|entry| !entry.is_empty())
-                    .ok_or_else(|| context("清单缺少 `entry`".into()))?,
+            let absolute = if loader == LoaderKind::Js {
+                // 与嵌入式安装共用真实包根校验，避免目录链接把 JS 入口和读权限引向包外。
+                super::factory::resolve_entry_path(root, &manifest)
+                    .map_err(|e| context(e.to_string()))?
+            } else {
+                let relative = match loader {
+                    LoaderKind::Proc => proc_artifact_relative(&manifest).map_err(context)?,
+                    _ => manifest
+                        .runtime
+                        .entry
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty())
+                        .ok_or_else(|| context("清单缺少 `entry`".into()))?,
+                };
+                let path = artifact_path(root, relative).map_err(|e| context(e.to_string()))?;
+                ensure_artifact_file(&path).map_err(context)?;
+                std::path::absolute(&path).map_err(|e| {
+                    context(format!("无法确定产物 {} 的绝对路径: {e}", path.display()))
+                })?
             };
-            let path = artifact_path(root, relative).map_err(|e| context(e.to_string()))?;
-            ensure_artifact_file(&path).map_err(context)?;
-            let absolute = std::path::absolute(&path)
-                .map_err(|e| context(format!("无法确定产物 {} 的绝对路径: {e}", path.display())))?;
             let lifecycle = manifest.runtime.lifecycle.clone();
             let permissions =
                 deferred_permissions(&manifest, profile, config_dir).map_err(context)?;
@@ -848,6 +897,27 @@ mod tests {
         assert_eq!(status_of(&kernel, "test.a").state, PluginState::Failed);
         assert!(reason.contains("NotFound"), "{reason}");
         assert!(reason.contains("libmissing.so"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boot_rejects_js_entry_escaping_via_directory_symlink() {
+        let app = App::new();
+        let root = app.plugins_dir().join("guest");
+        let outside = app.dir.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("index.ts"), "export default {}").unwrap();
+        fs::write(outside.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("src")).unwrap();
+        let manifest = manifest_toml("test.guest", "1.0.0", "entry = 'src/index.ts'\n")
+            .replace("loader = \"native\"", "loader = \"js\"");
+        fs::write(root.join("zpf.toml"), manifest).unwrap();
+        app.write_profile("\"test.guest\" = { version = \"^1\" }", "");
+        let kernel = app.boot().build().unwrap();
+        let reason = reason_of(&kernel, "test.guest");
+        assert!(reason.contains("超出插件根目录"), "{reason}");
+        assert_eq!(status_of(&kernel, "test.guest").state, PluginState::Failed);
     }
 
     #[test]

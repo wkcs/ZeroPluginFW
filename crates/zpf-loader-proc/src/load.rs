@@ -62,6 +62,8 @@ pub fn run_on_loader_runtime<T: Send + 'static>(
 ///
 /// # Safety
 /// 调用方必须保证 `req` 与 `out` 符合 `ZLoaderVTable.load` 的 C ABI 指针约定。
+/// 宿主函数表及其上下文须在装入失败返回前或成功实例的 `destroy` 返回前保持有效。
+/// 同步宿主回调必须先返回，再销毁调用它的同一实例，避免等待自身退出。
 pub unsafe fn custom_load_entry<F, Fut>(
     req: *const ZLoadRequest,
     out: *mut ZInstance,
@@ -98,8 +100,11 @@ where
     drop(opt_zb);
 
     let path_buf = PathBuf::from(path_str);
+    let load_host = host.clone();
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        run_on_loader_runtime(async move { open_fn(path_buf, permissions, options, host).await })
+        run_on_loader_runtime(
+            async move { open_fn(path_buf, permissions, options, load_host).await },
+        )
     }));
 
     match outcome {
@@ -113,9 +118,13 @@ where
         }
         Ok(Err(err)) => {
             host.log(3, &err.message);
+            host.close_and_wait();
             err.status
         }
-        Err(_) => status::PLUGIN_FAULT,
+        Err(_) => {
+            host.close_and_wait();
+            status::PLUGIN_FAULT
+        }
     }
 }
 

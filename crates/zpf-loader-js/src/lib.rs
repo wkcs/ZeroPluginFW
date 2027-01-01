@@ -84,6 +84,7 @@ async fn open_js_instance(
     loader_cfg: &JsLoaderConfig,
     host: HostSlot,
 ) -> std::result::Result<ProcAdapter, ProcLoadError> {
+    sandbox_args::validate_plugin_entry(entry_path)?;
     let js_opts = JsRuntimeOptions::parse(options_raw, loader_cfg)?;
     let extra_modules = resolve_extra_modules(loader_cfg)?;
     let env_policy = EnvPolicy::from_permissions(permissions, entry_path)?;
@@ -129,7 +130,7 @@ async fn open_js_instance(
             &js_opts,
             wire_codec,
             &extra_modules,
-            host,
+            host.clone(),
         )
         .await?
     } else {

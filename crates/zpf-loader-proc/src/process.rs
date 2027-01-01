@@ -72,6 +72,10 @@ impl ManagedChild {
         self.pid
     }
 
+    pub(crate) fn is_shared_session(&self) -> bool {
+        self.shared_hooks.is_some()
+    }
+
     #[cfg(any(unix, windows))]
     fn cleanup_uds(&self) {
         if let Some(mut g) = lock(&self.uds_guard).take() {
@@ -147,6 +151,22 @@ impl ManagedChild {
         }
         self.cleanup_uds();
     }
+}
+
+/// 在检查期间占用独立子进程的锁，确保回收任务无法提前完成。
+#[cfg(test)]
+pub(crate) async fn with_reap_blocked(check: impl FnOnce(Arc<ManagedChild>)) {
+    let managed = Arc::new(ManagedChild {
+        pid: None,
+        child: AsyncMutex::new(None),
+        shared_hooks: None,
+        #[cfg(any(unix, windows))]
+        uds_guard: Mutex::new(None),
+        #[cfg(target_os = "windows")]
+        win_job_guard: Mutex::new(None),
+    });
+    let _guard = managed.child.lock().await;
+    check(Arc::clone(&managed));
 }
 
 impl Drop for ManagedChild {
@@ -383,7 +403,7 @@ pub async fn spawn_custom_process<H: RpcHandler>(
 
                 let pid = child.id();
                 if let Some(stdout) = child.stdout.take() {
-                    spawn_stream_logger(stdout, host_slot, spec.log_prefix, "stdout");
+                    spawn_stream_logger(stdout, host_slot.clone(), spec.log_prefix, "stdout");
                 }
                 if let Some(stderr) = child.stderr.take() {
                     spawn_stream_logger(stderr, host_slot, spec.log_prefix, "stderr");

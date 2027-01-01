@@ -1,6 +1,6 @@
 //! `host_group` 同组 JS 插件共享单进程守护管理（03 章第 5.2 节）。
 //!
-//! 同一 `(run_dir, effective_group, engine_kind, sorted_net)` 下的插件共享一个
+//! 运行目录、分组、引擎类型与路径、网络权限和额外模块均相同的插件共享一个
 //! `zpf-js-host --group-control <uds>` 子进程，但每个插件各自建立独立的 UDS ZPP 数据连接；
 //! 组内引用计数归零时优雅关闭守护进程，任一成员触发故障或进程被强杀时整组连接同步断开并自动驱逐失效记录。
 //!
@@ -94,10 +94,59 @@ mod imp {
         }
     }
 
-    /// 守护进程合池键：`(run_dir, effective_group, engine_kind, sorted_net, sorted_extra_modules)`，
-    /// 确保不同引擎类型、不同网络白名单或不同虚拟模块映射的插件绝不会静默混入同一守护进程。
-    type GroupKey = (PathBuf, String, String, Vec<String>, Vec<(String, PathBuf)>);
+    /// 同类引擎可能来自不同的宿主批准路径，分组时必须同时区分类型和可执行文件。
+    type GroupKey = (
+        PathBuf,
+        String,
+        (JsEngineKind, PathBuf),
+        Vec<String>,
+        Vec<(String, PathBuf)>,
+    );
     type GroupCell = Arc<AsyncMutex<Option<GroupDaemon>>>;
+
+    fn group_key(
+        run_dir: &Path,
+        effective_group: &str,
+        engine: &ResolvedEngine,
+        net: &[String],
+        extra_modules: &BTreeMap<String, PathBuf>,
+    ) -> GroupKey {
+        let mut sorted_net: Vec<String> = net.to_vec();
+        sorted_net.sort();
+        sorted_net.dedup();
+        let sorted_extra_modules: Vec<(String, PathBuf)> = extra_modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (
+            run_dir.to_path_buf(),
+            effective_group.to_owned(),
+            (engine.kind, engine.binary.clone()),
+            sorted_net,
+            sorted_extra_modules,
+        )
+    }
+
+    #[test]
+    fn approved_js_engines_do_not_share_group_cells_across_binary_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cell = |binary: &str| {
+            let engine = ResolvedEngine {
+                kind: JsEngineKind::Node,
+                binary: tmp.path().join(binary),
+                version: semver::Version::new(22, 0, 0),
+            };
+            cell_for(&group_key(
+                tmp.path(),
+                "group",
+                &engine,
+                &[],
+                &BTreeMap::new(),
+            ))
+        };
+        assert!(Arc::ptr_eq(&cell("a/node"), &cell("a/node")));
+        assert!(!Arc::ptr_eq(&cell("a/node"), &cell("b/node")));
+    }
 
     fn group_table() -> &'static Mutex<HashMap<GroupKey, GroupCell>> {
         static TABLE: OnceLock<Mutex<HashMap<GroupKey, GroupCell>>> = OnceLock::new();
@@ -201,7 +250,7 @@ mod imp {
         })?;
         let pid = child.id();
         if let Some(stdout) = child.stdout.take() {
-            spawn_stream_logger(stdout, host, "js-group", "stdout");
+            spawn_stream_logger(stdout, host.clone(), "js-group", "stdout");
         }
         if let Some(stderr) = child.stderr.take() {
             spawn_stream_logger(stderr, host, "js-group", "stderr");
@@ -254,19 +303,12 @@ mod imp {
         host: HostSlot,
     ) -> Result<SpawnStrategy, ProcLoadError> {
         let run_dir = env_policy.uds_run_dir();
-        let mut sorted_net: Vec<String> = env_policy.net().to_vec();
-        sorted_net.sort();
-        sorted_net.dedup();
-        let sorted_extra_modules: Vec<(String, PathBuf)> = extra_modules
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let key = (
-            run_dir.clone(),
-            effective_group.to_owned(),
-            engine.kind.as_str().to_string(),
-            sorted_net,
-            sorted_extra_modules,
+        let key = group_key(
+            &run_dir,
+            effective_group,
+            engine,
+            env_policy.net(),
+            extra_modules,
         );
         let cell = cell_for(&key);
 

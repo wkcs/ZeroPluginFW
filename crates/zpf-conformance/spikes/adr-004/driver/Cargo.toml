@@ -21,7 +21,7 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 zpf-abi.workspace = true
 zpf-codec.workspace = true
 zpf-conformance = { path = "../../.." }
-zpf-kernel = { path = "../../../../zpf-kernel" }
+zpf-kernel = { path = "../../../../zpf-kernel", features = ["independent-native-images"] }
 zpf-sdk.workspace = true
 
 [dev-dependencies]

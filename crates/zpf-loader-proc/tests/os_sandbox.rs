@@ -221,6 +221,12 @@ async fn os_sandbox_enforces_seccomp_and_landlock_or_audits_degraded_lsm() {
         );
     }
 
+    assert_eq!(
+        kernel.state("test.sandbox-probe"),
+        Some(PluginState::Active),
+        "探针未正常启动，插件状态为 {:?}",
+        kernel.status()
+    );
     let host = kernel.host_context();
     let probe = host
         .lookup_one("test.sandbox-probe/probe@^1", None, BindMode::Rebindable)
@@ -336,18 +342,36 @@ async fn os_sandbox_enforces_seccomp_and_landlock_or_audits_degraded_lsm() {
         .expect_err("未授权 process.spawn 时原始 fork() 应被拦截");
     assert_eq!(fork_err.code, ErrorCode::PermissionDenied, "{fork_err}");
 
-    // 5. 未授予 net 时，创建 IPv4 套接字被真实拦截
-    let sock_err = host
-        .invoke(
-            probe,
-            "inet-socket",
-            Bytes::new(),
-            Codec::Raw,
-            InvokeOpts::default(),
-        )
-        .await
-        .expect_err("未授权 net 时创建 AF_INET 套接字应被拦截");
-    assert_eq!(sock_err.code, ErrorCode::PermissionDenied, "{sock_err}");
+    // Linux 在创建套接字时拦截，macOS 在连接或监听时检查权限。
+    #[cfg(target_os = "linux")]
+    {
+        let sock_err = host
+            .invoke(
+                probe,
+                "inet-socket",
+                Bytes::new(),
+                Codec::Raw,
+                InvokeOpts::default(),
+            )
+            .await
+            .expect_err("未授权 net 时创建 AF_INET 套接字应被拦截");
+        assert_eq!(sock_err.code, ErrorCode::PermissionDenied, "{sock_err}");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for (method, payload) in [
+            ("tcp-connect", Bytes::from(format!("{port}"))),
+            ("tcp-bind", Bytes::new()),
+        ] {
+            let err = host
+                .invoke(probe, method, payload, Codec::Raw, InvokeOpts::default())
+                .await
+                .expect_err("未授权 net 时连接和监听均应被拒绝");
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "{method}: {err}");
+        }
+    }
 
     host.release(probe).unwrap();
     kernel.shutdown().await;
@@ -358,10 +382,16 @@ async fn os_sandbox_enforces_seccomp_and_landlock_or_audits_degraded_lsm() {
 async fn os_sandbox_allows_whitelisted_process_spawn_and_enforces_path_rules_when_supported() {
     let caps = zpf_loader_proc::sandbox::probe_host_sandbox();
     let tmp = tempfile::Builder::new().prefix("zsbx2").tempdir().unwrap();
-    let perms = r#"
-"process.spawn" = ["/bin/echo"]
-net = ["127.0.0.1:443"]
-"#;
+    // macOS SBPL 的本机地址只接受 localhost，Linux 仍使用原数字地址。
+    #[cfg(target_os = "macos")]
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    #[cfg(target_os = "macos")]
+    let perms = &format!(
+        "\"process.spawn\" = [\"/bin/echo\"]\nnet = [\"localhost:{}\"]\n",
+        allowed.local_addr().unwrap().port()
+    );
+    #[cfg(target_os = "linux")]
+    let perms = "\"process.spawn\" = [\"/bin/echo\"]\nnet = [\"127.0.0.1:443\"]\n";
     let app_path = setup_proc_probe_app(tmp.path(), "stdio", "auto", perms, perms);
 
     let kernel = Boot::new()
@@ -371,6 +401,12 @@ net = ["127.0.0.1:443"]
         .unwrap();
     kernel.start().await.unwrap();
 
+    assert_eq!(
+        kernel.state("test.sandbox-probe"),
+        Some(PluginState::Active),
+        "探针未正常启动，插件状态为 {:?}",
+        kernel.status()
+    );
     let host = kernel.host_context();
     let probe = host
         .lookup_one("test.sandbox-probe/probe@^1", None, BindMode::Rebindable)
@@ -406,6 +442,31 @@ net = ["127.0.0.1:443"]
             ErrorCode::PermissionDenied,
             "{unlisted_err}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let denied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for listener in [&allowed, &denied] {
+            let port = listener.local_addr().unwrap().port();
+            let result = host
+                .invoke(
+                    probe,
+                    "tcp-connect",
+                    Bytes::from(format!("{port}")),
+                    Codec::Raw,
+                    InvokeOpts::default(),
+                )
+                .await;
+            if port == allowed.local_addr().unwrap().port() {
+                assert_eq!(&result.unwrap().payload[..], b"connected");
+                allowed.set_nonblocking(true).unwrap();
+                allowed.accept().expect("授权端口应收到真实连接");
+            } else {
+                let err = result.expect_err("未授权的本机端口应被拒绝");
+                assert_eq!(err.code, ErrorCode::PermissionDenied, "{err}");
+            }
+        }
     }
 
     // 3. 若宿主开启了 Landlock v4+ / SBPL 网络强制，尝试监听绑定本地 TCP 端口仍被强制拦截（ADR-010）
@@ -483,6 +544,12 @@ async fn windows_os_sandbox_enforces_appcontainer_fs_net_and_job_object_spawn() 
         .unwrap();
     kernel.start().await.unwrap();
 
+    assert_eq!(
+        kernel.state("test.sandbox-probe"),
+        Some(PluginState::Active),
+        "探针未正常启动，插件状态为 {:?}",
+        kernel.status()
+    );
     let host = kernel.host_context();
     let probe = host
         .lookup_one("test.sandbox-probe/probe@^1", None, BindMode::Rebindable)

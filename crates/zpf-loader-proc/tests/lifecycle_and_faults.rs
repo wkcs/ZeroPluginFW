@@ -741,6 +741,16 @@ async fn heartbeat_three_consecutive_timeouts_trigger_fault() {
     assert_eq!(outcome.pad0, 0);
 
     proc_inst.destroy_now();
+    // 故障回调刚唤醒调用方就立即销毁，返回时子进程也必须已被 wait 回收。
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        -1,
+        "心跳故障后子进程仍存在"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -810,7 +820,12 @@ fn load_time_abi_and_symbol_rejection() {
         let err_code = LoadedProc::try_load(&host, &lib, &perms, &opts)
             .err()
             .expect("非法动态库应当在 load 阶段被拒绝");
-        assert_eq!(err_code, status::INCOMPATIBLE, "{bad_crate}");
+        assert_eq!(
+            err_code,
+            status::INCOMPATIBLE,
+            "{bad_crate}，加载日志：{:?}",
+            host.state.logs.lock().unwrap()
+        );
     }
 }
 

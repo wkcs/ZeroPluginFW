@@ -510,6 +510,102 @@ async function spawnJsHostAndCaptureHello(binary, args, env) {
   return { child, hostConn, helloParams, exit, getStderr: () => stderr };
 }
 
+test("Node 权限模式支持无 package.json 的 ESM .ts 入口和相对导入，保留显式 CommonJS", async (t) => {
+  const { registerHooks } = await import("node:module");
+  if (!registerHooks) return t.skip("当前 Node 不支持同步模块钩子");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zpf-host-ts-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Node 23.11 会把插件包外的 CommonJS 声明带入插件包，无论该声明是否可读。
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"commonjs"}');
+  const pkg = path.join(root, "plugin");
+  fs.mkdirSync(path.join(pkg, "cjs"), { recursive: true });
+  fs.writeFileSync(path.join(pkg, "cjs/package.json"), '{"type":"commonjs"}');
+  fs.writeFileSync(path.join(pkg, "cjs/value.ts"), "const n: number = 19; module.exports = n;");
+  fs.writeFileSync(path.join(pkg, "value.cts"), "const n: number = 23; module.exports = n;");
+  fs.writeFileSync(path.join(pkg, "bindings.ts"), "export const sum = (a: number, b: number) => a + b;");
+  fs.mkdirSync(path.join(pkg, "node_modules/dep"), { recursive: true });
+  fs.writeFileSync(path.join(pkg, "node_modules/dep/index.ts"), "export const n: number = 1;");
+  const entry = path.join(pkg, "index.ts");
+  fs.writeFileSync(entry, `
+    import { definePlugin } from "@zpf/plugin-sdk";
+    import assert from "node:assert/strict";
+    import { sum } from "./bindings.ts";
+    import a from "./cjs/value.ts";
+    import b from "./value.cts";
+    const result: number = sum(a, b);
+    assert.equal(result, 42);
+    await assert.rejects(import("./node_modules/dep/index.ts"), {
+      code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
+    });
+    export default definePlugin({ init() {} });
+  `);
+  for (const readRoot of [pkg, root]) {
+    await t.test(readRoot === pkg ? "仅插件包可读" : "已授权读取父目录", async () => {
+      const res = await spawnJsHostAndCaptureHello(process.execPath, [
+        "--experimental-strip-types", "--permission",
+        `--allow-fs-read=${path.dirname(path.dirname(HOST_SCRIPT_PATH))}`,
+        `--allow-fs-read=${readRoot}`,
+        HOST_SCRIPT_PATH, "--plugin-id", "test.ts@1.0.0#local", "--entry", entry,
+      ], { ZPF_JS_NET_ALLOW: "" });
+      assert.ok(res.helloParams, res.getStderr());
+      assert.equal(res.helloParams.load_error, undefined, res.helloParams.load_error?.message);
+      await res.hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+      await res.exitPromise;
+    });
+  }
+});
+
+async function checkExtraCommonJs(t, { pkgDir, extraDir, relEntry, relBindings, passRoot }) {
+  const { registerHooks } = await import("node:module");
+  if (!registerHooks) return t.skip("当前 Node 不支持同步模块钩子");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zpf-host-extra-ts-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"commonjs"}');
+  const pkg = path.join(root, pkgDir);
+  const extra = path.join(root, extraDir);
+  const entry = path.join(pkg, relEntry);
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.mkdirSync(extra, { recursive: true });
+  fs.writeFileSync(path.join(extra, "value.ts"), "const n: number = 23; module.exports = n;");
+  fs.writeFileSync(path.join(extra, "index.mjs"), 'export { default as value } from "./value.ts";');
+  fs.writeFileSync(path.join(pkg, "bindings.ts"), "export const offset: number = 19;");
+  fs.writeFileSync(entry, `
+    import assert from "node:assert/strict";
+    import { value } from "@extra/value";
+    import { offset } from "${relBindings}";
+    assert.equal(value + offset, 42);
+    export default { init() {} };
+  `);
+  const res = await spawnJsHostAndCaptureHello(process.execPath, [
+    "--experimental-strip-types", "--permission",
+    `--allow-fs-read=${path.dirname(path.dirname(HOST_SCRIPT_PATH))}`,
+    `--allow-fs-read=${pkg}`, `--allow-fs-read=${extra}`,
+    HOST_SCRIPT_PATH, "--plugin-id", "test.extra@1.0.0#local", "--entry", entry,
+    ...(passRoot ? ["--plugin-root", pkg] : []),
+  ], {
+    ZPF_JS_EXTRA_MODULES: JSON.stringify({ "@extra/value": path.join(extra, "index.mjs") }),
+    ZPF_JS_NET_ALLOW: "",
+  });
+  assert.ok(res.helloParams, res.getStderr());
+  assert.equal(res.helloParams.load_error, undefined, res.helloParams.load_error?.message);
+  await res.hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+  await res.exitPromise;
+}
+
+test("Node 仅修正插件包内的 .ts，保留外部 extra_modules 的相对 CommonJS 依赖", async (t) => {
+  await checkExtraCommonJs(t, {
+    pkgDir: "plugin", extraDir: "plugin-extra", relEntry: "artifacts/sub/index.ts",
+    relBindings: "../../bindings.ts", passRoot: true,
+  });
+});
+
+test("Node 不把名为 artifacts 的包外祖先当作插件目录", async (t) => {
+  await checkExtraCommonJs(t, {
+    pkgDir: "work/artifacts/plugin", extraDir: "work/extra", relEntry: "index.ts",
+    relBindings: "./bindings.ts", passRoot: false,
+  });
+});
+
 test("zpf-js-host 单插件 stdio：非法 extra_modules fail-closed 且经 zpp/hello 结构化回报 load_error", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zpf-host-err-"));
   try {

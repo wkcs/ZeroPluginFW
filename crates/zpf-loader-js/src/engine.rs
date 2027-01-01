@@ -147,6 +147,44 @@ fn probe_engine_binary(kind: JsEngineKind, bin: &Path) -> Result<Version, String
     })
 }
 
+/// 非空批准列表是唯一候选来源，版本探测本身也会执行程序，必须先筛选。
+fn engine_candidates(kind: JsEngineKind, config: &JsLoaderConfig) -> Vec<PathBuf> {
+    if config.approved_js_engines.is_empty() {
+        let explicit = match kind {
+            JsEngineKind::Bun => &config.bun_bin,
+            JsEngineKind::Deno => &config.deno_bin,
+            JsEngineKind::Node => &config.node_bin,
+        };
+        return explicit
+            .clone()
+            .or_else(|| find_in_path(kind.as_str()))
+            .into_iter()
+            .collect();
+    }
+
+    let name = kind.as_str();
+    let exe = format!("{name}.exe");
+    config
+        .approved_js_engines
+        .iter()
+        .filter(|path| {
+            path.is_absolute()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|file| {
+                        if cfg!(windows) {
+                            // Windows 会为无扩展名路径隐式追加 .exe，必须显式批准实际文件名。
+                            file.eq_ignore_ascii_case(&exe)
+                        } else {
+                            file == name || file == exe
+                        }
+                    })
+        })
+        .cloned()
+        .collect()
+}
+
 /// 按 `specs` 顺序（默认 `["deno>=2", "node>=22", "bun>=1"]`）选择宿主上第一个可用且版本匹配的 JS 引擎。
 pub fn resolve_js_engine(
     specs: &[String],
@@ -155,30 +193,31 @@ pub fn resolve_js_engine(
     let mut reasons = Vec::new();
     for spec in specs {
         let (kind, req) = parse_engine_spec(spec)?;
-        let candidate = match kind {
-            JsEngineKind::Bun => loader_cfg.bun_bin.clone().or_else(|| find_in_path("bun")),
-            JsEngineKind::Deno => loader_cfg.deno_bin.clone().or_else(|| find_in_path("deno")),
-            JsEngineKind::Node => loader_cfg.node_bin.clone().or_else(|| find_in_path("node")),
-        };
-
-        let Some(bin_path) = candidate else {
-            reasons.push(format!("{spec}: 未找到可执行文件"));
+        let candidates = engine_candidates(kind, loader_cfg);
+        if candidates.is_empty() {
+            let reason = if loader_cfg.approved_js_engines.is_empty() {
+                "未找到可执行文件"
+            } else {
+                "宿主未批准匹配的引擎绝对路径"
+            };
+            reasons.push(format!("{spec}: {reason}"));
             continue;
-        };
-
-        match probe_engine_binary(kind, &bin_path) {
-            Ok(ver) if req.matches(&ver) => {
-                return Ok(ResolvedEngine {
-                    kind,
-                    binary: bin_path,
-                    version: ver,
-                });
-            }
-            Ok(ver) => {
-                reasons.push(format!("{spec}: 发现版本 {ver} 但不满足 `{req}`"));
-            }
-            Err(why) => {
-                reasons.push(format!("{spec}: {why}"));
+        }
+        for bin_path in candidates {
+            match probe_engine_binary(kind, &bin_path) {
+                Ok(ver) if req.matches(&ver) => {
+                    return Ok(ResolvedEngine {
+                        kind,
+                        binary: bin_path,
+                        version: ver,
+                    });
+                }
+                Ok(ver) => {
+                    reasons.push(format!("{spec}: 发现版本 {ver} 但不满足 `{req}`"));
+                }
+                Err(why) => {
+                    reasons.push(format!("{spec}: {why}"));
+                }
             }
         }
     }
@@ -228,6 +267,125 @@ pub fn resolve_js_host_script(loader_cfg: &JsLoaderConfig) -> Result<PathBuf, Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn test_engine(root: &Path, rel: &str, version: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join(rel);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s' \"$1\" > \"$0.probe\"\necho '{version}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_js_engines_skip_unapproved_probes_and_preserve_request_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let excluded = test_engine(root, "excluded/node", "v24.0.0");
+        let invalid = test_engine(root, "node-wrapper", "v24.0.0");
+        let deno = test_engine(root, "deno", "deno 2.1.0");
+        let old = test_engine(root, "old/node", "v18.0.0");
+        let node = test_engine(root, "new/node", "v22.2.0");
+        let cfg = JsLoaderConfig {
+            node_bin: Some(excluded.clone()),
+            approved_js_engines: vec![deno.clone(), invalid, old, node.clone()],
+            ..Default::default()
+        };
+        let selected = resolve_js_engine(&["node>=22".into(), "deno>=2".into()], &cfg).unwrap();
+        assert_eq!(selected.binary, node);
+        assert!(root.join("old/node.probe").is_file());
+        assert!(!root.join("deno.probe").exists());
+        assert!(!root.join("excluded/node.probe").exists());
+        assert!(!root.join("node-wrapper.probe").exists());
+        let selected = resolve_js_engine(&["deno>=2".into(), "node>=22".into()], &cfg).unwrap();
+        assert_eq!(selected.binary, deno);
+        let legacy = JsLoaderConfig {
+            node_bin: Some(excluded.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_js_engine(&["node".into()], &legacy).unwrap().binary,
+            excluded
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_js_engines_never_fall_back_when_paths_do_not_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fake = test_engine(root, "excluded/node", "v22.0.0");
+        let cfg = JsLoaderConfig {
+            node_bin: Some(fake),
+            approved_js_engines: vec![PathBuf::from("node"), root.join("missing/node")],
+            ..Default::default()
+        };
+        assert!(resolve_js_engine(&["node".into()], &cfg).is_err());
+        assert!(!root.join("excluded/node.probe").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_js_engines_never_probe_path_when_restricted() {
+        // 仅在独立的测试进程中替换 PATH，避免影响其他并行测试。
+        const CHILD_ROOT: &str = "ZPF_JS_TEST_ENGINE_ROOT";
+        if let Some(dir) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(dir);
+            let cfg = JsLoaderConfig {
+                approved_js_engines: vec![root.join("missing/node"), PathBuf::from("node")],
+                ..Default::default()
+            };
+            let specs = ["node>=22".into()];
+            assert!(resolve_js_engine(&specs, &cfg).is_err());
+            assert!(!root.join("node.probe").exists());
+            let legacy = resolve_js_engine(&specs, &JsLoaderConfig::default()).unwrap();
+            assert_eq!(legacy.binary, root.join("node"));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        test_engine(tmp.path(), "node", "v22.0.0");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::tests::approved_js_engines_never_probe_path_when_restricted",
+            ])
+            .env(CHILD_ROOT, tmp.path())
+            .env("PATH", tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read(tmp.path().join("node.probe")).unwrap(),
+            b"--version"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_js_engines_accept_exact_exe_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (spec, version) in [
+            ("node", "v22.0.0"),
+            ("deno", "deno 2.0.0"),
+            ("bun", "1.0.0"),
+        ] {
+            let binary = test_engine(tmp.path(), &format!("{spec}.exe"), version);
+            let cfg = JsLoaderConfig {
+                approved_js_engines: vec![binary.clone()],
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_js_engine(&[spec.into()], &cfg).unwrap().binary,
+                binary
+            );
+        }
+    }
 
     #[test]
     fn parses_deno_and_node_engine_specs_and_versions() {

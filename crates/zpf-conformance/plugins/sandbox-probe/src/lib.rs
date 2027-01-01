@@ -97,6 +97,16 @@ impl Plugin for SandboxProbePlugin {
                     }
                 }
             }
+            // 仅允许测试进程在本机创建的回环端口，超时和连接被拒绝不能冒充权限错误。
+            "tcp-connect" => {
+                let port = arg
+                    .parse::<u16>()
+                    .map_err(|_| Error::invalid_argument("端口无效"))?;
+                let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2))
+                    .map_err(|e| map_io_err("tcp-connect", e))?;
+                Ok(Reply::new("connected", Codec::Raw))
+            }
             "tcp-bind" => match TcpListener::bind("127.0.0.1:0") {
                 Ok(_listener) => Ok(Reply::new("bound", Codec::Raw)),
                 Err(e) => Err(map_io_err("tcp-bind", e)),

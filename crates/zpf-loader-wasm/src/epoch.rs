@@ -45,6 +45,13 @@ pub(crate) struct EpochTracker {
 }
 
 impl EpochTracker {
+    // 最低支持的 Rust 1.94 尚未稳定 try_update，仅在此处使用旧名称。
+    #[allow(deprecated)]
+    fn update_state(&self, update: impl FnMut(usize) -> Option<usize>) -> Result<usize, usize> {
+        self.state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, update)
+    }
+
     pub(crate) fn unarmed() -> Arc<Self> {
         Arc::new(Self {
             engine: None,
@@ -75,31 +82,29 @@ impl EpochTracker {
     /// 若另一线程已通过 `grant_unwind_grace` 推进代数或已调用 `cancel_all`，CAS 失败返回 `false`，
     /// 绝不会把新代数刚刚清除的 `trap_armed_now == false` 反向覆盖回 `true`。
     pub(crate) fn try_arm_trap_for_gen(&self, expected_gen: usize) -> bool {
-        self.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                if (cur & BIT_ARMED) == 0 || unpack_gen(cur) != expected_gen {
-                    None
-                } else {
-                    Some(cur | BIT_TRAP_NOW)
-                }
-            })
-            .is_ok()
+        self.update_state(|cur| {
+            if (cur & BIT_ARMED) == 0 || unpack_gen(cur) != expected_gen {
+                None
+            } else {
+                Some(cur | BIT_TRAP_NOW)
+            }
+        })
+        .is_ok()
     }
 
     /// 仅当当前仍处于 `armed == true` 时，单次 CAS 原子将代数 +1 并清除 `BIT_TRAP_NOW`，返回新代数。
     pub(crate) fn try_advance_gen_clear_trap(&self) -> Option<usize> {
         let mut next_gen = 0;
-        self.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                if (cur & BIT_ARMED) == 0 {
-                    None
-                } else {
-                    next_gen = unpack_gen(cur) + 1;
-                    Some(pack_state(next_gen, true, false))
-                }
-            })
-            .ok()
-            .map(|_| next_gen)
+        self.update_state(|cur| {
+            if (cur & BIT_ARMED) == 0 {
+                None
+            } else {
+                next_gen = unpack_gen(cur) + 1;
+                Some(pack_state(next_gen, true, false))
+            }
+        })
+        .ok()
+        .map(|_| next_gen)
     }
 
     #[inline]
@@ -206,10 +211,7 @@ impl EpochTracker {
 
     pub(crate) fn cancel_all(&self) {
         let _ = self
-            .state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                Some(pack_state(unpack_gen(cur).wrapping_add(1), false, false))
-            });
+            .update_state(|cur| Some(pack_state(unpack_gen(cur).wrapping_add(1), false, false)));
         let mut timers = self.timers.lock().unwrap_or_else(|err| err.into_inner());
         for handle in timers.drain(..) {
             handle.abort();

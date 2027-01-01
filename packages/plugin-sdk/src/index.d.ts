@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" />
 // @zpf/plugin-sdk TypeScript 类型声明（严格模式兼容）。
 
 export declare const ErrorCode: {

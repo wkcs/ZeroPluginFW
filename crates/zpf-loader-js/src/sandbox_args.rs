@@ -26,20 +26,106 @@ pub fn resolve_effective_host_group(options: &JsRuntimeOptions, _env_policy: &En
     }
 }
 
-/// 推导插件包只读根目录：若 `entry` 位于 `<pkg>/artifacts/...` 之下，则允许读取整个 `<pkg>` 目录，
-/// 使同包内的生成的 `bindings.ts` 或相对模块可正常 `import`。
+/// 只认清单声明的相对入口，不跟随入口符号链接，也不允许以绝对路径替换候选包根。
+fn declares_entry(manifest: &Path, relative: &Path) -> Option<bool> {
+    let raw = std::fs::read_to_string(manifest).ok()?;
+    let matches = |entry: &str| {
+        let path = Path::new(entry.trim());
+        path.strip_prefix(".").unwrap_or(path) == relative
+    };
+    match manifest.file_name()?.to_str()? {
+        "zpf.toml" => {
+            let doc: toml::Value = toml::from_str(&raw).ok()?;
+            Some(matches(doc.get("runtime")?.get("entry")?.as_str()?))
+        }
+        "package.json" => {
+            let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let meta = doc
+                .get("zpf")
+                .or_else(|| doc.get("zeroflow"))?
+                .as_object()?;
+            Some(matches(
+                meta.get("entry").or_else(|| doc.get("main"))?.as_str()?,
+            ))
+        }
+        "Cargo.toml" => {
+            let doc: toml::Value = toml::from_str(&raw).ok()?;
+            let meta = doc.get("package")?.get("metadata")?.get("zpf")?;
+            Some(matches(meta.get("entry")?.as_str()?))
+        }
+        _ => None,
+    }
+}
+
+fn artifacts_parent(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|p| p.ends_with("artifacts"))?.parent()
+}
+
+/// 只有包清单确认入口位于本包的 `artifacts/` 中时才授权读取整个包。
+/// 不能跨越更近的包边界，也不能因为任意祖先恰好叫 `artifacts` 而授权其父目录。
 pub fn infer_plugin_package_root(entry_path: &Path) -> PathBuf {
-    for ancestor in entry_path.ancestors() {
-        if ancestor.file_name().and_then(|s| s.to_str()) == Some("artifacts") {
-            if let Some(pkg_root) = ancestor.parent() {
-                return pkg_root.to_path_buf();
+    let dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(root) = artifacts_parent(dir) else {
+        return dir.to_path_buf();
+    };
+    if root.parent().is_none() {
+        return dir.to_path_buf();
+    }
+    for ancestor in dir.ancestors() {
+        for name in ["zpf.toml", "package.json", "Cargo.toml"] {
+            let manifest = ancestor.join(name);
+            // 即使是失效的清单链接也应停止查找，不能回退到更外层的包。
+            match manifest.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(meta) if ancestor == root && meta.is_file() => {
+                    if entry_path
+                        .strip_prefix(root)
+                        .is_ok_and(|relative| declares_entry(&manifest, relative) == Some(true))
+                    {
+                        return root.to_path_buf();
+                    }
+                }
+                _ => {}
+            }
+            return dir.to_path_buf();
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    dir.to_path_buf()
+}
+
+/// 规范路径仅用于拒绝包外入口，不能用入口链接指向的真实位置推导或扩大授权。
+pub(crate) fn validate_plugin_entry(
+    entry: &Path,
+) -> Result<(), zpf_loader_proc::options::ProcLoadError> {
+    use zpf_abi::status;
+    use zpf_loader_proc::options::ProcLoadError;
+
+    let canonical = |path: &Path| {
+        path.canonicalize().map_err(|e| {
+            ProcLoadError::new(
+                status::INVALID_ARGUMENT,
+                format!("无法规范化 JS 插件路径 {}: {e}", path.display()),
+            )
+        })
+    };
+    let denied = || ProcLoadError::new(status::PERMISSION_DENIED, "JS 插件入口超出插件目录");
+    let resolved = canonical(entry)?;
+    // 先检查目录链接，防止包外目录自带的清单把授权边界移到链接目标。
+    if let Some(dir) = entry.parent() {
+        if let Some(candidate) = artifacts_parent(dir) {
+            let limit = canonical(candidate)?;
+            if !canonical(dir)?.starts_with(&limit) || !resolved.starts_with(&limit) {
+                return Err(denied());
             }
         }
     }
-    entry_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
+    if !resolved.starts_with(canonical(&infer_plugin_package_root(entry))?) {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 /// 推导额外虚拟模块入口所属的只读包根目录：
@@ -253,7 +339,7 @@ pub fn build_single_plugin_args(
 
     let node_modules_dir = pkg_root.join("node_modules");
     let mut read_paths = vec![
-        pkg_root,
+        pkg_root.clone(),
         sdk_root.clone(),
         env_policy.plugin_data().to_path_buf(),
         engine.binary.clone(),
@@ -402,8 +488,26 @@ pub fn build_single_plugin_args(
     args.push(js_host_script.as_os_str().to_owned());
     args.push(OsString::from("--plugin-id"));
     args.push(OsString::from(plugin_id));
+    // Node 权限模式下解析 /var 等目录别名会尝试访问包外祖先。只替换已授权的包根，
+    // 保留包内相对路径，绝不跟随入口文件或中间目录的符号链接来推导授权范围。
+    let entry_arg = if engine.kind == JsEngineKind::Node {
+        let root = canonical_or_self(&pkg_root);
+        args.push(OsString::from("--plugin-root"));
+        args.push(root.as_os_str().to_owned());
+        entry_path
+            .strip_prefix(&pkg_root)
+            .ok()
+            .filter(|rel| {
+                rel.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+            .filter(|_| read_list.iter().any(|p| Path::new(p) == root))
+            .map(|rel| root.join(rel).into_os_string())
+    } else {
+        None
+    };
     args.push(OsString::from("--entry"));
-    args.push(entry_path.as_os_str().to_owned());
+    args.push(entry_arg.unwrap_or_else(|| entry_path.as_os_str().to_owned()));
     args.push(OsString::from("--codec"));
     args.push(OsString::from(wire_codec.as_str()));
 
@@ -653,6 +757,163 @@ mod tests {
         assert!(node_strs
             .iter()
             .any(|s| s == &format!("--allow-fs-read={nm_str}")));
+    }
+
+    #[test]
+    fn artifacts_ancestor_cannot_grant_access_to_sibling_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().canonicalize().unwrap();
+        let pkg = work.join("artifacts/plugin");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let entry = pkg.join("index.ts");
+        std::fs::write(&entry, "export default {}").unwrap();
+        std::fs::write(work.join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        assert_eq!(infer_plugin_package_root(&entry), pkg);
+        std::fs::write(pkg.join("zpf.toml"), "[runtime]\nentry = 'index.ts'\n").unwrap();
+        let env = EnvPolicy::from_permissions(b"", &entry).unwrap();
+        let (args, _) = build_single_plugin_args(
+            &ResolvedEngine {
+                kind: JsEngineKind::Node,
+                binary: PathBuf::from("/usr/bin/node"),
+                version: Version::new(23, 11, 0),
+            },
+            Path::new("/sdk/bin/zpf-js-host.mjs"),
+            &entry,
+            "test.plugin@1.0.0#local",
+            &env,
+            &JsRuntimeOptions::default(),
+            ZppCodec::Msgpack,
+            &BTreeMap::new(),
+        );
+        let allowed: Vec<_> = args
+            .iter()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("--allow-fs-read="))
+            .map(Path::new)
+            .collect();
+        assert!(allowed.contains(&strip_windows_verbatim_prefix(&pkg).as_path()));
+        let sibling = strip_windows_verbatim_prefix(&work.join("extra/value.ts"));
+        assert!(!allowed.iter().any(|path| sibling.starts_with(path)));
+    }
+
+    #[test]
+    fn artifacts_package_requires_a_matching_entry_and_respects_inner_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("artifacts/sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("index.ts");
+        std::fs::write(&entry, "export default {}").unwrap();
+        let manifest = root.join("zpf.toml");
+        std::fs::write(&manifest, "[runtime]\nentry = 'artifacts/other.ts'\n").unwrap();
+        assert_eq!(infer_plugin_package_root(&entry), dir);
+        std::fs::write(&manifest, "[runtime]\nentry = 'artifacts/sub/index.ts'\n").unwrap();
+        assert_eq!(infer_plugin_package_root(&entry), root);
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"zpf":{},"main":"./artifacts/sub/index.ts"}"#,
+        )
+        .unwrap();
+        assert_eq!(infer_plugin_package_root(&entry), root);
+        std::fs::write(dir.join("zpf.toml"), "[runtime]\nentry = 'index.ts'\n").unwrap();
+        assert_eq!(infer_plugin_package_root(&entry), dir);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.join("zpf.toml")).unwrap();
+            std::os::unix::fs::symlink("missing", dir.join("zpf.toml")).unwrap();
+            assert_eq!(infer_plugin_package_root(&entry), dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_validation_accepts_package_aliases_but_rejects_escaping_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let alias = tmp.path().join("alias");
+        let outside = tmp.path().join("outside");
+        let entry = alias.join("artifacts/sub/index.ts");
+        std::fs::create_dir_all(pkg.join("artifacts/sub")).unwrap();
+        std::fs::write(
+            pkg.join("zpf.toml"),
+            "[runtime]\nentry = 'artifacts/sub/index.ts'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("index.ts"), "export default {}").unwrap();
+        std::os::unix::fs::symlink(&pkg, &alias).unwrap();
+        std::fs::write(&entry, "export default {}").unwrap();
+        validate_plugin_entry(&entry).unwrap();
+        std::fs::remove_file(&entry).unwrap();
+        std::os::unix::fs::symlink(outside.join("index.ts"), &entry).unwrap();
+        assert_eq!(
+            validate_plugin_entry(&entry).unwrap_err().status,
+            zpf_abi::status::PERMISSION_DENIED
+        );
+        std::fs::remove_file(&entry).unwrap();
+        std::fs::remove_dir(pkg.join("artifacts/sub")).unwrap();
+        std::fs::write(outside.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, pkg.join("artifacts/sub")).unwrap();
+        assert_eq!(
+            validate_plugin_entry(&entry).unwrap_err().status,
+            zpf_abi::status::PERMISSION_DENIED
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_node_resolves_the_package_alias_without_granting_entry_symlink_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let pkg = root.join("pkg");
+        let alias = root.join("alias");
+        let outside = root.join("outside/index.mjs");
+        let relative = Path::new("artifacts/sub/index.mjs");
+        std::fs::create_dir_all(pkg.join("artifacts/sub")).unwrap();
+        std::fs::write(
+            pkg.join("zpf.toml"),
+            "[runtime]\nentry = 'artifacts/sub/index.mjs'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("outside")).unwrap();
+        std::fs::write(&outside, "export default {}").unwrap();
+        std::os::unix::fs::symlink(&pkg, &alias).unwrap();
+        std::os::unix::fs::symlink(&outside, pkg.join(relative)).unwrap();
+        let entry = alias.join(relative);
+        let policy = EnvPolicy::from_permissions(b"", &entry).unwrap();
+
+        for kind in [JsEngineKind::Node, JsEngineKind::Deno, JsEngineKind::Bun] {
+            let engine = ResolvedEngine {
+                kind,
+                binary: PathBuf::from("/usr/bin/engine"),
+                version: Version::new(23, 11, 0),
+            };
+            let (args, _) = build_single_plugin_args(
+                &engine,
+                Path::new("/sdk/bin/zpf-js-host.mjs"),
+                &entry,
+                "test.alias@1.0.0#local",
+                &policy,
+                &JsRuntimeOptions::default(),
+                ZppCodec::Msgpack,
+                &BTreeMap::new(),
+            );
+            let pos = args.iter().position(|arg| arg == "--entry").unwrap();
+            if kind == JsEngineKind::Node {
+                assert_eq!(Path::new(&args[pos + 1]), pkg.join(relative));
+                let root_pos = args.iter().position(|arg| arg == "--plugin-root").unwrap();
+                assert_eq!(Path::new(&args[root_pos + 1]), pkg);
+                let allowed: Vec<_> = args
+                    .iter()
+                    .filter_map(|arg| arg.to_str()?.strip_prefix("--allow-fs-read="))
+                    .map(Path::new)
+                    .collect();
+                assert!(allowed.contains(&pkg.as_path()));
+                assert!(!allowed.iter().any(|path| outside.starts_with(path)));
+            } else {
+                assert_eq!(Path::new(&args[pos + 1]), entry);
+            }
+        }
     }
 
     #[cfg(unix)]

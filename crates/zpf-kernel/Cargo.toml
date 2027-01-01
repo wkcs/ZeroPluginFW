@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 build = "build.rs"
 
+[features]
+# 仅供 ADR-004 预研驱动显式选择独立常驻映像，启用特性本身不改变加载行为。
+independent-native-images = []
+
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true

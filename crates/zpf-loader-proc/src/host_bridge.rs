@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
@@ -265,11 +265,39 @@ impl Drop for KernelCompGuard {
 // HostSlot：按 `size` 安全读取字段的 `*const ZHostApi` 包装
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub struct HostSlot(*const ZHostApi);
+/// 所有后台任务共用同一个失效标记，宿主函数表只在装入和实例存活期间有效。
+/// 宿主函数允许同步重入，但不能在回调内同步销毁正在调用它的同一实例。
+/// 销毁会等待所有同步访问结束，因此应先返回回调，再执行销毁。
+#[derive(Clone)]
+pub struct HostSlot(Arc<HostBinding>);
 
-unsafe impl Send for HostSlot {}
-unsafe impl Sync for HostSlot {}
+struct HostBinding {
+    ptr: *const ZHostApi,
+    state: Mutex<HostState>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct HostState {
+    closed: bool,
+    active: usize,
+}
+
+// SAFETY: ZHostApi 允许跨线程共享；每次访问先登记，宿主释放前同步撤销并排空访问。
+unsafe impl Send for HostBinding {}
+unsafe impl Sync for HostBinding {}
+
+struct HostCall<'a>(&'a HostBinding);
+
+impl Drop for HostCall<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.active -= 1;
+        if state.active == 0 && state.closed {
+            self.0.idle.notify_all();
+        }
+    }
+}
 
 type RegisterFn = unsafe extern "C" fn(*mut c_void, ZBytes, ZBytes) -> ZResult;
 type RegisterAnonFn = unsafe extern "C" fn(*mut c_void, u64) -> ZResult;
@@ -284,20 +312,7 @@ type StreamFrameFn = unsafe extern "C" fn(*mut c_void, u64, ZFrame);
 type StreamGrantFn = unsafe extern "C" fn(*mut c_void, u64, u32);
 type LogFn = unsafe extern "C" fn(*mut c_void, u32, ZBytes);
 
-impl HostSlot {
-    pub fn new(ptr: *const ZHostApi) -> Self {
-        Self(ptr)
-    }
-
-    fn open(&self) -> Result<(*const ZHostApi, usize, *mut c_void), RpcError> {
-        if self.0.is_null() {
-            return Err(RpcError::new(status::INTERNAL, "内核 ZHostApi 指针为空"));
-        }
-        let size = unsafe { self.0.cast::<usize>().read() };
-        let host = self.read_field::<*mut c_void>(size, offset_of!(ZHostApi, host))?;
-        Ok((self.0, size, host))
-    }
-
+impl HostCall<'_> {
     fn read_field<T: Copy>(&self, size: usize, offset: usize) -> Result<T, RpcError> {
         if size < offset + size_of::<T>() {
             return Err(RpcError::new(
@@ -305,18 +320,60 @@ impl HostSlot {
                 "内核 ZHostApi.size 过旧",
             ));
         }
-        Ok(unsafe { self.0.byte_add(offset).cast::<T>().read() })
+        Ok(unsafe { self.0.ptr.byte_add(offset).cast::<T>().read() })
+    }
+}
+
+impl HostSlot {
+    pub fn new(ptr: *const ZHostApi) -> Self {
+        Self(Arc::new(HostBinding {
+            ptr,
+            state: Mutex::new(HostState::default()),
+            idle: Condvar::new(),
+        }))
+    }
+
+    /// 禁止后台任务再次读取宿主指针，只等待已进入的同步访问，不等待异步应答。
+    pub(crate) fn close_and_wait(&self) {
+        let mut state = lock(&self.0.state);
+        state.closed = true;
+        while state.active != 0 {
+            state = self
+                .0
+                .idle
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn open(&self) -> Result<(HostCall<'_>, usize, *mut c_void), RpcError> {
+        if self.0.ptr.is_null() {
+            return Err(RpcError::new(status::INTERNAL, "内核 ZHostApi 指针为空"));
+        }
+        // 锁只保护登记，不跨越宿主调用，以允许同步重入。
+        {
+            let mut state = lock(&self.0.state);
+            if state.closed {
+                return Err(RpcError::new(status::UNAVAILABLE, "宿主已关闭"));
+            }
+            state.active += 1;
+        }
+        let call = HostCall(&self.0);
+        let size = unsafe { self.0.ptr.cast::<usize>().read() };
+        let host = call.read_field::<*mut c_void>(size, offset_of!(ZHostApi, host))?;
+        Ok((call, size, host))
     }
 
     /// 读取插件标识与建议工作线程数（若 `ZHostApi` 为空或过短则回退默认值）。
     pub fn plugin_identity_and_threads(&self) -> (String, u32) {
-        let Ok((_, size, _)) = self.open() else {
+        let Ok((call, size, _)) = self.open() else {
             return ("unknown.proc@0.0.0#00000000".to_string(), 0);
         };
         let plugin_id = if size >= offset_of!(ZHostApi, plugin_id) + size_of::<ZBytes>() {
             let zb_ref = unsafe {
-                &*self
+                &*call
                     .0
+                    .ptr
                     .byte_add(offset_of!(ZHostApi, plugin_id))
                     .cast::<ZBytes>()
             };
@@ -329,7 +386,7 @@ impl HostSlot {
         } else {
             plugin_id
         };
-        let threads = self
+        let threads = call
             .read_field::<u32>(size, offset_of!(ZHostApi, worker_threads))
             .unwrap_or(0);
         (plugin_id, threads)
@@ -337,10 +394,10 @@ impl HostSlot {
 
     /// 输出日志到内核 `ZHostApi.log`（静默忽略未接线情况）。
     pub fn log(&self, level: u32, message: &str) {
-        let Ok((_, size, host)) = self.open() else {
+        let Ok((call, size, host)) = self.open() else {
             return;
         };
-        if let Ok(func) = self.read_field::<LogFn>(size, offset_of!(ZHostApi, log)) {
+        if let Ok(func) = call.read_field::<LogFn>(size, offset_of!(ZHostApi, log)) {
             let msg = ZBytes::borrowed(message.as_bytes());
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe { func(host, level, msg) }));
         }
@@ -359,8 +416,8 @@ impl HostSlot {
     }
 
     pub fn register(&self, params: RegisterParams) -> Result<RegisterResult, RpcError> {
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<RegisterFn>(size, offset_of!(ZHostApi, register))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<RegisterFn>(size, offset_of!(ZHostApi, register))?;
         let attrs = encode_str_list(
             params
                 .attributes
@@ -381,16 +438,16 @@ impl HostSlot {
         &self,
         params: RegisterAnonymousParams,
     ) -> Result<HandleResult, RpcError> {
-        let (_, size, host) = self.open()?;
+        let (call, size, host) = self.open()?;
         let func =
-            self.read_field::<RegisterAnonFn>(size, offset_of!(ZHostApi, register_anonymous))?;
+            call.read_field::<RegisterAnonFn>(size, offset_of!(ZHostApi, register_anonymous))?;
         let res = KernelResult::from_raw(unsafe { func(host, params.token) });
         expect_u64(res).map(|h| HandleResult { handle: h })
     }
 
     pub fn unregister(&self, params: UnregisterParams) -> Result<EmptyObject, RpcError> {
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<UnregisterFn>(size, offset_of!(ZHostApi, unregister))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<UnregisterFn>(size, offset_of!(ZHostApi, unregister))?;
         let res = KernelResult::from_raw(unsafe { func(host, params.registration) });
         if res.code == status::OK {
             Ok(EmptyObject {})
@@ -400,8 +457,8 @@ impl HostSlot {
     }
 
     pub fn lookup_one(&self, params: LookupOneParams) -> Result<HandleResult, RpcError> {
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<LookupOneFn>(size, offset_of!(ZHostApi, lookup_one))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<LookupOneFn>(size, offset_of!(ZHostApi, lookup_one))?;
         let sel = params.selector.unwrap_or_default();
         let res = KernelResult::from_raw(unsafe {
             func(
@@ -415,8 +472,8 @@ impl HostSlot {
     }
 
     pub fn lookup_all(&self, params: LookupAllParams) -> Result<HandlesResult, RpcError> {
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<LookupAllFn>(size, offset_of!(ZHostApi, lookup_all))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<LookupAllFn>(size, offset_of!(ZHostApi, lookup_all))?;
         let sel = params.selector.unwrap_or_default();
         let res = KernelResult::from_raw(unsafe {
             func(
@@ -443,8 +500,8 @@ impl HostSlot {
     }
 
     pub fn release(&self, params: ReleaseParams) -> Result<EmptyObject, RpcError> {
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<ReleaseFn>(size, offset_of!(ZHostApi, release_handle))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<ReleaseFn>(size, offset_of!(ZHostApi, release_handle))?;
         let res = KernelResult::from_raw(unsafe { func(host, params.handle) });
         if res.code == status::OK {
             Ok(EmptyObject {})
@@ -454,19 +511,19 @@ impl HostSlot {
     }
 
     pub fn cancel(&self, call_id: u64) {
-        let Ok((_, size, host)) = self.open() else {
+        let Ok((call, size, host)) = self.open() else {
             return;
         };
-        if let Ok(func) = self.read_field::<CancelFn>(size, offset_of!(ZHostApi, cancel)) {
+        if let Ok(func) = call.read_field::<CancelFn>(size, offset_of!(ZHostApi, cancel)) {
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe { func(host, call_id) }));
         }
     }
 
     pub fn stream_frame(&self, params: StreamFrameParams) {
-        let Ok((_, size, host)) = self.open() else {
+        let Ok((call, size, host)) = self.open() else {
             return;
         };
-        let Ok(func) = self.read_field::<StreamFrameFn>(size, offset_of!(ZHostApi, stream_frame))
+        let Ok(func) = call.read_field::<StreamFrameFn>(size, offset_of!(ZHostApi, stream_frame))
         else {
             return;
         };
@@ -513,10 +570,10 @@ impl HostSlot {
     }
 
     pub fn stream_fault_error(&self, sid: u64, reason: &str) {
-        let Ok((_, size, host)) = self.open() else {
+        let Ok((call, size, host)) = self.open() else {
             return;
         };
-        let Ok(func) = self.read_field::<StreamFrameFn>(size, offset_of!(ZHostApi, stream_frame))
+        let Ok(func) = call.read_field::<StreamFrameFn>(size, offset_of!(ZHostApi, stream_frame))
         else {
             return;
         };
@@ -533,10 +590,10 @@ impl HostSlot {
     }
 
     pub fn stream_grant(&self, sid: u64, credit: u32) {
-        let Ok((_, size, host)) = self.open() else {
+        let Ok((call, size, host)) = self.open() else {
             return;
         };
-        if let Ok(func) = self.read_field::<StreamGrantFn>(size, offset_of!(ZHostApi, stream_grant))
+        if let Ok(func) = call.read_field::<StreamGrantFn>(size, offset_of!(ZHostApi, stream_grant))
         {
             let _ = catch_unwind(AssertUnwindSafe(|| unsafe { func(host, sid, credit) }));
         }
@@ -547,8 +604,8 @@ impl HostSlot {
         &self,
         params: &HostInvokeParams,
     ) -> Result<KernelResult, RpcError> {
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<InvokeFn>(size, offset_of!(ZHostApi, invoke))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<InvokeFn>(size, offset_of!(ZHostApi, invoke))?;
         let zcall = build_outbound_zcall(
             params.call_id,
             &params.method,
@@ -564,6 +621,7 @@ impl HostSlot {
         }));
         let mut guard = KernelCompGuard { key, armed: true };
         unsafe { func(host, params.target, zcall, done) };
+        drop(call);
 
         let res = rx
             .await
@@ -583,8 +641,8 @@ impl HostSlot {
                 "子进程发起 stream/open 缺少 target",
             )
         })?;
-        let (_, size, host) = self.open()?;
-        let func = self.read_field::<OpenStreamFn>(size, offset_of!(ZHostApi, open_stream))?;
+        let (call, size, host) = self.open()?;
+        let func = call.read_field::<OpenStreamFn>(size, offset_of!(ZHostApi, open_stream))?;
         let zcall = build_outbound_zcall(
             params.call_id,
             &params.method,
@@ -600,6 +658,7 @@ impl HostSlot {
         }));
         let mut guard = KernelCompGuard { key, armed: true };
         unsafe { func(host, target, zcall, params.sid, done) };
+        drop(call);
 
         let res = rx
             .await
@@ -624,7 +683,7 @@ impl HostSlot {
 
 pub(crate) fn kernel_result_to_invoke_reply(
     res: KernelResult,
-    host: HostSlot,
+    host: &HostSlot,
 ) -> Result<(InvokeResult, Vec<u64>), RpcError> {
     if res.code != status::OK {
         let orphans = lenient_own_handles(&res.handles);
@@ -708,4 +767,139 @@ pub(crate) fn err_zresult(code: u32, retryable: bool, fatal: bool, message: &str
         r._pad[0] = 1;
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::custom_load_entry;
+    use crate::options::ProcLoadError;
+    use zpf_abi::{ZInstance, ZLoadRequest, ZLoaderVTable};
+
+    fn log_api(count: &AtomicUsize) -> ZHostApi {
+        unsafe extern "C" fn log(ptr: *mut c_void, _: u32, _: ZBytes) {
+            // 测试在所有调用完成前保持计数器存活。
+            unsafe { &*ptr.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn pair(_: *mut c_void, _: ZBytes, _: ZBytes) -> ZResult {
+            ok_empty_zresult()
+        }
+        unsafe extern "C" fn token(_: *mut c_void, _: u64) -> ZResult {
+            ok_empty_zresult()
+        }
+        unsafe extern "C" fn lookup(_: *mut c_void, _: ZBytes, _: ZBytes, _: u8) -> ZResult {
+            ok_empty_zresult()
+        }
+        unsafe extern "C" fn invoke(_: *mut c_void, _: u64, _: ZCall, _: ZCompletion) {}
+        unsafe extern "C" fn cancel(_: *mut c_void, _: u64) {}
+        unsafe extern "C" fn open(_: *mut c_void, _: u64, _: ZCall, _: u64, _: ZCompletion) {}
+        unsafe extern "C" fn frame(_: *mut c_void, _: u64, _: ZFrame) {}
+        unsafe extern "C" fn grant(_: *mut c_void, _: u64, _: u32) {}
+        unsafe extern "C" fn loader(
+            _: *mut c_void,
+            _: ZBytes,
+            _: *mut c_void,
+            _: *const ZLoaderVTable,
+        ) -> ZResult {
+            ok_empty_zresult()
+        }
+        ZHostApi {
+            size: size_of::<ZHostApi>(),
+            host: std::ptr::from_ref(count).cast_mut().cast(),
+            plugin_id: ZBytes::borrowed(b"test"),
+            worker_threads: 7,
+            _pad: 0,
+            register: pair,
+            register_anonymous: token,
+            lookup_one: lookup,
+            lookup_all: pair,
+            invoke,
+            cancel,
+            open_stream: open,
+            stream_frame: frame,
+            stream_grant: grant,
+            release_handle: token,
+            log,
+            register_loader: loader,
+            unregister: token,
+        }
+    }
+
+    #[test]
+    fn failed_load_revokes_background_host_access() {
+        let logs = AtomicUsize::new(0);
+        let api = log_api(&logs);
+        let request = ZLoadRequest {
+            size: size_of::<ZLoadRequest>(),
+            host: &api,
+            path: ZBytes::borrowed(b"test"),
+            config: ZBytes::EMPTY,
+            permissions: ZBytes::EMPTY,
+            options: ZBytes::EMPTY,
+            upgrade: 0,
+            restart: 0,
+            _pad: [0; 2],
+            max_restarts: 0,
+        };
+        let mut out = ZInstance {
+            this: std::ptr::null_mut(),
+            vtable: std::ptr::null(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 用存活的函数表记录迟到调用，避免通过实际悬垂指针复现错误。
+        let code = unsafe {
+            custom_load_entry(&request, &mut out, move |_, _, _, host| async move {
+                tx.send(host).unwrap();
+                Err(ProcLoadError::new(status::PLUGIN_FAULT, "握手失败"))
+            })
+        };
+        assert_eq!(code, status::PLUGIN_FAULT);
+        assert_eq!(logs.load(Ordering::SeqCst), 1);
+        let background = rx.recv().unwrap();
+        background.log(4, "迟到的关闭通知");
+        assert_eq!(logs.load(Ordering::SeqCst), 1);
+        assert_eq!(background.plugin_identity_and_threads().1, 0);
+    }
+
+    #[test]
+    fn closing_blocks_new_access_and_drains_only_active_calls() {
+        let logs = AtomicUsize::new(0);
+        let api = log_api(&logs);
+        let host = HostSlot::new(&api);
+        std::thread::scope(|scope| {
+            let (call, _, _) = host.open().unwrap();
+            // 同一线程重新进入时不应被外层调用锁住。
+            assert_eq!(host.plugin_identity_and_threads().1, 7);
+            let closing = scope.spawn(|| host.close_and_wait());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !lock(&host.0.state).closed {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(host.open().is_err());
+            assert!(!closing.is_finished());
+            drop(call);
+            closing.join().unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn detached_logger_drains_without_calling_revoked_host() {
+        use tokio::io::AsyncWriteExt;
+        let logs = AtomicUsize::new(0);
+        let api = log_api(&logs);
+        let host = HostSlot::new(&api);
+        // 单字节缓冲区保证写入下一行的第二个字节前，上一行已经处理完成。
+        let (stream, mut writer) = tokio::io::duplex(1);
+        crate::process::spawn_stream_logger(stream, host.clone(), "test", "stderr");
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            writer.write_all(b"before\nla").await.unwrap();
+            assert_eq!(logs.load(Ordering::SeqCst), 1);
+            host.close_and_wait();
+            writer.write_all(b"te\n..").await.unwrap();
+            assert_eq!(logs.load(Ordering::SeqCst), 1);
+        })
+        .await
+        .unwrap();
+    }
 }

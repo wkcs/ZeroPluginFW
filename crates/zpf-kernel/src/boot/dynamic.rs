@@ -87,25 +87,32 @@ pub const RETAINED_LIBRARY_WARN_THRESHOLD: usize = 8;
 static PHYSICAL_UNLOAD_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-fn retained_libraries(
-) -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 32], &'static Library>> {
-    static RETAINED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<[u8; 32], &'static Library>>,
-    > = std::sync::OnceLock::new();
+/// 生产环境按内容复用。预研拷贝还要区分文件路径，仍共用常驻计数和告警。
+#[derive(PartialEq, Eq, Hash)]
+enum RetainedKey {
+    Content([u8; 32]),
+    #[cfg(feature = "independent-native-images")]
+    Copy([u8; 32], PathBuf),
+}
+
+type RetainedLibraries = std::sync::Mutex<std::collections::HashMap<RetainedKey, &'static Library>>;
+
+fn retained_libraries() -> &'static RetainedLibraries {
+    static RETAINED: std::sync::OnceLock<RetainedLibraries> = std::sync::OnceLock::new();
     RETAINED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn retain_leaked_library(hash: [u8; 32], library: Library, path: &Path) -> &'static Library {
+fn retain_leaked_library(key: RetainedKey, library: Library, path: &Path) -> &'static Library {
     let mut map = retained_libraries()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&existing) = map.get(&hash) {
-        // 已有完全相同内容哈希的常驻库，丢弃新打开的重复句柄并直接复用旧库
+    if let Some(&existing) = map.get(&key) {
+        // 已有对应的常驻库，丢弃新打开的重复句柄并直接复用旧库
         drop(library);
         return existing;
     }
     let leaked: &'static Library = Box::leak(Box::new(library));
-    map.insert(hash, leaked);
+    map.insert(key, leaked);
     let total = map.len();
     drop(map);
     if total > RETAINED_LIBRARY_WARN_THRESHOLD {
@@ -166,12 +173,21 @@ impl Drop for UnloadableLibrary {
                 path = %self.path.display(),
                 "插件声明了 `unload_safe = true`，但卸载时仍存在外部持有的匿名对象或未完成的 ZCompletion，已安全退回逻辑卸载"
             );
-            let _ = retain_leaked_library(self.hash, lib, &self.path);
+            let _ = retain_leaked_library(RetainedKey::Content(self.hash), lib, &self.path);
         } else {
             drop(lib);
             PHYSICAL_UNLOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
     }
+}
+
+/// 逻辑卸载的动态库在引导时如何保活。物理卸载始终由清单单独决定。
+#[derive(Clone, Copy, Default)]
+pub(super) enum RetainedImages {
+    #[default]
+    ShareByContent,
+    #[cfg(feature = "independent-native-images")]
+    Independent,
 }
 
 enum DynamicBacking {
@@ -198,14 +214,21 @@ impl DynamicFactory {
 
     /// 按指定的 `unload_safe` 策略装入 `path` 指向的动态库（04 章第 7 节）。
     pub fn load_with_policy(path: impl AsRef<Path>, unload_safe: bool) -> Result<Self> {
-        let path = path.as_ref();
+        Self::load_eager(path.as_ref(), unload_safe, RetainedImages::ShareByContent)
+    }
+
+    pub(super) fn load_eager(
+        path: &Path,
+        unload_safe: bool,
+        images: RetainedImages,
+    ) -> Result<Self> {
         let abs = std::path::absolute(path).map_err(|e| {
             ZpfError::new(
                 ErrorCode::Incompatible,
                 format!("无法确定动态库 {} 的绝对路径: {e}", path.display()),
             )
         })?;
-        let native_factory = Self::open_native_factory(&abs, unload_safe)?;
+        let native_factory = Self::open_native_factory(&abs, unload_safe, images)?;
         let backing = if unload_safe {
             DynamicBacking::UnloadSafe {
                 staged: std::sync::Mutex::new(Some(native_factory)),
@@ -216,7 +239,11 @@ impl DynamicFactory {
         Ok(Self { path: abs, backing })
     }
 
-    fn open_native_factory(abs: &Path, unload_safe: bool) -> Result<NativeFactory> {
+    fn open_native_factory(
+        abs: &Path,
+        unload_safe: bool,
+        images: RetainedImages,
+    ) -> Result<NativeFactory> {
         let fail = |code: ErrorCode, why: String| {
             ZpfError::new(code, format!("动态库 {}: {why}", abs.display()))
         };
@@ -236,11 +263,16 @@ impl DynamicFactory {
         };
         let content_hash = *blake3::hash(&file_bytes).as_bytes();
 
+        let key = match images {
+            RetainedImages::ShareByContent => RetainedKey::Content(content_hash),
+            #[cfg(feature = "independent-native-images")]
+            RetainedImages::Independent => RetainedKey::Copy(content_hash, abs.to_path_buf()),
+        };
         if !unload_safe {
             if let Some(&cached) = retained_libraries()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&content_hash)
+                .get(&key)
             {
                 let entry = Self::resolve_entry(cached, &fail)?;
                 return Ok(NativeFactory::new(entry, None));
@@ -264,7 +296,7 @@ impl DynamicFactory {
                 Some(keepalive as Arc<dyn std::any::Any + Send + Sync>),
             ))
         } else {
-            let leaked = retain_leaked_library(content_hash, library, abs);
+            let leaked = retain_leaked_library(key, library, abs);
             let entry = Self::resolve_entry(leaked, &fail)?;
             Ok(NativeFactory::new(entry, None))
         }
@@ -336,7 +368,9 @@ impl PluginFactory for DynamicFactory {
                     .take();
                 let nf = match maybe_staged {
                     Some(nf) => nf,
-                    None => Self::open_native_factory(&self.path, true)?,
+                    None => {
+                        Self::open_native_factory(&self.path, true, RetainedImages::ShareByContent)?
+                    }
                 };
                 nf.create(host).await
             }

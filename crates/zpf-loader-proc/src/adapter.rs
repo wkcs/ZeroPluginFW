@@ -6,7 +6,7 @@ use std::future::Future;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -187,16 +187,21 @@ enum StreamState {
 // ProcSession：被 Connection 持有的对称 RPC/通知处理器
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct SessionState {
+    shutting_down: bool,
+    broken_reason: Option<String>,
+    child: Option<Arc<ManagedChild>>,
+}
+
 struct ProcSession {
     host: HostSlot,
     codec: ZppCodec,
     max_frame_size: u32,
     active_origins: Arc<ActiveOrigins>,
-    shutting_down: AtomicBool,
-    broken_reason: Mutex<Option<String>>,
+    state: Mutex<SessionState>,
+    flights: Arc<Flights>,
     hello_tx: Mutex<Option<oneshot::Sender<HelloParams>>>,
-    conn_slot: Mutex<Option<Connection>>,
-    child_slot: Mutex<Option<Arc<ManagedChild>>>,
     /// 所有尚未完成的入站 `ZCompletion`（`key -> DoneCell`），`fail_process` 时立即排空并以 fatal `PluginFault` 完成。
     pending_dones: Mutex<HashMap<u64, Arc<DoneCell>>>,
     next_done_key: AtomicU64,
@@ -209,8 +214,106 @@ struct ProcSession {
 }
 
 impl ProcSession {
+    fn new(
+        host: HostSlot,
+        codec: ZppCodec,
+        max_frame_size: u32,
+    ) -> (Arc<Self>, oneshot::Receiver<HelloParams>) {
+        let (hello_tx, hello_rx) = oneshot::channel();
+        let session = Arc::new(Self {
+            host,
+            codec,
+            max_frame_size,
+            active_origins: ActiveOrigins::new(),
+            state: Mutex::new(SessionState::default()),
+            flights: Flights::new(),
+            hello_tx: Mutex::new(Some(hello_tx)),
+            pending_dones: Mutex::new(HashMap::new()),
+            next_done_key: AtomicU64::new(1),
+            inbound_calls: Mutex::new(HashMap::new()),
+            outbound_calls: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+        });
+
+        (session, hello_rx)
+    }
+
+    async fn handshake(
+        session: Arc<Self>,
+        conn: Connection,
+        hello_rx: oneshot::Receiver<HelloParams>,
+        handshake_timeout: Duration,
+    ) -> Result<(Arc<Self>, Connection), ProcLoadError> {
+        // 读循环可能先派发 Hello 请求，再于请求任务执行前同步报告 EOF。
+        // 会话不反向持有连接，断开时释放本地强引用，最后一个已派发任务
+        // 结束后会话才会随连接析构，由此保证已读入的 Hello 优先于通道关闭。
+        let waiting = tokio::time::timeout(handshake_timeout, hello_rx);
+        tokio::pin!(waiting);
+        let (active, received) = tokio::select! {
+            biased;
+            _ = conn.closed() => {
+                drop((session, conn));
+                (None, waiting.await)
+            }
+            result = &mut waiting => (Some((session, conn)), result),
+        };
+        let early_exit = || {
+            ProcLoadError::new(
+                status::PLUGIN_FAULT,
+                "子进程在完成 zpp/hello 握手前异常退出",
+            )
+        };
+        let hello = match (received, &active) {
+            (Ok(Ok(h)), _) => h,
+            (Err(_), Some((_, conn))) => {
+                conn.close("zpp/hello 握手超时");
+                return Err(ProcLoadError::new(
+                    status::DEADLINE_EXCEEDED,
+                    format!("等待子进程 zpp/hello 握手超时（{handshake_timeout:?}）"),
+                ));
+            }
+            _ => return Err(early_exit()),
+        };
+
+        if let Some(load_err) = hello.load_error {
+            if let Some((_, conn)) = active {
+                // 给子进程一点点时间收下握手应答并自行退出，随后兜底回收
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                })
+                .await;
+                conn.close("子进程报告装入错误");
+            }
+            return Err(ProcLoadError::new(
+                load_err.normalized_code(),
+                load_err.message,
+            ));
+        }
+
+        if hello.protocol_version != PROTOCOL_VERSION {
+            if let Some((_, conn)) = active {
+                conn.close("ZPP 协议版本不匹配");
+            }
+            return Err(ProcLoadError::new(
+                status::INCOMPATIBLE,
+                format!(
+                    "子进程 ZPP 协议主版本 {} 与宿主 {PROTOCOL_VERSION} 不兼容",
+                    hello.protocol_version
+                ),
+            ));
+        }
+
+        active.ok_or_else(early_exit)
+    }
+
     fn is_broken(&self) -> Option<String> {
-        lock(&self.broken_reason).clone()
+        lock(&self.state).broken_reason.clone()
+    }
+
+    fn begin_shutdown(&self) -> Option<Arc<ManagedChild>> {
+        let mut state = lock(&self.state);
+        state.shutting_down = true;
+        state.child.take()
     }
 
     fn register_done(&self, cell: &Arc<DoneCell>) -> Result<u64, String> {
@@ -227,18 +330,31 @@ impl ProcSession {
         lock(&self.pending_dones).remove(&key);
     }
 
-    /// 幂等触发子进程故障：立即唤醒全部入站 `ZCompletion` 与活跃流，强杀并回收子进程。
-    fn fail_process(self: &Arc<Self>, reason: impl Into<String>) {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return;
-        }
+    /// 由调用方借出连接，避免连接处理器反向强引用连接。关闭时会同步重入 `on_closed`。
+    fn fail_process(&self, conn: &Connection, reason: impl Into<String>) {
         let reason = reason.into();
+        if self.mark_broken(&reason) {
+            conn.close(&reason);
+        }
+    }
+
+    /// 正常关停和故障共用一次状态变更，锁外执行所有可能重入的回调。
+    fn mark_broken(&self, reason: &str) -> bool {
         {
-            let mut guard = lock(&self.broken_reason);
-            if guard.is_some() {
-                return;
+            let mut state = lock(&self.state);
+            if state.shutting_down || state.broken_reason.is_some() {
+                return false;
             }
-            *guard = Some(reason.clone());
+            state.broken_reason = Some(reason.to_owned());
+            // 握手前由装入方回收。交接后必须在销毁能看到 child 为空之前登记回收，
+            // 并在通知等待者之前派发。共享宿主由组回调接管，不能等待回调自身。
+            if let Some(child) = state.child.take() {
+                let guard = (!child.is_shared_session()).then(|| FlightGuard::enter(&self.flights));
+                loader_runtime().spawn(async move {
+                    let _guard = guard;
+                    child.force_kill_and_reap().await;
+                });
+            }
         }
 
         self.host.log(4, &format!("proc 子进程故障: {reason}"));
@@ -249,7 +365,7 @@ impl ProcSession {
             .map(|(_, cell)| cell)
             .collect();
         for cell in dones {
-            cell.finish(|| err_zresult(status::PLUGIN_FAULT, false, true, &reason));
+            cell.finish(|| err_zresult(status::PLUGIN_FAULT, false, true, reason));
         }
 
         // 2. 排空所有活跃流，向内核注入 ERROR(PLUGIN_FAULT) 终止帧（OriginLease 随析构释放）
@@ -262,18 +378,10 @@ impl ProcSession {
             })
             .collect();
         for sid in active_sids {
-            self.host.stream_fault_error(sid, &reason);
+            self.host.stream_fault_error(sid, reason);
         }
 
-        // 3. 关闭连接并异步强杀回收子进程
-        if let Some(conn) = lock(&self.conn_slot).clone() {
-            conn.close(&reason);
-        }
-        if let Some(child) = lock(&self.child_slot).clone() {
-            loader_runtime().spawn(async move {
-                child.force_kill_and_reap().await;
-            });
-        }
+        true
     }
 
     fn deliver_child_stream_frame(&self, params: StreamFrameParams) {
@@ -441,7 +549,7 @@ impl RpcHandler for ProcSession {
                     let raw_res = self.host.invoke_raw(&p).await;
                     let still_tracked = lock(&self.outbound_calls).remove(&id).is_some();
                     let kr = raw_res?;
-                    let (reply, owned_handles) = kernel_result_to_invoke_reply(kr, self.host)?;
+                    let (reply, owned_handles) = kernel_result_to_invoke_reply(kr, &self.host)?;
                     if self.is_broken().is_some() || !still_tracked {
                         self.host.release_handles_quiet(&owned_handles);
                         return Err(RpcError::new(status::CANCELLED, "出站调用已取消或连接已断"));
@@ -531,45 +639,7 @@ impl RpcHandler for ProcSession {
     }
 
     fn on_closed(&self, reason: &str) {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return;
-        }
-        // `on_closed` 在 `Shared<ProcSession>` 内持有 `Arc<ProcSession>` 调用；
-        // 这里通过克隆必要句柄触发同等的幂等故障收口。
-        let reason_str = format!("ZPP 连接异常关闭: {reason}");
-        {
-            let mut guard = lock(&self.broken_reason);
-            if guard.is_some() {
-                return;
-            }
-            *guard = Some(reason_str.clone());
-        }
-        self.host.log(4, &reason_str);
-
-        let dones: Vec<_> = lock(&self.pending_dones)
-            .drain()
-            .map(|(_, cell)| cell)
-            .collect();
-        for cell in dones {
-            cell.finish(|| err_zresult(status::PLUGIN_FAULT, false, true, &reason_str));
-        }
-
-        let active_sids: Vec<u64> = lock(&self.streams)
-            .drain()
-            .filter_map(|(sid, state)| match state {
-                StreamState::InboundOpening { .. } => None,
-                StreamState::InboundOpen { .. } | StreamState::OutboundOpen => Some(sid),
-            })
-            .collect();
-        for sid in active_sids {
-            self.host.stream_fault_error(sid, &reason_str);
-        }
-
-        if let Some(child) = lock(&self.child_slot).clone() {
-            loader_runtime().spawn(async move {
-                child.force_kill_and_reap().await;
-            });
-        }
+        self.mark_broken(&format!("ZPP 连接异常关闭: {reason}"));
     }
 }
 
@@ -600,7 +670,6 @@ pub struct ProcAdapter {
     session: Arc<ProcSession>,
     env_policy: EnvPolicy,
     options: ProcOptions,
-    flights: Arc<Flights>,
     ping_stop_tx: watch::Sender<bool>,
 }
 
@@ -664,24 +733,8 @@ impl ProcAdapter {
         plugin_id: String,
         strategy: SpawnStrategy,
     ) -> Result<Self, ProcLoadError> {
-        let (hello_tx, hello_rx) = oneshot::channel();
-        let session = Arc::new(ProcSession {
-            host,
-            codec: wire_codec,
-            max_frame_size: options.max_frame_size,
-            active_origins: ActiveOrigins::new(),
-            shutting_down: AtomicBool::new(false),
-            broken_reason: Mutex::new(None),
-            hello_tx: Mutex::new(Some(hello_tx)),
-            conn_slot: Mutex::new(None),
-            child_slot: Mutex::new(None),
-            pending_dones: Mutex::new(HashMap::new()),
-            next_done_key: AtomicU64::new(1),
-            inbound_calls: Mutex::new(HashMap::new()),
-            outbound_calls: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
-        });
-
+        let (session, hello_rx) =
+            ProcSession::new(host.clone(), wire_codec, options.max_frame_size);
         let (conn, child) = match strategy {
             SpawnStrategy::Command(spec) => {
                 spawn_custom_process(
@@ -689,7 +742,7 @@ impl ProcAdapter {
                     &options,
                     &env_policy,
                     wire_codec,
-                    host,
+                    host.clone(),
                     Arc::clone(&session),
                 )
                 .await?
@@ -713,57 +766,33 @@ impl ProcAdapter {
             }
         };
 
-        *lock(&session.conn_slot) = Some(conn.clone());
-        *lock(&session.child_slot) = Some(Arc::clone(&child));
-
-        // 等待子进程发来 `zpp/hello`
-        let hello = match tokio::time::timeout(options.handshake_timeout, hello_rx).await {
-            Ok(Ok(h)) => h,
-            Ok(Err(_)) => {
+        let (session, conn) = match ProcSession::handshake(
+            session,
+            conn,
+            hello_rx,
+            options.handshake_timeout,
+        )
+        .await
+        {
+            Ok(ready) => ready,
+            Err(err) => {
                 child.force_kill_and_reap().await;
-                return Err(ProcLoadError::new(
-                    status::PLUGIN_FAULT,
-                    "子进程在完成 zpp/hello 握手前异常退出",
-                ));
-            }
-            Err(_) => {
-                conn.close("zpp/hello 握手超时");
-                child.force_kill_and_reap().await;
-                return Err(ProcLoadError::new(
-                    status::DEADLINE_EXCEEDED,
-                    format!(
-                        "等待子进程 zpp/hello 握手超时（{:?}）",
-                        options.handshake_timeout
-                    ),
-                ));
+                return Err(err);
             }
         };
 
-        if let Some(load_err) = hello.load_error {
-            let code = load_err.normalized_code();
-            let msg = load_err.message;
-            // 给子进程一点点时间收下握手应答并自行退出，随后兜底回收
-            let _ = tokio::time::timeout(Duration::from_millis(200), async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            })
-            .await;
-            conn.close("子进程报告装入错误");
+        // 关闭回调可能与握手成功并发。交接前已断开则仍由装入方负责回收。
+        let broken = {
+            let mut state = lock(&session.state);
+            if state.broken_reason.is_none() {
+                state.child = Some(Arc::clone(&child));
+            }
+            state.broken_reason.clone()
+        };
+        if let Some(reason) = broken {
             child.force_kill_and_reap().await;
-            return Err(ProcLoadError::new(code, msg));
+            return Err(ProcLoadError::new(status::PLUGIN_FAULT, reason));
         }
-
-        if hello.protocol_version != PROTOCOL_VERSION {
-            conn.close("ZPP 协议版本不匹配");
-            child.force_kill_and_reap().await;
-            return Err(ProcLoadError::new(
-                status::INCOMPATIBLE,
-                format!(
-                    "子进程 ZPP 协议主版本 {} 与宿主 {PROTOCOL_VERSION} 不兼容",
-                    hello.protocol_version
-                ),
-            ));
-        }
-
         conn.set_max_frame_size(options.max_frame_size);
         record_plugin_pid(&plugin_id, env_policy.plugin_data(), child.pid());
 
@@ -805,7 +834,6 @@ impl ProcAdapter {
             session,
             env_policy,
             options,
-            flights: Flights::new(),
             ping_stop_tx,
         })
     }
@@ -815,7 +843,7 @@ impl ProcAdapter {
     }
 
     fn spawn_tracked(&self, fut: impl Future<Output = ()> + Send + 'static) {
-        let guard = FlightGuard::enter(&self.flights);
+        let guard = FlightGuard::enter(&self.session.flights);
         loader_runtime().spawn(async move {
             let _guard = guard;
             fut.await;
@@ -823,17 +851,18 @@ impl ProcAdapter {
     }
 
     fn shutdown_and_wait(&self) {
-        self.session.shutting_down.store(true, Ordering::Release);
+        let child = self.session.begin_shutdown();
         let _ = self.ping_stop_tx.send(true);
 
         let conn = self.conn.clone();
-        let child = Arc::clone(&self.child);
         let grace = self.options.shutdown_grace;
 
         // 在独立线程驱动关闭，确保即便 vt_destroy 在某个 Tokio 运行时内被调用也不会阻塞/panic
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         loader_runtime().spawn(async move {
-            child.graceful_shutdown(&conn, grace).await;
+            if let Some(child) = child {
+                child.graceful_shutdown(&conn, grace).await;
+            }
             conn.close("实例已销毁");
             let _ = tx.send(());
         });
@@ -848,7 +877,8 @@ impl ProcAdapter {
             cell.finish(|| err_zresult(status::CANCELLED, false, false, "插件实例已销毁"));
         }
         lock(&self.session.streams).clear();
-        self.flights.wait_zero();
+        self.session.flights.wait_zero();
+        self.host.close_and_wait();
     }
 }
 
@@ -869,7 +899,11 @@ fn spawn_heartbeat_task(
                 _ = wait_true(&mut stop_rx) => break,
                 _ = tokio::time::sleep(interval) => {}
             }
-            if session.shutting_down.load(Ordering::Acquire) || session.is_broken().is_some() {
+            let stopped = {
+                let state = lock(&session.state);
+                state.shutting_down || state.broken_reason.is_some()
+            };
+            if stopped {
                 break;
             }
             let ping_params = PingParams { seq };
@@ -879,19 +913,20 @@ fn spawn_heartbeat_task(
                     misses = 0;
                 }
                 Ok(Ok(_)) => {
-                    session.fail_process("子进程 $/ping 返回序号不匹配");
+                    session.fail_process(&conn, "子进程 $/ping 返回序号不匹配");
                     break;
                 }
                 Ok(Err(err)) => {
-                    session.fail_process(format!("心跳请求失败: {err}"));
+                    session.fail_process(&conn, format!("心跳请求失败: {err}"));
                     break;
                 }
                 Err(_) => {
                     misses += 1;
                     if misses >= max_misses {
-                        session.fail_process(format!(
-                            "子进程心跳连续 {misses} 次超时（单次超时 {timeout:?}）"
-                        ));
+                        session.fail_process(
+                            &conn,
+                            format!("子进程心跳连续 {misses} 次超时（单次超时 {timeout:?}）"),
+                        );
                         break;
                     }
                 }
@@ -1033,7 +1068,7 @@ fn parse_inbound_zcall(raw: &RawInboundZCall) -> Result<ParsedInbound, (String, 
     })
 }
 
-fn conn_err_to_plugin_zresult(session: &Arc<ProcSession>, err: ConnectionError) -> ZResult {
+fn conn_err_to_plugin_zresult(adapter: &ProcAdapter, err: ConnectionError) -> ZResult {
     match err {
         ConnectionError::Rpc(rpc) => {
             let code = rpc.normalized_code();
@@ -1047,7 +1082,7 @@ fn conn_err_to_plugin_zresult(session: &Arc<ProcSession>, err: ConnectionError) 
         }
         other => {
             let msg = format!("ZPP 通信故障: {other}");
-            session.fail_process(msg.clone());
+            adapter.session.fail_process(&adapter.conn, msg.clone());
             err_zresult(status::PLUGIN_FAULT, false, true, &msg)
         }
     }
@@ -1126,7 +1161,7 @@ unsafe extern "C" fn vt_init(this: *mut c_void, mut config: ZBytes, done: ZCompl
                 cell.finish(ok_empty_zresult);
             }
             Err(err) => {
-                let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                let zres = conn_err_to_plugin_zresult(&task_adapter, err);
                 cell.finish(|| zres);
             }
         }
@@ -1167,7 +1202,7 @@ fn vt_simple_lifecycle(this: *mut c_void, done: ZCompletion, method_name: &'stat
                 cell.finish(ok_empty_zresult);
             }
             Err(err) => {
-                let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                let zres = conn_err_to_plugin_zresult(&task_adapter, err);
                 cell.finish(|| zres);
             }
         }
@@ -1223,7 +1258,7 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, call: ZCall, done: ZCompletion
                         cell.finish(|| ZResult::ok(owned_bytes(out.state.0), zpf_abi::codec::RAW));
                     }
                     Err(err) => {
-                        let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                        let zres = conn_err_to_plugin_zresult(&task_adapter, err);
                         cell.finish(|| zres);
                     }
                 }
@@ -1243,7 +1278,7 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, call: ZCall, done: ZCompletion
                         cell.finish(ok_empty_zresult);
                     }
                     Err(err) => {
-                        let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                        let zres = conn_err_to_plugin_zresult(&task_adapter, err);
                         cell.finish(|| zres);
                     }
                 }
@@ -1293,7 +1328,7 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, call: ZCall, done: ZCompletion
                     task_adapter.host.release_handles_quiet(&valid_owns);
                     let msg = "子进程应答句柄非法置位了 borrow 标志";
                     cell.finish(|| err_zresult(status::PLUGIN_FAULT, false, true, msg));
-                    task_adapter.session.fail_process(msg);
+                    task_adapter.session.fail_process(&task_adapter.conn, msg);
                     return;
                 }
                 let reply_handles = reply.handles.clone();
@@ -1310,7 +1345,7 @@ unsafe extern "C" fn vt_invoke(this: *mut c_void, call: ZCall, done: ZCompletion
                 }
             }
             Err(err) => {
-                let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                let zres = conn_err_to_plugin_zresult(&task_adapter, err);
                 cell.finish(|| zres);
             }
         }
@@ -1431,7 +1466,7 @@ unsafe extern "C" fn vt_stream_open(
             }
             Err(err) => {
                 lock(&task_adapter.session.streams).remove(&sid);
-                let zres = conn_err_to_plugin_zresult(&task_adapter.session, err);
+                let zres = conn_err_to_plugin_zresult(&task_adapter, err);
                 cell.finish(|| zres);
             }
         }
@@ -1507,4 +1542,214 @@ unsafe extern "C" fn vt_destroy(this: *mut c_void) {
     }
     let adapter = unsafe { Arc::from_raw(this.cast::<ProcAdapter>().cast_const()) };
     adapter.shutdown_and_wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zpf_zpp::{frame::write_frame, Envelope, HANDSHAKE_MAX_FRAME_SIZE};
+
+    async fn handshake(
+        input: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        timeout: Duration,
+    ) -> Result<(Arc<ProcSession>, Connection), ProcLoadError> {
+        let codec = ZppCodec::Msgpack;
+        let (session, hello_rx) = ProcSession::new(
+            HostSlot::new(std::ptr::null()),
+            codec,
+            HANDSHAKE_MAX_FRAME_SIZE,
+        );
+        let conn = Connection::spawn(
+            input,
+            tokio::io::sink(),
+            codec,
+            HANDSHAKE_MAX_FRAME_SIZE,
+            Arc::clone(&session),
+        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            ProcSession::handshake(session, conn, hello_rx, timeout),
+        )
+        .await
+        .expect("握手未按预期结束")
+    }
+
+    async fn hello_frame(load_error: Option<RpcError>) -> Vec<u8> {
+        let hello = HelloParams {
+            protocol_version: PROTOCOL_VERSION,
+            sdk_version: "test".into(),
+            plugin_id: "test".into(),
+            load_error,
+        };
+        let frame = ZppCodec::Msgpack
+            .encode_envelope(&Envelope::Request {
+                id: 1,
+                method: method::ZPP_HELLO.into(),
+                params: WireValue::from_typed(&hello).unwrap(),
+            })
+            .unwrap();
+        let mut input = Vec::new();
+        write_frame(&mut input, &frame, HANDSHAKE_MAX_FRAME_SIZE)
+            .await
+            .unwrap();
+        input
+    }
+
+    #[tokio::test]
+    async fn eof_before_hello_fails_promptly() {
+        let err = handshake(tokio::io::empty(), ProcOptions::default().handshake_timeout)
+            .await
+            .err()
+            .expect("握手前已断开连接");
+        assert_eq!(err.status, status::PLUGIN_FAULT);
+    }
+
+    #[tokio::test]
+    async fn successful_hello_with_immediate_eof_rejects_closed_session() {
+        let err = handshake(
+            std::io::Cursor::new(hello_frame(None).await),
+            ProcOptions::default().handshake_timeout,
+        )
+        .await
+        .err()
+        .expect("不得交付已断开的会话");
+        assert_eq!(err.status, status::PLUGIN_FAULT);
+    }
+
+    #[tokio::test]
+    async fn hello_load_error_survives_immediate_eof() {
+        // 单线程运行时从内存连续读出请求和 EOF，关闭回调会先于已派发的请求任务执行。
+        for (code, message) in [
+            (status::NOT_FOUND, "找不到插件"),
+            (status::INCOMPATIBLE, "ABI 版本不兼容"),
+        ] {
+            let input = hello_frame(Some(RpcError::new(code, message))).await;
+            let err = handshake(
+                std::io::Cursor::new(input),
+                ProcOptions::default().handshake_timeout,
+            )
+            .await
+            .err()
+            .expect("应返回子进程的装入错误");
+            assert_eq!(err, ProcLoadError::new(code, message));
+        }
+    }
+
+    async fn open_session() -> (Arc<ProcSession>, Connection, tokio::io::DuplexStream) {
+        use tokio::io::AsyncWriteExt;
+        let input = hello_frame(None).await;
+        let (reader, mut peer) = tokio::io::duplex(input.len());
+        peer.write_all(&input).await.unwrap();
+        let (session, conn) = handshake(reader, ProcOptions::default().handshake_timeout)
+            .await
+            .unwrap();
+        assert!(session.is_broken().is_none());
+        (session, conn, peer)
+    }
+
+    async fn assert_session_released(session: Arc<ProcSession>, conn: Connection) {
+        let observer = Arc::downgrade(&session);
+        drop((session, conn));
+        // 等待读写任务退出并释放其持有的处理器，测试不干预会话内部引用。
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while observer.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("关闭后仍有强引用持有会话");
+    }
+
+    #[tokio::test]
+    async fn shutdown_tracks_reap_after_fault() {
+        let (session, conn, _peer) = open_session().await;
+        crate::process::with_reap_blocked(|child| {
+            lock(&session.state).child = Some(child);
+            session.fail_process(&conn, "心跳超时");
+            assert!(session.begin_shutdown().is_none());
+            assert_eq!(*lock(&session.flights.count), 1, "销毁必须等待故障回收");
+        })
+        .await;
+        session.flights.wait_zero();
+        assert_session_released(session, conn).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_session_fault_invokes_only_force_hook_once() {
+        use zpf_zpp::transport::{connect_uds, UdsServer};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = UdsServer::bind(tmp.path(), "zf").unwrap();
+        let _client = connect_uds(server.path()).await.unwrap();
+        let (_, _, guard) = server.accept_once().await.unwrap();
+        let (session, conn, _peer) = open_session().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let normal = tx.clone();
+        let child = ManagedChild::shared_session(
+            None,
+            guard,
+            move || {
+                let _ = normal.send("正常");
+            },
+            move || {
+                let _ = tx.send("故障");
+            },
+        );
+        lock(&session.state).child = Some(child);
+        session.fail_process(&conn, "首次故障");
+        session.fail_process(&conn, "重复故障");
+        assert!(session.begin_shutdown().is_none());
+        assert_eq!(*lock(&session.flights.count), 0);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(rx.recv().await, Some("故障"));
+            assert_eq!(rx.recv().await, None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_close_releases_session_without_fault() {
+        let (session, conn, _peer) = open_session().await;
+        session.begin_shutdown();
+        session.fail_process(&conn, "关停期间迟到的心跳错误");
+        conn.close("实例已销毁");
+        assert_eq!(conn.closed().await, "实例已销毁");
+        assert!(session.is_broken().is_none());
+        assert_session_released(session, conn).await;
+    }
+
+    #[tokio::test]
+    async fn peer_eof_releases_session_after_handshake() {
+        let (session, conn, peer) = open_session().await;
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(1), conn.closed())
+            .await
+            .unwrap();
+        assert!(session.is_broken().unwrap().contains("EOF"));
+        assert_session_released(session, conn).await;
+    }
+
+    #[tokio::test]
+    async fn local_fault_closes_connection_once_and_releases_session() {
+        let (session, conn, _peer) = open_session().await;
+        session.fail_process(&conn, "本地主动故障");
+        session.fail_process(&conn, "重复故障");
+        let reason = tokio::time::timeout(Duration::from_secs(1), conn.closed())
+            .await
+            .unwrap();
+        assert_eq!(reason, "本地主动故障");
+        assert_eq!(session.is_broken().as_deref(), Some("本地主动故障"));
+        assert_session_released(session, conn).await;
+    }
+
+    #[tokio::test]
+    async fn silent_open_connection_still_times_out() {
+        let (reader, _peer) = tokio::io::duplex(1);
+        let err = handshake(reader, Duration::ZERO)
+            .await
+            .err()
+            .expect("未收到握手应超时");
+        assert_eq!(err.status, status::DEADLINE_EXCEEDED);
+    }
 }

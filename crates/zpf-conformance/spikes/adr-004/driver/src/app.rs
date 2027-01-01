@@ -5,8 +5,8 @@
 //! 同一路径重复 `dlopen` 得到同一个句柄、共享同一份 tokio 状态，测量会失真。所以 [`AppDir::create`]
 //! 把 cdylib **拷贝成 N 个不同文件名**（`libspike_echo_00.dylib`、`libspike_echo_01.dylib`……），
 //! 每份配一份**不同名字**的清单（`spike.p00`、`spike.p01`……），摆成内核 `Boot` 能直接读取的应用目录。
-//! 它们都通过内核真实的 `dlopen` 路径（`Boot` -> `DynamicFactory::load`）装入，
-//! 都提供同一个接口 `spike.echo/echo@1.0.0`，驱动插件用 `lookup_all` + `bind_member` 逐个绑定。
+//! 预研显式要求 `Boot` 为每份拷贝调用 `dlopen` 并保活至进程退出，避免默认的按内容复用。
+//! 每份都提供同一个接口 `spike.echo/echo@1.0.0`，驱动插件用 `lookup_all` + `bind_member` 逐个绑定。
 //!
 //! 装入之后，插件的 `static_addr` 方法返回各自映像里一个静态变量的地址；地址互不相同才说明确实是 N 份独立的映像
 //! （见 [`Env::distinct_static_addrs`]）。
@@ -288,6 +288,7 @@ impl Env {
     pub async fn start_from_profile(profile: &Path, expected: usize, app: Option<AppDir>) -> Env {
         let builder = Boot::new()
             .profile(profile)
+            .with_independent_eager_native_images()
             .into_builder()
             .unwrap_or_else(|e| panic!("Boot 失败: {e}"));
         let driver = DriverFactory::new();

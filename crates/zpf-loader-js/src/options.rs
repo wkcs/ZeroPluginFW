@@ -15,9 +15,12 @@ const MIN_MAX_FRAME_SIZE: u64 = 64 * 1024;
 const MAX_MAX_FRAME_SIZE: u64 = 256 * 1024 * 1024;
 
 /// `zpf.loader.js` 自身的插件配置（`[plugins."zpf.loader.js".config]`）。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JsLoaderConfig {
+    /// 宿主批准的 JS 引擎绝对路径，非空时禁止使用其他配置和 PATH 探测。
+    #[serde(default)]
+    pub approved_js_engines: Vec<PathBuf>,
     /// 显式指定 Bun 可执行文件路径（不联网下载）。
     pub bun_bin: Option<PathBuf>,
     /// 显式指定 Deno 可执行文件路径（不联网下载）。
@@ -452,6 +455,14 @@ impl JsRuntimeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_js_engines_are_loader_only() {
+        let raw = br#"approved_js_engines = ["/opt/node", "/opt/deno"]"#;
+        let cfg = JsLoaderConfig::parse(raw).unwrap();
+        assert_eq!(cfg.approved_js_engines.len(), 2);
+        assert!(JsRuntimeOptions::parse(raw, &cfg).is_err());
+    }
 
     #[test]
     fn parses_bun_bin_and_uses_v2_default_engines() {

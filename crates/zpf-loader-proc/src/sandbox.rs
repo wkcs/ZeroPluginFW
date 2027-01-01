@@ -483,6 +483,10 @@ fn sbpl_escape_path(path: &Path) -> Result<String, ProcLoadError> {
             format!("沙箱路径不是合法 UTF-8: {}", path.display()),
         )
     })?;
+    // SBPL 按真实路径匹配。仅展开 macOS 固定系统别名，避免跟随插件可控的软链。
+    if path.starts_with("/var") || path.starts_with("/tmp") {
+        return sbpl_escape_str(&format!("/private{s}"));
+    }
     sbpl_escape_str(s)
 }
 
@@ -494,6 +498,11 @@ pub fn generate_macos_sbpl_profile(spec: &SandboxSpec) -> Result<String, ProcLoa
         "(allow process-info* (target self))".to_string(),
         "(allow sysctl-read)".to_string(),
         "(allow mach-lookup)".to_string(),
+        // macOS 27 的 dyld 在加载宿主前打开根目录。精确匹配目录本身，不授权任何子路径。
+        r#"(allow file-read-data (literal "/"))"#.into(),
+        // 路径解析需要读取系统别名本身的元数据，子路径仍按下方白名单匹配。
+        r#"(allow file-read-metadata (literal "/var"))"#.into(),
+        r#"(allow file-read-metadata (literal "/tmp"))"#.into(),
         "(allow file-read*".to_string(),
     ];
     for sys_sub in [
@@ -559,19 +568,26 @@ pub fn generate_macos_sbpl_profile(spec: &SandboxSpec) -> Result<String, ProcLoa
 
     // net 出站控制（ADR-010：严禁生成任何 network-inbound / bind 规则）
     if !spec.net.is_empty() {
-        lines.push(
-            "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))".to_string(),
-        );
-        lines.push("(allow network-outbound (remote udp \"*:53\"))".to_string());
+        // 仅通配主机需要远端名称解析，本机授权不开放外部 DNS。
+        if spec.net.iter().any(|rule| rule.host == "*") {
+            lines.push(
+                "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))".to_string(),
+            );
+            lines.push("(allow network-outbound (remote udp \"*:53\"))".to_string());
+        }
         for rule in &spec.net {
             let port_part = match rule.port {
                 Some(p) => p.to_string(),
                 None => "*".to_string(),
             };
-            let host_part = if rule.host == "*" {
-                "*".to_string()
-            } else {
-                rule.host.clone()
+            let host_part = match rule.host.as_str() {
+                host @ ("*" | "localhost") => host,
+                _ => {
+                    return Err(ProcLoadError::new(
+                        status::PERMISSION_DENIED,
+                        "macOS 沙箱无法精确表示该网络主机，仅支持 localhost 或显式通配主机",
+                    ));
+                }
             };
             let endpoint = sbpl_escape_str(&format!("{host_part}:{port_part}"))?;
             lines.push(format!("(allow network-outbound (remote tcp {endpoint}))"));
@@ -2229,11 +2245,11 @@ mod tests {
             fs_write: vec![PathBuf::from("/var/zpf/plugins/demo")],
             net: vec![
                 NetEndpointRule {
-                    host: "api.openai.com".into(),
+                    host: "localhost".into(),
                     port: Some(443),
                 },
                 NetEndpointRule {
-                    host: "127.0.0.1".into(),
+                    host: "*".into(),
                     port: None,
                 },
             ],
@@ -2245,13 +2261,40 @@ mod tests {
         assert!(sbpl.contains("(deny default)"));
         assert!(!sbpl.contains("network-inbound"), "严禁放行入站监听");
         assert!(sbpl.contains("(allow file-read* (subpath \"/work/ro\"))"));
-        assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/var/zpf/plugins/demo\"))"));
+        assert!(sbpl.contains(
+            "(allow file-read* file-write* (subpath \"/private/var/zpf/plugins/demo\"))"
+        ));
         assert!(sbpl.contains("(allow process-fork)"));
         assert!(sbpl.contains("(allow process-exec (literal \"/bin/echo\"))"));
         assert!(!sbpl.contains("(allow process-exec*)"));
-        assert!(sbpl.contains("(allow network-outbound (remote tcp \"api.openai.com:443\"))"));
-        assert!(sbpl.contains("(allow network-outbound (remote tcp \"127.0.0.1:*\"))"));
-        assert!(sbpl.contains("(allow network-outbound (literal \"/var/zpf/run/zpp-1.sock\"))"));
+        assert!(sbpl.contains("(allow network-outbound (remote tcp \"localhost:443\"))"));
+        assert!(sbpl.contains("(allow network-outbound (remote tcp \"*:*\"))"));
+
+        for (input, expected) in [
+            ("/tmp", "\"/private/tmp\""),
+            ("/var", "\"/private/var\""),
+            ("/tmp-other", "\"/tmp-other\""),
+            ("/variant", "\"/variant\""),
+        ] {
+            assert_eq!(sbpl_escape_path(Path::new(input)).unwrap(), expected);
+        }
+
+        // 只授权回环网络时，不应顺带允许外部 DNS 流量。
+        let mut local_only = spec.clone();
+        local_only.net.truncate(1);
+        let local_profile = generate_macos_sbpl_profile(&local_only).unwrap();
+        assert!(!local_profile.contains("remote udp"));
+        assert!(!local_profile.contains("mDNSResponder"));
+
+        // SBPL 只接受 localhost 或通配主机，禁止把其他地址扩大为通配授权。
+        for host in ["api.openai.com", "127.0.0.1", "::1"] {
+            let mut unsupported = spec.clone();
+            unsupported.net[0].host = host.into();
+            assert!(generate_macos_sbpl_profile(&unsupported).is_err());
+        }
+        assert!(sbpl.contains(r#"(allow file-read-metadata (literal "/var"))"#));
+        assert!(sbpl
+            .contains(r#"(allow network-outbound (literal "/private/var/zpf/run/zpp-1.sock"))"#));
 
         // 未授权 process.spawn 与 net 时，不出现 process-fork / remote tcp
         let empty_spec = SandboxSpec {
@@ -2259,6 +2302,9 @@ mod tests {
             ..Default::default()
         };
         let empty_sbpl = generate_macos_sbpl_profile(&empty_spec).unwrap();
+        // dyld 启动时需要打开根目录本身，绝不能递归授权其下的文件。
+        assert!(empty_sbpl.contains(r#"(allow file-read-data (literal "/"))"#));
+        assert!(!empty_sbpl.contains(r#"(subpath "/")"#));
         assert!(!empty_sbpl.contains("process-fork"));
         assert!(!empty_sbpl.contains("remote tcp"));
 
