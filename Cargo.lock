@@ -4105,6 +4105,7 @@ dependencies = [
  "zpf-log",
  "zpf-pack",
  "zpf-plan",
+ "zpf-sandbox",
  "zpf-source-git",
  "zpf-source-http",
  "zstd",
@@ -4268,6 +4269,7 @@ dependencies = [
  "toml 0.8.23",
  "zpf-abi",
  "zpf-loader-proc",
+ "zpf-sandbox",
  "zpf-sdk",
  "zpf-zpp",
 ]
@@ -4287,6 +4289,7 @@ dependencies = [
  "tracing",
  "zpf-abi",
  "zpf-loader-proc",
+ "zpf-sandbox",
  "zpf-sdk",
  "zpf-zpp",
 ]
@@ -4306,6 +4309,7 @@ dependencies = [
  "tracing",
  "zpf-abi",
  "zpf-kernel",
+ "zpf-sandbox",
  "zpf-sdk",
  "zpf-zpp",
 ]
@@ -4414,7 +4418,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zpf-abi",
- "zpf-loader-proc",
+ "zpf-sandbox",
  "zpf-zpp",
 ]
 

@@ -19,6 +19,7 @@ serde.workspace = true
 toml.workspace = true
 zpf-abi.workspace = true
 zpf-loader-proc.workspace = true
+zpf-sandbox.workspace = true
 zpf-sdk.workspace = true
 zpf-zpp.workspace = true
 

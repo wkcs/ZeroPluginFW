@@ -50,8 +50,8 @@ fn main() -> ExitCode {
 
     // 在创建任何工作线程及 `dlopen` 加载插件动态库之前安装 OS 级沙箱，
     // 确保所有后续线程（宿主 IO 线程、插件工作线程）100% 继承 Landlock 与 Seccomp 约束。
-    if let Some(sb_spec) = &args.sandbox_spec {
-        if let Err(err) = zpf_loader_proc::sandbox::apply_current_process_sandbox(sb_spec) {
+    if let Some(sb_profile) = &args.sandbox_profile {
+        if let Err(err) = zpf_sandbox::apply_to_current_process(sb_profile) {
             eprintln!("启用 zpf-plugin-host OS 级沙箱失败: {err}");
             return ExitCode::from(7);
         }

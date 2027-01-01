@@ -795,6 +795,97 @@ pub enum SpawnStrategy {
     },
 }
 
+fn profile_from_env_policy(
+    env_policy: &EnvPolicy,
+    artifact_path: &Path,
+    host_bin: &Path,
+    plugin_id: &str,
+    mode: zpf_sandbox::SandboxMode,
+    fallback: zpf_sandbox::SandboxFallbackPolicy,
+) -> Result<zpf_sandbox::SandboxProfile, ProcLoadError> {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use zpf_sandbox::{
+        parse_net_endpoint, resolve_spawn_executable, validate_no_control_chars, NetworkPolicy,
+        ProcessPolicy, SandboxProfile,
+    };
+
+    let abs_artifact = std::path::absolute(artifact_path).map_err(|e| {
+        ProcLoadError::new(
+            status::INVALID_ARGUMENT,
+            format!("无法规范化插件产物路径 `{}`: {e}", artifact_path.display()),
+        )
+    })?;
+    let abs_host_bin = std::path::absolute(host_bin).map_err(|e| {
+        ProcLoadError::new(
+            status::INVALID_ARGUMENT,
+            format!("无法规范化宿主程序路径 `{}`: {e}", host_bin.display()),
+        )
+    })?;
+
+    let mut read_paths = Vec::with_capacity(env_policy.fs_read().len());
+    for raw in env_policy.fs_read() {
+        validate_no_control_chars(raw, "fs.read")?;
+        read_paths.push(PathBuf::from(raw));
+    }
+
+    let mut write_paths = Vec::with_capacity(env_policy.fs_write().len() + 1);
+    for raw in env_policy.fs_write() {
+        validate_no_control_chars(raw, "fs.write")?;
+        write_paths.push(PathBuf::from(raw));
+    }
+    if !write_paths.iter().any(|p| p == env_policy.plugin_data()) {
+        write_paths.push(env_policy.plugin_data().to_path_buf());
+    }
+
+    let network = if env_policy.net().is_empty() {
+        NetworkPolicy::None
+    } else {
+        let mut rules = Vec::with_capacity(env_policy.net().len());
+        for raw in env_policy.net() {
+            rules.push(parse_net_endpoint(raw)?);
+        }
+        NetworkPolicy::AllowEndpoints(rules)
+    };
+
+    let mut allow_any = false;
+    let mut spawn_set = BTreeSet::new();
+    let path_env = std::env::var_os("PATH");
+    for raw in env_policy.process_spawn() {
+        validate_no_control_chars(raw, "process.spawn")?;
+        if raw == "*" {
+            allow_any = true;
+            continue;
+        }
+        for resolved in resolve_spawn_executable(raw, path_env.as_deref()) {
+            spawn_set.insert(resolved);
+        }
+    }
+    let process_policy = if allow_any {
+        ProcessPolicy::AllowAll
+    } else if spawn_set.is_empty() {
+        ProcessPolicy::Deny
+    } else {
+        ProcessPolicy::AllowList(spawn_set.into_iter().collect())
+    };
+
+    let profile = SandboxProfile::builder()
+        .exec_path(abs_artifact)
+        .exec_path(abs_host_bin)
+        .read_paths(read_paths)
+        .write_paths(write_paths)
+        .network(network)
+        .process_policy(process_policy)
+        .env_whitelist(env_policy.allowed_env_keys().iter().cloned())
+        .working_dir(env_policy.plugin_data())
+        .mode(mode)
+        .fallback(fallback)
+        .sandbox_id(plugin_id)
+        .build();
+    profile.validate()?;
+    Ok(profile)
+}
+
 pub struct ProcAdapter {
     host: HostSlot,
     conn: Connection,
@@ -821,21 +912,24 @@ impl ProcAdapter {
             ProcLoadError::new(status::INVALID_ARGUMENT, format!("ZPF_ZPP_CODEC 无效: {e}"))
         })?;
         let (plugin_id, worker_threads) = host.plugin_identity_and_threads();
-        let sandbox_spec = crate::sandbox::SandboxSpec::from_env_policy(
+        let sandbox_profile = profile_from_env_policy(
             &env_policy,
             library_path,
-            Some(&host_bin),
-            None,
-        )?;
-        let decision = crate::sandbox::evaluate_sandbox_plan(
-            crate::sandbox::probe_host_sandbox(),
-            &sandbox_spec,
+            &host_bin,
+            &plugin_id,
             options.sandbox,
             loader_cfg.sandbox_fallback,
-            &plugin_id,
         )?;
-        if let Some(audit_msg) = &decision.fallback_audit {
-            host.log(3, &format!("[audit:dangerous-option] {audit_msg}"));
+        let decision =
+            zpf_sandbox::evaluate_plan(zpf_sandbox::supports(), &sandbox_profile, &plugin_id)?;
+        if let Some(audit) = &decision.fallback_audit {
+            host.log(
+                3,
+                &format!(
+                    "[audit:dangerous-option] {}",
+                    audit.format_message("proc", &plugin_id)
+                ),
+            );
         }
         let spec = plugin_host_command_spec(
             &host_bin,
@@ -844,7 +938,7 @@ impl ProcAdapter {
             worker_threads,
             &options,
             wire_codec,
-            decision.apply_os_sandbox.then_some(&sandbox_spec),
+            decision.apply_os_sandbox.then_some(&sandbox_profile),
         )?;
         Self::open_custom(
             env_policy,

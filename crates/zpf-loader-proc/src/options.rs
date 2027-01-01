@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
 use zpf_abi::status;
+use zpf_sandbox::{SandboxError, SandboxFallbackPolicy, SandboxMode};
 use zpf_zpp::{DEFAULT_MAX_FRAME_SIZE, MAX_ALLOWED_FRAME_SIZE, MIN_MAX_FRAME_SIZE};
 
 /// 加载期错误（状态码 + 中文诊断消息）。
@@ -31,6 +32,22 @@ impl fmt::Display for ProcLoadError {
     }
 }
 
+impl From<SandboxError> for ProcLoadError {
+    fn from(err: SandboxError) -> Self {
+        let code = match &err {
+            SandboxError::InvalidProfile(_) => status::INVALID_ARGUMENT,
+            SandboxError::PolicyRejected { .. } | SandboxError::UnsupportedNetworkTarget(_) => {
+                status::PERMISSION_DENIED
+            }
+            SandboxError::Unavailable(_) => status::UNAVAILABLE,
+            SandboxError::Serialization(_)
+            | SandboxError::Platform(_)
+            | SandboxError::SpawnFailed { .. } => status::INTERNAL,
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
 /// ZPP 传输通道类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,8 +67,6 @@ impl ProcTransport {
         }
     }
 }
-
-use crate::sandbox::{SandboxFallbackPolicy, SandboxMode};
 
 /// `zpf.loader.proc` 加载器插件自身的全局配置（来自 `init` 的 `config`）。
 #[derive(Debug, Clone, Default, Deserialize)]

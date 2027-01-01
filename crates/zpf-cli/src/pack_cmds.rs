@@ -1166,8 +1166,7 @@ fn inspect_runtime_trust_context(cand: &PackageCandidate) -> RuntimeTrustContext
         .and_then(|m| m.permissions.get("net"))
         .and_then(toml::Value::as_array)
         .is_some_and(|arr| !arr.is_empty());
-    let proc_all_grants_enforced =
-        zpf_loader_proc::sandbox::probe_host_sandbox().all_grants_enforced(has_non_empty_net);
+    let proc_all_grants_enforced = zpf_sandbox::supports().all_grants_enforced(has_non_empty_net);
     RuntimeTrustContext {
         js_is_deno_only,
         proc_all_grants_enforced,

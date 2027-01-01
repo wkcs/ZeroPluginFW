@@ -50,7 +50,7 @@ struct RawArgs {
 
     /// 可选的 OS 级沙箱策略 JSON（由 `zpf.loader.proc` 生成并传入）。
     #[arg(long)]
-    sandbox_spec: Option<String>,
+    sandbox_profile: Option<String>,
 }
 
 /// 校验通过后的宿主启动参数。
@@ -63,7 +63,7 @@ pub struct HostArgs {
     pub plugin_id: String,
     pub worker_threads: u32,
     pub max_frame_size: u32,
-    pub sandbox_spec: Option<zpf_loader_proc::sandbox::SandboxSpec>,
+    pub sandbox_profile: Option<zpf_sandbox::SandboxProfile>,
 }
 
 impl HostArgs {
@@ -98,8 +98,11 @@ impl HostArgs {
                 }
             }
         }
-        let sandbox_spec = match raw.sandbox_spec {
-            Some(s) => Some(zpf_loader_proc::sandbox::SandboxSpec::from_json_arg(&s)?),
+        let sandbox_profile = match raw.sandbox_profile {
+            Some(s) => Some(
+                zpf_sandbox::SandboxProfile::from_json(&s)
+                    .map_err(|e| format!("解析 --sandbox-profile 失败: {e}"))?,
+            ),
             None => None,
         };
 
@@ -111,7 +114,7 @@ impl HostArgs {
             plugin_id: raw.plugin_id,
             worker_threads: raw.worker_threads,
             max_frame_size: raw.max_frame_size,
-            sandbox_spec,
+            sandbox_profile,
         })
     }
 }
@@ -156,5 +159,42 @@ mod tests {
         assert_eq!(args.transport, TransportKind::Stdio);
         assert_eq!(args.codec, ZppCodec::Json);
         assert_eq!(args.worker_threads, 2);
+    }
+
+    #[test]
+    fn parses_sandbox_profile_json_and_rejects_invalid_json() {
+        let profile = zpf_sandbox::SandboxProfile::builder()
+            .read_path("/workspace/ro")
+            .write_path("/workspace/rw")
+            .build();
+        let json = profile.to_json().unwrap();
+        let raw = RawArgs::try_parse_from([
+            "zpf-plugin-host",
+            "--library",
+            "/tmp/liba.so",
+            "--transport",
+            "stdio",
+            "--plugin-id",
+            "test.a@1.0.0#7q3kx2ab",
+            "--sandbox-profile",
+            &json,
+        ])
+        .unwrap();
+        let args = HostArgs::from_raw(raw).unwrap();
+        assert_eq!(args.sandbox_profile, Some(profile));
+
+        let bad_raw = RawArgs::try_parse_from([
+            "zpf-plugin-host",
+            "--library",
+            "/tmp/liba.so",
+            "--transport",
+            "stdio",
+            "--plugin-id",
+            "test.a@1.0.0#7q3kx2ab",
+            "--sandbox-profile",
+            "{not-valid-json",
+        ])
+        .unwrap();
+        assert!(HostArgs::from_raw(bad_raw).is_err());
     }
 }

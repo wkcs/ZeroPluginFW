@@ -9,17 +9,16 @@ pub mod host_bridge;
 pub mod load;
 pub mod options;
 pub mod process;
-pub mod sandbox;
 
 use std::ffi::c_void;
 
 use zpf_abi::{ZInstance, ZLoaderVTable};
+use zpf_sandbox::{supports, SandboxFallbackPolicy};
 use zpf_sdk::prelude::*;
 
 use crate::adapter::ProcAdapter;
 use crate::load::{LoaderState, LOADER_VTABLE};
 use crate::options::LoaderConfig;
-use crate::sandbox::{probe_host_sandbox, SandboxFallbackPolicy};
 
 /// `zpf.loader.proc` 插件实例。
 pub struct ProcLoader;
@@ -29,7 +28,7 @@ pub struct ProcLoader;
 impl Plugin for ProcLoader {
     async fn init(ctx: &HostContext) -> Result<Self> {
         let cfg = LoaderConfig::parse(ctx.config()).map_err(Error::invalid_argument)?;
-        let caps = probe_host_sandbox();
+        let caps = supports();
         if !caps.fs_enforced || !caps.process_spawn_enforced {
             if cfg.sandbox_fallback == SandboxFallbackPolicy::Deny {
                 return Err(Error::new(

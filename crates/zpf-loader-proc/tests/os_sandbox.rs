@@ -151,7 +151,7 @@ catalogs = ["dir:./plugins"]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn os_sandbox_enforces_seccomp_and_landlock_or_audits_degraded_lsm() {
-    let caps = zpf_loader_proc::sandbox::probe_host_sandbox();
+    let caps = zpf_sandbox::supports();
 
     // 若当前容器内核未挂载 Landlock LSM（fs_enforced == false），验证 sandbox = "strict" 严格拒绝启动（绝不“看似强制、实际放行”）
     if !caps.fs_enforced {
@@ -380,7 +380,7 @@ async fn os_sandbox_enforces_seccomp_and_landlock_or_audits_degraded_lsm() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn os_sandbox_allows_whitelisted_process_spawn_and_enforces_path_rules_when_supported() {
-    let caps = zpf_loader_proc::sandbox::probe_host_sandbox();
+    let caps = zpf_sandbox::supports();
     let tmp = tempfile::Builder::new().prefix("zsbx2").tempdir().unwrap();
     // macOS SBPL 的本机地址只接受 localhost，Linux 仍使用原数字地址。
     #[cfg(target_os = "macos")]
@@ -491,7 +491,7 @@ async fn os_sandbox_allows_whitelisted_process_spawn_and_enforces_path_rules_whe
 #[cfg(target_os = "windows")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn windows_os_sandbox_enforces_appcontainer_fs_net_and_job_object_spawn() {
-    let caps = zpf_loader_proc::sandbox::probe_host_sandbox();
+    let caps = zpf_sandbox::supports();
 
     // 1. 非空 net 在 sandbox = "strict" 下必须拒绝启动（ADR-007：Windows 不能按端口隔离）
     let strict_tmp = tempfile::Builder::new()

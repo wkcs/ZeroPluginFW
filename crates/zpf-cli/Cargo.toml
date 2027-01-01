@@ -38,6 +38,7 @@ zpf-loader-proc.workspace = true
 zpf-loader-wasm.workspace = true
 zpf-pack.workspace = true
 zpf-plan.workspace = true
+zpf-sandbox.workspace = true
 zpf-source-git.workspace = true
 zpf-source-http.workspace = true
 zpf-config = { path = "../../plugins/zpf.config" }

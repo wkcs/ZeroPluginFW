@@ -194,15 +194,16 @@ pub(crate) fn resolve_extra_modules_with_env(
                 format!("extra_modules 模块 `{specifier}` 的入口文件路径不能为空"),
             ));
         }
-        let canon = strip_windows_verbatim_prefix(&std::fs::canonicalize(&raw_path).map_err(|e| {
-            ProcLoadError::new(
-                status::INVALID_ARGUMENT,
-                format!(
-                    "extra_modules 模块 `{specifier}` 入口文件 `{}` 不存在或无法规范化: {e}",
-                    raw_path.display()
-                ),
-            )
-        })?);
+        let canon =
+            strip_windows_verbatim_prefix(&std::fs::canonicalize(&raw_path).map_err(|e| {
+                ProcLoadError::new(
+                    status::INVALID_ARGUMENT,
+                    format!(
+                        "extra_modules 模块 `{specifier}` 入口文件 `{}` 不存在或无法规范化: {e}",
+                        raw_path.display()
+                    ),
+                )
+            })?);
         if !canon.is_file() {
             return Err(ProcLoadError::new(
                 status::INVALID_ARGUMENT,
@@ -440,7 +441,7 @@ impl JsRuntimeOptions {
     pub fn to_proc_options(&self) -> ProcOptions {
         ProcOptions {
             transport: self.transport,
-            sandbox: zpf_loader_proc::sandbox::SandboxMode::Auto,
+            sandbox: zpf_sandbox::SandboxMode::Auto,
             host_bin: None,
             ping_interval: self.ping_interval,
             ping_timeout: self.ping_timeout,
@@ -588,9 +589,7 @@ mod tests {
         );
         // 含中文一级目录（盘符后紧跟多字节 UTF-8 字符）绝不得在字节下标 4 处触发 panic
         assert_eq!(
-            strip_windows_verbatim_prefix(std::path::Path::new(
-                r"\\?\D:\工作\ZeroFlow\index.mjs"
-            )),
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\D:\工作\ZeroFlow\index.mjs")),
             PathBuf::from(r"D:\工作\ZeroFlow\index.mjs")
         );
         assert_eq!(
@@ -598,9 +597,7 @@ mod tests {
             PathBuf::from(r"C:\中.mjs")
         );
         assert_eq!(
-            strip_windows_verbatim_prefix(std::path::Path::new(
-                r"\\?\unc\服务器\共享\插件.mjs"
-            )),
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\unc\服务器\共享\插件.mjs")),
             PathBuf::from(r"\\服务器\共享\插件.mjs")
         );
         assert_eq!(

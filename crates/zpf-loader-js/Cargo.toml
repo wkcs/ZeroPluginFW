@@ -23,6 +23,7 @@ toml.workspace = true
 tracing.workspace = true
 zpf-abi.workspace = true
 zpf-loader-proc.workspace = true
+zpf-sandbox.workspace = true
 zpf-sdk.workspace = true
 zpf-zpp.workspace = true
 
