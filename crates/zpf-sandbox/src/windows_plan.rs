@@ -181,12 +181,13 @@ pub fn generate_windows_sandbox_plan(
 
     let job_active_process_limit = match &profile.process_policy {
         ProcessPolicy::Deny => Some(1),
+        ProcessPolicy::AllowList(bins) if bins.is_empty() => Some(1),
         ProcessPolicy::AllowList(_) | ProcessPolicy::AllowAll => profile.limits.max_processes,
     };
     let job_memory_limit = profile
         .limits
         .max_memory_bytes
-        .and_then(|b| usize::try_from(b).ok());
+        .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
     let job_cpu_time_limit_100ns = profile
         .limits
         .max_cpu_time
@@ -346,6 +347,21 @@ mod tests {
             .unwrap()
             .contains("windows-sandbox-net-coarse-allow"));
         assert_eq!(plan2.job_active_process_limit, Some(4));
+
+        // 空 AllowList 同步收紧为 Some(1)，且超大内存上限绝不静默丢弃为 None
+        let empty_allowlist_and_max_mem = SandboxProfile::builder()
+            .process_policy(ProcessPolicy::AllowList(vec![]))
+            .limits(ResourceLimits {
+                max_processes: Some(8),
+                max_memory_bytes: Some(u64::MAX),
+                ..Default::default()
+            })
+            .build();
+        let clamped_plan =
+            generate_windows_sandbox_plan("demo.clamped", &prog, &empty_allowlist_and_max_mem)
+                .unwrap();
+        assert_eq!(clamped_plan.job_active_process_limit, Some(1));
+        assert_eq!(clamped_plan.job_memory_limit, Some(usize::MAX));
 
         // 含 NUL 控制字符的 profile 路径与 program_paths 均被拒绝
         let bad = SandboxProfile::builder()

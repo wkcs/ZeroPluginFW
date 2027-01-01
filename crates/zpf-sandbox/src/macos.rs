@@ -53,9 +53,9 @@ impl MacOsSandboxDriver for DefaultMacOsSandboxDriver {
 }
 
 fn sbpl_escape_str(raw: &str) -> Result<String, SandboxError> {
-    if raw.chars().any(|c| c.is_control()) {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
         return Err(SandboxError::InvalidProfile(
-            "SBPL 策略路径或主机名不能包含控制字符".to_string(),
+            "SBPL 策略路径或主机名不能为空或包含控制字符".to_string(),
         ));
     }
     let mut out = String::with_capacity(raw.len() + 2);
@@ -248,6 +248,81 @@ pub fn generate_macos_sbpl_profile(
     Ok(lines.join("\n"))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) async fn spawn_macos(
+    command: &crate::command::SandboxCommand,
+    primary_program: &Path,
+    program_paths: &[PathBuf],
+    profile: &SandboxProfile,
+    apply_os_sandbox: bool,
+    audit_warning: Option<String>,
+) -> Result<crate::child::SandboxedChild, SandboxError> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    use crate::child::SandboxedChild;
+    use crate::command::unix_rlimit::PreparedRlimits;
+    use crate::command::{resolve_effective_env, StdioMode};
+
+    let to_stdio = |mode: StdioMode| match mode {
+        StdioMode::Piped => Stdio::piped(),
+        StdioMode::Null => Stdio::null(),
+        StdioMode::Inherit => Stdio::inherit(),
+    };
+
+    let (exec_program, exec_args) = if apply_os_sandbox {
+        DefaultMacOsSandboxDriver.build_wrapped_args(
+            profile,
+            primary_program,
+            program_paths,
+            &command.args,
+        )?
+    } else {
+        (primary_program.to_path_buf(), command.args.clone())
+    };
+
+    let envs = resolve_effective_env(profile, command, |k| std::env::var_os(k))?;
+    let rlimits = PreparedRlimits::from_limits(&profile.limits);
+    let use_pgid = profile.limits.kill_on_drop;
+
+    let mut cmd = Command::new(&exec_program);
+    cmd.args(&exec_args)
+        .env_clear()
+        .envs(envs)
+        .stdin(to_stdio(command.stdin))
+        .stdout(to_stdio(command.stdout))
+        .stderr(to_stdio(command.stderr))
+        .kill_on_drop(profile.limits.kill_on_drop);
+    if let Some(wd) = &profile.working_dir {
+        cmd.current_dir(wd);
+    }
+
+    // SAFETY: 闭包内部仅调用预计算的零堆分配 `setpgid` 与 `setrlimit`。
+    unsafe {
+        cmd.pre_exec(move || {
+            if use_pgid && libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            rlimits
+                .apply_no_alloc()
+                .map_err(std::io::Error::from_raw_os_error)?;
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn().map_err(|source| SandboxError::SpawnFailed {
+        program: exec_program,
+        source,
+    })?;
+    Ok(SandboxedChild::from_tokio(
+        child,
+        use_pgid,
+        profile.limits.kill_on_drop,
+        apply_os_sandbox,
+        audit_warning,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +484,16 @@ mod tests {
         let clean = SandboxProfile::default();
         assert!(matches!(
             generate_macos_sbpl_profile(&clean, &[PathBuf::from("/tmp/bad\npath")]),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+
+        // 空字符串与空程序路径应被拒绝，避免生成 `(literal "")` 无效规则
+        assert!(matches!(
+            sbpl_escape_str(""),
+            Err(SandboxError::InvalidProfile(_))
+        ));
+        assert!(matches!(
+            generate_macos_sbpl_profile(&clean, &[PathBuf::from("")]),
             Err(SandboxError::InvalidProfile(_))
         ));
     }

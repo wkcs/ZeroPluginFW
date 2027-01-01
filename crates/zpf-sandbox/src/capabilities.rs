@@ -203,23 +203,87 @@ pub fn supports() -> &'static SandboxCapabilities {
 }
 
 /// 无缓存地探测当前宿主平台的 OS 沙箱能力。
-///
-/// 注意：Task 4 会在此函数中接入真实平台探针（Linux Landlock/Seccomp、macOS `sandbox-exec`、Windows AppContainer/Job）。
 pub fn probe_uncached() -> SandboxCapabilities {
-    SandboxCapabilities {
-        platform: std::env::consts::OS,
-        fs_enforced: false,
-        process_spawn_enforced: false,
-        net_none_enforced: false,
-        net_loopback_enforced: false,
-        net_port_enforced: false,
-        proxy_uds_enforced: false,
-        resource_limits_enforced: cfg!(unix),
-        landlock_abi: 0,
-        seccomp_available: false,
-        macos_sandbox_exec: None,
-        windows_job_available: false,
-        windows_appcontainer_available: false,
+    #[cfg(target_os = "linux")]
+    {
+        let landlock_abi = crate::linux::probe_landlock_abi();
+        let seccomp_available = crate::linux::probe_seccomp_available();
+        SandboxCapabilities {
+            platform: "linux",
+            fs_enforced: landlock_abi >= 1,
+            process_spawn_enforced: seccomp_available,
+            net_none_enforced: seccomp_available || landlock_abi >= 4,
+            // Landlock ABI v4+ 仅按 TCP 端口过滤，不能按目标 IP 区分回环与公网
+            net_loopback_enforced: false,
+            net_port_enforced: landlock_abi >= 4,
+            // UDS 代理模式：Seccomp 禁 AF_INET/AF_INET6 + 放行 AF_UNIX + Landlock 限定 UDS 路径
+            proxy_uds_enforced: seccomp_available && landlock_abi >= 1,
+            resource_limits_enforced: true,
+            landlock_abi,
+            seccomp_available,
+            macos_sandbox_exec: None,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::macos::{DefaultMacOsSandboxDriver, MacOsSandboxDriver};
+        let bin = DefaultMacOsSandboxDriver.binary_path();
+        let ok = bin.is_some();
+        SandboxCapabilities {
+            platform: "macos",
+            fs_enforced: ok,
+            process_spawn_enforced: ok,
+            net_none_enforced: ok,
+            net_loopback_enforced: ok,
+            net_port_enforced: ok,
+            proxy_uds_enforced: ok,
+            resource_limits_enforced: true,
+            landlock_abi: 0,
+            seccomp_available: false,
+            macos_sandbox_exec: bin,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (job_ok, appcontainer_ok) = crate::windows::probe_windows_sandbox();
+        SandboxCapabilities {
+            platform: "windows",
+            fs_enforced: appcontainer_ok,
+            process_spawn_enforced: job_ok,
+            net_none_enforced: appcontainer_ok,
+            net_loopback_enforced: false,
+            // ADR-007：Windows 网络只能整体允许或禁止，不能按主机/端口细粒度限制
+            net_port_enforced: false,
+            proxy_uds_enforced: false,
+            resource_limits_enforced: job_ok,
+            landlock_abi: 0,
+            seccomp_available: false,
+            macos_sandbox_exec: None,
+            windows_job_available: job_ok,
+            windows_appcontainer_available: appcontainer_ok,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        SandboxCapabilities {
+            platform: std::env::consts::OS,
+            fs_enforced: false,
+            process_spawn_enforced: false,
+            net_none_enforced: false,
+            net_loopback_enforced: false,
+            net_port_enforced: false,
+            proxy_uds_enforced: false,
+            resource_limits_enforced: cfg!(unix),
+            landlock_abi: 0,
+            seccomp_available: false,
+            macos_sandbox_exec: None,
+            windows_job_available: false,
+            windows_appcontainer_available: false,
+        }
     }
 }
 
@@ -489,5 +553,49 @@ mod tests {
             }
             other => panic!("预期 PolicyRejected，实际: {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_linux_sandbox_probe_is_consistent() {
+        let caps = supports();
+        assert_eq!(caps.platform, "linux");
+        assert!(caps.seccomp_available, "Linux 内核应支持 seccomp");
+        assert!(caps.process_spawn_enforced);
+        assert!(caps.net_none_enforced);
+        assert!(!caps.net_loopback_enforced);
+        assert_eq!(caps.fs_enforced, caps.landlock_abi >= 1);
+        assert_eq!(caps.net_port_enforced, caps.landlock_abi >= 4);
+        assert_eq!(
+            caps.proxy_uds_enforced,
+            caps.seccomp_available && caps.landlock_abi >= 1
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_macos_sandbox_probe_is_consistent() {
+        let caps = supports();
+        assert_eq!(caps.platform, "macos");
+        let ok = caps.macos_sandbox_exec.is_some();
+        assert_eq!(caps.fs_enforced, ok);
+        assert_eq!(caps.process_spawn_enforced, ok);
+        assert_eq!(caps.net_none_enforced, ok);
+        assert_eq!(caps.net_loopback_enforced, ok);
+        assert_eq!(caps.net_port_enforced, ok);
+        assert_eq!(caps.proxy_uds_enforced, ok);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn host_windows_sandbox_probe_is_consistent() {
+        let caps = supports();
+        assert_eq!(caps.platform, "windows");
+        assert!(caps.windows_job_available, "Windows 宿主应支持 Job Object");
+        assert!(caps.process_spawn_enforced);
+        assert!(!caps.net_port_enforced);
+        assert!(!caps.net_loopback_enforced);
+        assert_eq!(caps.fs_enforced, caps.windows_appcontainer_available);
+        assert_eq!(caps.net_none_enforced, caps.windows_appcontainer_available);
     }
 }

@@ -302,6 +302,134 @@ pub fn resolve_program_paths(
     Ok((primary, all))
 }
 
+#[cfg(unix)]
+pub(crate) mod unix_rlimit {
+    use crate::profile::ResourceLimits;
+
+    #[cfg(target_env = "gnu")]
+    type RlimitResource = libc::__rlimit_resource_t;
+    #[cfg(not(target_env = "gnu"))]
+    type RlimitResource = libc::c_int;
+
+    /// 在 `fork()` 之前预先计算好的 `rlimit` 列表（`pre_exec` 中零堆分配应用）。
+    #[derive(Debug, Default, Clone)]
+    pub(crate) struct PreparedRlimits {
+        entries: Vec<(RlimitResource, libc::rlimit)>,
+    }
+
+    fn clamp_rlimit(res: RlimitResource, requested: u64) -> Option<(RlimitResource, libc::rlimit)> {
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `cur` 为有效的对齐内存结构体指针，按 POSIX `getrlimit` 约定填充。
+        if unsafe { libc::getrlimit(res, &mut cur) } != 0 {
+            return None;
+        }
+        let req = libc::rlim_t::try_from(requested).unwrap_or(libc::RLIM_INFINITY);
+        let clamped_max = cur.rlim_max.min(req);
+        let clamped_cur = cur.rlim_cur.min(clamped_max);
+        Some((
+            res,
+            libc::rlimit {
+                rlim_cur: clamped_cur,
+                rlim_max: clamped_max,
+            },
+        ))
+    }
+
+    impl PreparedRlimits {
+        pub(crate) fn from_limits(limits: &ResourceLimits) -> Self {
+            let mut entries = Vec::new();
+            if let Some(cpu) = limits.max_cpu_time {
+                let secs = cpu.as_secs().max(1);
+                if let Some(e) = clamp_rlimit(libc::RLIMIT_CPU, secs) {
+                    entries.push(e);
+                }
+            }
+            if let Some(nofile) = limits.max_open_files {
+                if let Some(e) = clamp_rlimit(libc::RLIMIT_NOFILE, nofile.max(16)) {
+                    entries.push(e);
+                }
+            }
+            if let Some(fsize) = limits.max_file_size_bytes {
+                if let Some(e) = clamp_rlimit(libc::RLIMIT_FSIZE, fsize) {
+                    entries.push(e);
+                }
+            }
+            if let Some(mem) = limits.max_memory_bytes {
+                // Linux 使用 RLIMIT_AS；macOS 因 dyld shared cache 虚拟地址映射使用 RLIMIT_DATA
+                #[cfg(target_os = "macos")]
+                let mem_res = libc::RLIMIT_DATA;
+                #[cfg(not(target_os = "macos"))]
+                let mem_res = libc::RLIMIT_AS;
+                if let Some(e) = clamp_rlimit(mem_res, mem) {
+                    entries.push(e);
+                }
+            }
+            Self { entries }
+        }
+
+        /// 在 `pre_exec` 或当前进程中零堆分配施加所有预计算资源限制。
+        pub(crate) fn apply_no_alloc(&self) -> Result<(), i32> {
+            for &(res, lim) in &self.entries {
+                // SAFETY: `lim` 已经过 `clamp_rlimit` 钳位且指向栈上有效 `libc::rlimit`。
+                if unsafe { libc::setrlimit(res, &lim) } != 0 {
+                    return Err(std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EPERM));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::Duration;
+
+        use super::*;
+
+        #[test]
+        fn prepared_rlimits_clamps_to_current_limits_without_raising_hard_cap() {
+            let empty = PreparedRlimits::from_limits(&ResourceLimits::default());
+            assert!(empty.entries.is_empty());
+
+            let limits = ResourceLimits {
+                max_cpu_time: Some(Duration::from_millis(50)), // 不足 1 秒时向上钳位到 1 秒
+                max_open_files: Some(4),                       // 小于 16 时保护性钳位到 16
+                max_file_size_bytes: Some(1024 * 1024),
+                max_memory_bytes: Some(64 * 1024 * 1024),
+                ..Default::default()
+            };
+            let prepared = PreparedRlimits::from_limits(&limits);
+            assert_eq!(prepared.entries.len(), 4);
+            for &(res, lim) in &prepared.entries {
+                assert!(lim.rlim_cur <= lim.rlim_max);
+                let mut cur = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                assert_eq!(unsafe { libc::getrlimit(res, &mut cur) }, 0);
+                assert!(lim.rlim_max <= cur.rlim_max);
+                assert!(lim.rlim_cur <= cur.rlim_cur);
+            }
+            let cpu_entry = prepared
+                .entries
+                .iter()
+                .find(|(res, _)| *res == libc::RLIMIT_CPU)
+                .unwrap();
+            assert!(cpu_entry.1.rlim_max <= 1);
+            let nofile_entry = prepared
+                .entries
+                .iter()
+                .find(|(res, _)| *res == libc::RLIMIT_NOFILE)
+                .unwrap();
+            assert!(nofile_entry.1.rlim_max <= 16);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
