@@ -8,11 +8,12 @@
 
 1. **微内核侧（`crates/zpf-contract-kernel`、`crates/zpf-kernel`）**：
    - `zpf:kernel@1.0.0` 的 `@open` 变体 `audit-event` 新增 `loopback-capture(string)`；
-   - `KernelPermissions` 新增 `loopback_capture: bool`（默认 `false`），按 `declared ∩ granted` 计算，支持三种 TOML 写法：`loopback = ["capture"]`、`[permissions.loopback] capture = true`、`"loopback.capture" = true`；
+   - `KernelPermissions` 新增 `loopback_capture: bool`（默认 `false`），按 `declared ∩ granted` 计算，清单侧（`[permissions]`）与应用配置侧（`[grants."<plugin>"]`）对称支持三种 TOML 写法：`loopback = ["capture"]`、`[permissions.loopback] capture = true`（及 `[grants."<plugin>".loopback] capture = true`）、`"loopback.capture" = true`；
+   - `KernelPermissions::full_host()` 必须保持 `loopback_capture: false`（与 `crates/zpf-kernel/src/grants.rs:198` 既有契约注释一致，守住默认拒绝边界）；
    - 路由 ACL（`acl::check_target_invocation`）对目标 `zpf.loopback/redirect` 强制校验 `caller_perms.loopback_capture == true`，缺失即拒并写 `AuditEvent::AclDenied`；
    - 运行期授权调整（`acl::check_update_grants_with_context`）禁止调整 `loopback` 与 `loopback.*`；
    - `SecurityPolicy` 新增 `allow_loopback_capture: bool`（`strict` 默认 `false`、`permissive`/`dev` 默认 `true`，Policy Ceiling 单向 `&&` 收紧）；
-   - `AppProfile::validate` 在 `app.mode = "production"` 下检测到 `[grants]` 含 `loopback.capture` 且 `[kernel] allow_production_loopback` 为 `false` 时直接校验失败；
+   - `AppProfile::validate` 在 `app.mode = "production"` 下检测到 `[grants]` 含 `loopback.capture`（覆盖上述全部三种 TOML 写法）且 `[kernel] allow_production_loopback` 为 `false` 时直接校验失败；
    - `zpf_kernel::loopback` 提供异步审批 trait `LoopbackApprover`、请求/裁决结构与内核控制器 `LoopbackController`，经 `HostCtx` 向受信任的 `zpf.loopback` 服务暴露受限门禁与审计入口。
 2. **宿主侧官方插件（`plugins/zpf.loopback`）**：
    - 提供唯一 WIT 接口 `zpf.loopback/redirect@1.0.0`；
@@ -64,22 +65,23 @@ interface redirect {
 ## 4. HTTP/1.1 安全边界
 
 - **绑定白名单**：仅精确匹配 `"127.0.0.1"` 或 `"::1"`，端口固定为 `0`；绑定后再次断言 `local_addr.ip() == bind_ip && local_addr.ip().is_loopback() && local_addr.port() != 0`；
-- **路径校验**：非空、以 `/` 开头、长度 ≤ 256、不含 `?` / `#` / `..` / `\` / 空白 / 控制字符；
+- **路径校验**：非空、以 `/` 开头、长度 ≤ 256、不含 `?` / `#` / `..` / `\` / 空白 / 控制字符；入站请求的 request-target 路径部分须与 `req.path` 精确匹配；
 - **超时与并发上限**：`0 < timeout-ms <= min(cfg.max_timeout_ms, 600_000)`；同时活跃监听数默认上限 `8`；
-- **严格一次性**：`listener.accept()` 返回首个连接后立刻 `drop(listener)` 释放端口；同一 `capture` 句柄第二次 `wait()` 返回错误；
-- **防 DNS Rebinding 与防 DoS**：核验 `peer_addr.ip().is_loopback()`、单 `Host` 头精确匹配 `127.0.0.1[:<port>]` 或 `[::1][:<port>]`、仅允许 `GET`、请求头上限 `16 KiB`、单连接读超时 `5 s`；
-- **响应安全头**：固定下发 `Cache-Control: no-store`、`Pragma: no-cache`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`、`Connection: close`。
+- **严格一次性与非法首连即终止**：`listener.accept()` 返回首个连接后立刻 `drop(listener)` 释放端口；同一 `capture` 句柄第二次 `wait()` 返回错误。首个 TCP 连接若为非法请求（如非 `GET`、路径不匹配、Host 不匹配、超时或超长），立即返回对应 HTTP 4xx、写入 `action=rejected` 并终止本次捕获会话（不重试等待后续连接）；
+- **防 DNS Rebinding 与防 DoS**：核验 `peer_addr.ip().is_loopback()`；单 `Host` 头须精确匹配已绑定回环地址与端口（绑定 `127.0.0.1` 时仅接受 `Host: 127.0.0.1:<bound_port>`，绑定 `::1` 时仅接受 `Host: [::1]:<bound_port>`，不允许省略端口，亦不允许跨地址族匹配）；仅允许 `GET`、请求头上限 `16 KiB`、单连接读超时 `5 s`；
+- **查询串解码与载荷上限**：`query` 按 `application/x-www-form-urlencoded`（`%XX` 与 `+`）解码，保留重复键与无值键（值置为空串）；限制查询参数条数上限（默认 `64` 条）与 `success-html` 长度上限（默认 `64 KiB`）；
+- **响应安全头**：固定下发 `Content-Type: text/html; charset=utf-8`、`Cache-Control: no-store`、`Pragma: no-cache`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`、`Connection: close`。
 
 ## 5. 审计事件格式与脱敏不变量
 
-全部事件经 `AuditEvent::LoopbackCapture(String)` 写入 `zpf.kernel/lifecycle.audit` 流：
+全部事件经 `AuditEvent::LoopbackCapture(String)` 写入 `zpf.kernel/lifecycle.audit` 流，全生命周期均须携带 `mode=<mode>`：
 - `action=approved caller=<plugin> mode=<mode> bind=<ip> path=<path> timeout_ms=<ms>`
 - `action=denied caller=<plugin> mode=<mode> bind=<ip> path=<path> reason=<reason>`
-- `action=opened caller=<plugin> bind=<ip> port=<port> path=<path> timeout_ms=<ms>`（同步在监听启动前发出，确保早于任何终态事件，同时打 `tracing::warn!`）
-- `action=rejected caller=<plugin> bind=<ip> [port=<port>] path=<path> reason=<reason>`
-- `action=captured caller=<plugin> bind=<ip> port=<port> path=<path> query_count=<n> query_keys=<k1,k2>`（严禁包含任何参数值）
-- `action=timeout caller=<plugin> bind=<ip> port=<port> path=<path> [timeout_ms=<ms>|reason=...]`
-- `action=closed caller=<plugin> bind=<ip> port=<port> path=<path> reason=released_or_stopped`
+- `action=opened caller=<plugin> mode=<mode> bind=<ip> port=<port> path=<path> timeout_ms=<ms>`（同步在监听启动前发出，确保早于任何终态事件，同时打 `tracing::warn!`）
+- `action=rejected caller=<plugin> mode=<mode> bind=<ip> [port=<port>] path=<path> reason=<reason>`（仅记录已校验的预期路径 `req.path` 与固定错误分类 `reason`，严禁回显原始请求行、未校验的 request-target 或查询串）
+- `action=captured caller=<plugin> mode=<mode> bind=<ip> port=<port> path=<path> query_count=<n> query_keys=<k1,k2>`（`query_keys` 须对键名做安全字符过滤/转义以防空格、`=`、`,`、CRLF 审计注入，并限制键数量与单键长度上限，严禁包含任何参数值）
+- `action=timeout caller=<plugin> mode=<mode> bind=<ip> port=<port> path=<path> [timeout_ms=<ms>|reason=...]`
+- `action=closed caller=<plugin> mode=<mode> bind=<ip> port=<port> path=<path> reason=released_or_stopped`
 
 ## 6. 安全测试验收矩阵
 
