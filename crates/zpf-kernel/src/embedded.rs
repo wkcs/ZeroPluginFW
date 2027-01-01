@@ -10,11 +10,14 @@ use zpf_abi::StaticPlugin;
 use crate::boot::factory::PluginFactoryBuilder;
 use crate::contract::ContractRegistry;
 use crate::error::{ErrorCode, Result, ZpfError};
-use crate::ext::{ExtRegistry, HookPointSpec};
-use crate::grants::KernelPermissions;
+use crate::ext::{
+    ExtRegistry, HookPointSpec, NativeHookHandler, PayloadValidator, SubscriptionSpec,
+};
+use crate::grants::{compute_kernel_permissions, KernelPermissions};
 use crate::kernel::{Kernel, KernelConfig, PluginSpec, UnloadPolicy};
 use crate::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
-use crate::security::{SecurityPolicy, TrustLevel};
+use crate::scope::ScopeTree;
+use crate::security::{SecurityMode, SecurityPolicy, TrustLevel};
 
 /// 嵌入式内核构建器。
 #[derive(Default)]
@@ -29,7 +32,9 @@ pub struct EmbeddedKernelBuilder {
     contracts: Option<Arc<dyn ContractRegistry>>,
     ext_points: Vec<(String, Option<serde_json::Value>)>,
     hook_points: Vec<HookPointSpec>,
-    core_plugins: Vec<&'static StaticPlugin>,
+    native_subs: Vec<(SubscriptionSpec, NativeHookHandler)>,
+    payload_validator: Option<Arc<dyn PayloadValidator>>,
+    core_plugins: Vec<(&'static StaticPlugin, Option<Bytes>)>,
     loader_plugins: Vec<(&'static StaticPlugin, Option<Bytes>)>,
 }
 
@@ -105,8 +110,31 @@ impl EmbeddedKernelBuilder {
         self
     }
 
+    /// 注册宿主原生异步 Hook 订阅（免经 C ABI 跨运行时序列化，挂载在宿主根作用域）。
+    pub fn subscribe_native(mut self, sub: SubscriptionSpec, handler: NativeHookHandler) -> Self {
+        self.native_subs.push((sub, handler));
+        self
+    }
+
+    /// 注入 Hook 载荷校验器；生效抽样率按最终 `SecurityPolicy.mode` 自动确定
+    /// （`Strict`/`Dev` 为 `1` 全量校验，`Permissive` 为 `16` 抽样校验）。
+    pub fn payload_validator(mut self, validator: Arc<dyn PayloadValidator>) -> Self {
+        self.payload_validator = Some(validator);
+        self
+    }
+
     pub fn static_core_plugin(mut self, plugin: &'static StaticPlugin) -> Self {
-        self.core_plugins.push(plugin);
+        self.core_plugins.push((plugin, None));
+        self
+    }
+
+    /// 注册静态链接的核心必须插件并注入专属初始化配置，自动授予清单声明的内核级权限。
+    pub fn static_core_plugin_with_config(
+        mut self,
+        plugin: &'static StaticPlugin,
+        config: impl Into<Bytes>,
+    ) -> Self {
+        self.core_plugins.push((plugin, Some(config.into())));
         self
     }
 
@@ -142,8 +170,15 @@ impl EmbeddedKernelBuilder {
             protected_names.insert(spec.manifest.plugin.name.clone());
             kb = kb.plugin(spec);
         }
-        for sp in self.core_plugins {
-            let spec = PluginSpec::static_native(sp)?;
+        for (sp, cfg) in self.core_plugins {
+            let mut spec = PluginSpec::static_native(sp)?;
+            if let Some(cfg) = cfg {
+                if !cfg.is_empty() {
+                    spec = spec.with_config(cfg);
+                }
+            }
+            let perms = KernelPermissions::from_declared(&spec.manifest.permissions);
+            spec = spec.with_kernel_permissions(perms);
             let name = spec.manifest.plugin.name.clone();
             core_names.insert(name.clone());
             protected_names.insert(name);
@@ -155,6 +190,17 @@ impl EmbeddedKernelBuilder {
                 format!("构建 EmbeddedKernel 失败: {e}"),
             )
         })?;
+
+        let policy = self
+            .policy
+            .unwrap_or_else(SecurityPolicy::permissive_default);
+        if let Some(validator) = self.payload_validator {
+            let sample_every = match policy.mode {
+                SecurityMode::Strict | SecurityMode::Dev => 1,
+                SecurityMode::Permissive => 16,
+            };
+            kernel.ext().set_payload_validator(validator, sample_every);
+        }
 
         let host_ctx = kernel.host_context();
         let host_root = kernel.scopes().root_of(host_ctx.instance_id());
@@ -175,11 +221,12 @@ impl EmbeddedKernelBuilder {
                 .ext()
                 .declare_point(host_ctx.caller(), host_root, spec, true, &host_perms)?;
         }
+        for (sub, handler) in self.native_subs {
+            kernel
+                .ext()
+                .subscribe_native(host_ctx.caller(), host_root, sub, handler)?;
+        }
         kernel.start().await?;
-
-        let policy = self
-            .policy
-            .unwrap_or_else(SecurityPolicy::permissive_default);
 
         Ok(EmbeddedKernel {
             kernel,
@@ -224,6 +271,10 @@ impl EmbeddedKernel {
         self.kernel.ext()
     }
 
+    pub fn scopes(&self) -> &Arc<ScopeTree> {
+        self.kernel.scopes()
+    }
+
     pub fn policy(&self) -> &SecurityPolicy {
         &self.policy
     }
@@ -264,6 +315,26 @@ impl EmbeddedKernel {
         effective_perms: Bytes,
         config: Bytes,
     ) -> Result<String> {
+        self.install_dir_with_kernel_grants(
+            plugin_dir,
+            trust,
+            effective_perms,
+            &toml::Table::new(),
+            config,
+        )
+        .await
+    }
+
+    /// 从本地目录动态安装并启动插件，同时按 `declared ∩ kernel_grants` 注入内核级生效权限
+    /// （`hooks.*`、`kernel.manage`、`host.tty`、`host.stdio`）。
+    pub async fn install_dir_with_kernel_grants(
+        &self,
+        plugin_dir: &Path,
+        trust: TrustLevel,
+        effective_perms: Bytes,
+        kernel_grants: &toml::Table,
+        config: Bytes,
+    ) -> Result<String> {
         let loaded = load_manifest_from_dir(plugin_dir, &self.manifest_options)
             .map_err(|e| ZpfError::new(ErrorCode::InvalidArgument, e.to_string()))?;
         let name = loaded.manifest.plugin.name.clone();
@@ -278,6 +349,7 @@ impl EmbeddedKernel {
                 format!("{role} `{name}` 不允许被动态安装覆盖"),
             ));
         }
+        let kernel_perms = compute_kernel_permissions(&loaded.manifest.permissions, kernel_grants);
         let factory = PluginFactoryBuilder::from_manifest(
             plugin_dir,
             &loaded.manifest,
@@ -286,7 +358,9 @@ impl EmbeddedKernel {
             &self.policy,
             config.clone(),
         )?;
-        let spec = PluginSpec::new(loaded.manifest, factory).with_config(config);
+        let spec = PluginSpec::new(loaded.manifest, factory)
+            .with_config(config)
+            .with_kernel_permissions(kernel_perms);
         self.kernel.install_spec(spec).await?;
         Ok(name)
     }
@@ -928,5 +1002,707 @@ when = "start"
 
         ek_a.shutdown().await.unwrap();
         ek_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_subscribe_native_and_scopes_accessor() {
+        use crate::ext::{
+            Decision, DecisionOutcome, FireContext, HookInvocation, HookOutcome, NativeHookHandler,
+            SubscriptionSpec,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let handler: NativeHookHandler = Arc::new(|inv: HookInvocation| {
+            Box::pin(async move {
+                assert_eq!(inv.point, "host.guard.check");
+                assert_eq!(inv.handler, "native-deny");
+                Ok(HookOutcome {
+                    decision: Some(DecisionOutcome {
+                        kind: Decision::Deny,
+                        reason: Some("宿主原生拦截".into()),
+                    }),
+                    ..HookOutcome::default()
+                })
+            })
+        });
+
+        let ek = EmbeddedKernel::builder()
+            .declare_hook_point(HookPointSpec {
+                id: "host.guard.check".into(),
+                mode: HookMode::Gate,
+                payload_type: String::new(),
+                matcher_field: None,
+                timeout_ms: Some(1000),
+                fail: FailPolicy::Closed,
+                aliases: Vec::new(),
+                doc: "宿主检查点".into(),
+            })
+            .subscribe_native(
+                SubscriptionSpec {
+                    point: "host.guard.check".into(),
+                    handler: "native-deny".into(),
+                    matcher: None,
+                    filter: Vec::new(),
+                    priority: 10,
+                    timeout_ms: None,
+                },
+                handler,
+            )
+            .build()
+            .await
+            .unwrap();
+
+        let host_ctx = ek.kernel().host_context();
+        let host_root = ek.scopes().root_of(host_ctx.instance_id());
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let flag = cleaned.clone();
+        ek.scopes()
+            .register_cleanup(
+                host_root,
+                host_ctx.instance_id(),
+                Box::new(move || flag.store(true, Ordering::SeqCst)),
+            )
+            .unwrap();
+
+        let outcome = ek
+            .ext()
+            .fire(
+                host_ctx.caller(),
+                &KernelPermissions::full_host(),
+                true,
+                "host.guard.check",
+                b"req".to_vec(),
+                FireContext::default(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.decision.as_ref().map(|d| d.kind),
+            Some(Decision::Deny)
+        );
+
+        ek.shutdown().await.unwrap();
+        assert!(cleaned.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_payload_validator_sampling_matches_security_mode() {
+        use crate::ext::{FireContext, PayloadValidator};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingValidator {
+            calls: Arc<AtomicU64>,
+            reject_marker: &'static [u8],
+        }
+
+        impl PayloadValidator for CountingValidator {
+            fn validate(&self, payload_type: &str, cbor_payload: &[u8]) -> Result<()> {
+                assert_eq!(payload_type, "demo.payload");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if cbor_payload == self.reject_marker {
+                    return Err(ZpfError::new(ErrorCode::InvalidArgument, "非法测试载荷"));
+                }
+                Ok(())
+            }
+        }
+
+        let make_point = || HookPointSpec {
+            id: "demo.checked".into(),
+            mode: HookMode::Observe,
+            payload_type: "demo.payload".into(),
+            matcher_field: None,
+            timeout_ms: Some(1000),
+            fail: FailPolicy::Open,
+            aliases: Vec::new(),
+            doc: "带校验的观察点".into(),
+        };
+
+        // Strict 模式：全量校验（sample_every = 1）
+        let strict_calls = Arc::new(AtomicU64::new(0));
+        let strict_ek = EmbeddedKernel::builder()
+            .security_policy(SecurityPolicy::strict_default())
+            .declare_hook_point(make_point())
+            .payload_validator(Arc::new(CountingValidator {
+                calls: strict_calls.clone(),
+                reject_marker: b"bad",
+            }))
+            .build()
+            .await
+            .unwrap();
+        let strict_host = strict_ek.kernel().host_context();
+        for _ in 0..20 {
+            strict_ek
+                .ext()
+                .fire(
+                    strict_host.caller(),
+                    &KernelPermissions::full_host(),
+                    true,
+                    "demo.checked",
+                    b"ok".to_vec(),
+                    FireContext::default(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(strict_calls.load(Ordering::SeqCst), 20);
+        let rej = strict_ek
+            .ext()
+            .fire(
+                strict_host.caller(),
+                &KernelPermissions::full_host(),
+                true,
+                "demo.checked",
+                b"bad".to_vec(),
+                FireContext::default(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rej.code, ErrorCode::InvalidArgument);
+        strict_ek.shutdown().await.unwrap();
+
+        // Dev 模式：全量校验（sample_every = 1）
+        let dev_calls = Arc::new(AtomicU64::new(0));
+        let dev_ek = EmbeddedKernel::builder()
+            .security_policy(SecurityPolicy::dev_default())
+            .declare_hook_point(make_point())
+            .payload_validator(Arc::new(CountingValidator {
+                calls: dev_calls.clone(),
+                reject_marker: b"bad",
+            }))
+            .build()
+            .await
+            .unwrap();
+        let dev_host = dev_ek.kernel().host_context();
+        for _ in 0..10 {
+            dev_ek
+                .ext()
+                .fire(
+                    dev_host.caller(),
+                    &KernelPermissions::full_host(),
+                    true,
+                    "demo.checked",
+                    b"ok".to_vec(),
+                    FireContext::default(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(dev_calls.load(Ordering::SeqCst), 10);
+        dev_ek.shutdown().await.unwrap();
+
+        // Permissive 模式：1/16 抽样校验（32 次 fire -> 精确校验 2 次）
+        let perm_calls = Arc::new(AtomicU64::new(0));
+        let perm_ek = EmbeddedKernel::builder()
+            .security_policy(SecurityPolicy::permissive_default())
+            .declare_hook_point(make_point())
+            .payload_validator(Arc::new(CountingValidator {
+                calls: perm_calls.clone(),
+                reject_marker: b"bad",
+            }))
+            .build()
+            .await
+            .unwrap();
+        let perm_host = perm_ek.kernel().host_context();
+        for _ in 0..32 {
+            perm_ek
+                .ext()
+                .fire(
+                    perm_host.caller(),
+                    &KernelPermissions::full_host(),
+                    true,
+                    "demo.checked",
+                    b"ok".to_vec(),
+                    FireContext::default(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(perm_calls.load(Ordering::SeqCst), 2);
+        perm_ek.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_static_core_plugin_auto_grants_and_config() {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+        use zpf_abi::{
+            ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZResult, ZStreamParams,
+        };
+
+        static CORE_CAPTURED_CFG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn core_init(_this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
+            let bytes = unsafe { config.as_slice() }.to_vec();
+            *CORE_CAPTURED_CFG.lock().unwrap() = bytes;
+            unsafe { config.release() };
+            unsafe { (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, 0)) };
+        }
+
+        unsafe extern "C" fn core_noop_lc(_this: *mut c_void, done: ZCompletion) {
+            unsafe { (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, 0)) };
+        }
+
+        unsafe extern "C" fn core_noop_invoke(
+            _this: *mut c_void,
+            mut call: ZCall,
+            done: ZCompletion,
+        ) {
+            unsafe {
+                call.method.release();
+                call.payload.release();
+                call.caller.release();
+                call.origin.release();
+                call.traceparent.release();
+                call.headers.release();
+                call.handles.release();
+                (done.complete)(
+                    done.ctx,
+                    ZResult::err(status::INVALID_ARGUMENT, false, ZBytes::EMPTY),
+                );
+            }
+        }
+
+        unsafe extern "C" fn core_noop_cancel(_this: *mut c_void, _call_id: u64) {}
+
+        unsafe extern "C" fn core_noop_stream_open(
+            _this: *mut c_void,
+            mut call: ZCall,
+            _sid: u64,
+            _params: ZStreamParams,
+            done: ZCompletion,
+        ) {
+            unsafe {
+                call.method.release();
+                call.payload.release();
+                call.caller.release();
+                call.origin.release();
+                call.traceparent.release();
+                call.headers.release();
+                call.handles.release();
+                (done.complete)(
+                    done.ctx,
+                    ZResult::err(status::INVALID_ARGUMENT, false, ZBytes::EMPTY),
+                );
+            }
+        }
+
+        unsafe extern "C" fn core_noop_frame(_this: *mut c_void, _sid: u64, mut frame: ZFrame) {
+            unsafe { frame.data.release() };
+        }
+
+        unsafe extern "C" fn core_noop_grant(_this: *mut c_void, _sid: u64, _credit: u32) {}
+        unsafe extern "C" fn core_noop_destroy(_this: *mut c_void) {}
+
+        static CORE_VTABLE: ZInstanceVTable = ZInstanceVTable {
+            size: std::mem::size_of::<ZInstanceVTable>(),
+            init: core_init,
+            start: core_noop_lc,
+            stop: core_noop_lc,
+            invoke: core_noop_invoke,
+            cancel: core_noop_cancel,
+            stream_open: core_noop_stream_open,
+            stream_frame: core_noop_frame,
+            stream_grant: core_noop_grant,
+            destroy: core_noop_destroy,
+            update_grants: None,
+        };
+
+        unsafe extern "C" fn core_create(_host: *const ZHostApi, out: *mut ZInstance) -> u32 {
+            unsafe {
+                out.write(ZInstance {
+                    this: std::ptr::null_mut(),
+                    vtable: &CORE_VTABLE,
+                });
+            }
+            status::OK
+        }
+
+        let core_manifest = manifest_toml(
+            "demo.core.blob",
+            "1.0.0",
+            r#"
+[permissions]
+"hooks.declare" = ["core.blob.>"]
+"hooks.observe" = ["core.blob.>"]
+
+[[hook_points]]
+id = "core.blob.written"
+mode = "observe"
+
+[[hooks]]
+point = "core.blob.written"
+handler = "on-written"
+"#,
+        );
+        let core_sp: &'static StaticPlugin = Box::leak(Box::new(StaticPlugin {
+            manifest: Box::leak(core_manifest.into_boxed_str()),
+            entry: ZPluginEntry {
+                size: std::mem::size_of::<ZPluginEntry>(),
+                abi_major: ABI_MAJOR,
+                abi_minor: ABI_MINOR,
+                _pad: 0,
+                create: core_create,
+            },
+        }));
+
+        CORE_CAPTURED_CFG.lock().unwrap().clear();
+        let ek = EmbeddedKernel::builder()
+            .static_core_plugin_with_config(core_sp, "bucket = \"blobs\"\n")
+            .build()
+            .await
+            .unwrap();
+
+        assert!(ek.is_core_plugin("demo.core.blob"));
+        assert!(ek.is_protected_plugin("demo.core.blob"));
+        assert_eq!(
+            ek.kernel().state("demo.core.blob"),
+            Some(crate::state::PluginState::Active)
+        );
+        assert_eq!(*CORE_CAPTURED_CFG.lock().unwrap(), b"bucket = \"blobs\"\n");
+        assert_eq!(ek.ext().list_points(Some("core.blob.")).len(), 1);
+        assert_eq!(ek.ext().list_subscriptions("core.blob.written").len(), 1);
+
+        ek.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_kernel_install_dir_with_kernel_grants_intersects_permissions() {
+        use std::ffi::c_void;
+        use zpf_abi::{
+            ZBytes, ZCall, ZCompletion, ZFrame, ZInstanceVTable, ZLoadRequest, ZLoaderVTable,
+            ZResult, ZStreamParams,
+        };
+
+        unsafe extern "C" fn stub_load(
+            _this: *mut c_void,
+            _req: *const ZLoadRequest,
+            _out: *mut ZInstance,
+        ) -> u32 {
+            status::INTERNAL
+        }
+
+        static STUB_JS_LOADER_VT: ZLoaderVTable = ZLoaderVTable {
+            size: std::mem::size_of::<ZLoaderVTable>(),
+            load: stub_load,
+        };
+
+        struct LoaderInst {
+            host: *const ZHostApi,
+        }
+
+        unsafe extern "C" fn loader_init(this: *mut c_void, mut config: ZBytes, done: ZCompletion) {
+            unsafe { config.release() };
+            let inst = unsafe { &*(this as *const LoaderInst) };
+            let api = unsafe { &*inst.host };
+            let kind = b"js";
+            let kind_bytes = ZBytes {
+                ptr: kind.as_ptr(),
+                len: kind.len(),
+                owner: std::ptr::null_mut(),
+                release: None,
+            };
+            let mut res = unsafe {
+                (api.register_loader)(
+                    api.host,
+                    kind_bytes,
+                    std::ptr::null_mut(),
+                    &STUB_JS_LOADER_VT,
+                )
+            };
+            let code = res.code;
+            unsafe {
+                res.payload.release();
+                res.details.release();
+                res.handles.release();
+                let reply = if code == status::OK {
+                    ZResult::ok(ZBytes::EMPTY, 0)
+                } else {
+                    ZResult::err(code, false, ZBytes::EMPTY)
+                };
+                (done.complete)(done.ctx, reply);
+            }
+        }
+
+        unsafe extern "C" fn loader_ok_lc(_this: *mut c_void, done: ZCompletion) {
+            unsafe { (done.complete)(done.ctx, ZResult::ok(ZBytes::EMPTY, 0)) };
+        }
+
+        unsafe extern "C" fn loader_invoke(_this: *mut c_void, mut call: ZCall, done: ZCompletion) {
+            unsafe {
+                call.method.release();
+                call.payload.release();
+                call.caller.release();
+                call.origin.release();
+                call.traceparent.release();
+                call.headers.release();
+                call.handles.release();
+                (done.complete)(
+                    done.ctx,
+                    ZResult::err(status::INVALID_ARGUMENT, false, ZBytes::EMPTY),
+                );
+            }
+        }
+
+        unsafe extern "C" fn loader_cancel(_this: *mut c_void, _call_id: u64) {}
+
+        unsafe extern "C" fn loader_stream_open(
+            _this: *mut c_void,
+            mut call: ZCall,
+            _sid: u64,
+            _params: ZStreamParams,
+            done: ZCompletion,
+        ) {
+            unsafe {
+                call.method.release();
+                call.payload.release();
+                call.caller.release();
+                call.origin.release();
+                call.traceparent.release();
+                call.headers.release();
+                call.handles.release();
+                (done.complete)(
+                    done.ctx,
+                    ZResult::err(status::INVALID_ARGUMENT, false, ZBytes::EMPTY),
+                );
+            }
+        }
+
+        unsafe extern "C" fn loader_frame(_this: *mut c_void, _sid: u64, mut frame: ZFrame) {
+            unsafe { frame.data.release() };
+        }
+
+        unsafe extern "C" fn loader_grant(_this: *mut c_void, _sid: u64, _credit: u32) {}
+
+        unsafe extern "C" fn loader_destroy(this: *mut c_void) {
+            drop(unsafe { Box::from_raw(this.cast::<LoaderInst>()) });
+        }
+
+        static LOADER_INSTANCE_VT: ZInstanceVTable = ZInstanceVTable {
+            size: std::mem::size_of::<ZInstanceVTable>(),
+            init: loader_init,
+            start: loader_ok_lc,
+            stop: loader_ok_lc,
+            invoke: loader_invoke,
+            cancel: loader_cancel,
+            stream_open: loader_stream_open,
+            stream_frame: loader_frame,
+            stream_grant: loader_grant,
+            destroy: loader_destroy,
+            update_grants: None,
+        };
+
+        unsafe extern "C" fn loader_create(host: *const ZHostApi, out: *mut ZInstance) -> u32 {
+            let boxed = Box::new(LoaderInst { host });
+            unsafe {
+                out.write(ZInstance {
+                    this: Box::into_raw(boxed).cast::<c_void>(),
+                    vtable: &LOADER_INSTANCE_VT,
+                });
+            }
+            status::OK
+        }
+
+        let loader_manifest = manifest_toml(
+            "demo.loader.js",
+            "1.0.0",
+            r#"
+[[provides]]
+interface = "zpf.kernel/loader@1.0.0"
+attributes = { kind = "js" }
+"#,
+        );
+        let loader_sp: &'static StaticPlugin = Box::leak(Box::new(StaticPlugin {
+            manifest: Box::leak(loader_manifest.into_boxed_str()),
+            entry: ZPluginEntry {
+                size: std::mem::size_of::<ZPluginEntry>(),
+                abi_major: ABI_MAJOR,
+                abi_minor: ABI_MINOR,
+                _pad: 0,
+                create: loader_create,
+            },
+        }));
+
+        let ek = EmbeddedKernel::builder()
+            .with_loader_plugin(loader_sp)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            ek.kernel().host_context().loaders().registered_kinds(),
+            vec!["js"]
+        );
+
+        let tmp = tempdir().unwrap();
+
+        // 插件 A：清单声明了 dyn.a，使用默认 install_dir（空 kernel_grants）应被权限拒绝
+        let dir_no_grant = tmp.path().join("plug-no-grant");
+        fs::create_dir_all(&dir_no_grant).unwrap();
+        fs::write(dir_no_grant.join("index.js"), "export default {}").unwrap();
+        fs::write(
+            dir_no_grant.join("zpf.toml"),
+            r#"schema = 2
+[plugin]
+name = "dyn.no-grant"
+version = "1.0.0"
+origin = "npm:@demo/no-grant"
+
+[runtime]
+loader = "js"
+entry = "index.js"
+
+[runtime.lifecycle]
+activation = "lazy"
+
+[permissions]
+"hooks.declare" = ["dyn.no_grant.evt"]
+"hooks.observe" = ["dyn.no_grant.evt"]
+
+[[hook_points]]
+id = "dyn.no_grant.evt"
+mode = "observe"
+
+[[hooks]]
+point = "dyn.no_grant.evt"
+handler = "h"
+"#,
+        )
+        .unwrap();
+        let err = ek
+            .install_dir(
+                &dir_no_grant,
+                TrustLevel::Community,
+                Bytes::new(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("PermissionDenied") || err.message.contains("hooks.declare"),
+            "未授 kernel_grants 时应因权限拒绝而失败: {err}"
+        );
+        assert!(ek.ext().list_points(Some("dyn.no_grant.")).is_empty());
+
+        // 插件 B：使用 install_dir_with_kernel_grants 授予交集内权限 -> 安装成功并预发布
+        let dir_granted = tmp.path().join("plug-granted");
+        fs::create_dir_all(&dir_granted).unwrap();
+        fs::write(dir_granted.join("index.js"), "export default {}").unwrap();
+        fs::write(
+            dir_granted.join("zpf.toml"),
+            r#"schema = 2
+[plugin]
+name = "dyn.granted"
+version = "1.0.0"
+origin = "npm:@demo/granted"
+
+[runtime]
+loader = "js"
+entry = "index.js"
+
+[runtime.lifecycle]
+activation = "lazy"
+
+[permissions]
+"hooks.declare" = ["dyn.granted.>"]
+"hooks.observe" = ["dyn.granted.>"]
+
+[[hook_points]]
+id = "dyn.granted.evt"
+mode = "observe"
+
+[[hooks]]
+point = "dyn.granted.evt"
+handler = "h"
+"#,
+        )
+        .unwrap();
+        let grants: toml::Table = toml::from_str(
+            r#"
+"hooks.declare" = ["dyn.granted.evt"]
+"hooks.observe" = ["dyn.granted.evt"]
+"#,
+        )
+        .unwrap();
+        let installed = ek
+            .install_dir_with_kernel_grants(
+                &dir_granted,
+                TrustLevel::Community,
+                Bytes::new(),
+                &grants,
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed, "dyn.granted");
+        assert_eq!(ek.ext().list_points(Some("dyn.granted.")).len(), 1);
+        assert_eq!(ek.ext().list_subscriptions("dyn.granted.evt").len(), 1);
+
+        // 插件 C：授予权限超出清单声明（清单未声明 dyn.c.evt） -> 交集为空仍应拒绝
+        let dir_undeclared = tmp.path().join("plug-undeclared");
+        fs::create_dir_all(&dir_undeclared).unwrap();
+        fs::write(dir_undeclared.join("index.js"), "export default {}").unwrap();
+        fs::write(
+            dir_undeclared.join("zpf.toml"),
+            r#"schema = 2
+[plugin]
+name = "dyn.undeclared"
+version = "1.0.0"
+origin = "npm:@demo/undeclared"
+
+[runtime]
+loader = "js"
+entry = "index.js"
+
+[runtime.lifecycle]
+activation = "lazy"
+
+[[hook_points]]
+id = "dyn.undeclared.evt"
+mode = "observe"
+
+[[hooks]]
+point = "dyn.undeclared.evt"
+handler = "h"
+"#,
+        )
+        .unwrap();
+        let broad_grants: toml::Table = toml::from_str(
+            r#"
+"hooks.declare" = ["*"]
+"hooks.observe" = ["*"]
+"#,
+        )
+        .unwrap();
+        let err_undecl = ek
+            .install_dir_with_kernel_grants(
+                &dir_undeclared,
+                TrustLevel::Community,
+                Bytes::new(),
+                &broad_grants,
+                Bytes::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_undecl.message.contains("PermissionDenied")
+                || err_undecl.message.contains("hooks.declare"),
+            "清单未声明 hooks.declare 时，即使 kernel_grants 给通配也必须被交集拦截: {err_undecl}"
+        );
+
+        ek.shutdown().await.unwrap();
     }
 }

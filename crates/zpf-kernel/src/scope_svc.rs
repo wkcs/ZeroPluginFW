@@ -41,13 +41,11 @@ enum ScopeBackend {
 }
 
 /// 内核内置 `zpf.kernel/scope@2.0.0` 服务实例。
-#[allow(dead_code)] // 完整内核启动挂载与生命周期接入在 Task 7 完成
 pub(crate) struct ScopeSystemService {
     backend: ScopeBackend,
 }
 
 impl ScopeSystemService {
-    #[allow(dead_code)] // 供 Task 7 挂载使用
     pub(crate) fn new(inner: Weak<KernelInnerHandle>) -> Self {
         Self {
             backend: ScopeBackend::Kernel(inner),

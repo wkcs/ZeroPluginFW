@@ -48,7 +48,6 @@ enum ExtBackend {
 }
 
 /// 内核内置 `zpf.kernel/ext@2.0.0` 服务实例。
-#[allow(dead_code)] // 完整内核启动挂载留给 Task 7
 pub(crate) struct ExtSystemService {
     backend: ExtBackend,
 }
@@ -69,7 +68,6 @@ struct ResolvedCaller {
 }
 
 impl ExtSystemService {
-    #[allow(dead_code)] // 供 Task 7 挂载使用
     pub(crate) fn new(inner: Weak<KernelInnerHandle>) -> Self {
         Self {
             backend: ExtBackend::Kernel(inner),

@@ -478,7 +478,6 @@ impl Router {
     /// 标记某个实例为内核内置元服务（如 `zpf.kernel/scope`、`zpf.kernel/ext`）。
     ///
     /// 内置元服务可接收 `owner_only` 句柄的 `Borrow`，并在应答中将 `owner_only` 句柄移交给调用方。
-    #[allow(dead_code)] // 供后续 Task 5/6 内置元服务接入使用
     pub(crate) fn mark_kernel_builtin(&self, instance: InstanceId) {
         let mut bindings = self.lock_bindings();
         if !bindings.closed_owners.contains(&instance) {

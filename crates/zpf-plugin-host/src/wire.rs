@@ -12,7 +12,7 @@ use zpf_zpp::messages::{
     EmptyObject, HostInvokeParams, InvokeParams, InvokeResult, StreamFrameKind, StreamFrameParams,
     StreamOpenParams, StreamOpenResult, ZppMeta,
 };
-use zpf_zpp::{ConnectionError, RpcError, RpcErrorData, ZppBytes};
+use zpf_zpp::{ConnectionError, ProtocolError, RpcError, RpcErrorData, ZppBytes};
 
 /// 忽略锁中毒获取互斥锁（仅保护轻量级内部表，不在持锁期间运行插件代码）。
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -277,10 +277,18 @@ pub(crate) fn rpc_err_to_zresult(err: &RpcError) -> ZResult {
     res
 }
 
-/// 将 `ConnectionError` 转换为交还插件的 `ZResult`（断连统一映射为 `UNAVAILABLE`）。
+/// 将 `ConnectionError` 转换为交还插件的 `ZResult`：
+/// - 远端 `RpcError` 按原始状态码还原；
+/// - `ProtocolError::FrameTooLarge` 映射为 `RESOURCE_EXHAUSTED`（与内核 `Router` 载荷上限对齐）；
+/// - 其余协议故障与断连统一映射为 `UNAVAILABLE`。
 pub(crate) fn conn_err_to_zresult(err: ConnectionError) -> ZResult {
     match err {
         ConnectionError::Rpc(rpc) => rpc_err_to_zresult(&rpc),
+        ConnectionError::Protocol(ProtocolError::FrameTooLarge { size, max }) => zresult_err(
+            status::RESOURCE_EXHAUSTED,
+            false,
+            &format!("ZPP 帧长度 {size} 字节超过上限 {max} 字节"),
+        ),
         other => zresult_err(status::UNAVAILABLE, false, &other.to_string()),
     }
 }
@@ -560,5 +568,43 @@ pub(crate) fn params_to_zframe(params: StreamFrameParams) -> ZFrame {
                 data: owned_string(&msg),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zpf_zpp::ProtocolError;
+
+    #[test]
+    fn conn_err_frame_too_large_maps_to_resource_exhausted() {
+        let raw = conn_err_to_zresult(ConnectionError::Protocol(ProtocolError::FrameTooLarge {
+            size: 4096,
+            max: 1024,
+        }));
+        let owned = OwnedZResult::from_raw(raw);
+        assert_eq!(owned.code, status::RESOURCE_EXHAUSTED);
+        assert!(!owned.retryable);
+        let msg = String::from_utf8_lossy(&owned.payload);
+        assert!(msg.contains("4096") && msg.contains("1024"), "msg={msg}");
+
+        // 其他断连与协议错误仍映射为 UNAVAILABLE
+        let closed = OwnedZResult::from_raw(conn_err_to_zresult(ConnectionError::Closed(
+            "对端关闭".into(),
+        )));
+        assert_eq!(closed.code, status::UNAVAILABLE);
+        assert!(!closed.retryable);
+
+        let eof = OwnedZResult::from_raw(conn_err_to_zresult(ConnectionError::Protocol(
+            ProtocolError::UnexpectedEof,
+        )));
+        assert_eq!(eof.code, status::UNAVAILABLE);
+
+        // 远端 RPC 错误保持原状态码与可重试标记
+        let rpc = OwnedZResult::from_raw(conn_err_to_zresult(ConnectionError::Rpc(
+            RpcError::new(status::PERMISSION_DENIED, "禁止访问").with_data(true, None, None),
+        )));
+        assert_eq!(rpc.code, status::PERMISSION_DENIED);
+        assert!(rpc.retryable);
     }
 }

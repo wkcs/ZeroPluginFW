@@ -30,9 +30,11 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::acl;
+use crate::cbor_wire;
 use crate::contract::{ContractRegistry, NoContracts};
 use crate::error::{ErrorCode, Result, ZpfError};
-use crate::ext::ExtRegistry;
+use crate::ext::{ExtRegistry, FailPolicy, HookMode, HookPointSpec, SubscriptionSpec};
+use crate::ext_svc::ExtSystemService;
 use crate::grants::{effective_permissions_toml, paths_for, KernelPermissions};
 use crate::graph::{Graph, GraphError};
 use crate::host::{HostCtx, PluginFactory};
@@ -40,13 +42,14 @@ use crate::ids::{short_fingerprint, InterfaceId, InterfaceReq, PluginId};
 use crate::instance::{Call, Instance, Reply};
 use crate::lifecycle_svc::LifecycleSystemService;
 use crate::loader::LoaderTable;
-use crate::manifest::{ActivationMode, LoaderKind, Manifest, When};
+use crate::manifest::{ActivationMode, FailPolicyDecl, HookModeDecl, LoaderKind, Manifest, When};
 use crate::profile::{AppProfile, PluginRequest};
 use crate::registry::Registry;
 use crate::registry_svc::RegistrySystemService;
 use crate::resolve::{resolve, ResolvedPlugin};
 use crate::router::{Caller, Router};
 use crate::scope::ScopeTree;
+use crate::scope_svc::ScopeSystemService;
 use crate::selector::Selector;
 use crate::slot::{DrainOutcome, InstanceId, InstanceSlot, PluginLimits};
 use crate::source::{dir_from_spec, Candidate, DirSource};
@@ -391,6 +394,7 @@ impl KernelBuilder {
             builtin_limits,
         );
         inner.router.attach_slot(&lifecycle_slot);
+        inner.router.mark_kernel_builtin(lifecycle_slot.id());
         inner.registry.register_builtin(
             &lifecycle_slot,
             InterfaceId::parse("zpf.kernel/lifecycle@1.0.0").expect("内置接口标识必须合法"),
@@ -405,6 +409,7 @@ impl KernelBuilder {
             builtin_limits,
         );
         inner.router.attach_slot(&registry_slot);
+        inner.router.mark_kernel_builtin(registry_slot.id());
         inner.registry.register_builtin(
             &registry_slot,
             InterfaceId::parse("zpf.kernel/registry@1.0.0").expect("内置接口标识必须合法"),
@@ -421,11 +426,48 @@ impl KernelBuilder {
             builtin_limits,
         );
         inner.router.attach_slot(&tty_slot);
+        inner.router.mark_kernel_builtin(tty_slot.id());
         inner.registry.register_builtin(
             &tty_slot,
             InterfaceId::parse("zpf.kernel/tty@1.0.0").expect("内置接口标识必须合法"),
         );
         let _ = inner.builtin_tty_slot.set(tty_slot);
+
+        let kernel_plugin_id_v2 = PluginId {
+            name: "zpf.kernel".to_string(),
+            version: semver::Version::new(2, 0, 0),
+            publisher: String::new(),
+        };
+
+        let scope_svc = Arc::new(ScopeSystemService::new(Arc::downgrade(&inner)));
+        let scope_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id_v2.clone(),
+            scope_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&scope_slot);
+        inner.router.mark_kernel_builtin(scope_slot.id());
+        inner.registry.register_builtin(
+            &scope_slot,
+            InterfaceId::parse("zpf.kernel/scope@2.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_scope_slot.set(scope_slot);
+
+        let ext_svc = Arc::new(ExtSystemService::new(Arc::downgrade(&inner)));
+        let ext_slot = InstanceSlot::with_limits(
+            InstanceId::next(),
+            kernel_plugin_id_v2,
+            ext_svc,
+            builtin_limits,
+        );
+        inner.router.attach_slot(&ext_slot);
+        inner.router.mark_kernel_builtin(ext_slot.id());
+        inner.registry.register_builtin(
+            &ext_slot,
+            InterfaceId::parse("zpf.kernel/ext@2.0.0").expect("内置接口标识必须合法"),
+        );
+        let _ = inner.builtin_ext_slot.set(ext_slot);
 
         Ok(Kernel { inner })
     }
@@ -1134,7 +1176,19 @@ impl Inner {
                 }
             }
         }
-        if let Some(slot) = inner.builtin_lifecycle_slot.get() {
+        // 先同步回收宿主与内核自身根作用域（触发清理回调与移除事件），再关闭全部内置服务槽位避免长驻流阻滞停机
+        inner.scopes.dispose_instance(inner.host_instance_id);
+        inner.scopes.dispose_instance(inner.kernel_instance_id);
+        for slot in [
+            inner.builtin_lifecycle_slot.get(),
+            inner.builtin_registry_slot.get(),
+            inner.builtin_tty_slot.get(),
+            inner.builtin_scope_slot.get(),
+            inner.builtin_ext_slot.get(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             slot.close();
             slot.cancel_with(ZpfError::new(ErrorCode::Cancelled, "内核已关闭"));
             slot.release_instance();
@@ -1715,10 +1769,15 @@ impl Inner {
                         return Err(ZpfError::new(ErrorCode::PluginFault, reason));
                     }
                     if !self.activate(node) {
-                        return Err(ZpfError::new(
-                            ErrorCode::PluginFault,
-                            format!("激活插件 `{}` 失败", self.name_of(node)),
-                        ));
+                        let reason = self
+                            .node(node)
+                            .runtime
+                            .lock()
+                            .unwrap()
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("激活插件 `{}` 失败", self.name_of(node)));
+                        return Err(ZpfError::new(ErrorCode::PluginFault, reason));
                     }
                 }
             }
@@ -2108,7 +2167,11 @@ impl Inner {
             if let Some(g) = gate.take() {
                 g.release();
             }
-            self.fail(new_node, why.clone());
+            if self.state_of(new_node) != PluginState::Failed {
+                self.fail(new_node, why.clone());
+            } else {
+                self.cleanup_failed(new_node, &why);
+            }
             self.node(new_node).runtime.lock().unwrap().retired = true;
             self.unload_failed(new_node);
             let _ = self.try_acquire_stdio_allowing(old_node, None);
@@ -2425,7 +2488,15 @@ impl Inner {
         }
 
         if !self.activate(node) {
-            return Err("重启激活后立即发生故障".into());
+            let reason = self
+                .node(node)
+                .runtime
+                .lock()
+                .unwrap()
+                .reason
+                .clone()
+                .unwrap_or_else(|| "重启激活后立即发生故障".into());
+            return Err(reason);
         }
         Ok(())
     }
@@ -2912,6 +2983,96 @@ impl Inner {
         Ok(())
     }
 
+    /// 将插件清单中的静态 `hook_points`、`hooks`、`extension_points`、`contributes` 发布到 `ExtRegistry`
+    /// 并绑定到该实例根作用域。任一项因权限或格式失败时立即回滚该实例作用域并返回错误，避免半发布残留。
+    fn publish_manifest_ext(&self, node: usize, slot: &Arc<InstanceSlot>) -> Result<()> {
+        let n = self.node(node);
+        let m = &n.manifest;
+        if m.hook_points.is_empty()
+            && m.hooks.is_empty()
+            && m.extension_points.is_empty()
+            && m.contributes.is_empty()
+        {
+            return Ok(());
+        }
+
+        let inst_id = n.instance_id();
+        let caller = Caller {
+            plugin: m.identity(),
+            instance: inst_id,
+        };
+        let root_scope = self.scopes.root_of(inst_id);
+        let perms = &n.kernel_perms;
+
+        let res: Result<()> = (|| {
+            for hp in &m.hook_points {
+                let spec = HookPointSpec {
+                    id: hp.id.clone(),
+                    mode: match hp.mode {
+                        HookModeDecl::Observe => HookMode::Observe,
+                        HookModeDecl::Transform => HookMode::Transform,
+                        HookModeDecl::Gate => HookMode::Gate,
+                        HookModeDecl::Collect => HookMode::Collect,
+                    },
+                    payload_type: hp.payload.clone(),
+                    matcher_field: hp.matcher_field.clone(),
+                    timeout_ms: hp.timeout.map(duration_to_timeout_ms),
+                    fail: match hp.fail {
+                        FailPolicyDecl::Open => FailPolicy::Open,
+                        FailPolicyDecl::Closed => FailPolicy::Closed,
+                    },
+                    aliases: hp.aliases.clone(),
+                    doc: hp.doc.clone(),
+                };
+                self.ext
+                    .declare_point(&caller, root_scope, spec, false, perms)?;
+            }
+
+            for h in &m.hooks {
+                let sub = SubscriptionSpec {
+                    point: h.point.clone(),
+                    handler: h.handler.clone(),
+                    matcher: h.matcher.clone(),
+                    filter: h
+                        .filter
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    priority: h.priority,
+                    timeout_ms: h.timeout.map(duration_to_timeout_ms),
+                };
+                self.ext
+                    .subscribe_slot(&caller, root_scope, slot.clone(), sub, false, perms)?;
+            }
+
+            for ep in &m.extension_points {
+                self.ext.declare_extension_point(
+                    &caller,
+                    root_scope,
+                    ep.id.clone(),
+                    ep.schema.clone(),
+                    ep.doc.clone(),
+                    false,
+                    perms,
+                )?;
+            }
+
+            for c in &m.contributes {
+                let json_val = toml_value_to_json(&c.descriptor)?;
+                let descriptor = cbor_wire::encode_json_value_canonical(&json_val);
+                self.ext
+                    .contribute(&caller, root_scope, &c.point, descriptor)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.scopes.dispose_instance(inst_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// 发布能力并进入 `Active`。返回 `false` 表示插件在此之前已经失败，或在发布后
     /// 立刻被报告了故障（此时已经转入 `Failed`）。
     fn activate(self: &Arc<Self>, node: usize) -> bool {
@@ -2921,6 +3082,10 @@ impl Inner {
         let n = self.node(node);
         let slot = n.runtime.lock().unwrap().slot.clone();
         if let Some(slot) = &slot {
+            if let Err(e) = self.publish_manifest_ext(node, slot) {
+                self.fail(node, format!("发布静态扩展清单失败: {e}"));
+                return false;
+            }
             self.registry.publish(slot);
         }
         self.transition(node, PluginState::Active, None);
@@ -3065,6 +3230,10 @@ impl Inner {
                 .prepublish_with_owner(&slot, &n.manifest.provides, Some(&n.manifest))
         {
             self.fail(node, format!("预发布静态能力失败: {e}"));
+            return false;
+        }
+        if let Err(e) = self.publish_manifest_ext(node, &slot) {
+            self.fail(node, format!("预发布静态扩展清单失败: {e}"));
             return false;
         }
         true
@@ -3218,6 +3387,45 @@ impl Inner {
             }
         });
         *self.fault_task.lock().unwrap() = Some(task);
+    }
+}
+
+fn duration_to_timeout_ms(d: Duration) -> u64 {
+    if d.is_zero() {
+        0
+    } else {
+        u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+    }
+}
+
+fn toml_value_to_json(val: &toml::Value) -> Result<serde_json::Value> {
+    match val {
+        toml::Value::String(s) => Ok(serde_json::Value::String(s.clone())),
+        toml::Value::Integer(i) => Ok(serde_json::Value::Number((*i).into())),
+        toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| {
+                ZpfError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("清单贡献描述项包含非有限浮点数 {f}，无法编码为确定性 CBOR"),
+                )
+            }),
+        toml::Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+        toml::Value::Datetime(dt) => Ok(serde_json::Value::String(dt.to_string())),
+        toml::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(toml_value_to_json(item)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        toml::Value::Table(tbl) => {
+            let mut map = serde_json::Map::with_capacity(tbl.len());
+            for (k, v) in tbl {
+                map.insert(k.clone(), toml_value_to_json(v)?);
+            }
+            Ok(serde_json::Value::Object(map))
+        }
     }
 }
 
@@ -5014,5 +5222,764 @@ interface = "demo.lazy-tool/run@^1"
         assert_eq!(*order.lock().unwrap(), vec![2, 1]);
 
         kernel.shutdown().await;
+    }
+
+    struct HookResponderInstance {
+        name: String,
+        log: Log,
+        hook_calls: Arc<std::sync::atomic::AtomicUsize>,
+        decision: Option<crate::cbor_wire::WireDecision>,
+        reason: Option<String>,
+        host: HostCtx,
+        register_iface: Option<String>,
+    }
+
+    #[async_trait]
+    impl Instance for HookResponderInstance {
+        async fn init(&self, _config: Bytes) -> Result<()> {
+            self.log.lock().unwrap().push(format!("init:{}", self.name));
+            if let Some(iface) = &self.register_iface {
+                self.host.register(iface, &[])?;
+            }
+            Ok(())
+        }
+
+        async fn start(&self) -> Result<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("start:{}", self.name));
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            self.log.lock().unwrap().push(format!("stop:{}", self.name));
+            Ok(())
+        }
+
+        async fn invoke(&self, call: Call) -> Result<Reply> {
+            assert_eq!(call.method, crate::ext::HOOK_HANDLE_METHOD);
+            self.hook_calls.fetch_add(1, SeqCst);
+            let (_point, _handler, payload, _ctx) =
+                crate::cbor_wire::decode_hook_handle_args(&call.payload)?;
+            let out = crate::cbor_wire::WireHookOutcome {
+                decision: self
+                    .decision
+                    .map(|kind| crate::cbor_wire::WireDecisionOutcome {
+                        kind,
+                        reason: self.reason.clone(),
+                    }),
+                replace: None,
+                patch: None,
+                updated_input: Some(payload),
+                context: vec![Bytes::from(format!("from:{}", self.name))],
+                halt: None,
+                message: Some(format!("handled-by:{}", self.name)),
+            };
+            Ok(Reply {
+                payload: crate::cbor_wire::encode_hook_outcome_result(&Ok(out)),
+                codec: Codec::Cbor,
+                handles: Vec::new(),
+            })
+        }
+
+        async fn open_stream(&self, _call: Call, _end: StreamEnd) -> Result<()> {
+            Err(ZpfError::new(ErrorCode::InvalidArgument, "不支持流"))
+        }
+    }
+
+    struct HookResponderFactory {
+        name: String,
+        log: Log,
+        hook_calls: Arc<std::sync::atomic::AtomicUsize>,
+        decision: Option<crate::cbor_wire::WireDecision>,
+        reason: Option<String>,
+        register_iface: Option<String>,
+        host: StdMutex<Option<HostCtx>>,
+    }
+
+    impl HookResponderFactory {
+        fn new(
+            name: &str,
+            log: &Log,
+            decision: Option<crate::cbor_wire::WireDecision>,
+            reason: Option<&str>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                log: log.clone(),
+                hook_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                decision,
+                reason: reason.map(str::to_string),
+                register_iface: None,
+                host: StdMutex::new(None),
+            })
+        }
+
+        fn with_register_iface(mut self: Arc<Self>, iface: &str) -> Arc<Self> {
+            Arc::get_mut(&mut self)
+                .expect("配置阶段仅持有单一引用")
+                .register_iface = Some(iface.to_string());
+            self
+        }
+
+        fn host(&self) -> HostCtx {
+            self.host.lock().unwrap().clone().expect("尚未装入")
+        }
+    }
+
+    #[async_trait]
+    impl PluginFactory for HookResponderFactory {
+        async fn create(&self, host: HostCtx) -> Result<Arc<dyn Instance>> {
+            *self.host.lock().unwrap() = Some(host.clone());
+            Ok(Arc::new(HookResponderInstance {
+                name: self.name.clone(),
+                log: self.log.clone(),
+                hook_calls: self.hook_calls.clone(),
+                decision: self.decision,
+                reason: self.reason.clone(),
+                host,
+                register_iface: self.register_iface.clone(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_scope_and_ext_services_mounted_and_usable_end_to_end() {
+        use crate::cbor_wire::{
+            self, WireDecision, WireFailPolicy, WireFireContext, WireHookMode, WireHookPoint,
+            WireSubscription,
+        };
+        use crate::grants::HookPermissions;
+        use crate::router::HandleArg;
+
+        let log = new_log();
+        let alice_f = mock_factory("test.alice", &log);
+        let bob_f = HookResponderFactory::new(
+            "test.bob",
+            &log,
+            Some(WireDecision::Ask),
+            Some("bob 要求确认"),
+        )
+        .with_register_iface("test.bob/echo@1.0.0");
+
+        let alice_perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["alice.>".into()],
+                fire: vec!["alice.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bob_perms = KernelPermissions {
+            hooks: HookPermissions {
+                gate: vec!["alice.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let alice_extra = r#"
+[contracts]
+"test.bob" = "^1"
+[[requires]]
+interface = "test.bob/echo@^1"
+when = "lazy"
+"#;
+        let bob_extra = "[[provides]]\ninterface = \"test.bob/echo@1.0.0\"";
+        let kernel = Kernel::builder()
+            .plugin(spec("test.alice", alice_extra, &alice_f).with_kernel_permissions(alice_perms))
+            .plugin(
+                PluginSpec::new(manifest("test.bob", bob_extra), bob_f.clone())
+                    .with_kernel_permissions(bob_perms),
+            )
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.state("test.alice"), Some(Active));
+        assert_eq!(kernel.state("test.bob"), Some(Active));
+
+        // 1. 通过真实 zpf.kernel/scope@^2 与 zpf.kernel/ext@^2 查找并绑定内置服务
+        let alice_host = alice_f.host();
+        let bob_host = bob_f.host();
+        let alice_scope_svc = alice_host
+            .lookup_one("zpf.kernel/scope@^2", None, BindMode::Rebindable)
+            .unwrap();
+        let alice_ext_svc = alice_host
+            .lookup_one("zpf.kernel/ext@^2", None, BindMode::Rebindable)
+            .unwrap();
+        let bob_ext_svc = bob_host
+            .lookup_one("zpf.kernel/ext@^2", None, BindMode::Rebindable)
+            .unwrap();
+
+        // 2. alice 创建受管子作用域（获得 owner-only 句柄）
+        let scope_reply = alice_host
+            .invoke(
+                alice_scope_svc,
+                "root",
+                Bytes::new(),
+                Codec::Cbor,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_reply.handles.len(), 1);
+        let scope_h = scope_reply.handles[0];
+
+        // 3. alice 携带 borrow<scope> 向 zpf.kernel/ext@^2 声明 Hook 点（验证 mark_kernel_builtin）
+        let point = WireHookPoint {
+            id: "alice.tool.before".into(),
+            mode: WireHookMode::Gate,
+            payload_type: String::new(),
+            matcher_field: None,
+            timeout_ms: Some(1000),
+            fail: WireFailPolicy::Closed,
+            aliases: Vec::new(),
+            doc: "测试闸门".into(),
+        };
+        let decl_reply = alice_host
+            .invoke(
+                alice_ext_svc,
+                "declare-point",
+                cbor_wire::encode_declare_point_args(&point, Some(0)),
+                Codec::Cbor,
+                InvokeOpts {
+                    handles: vec![HandleArg::Borrow(scope_h)],
+                    ..InvokeOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        let decl_fields = cbor_wire::parse_cbor_map(&decl_reply.payload).unwrap();
+        assert_eq!(decl_fields[0].0, "ok");
+
+        // 3b. 验证 owner-only 句柄不能 Borrow 给普通插件 bob（与内核内置服务区分）
+        let alice_bob_svc = alice_host
+            .lookup_one("test.bob/echo@^1", None, BindMode::Rebindable)
+            .unwrap();
+        let borrow_err = alice_host
+            .invoke(
+                alice_bob_svc,
+                "echo",
+                Bytes::new(),
+                Codec::Cbor,
+                InvokeOpts {
+                    handles: vec![HandleArg::Borrow(scope_h)],
+                    ..InvokeOpts::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(borrow_err.code, ErrorCode::PermissionDenied);
+
+        // 4. bob 经 zpf.kernel/ext@^2 订阅 alice.tool.before
+        let sub = WireSubscription {
+            point: "alice.tool.before".into(),
+            handler: "bob-gate".into(),
+            matcher: None,
+            filter: Vec::new(),
+            priority: 10,
+            timeout_ms: None,
+        };
+        let sub_reply = bob_host
+            .invoke(
+                bob_ext_svc,
+                "subscribe",
+                cbor_wire::encode_subscribe_args(&sub, None),
+                Codec::Cbor,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let sub_fields = cbor_wire::parse_cbor_map(&sub_reply.payload).unwrap();
+        assert_eq!(sub_fields[0].0, "ok");
+
+        // 5. alice 经 zpf.kernel/ext@^2 触发 fire，收到 bob 返回的 Ask 决策
+        let fire_reply = alice_host
+            .invoke(
+                alice_ext_svc,
+                "fire",
+                cbor_wire::encode_fire_args(
+                    "alice.tool.before",
+                    b"payload",
+                    &WireFireContext {
+                        attrs: Vec::new(),
+                        await_observers: false,
+                    },
+                ),
+                Codec::Cbor,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let outcome = cbor_wire::decode_hook_outcome_result(&fire_reply.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.decision.as_ref().map(|d| d.kind),
+            Some(WireDecision::Ask)
+        );
+        assert_eq!(bob_f.hook_calls.load(SeqCst), 1);
+
+        // 6. 打开长驻 ext.watch 流并在 host 根作用域登记清理回调，验证 shutdown 干净收尾不卡死
+        let host_ctx = kernel.host_context();
+        let host_root = kernel.scopes().root_of(host_ctx.instance_id());
+        let host_cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = host_cleaned.clone();
+        kernel
+            .scopes()
+            .register_cleanup(
+                host_root,
+                host_ctx.instance_id(),
+                Box::new(move || flag.store(true, SeqCst)),
+            )
+            .unwrap();
+
+        let host_ext_svc = host_ctx
+            .lookup_one("zpf.kernel/ext@^2", None, BindMode::Rebindable)
+            .unwrap();
+        let _watch_stream = host_ctx
+            .open_stream(
+                host_ext_svc,
+                "watch",
+                Bytes::new(),
+                Codec::Cbor,
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), kernel.shutdown())
+            .await
+            .expect("存在长驻 ext.watch 流时 shutdown 必须干净退出不得挂死");
+        assert!(
+            host_cleaned.load(SeqCst),
+            "shutdown 必须触发 host_instance_id 根作用域清理回调"
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_static_ext_eager_publish_and_rollback_on_acl_failure() {
+        use crate::cbor_wire::{self, WireDecision};
+        use crate::ext::{Decision, FireContext};
+        use crate::grants::HookPermissions;
+
+        let log = new_log();
+        let good_extra = r#"
+[[hook_points]]
+id = "demo.tool.before"
+mode = "gate"
+timeout = "1500ms"
+fail = "closed"
+aliases = ["legacy.tool"]
+doc = "工具前闸门"
+
+[[hooks]]
+point = "demo.tool.before"
+handler = "self-guard"
+priority = 20
+
+[[extension_points]]
+id = "demo.tools"
+doc = "工具扩展点"
+
+[[contributes]]
+point = "demo.tools"
+descriptor = { name = "grep", enabled = true, tags = ["search", "fast"], count = 3 }
+"#;
+        let good_f = HookResponderFactory::new(
+            "demo.good",
+            &log,
+            Some(WireDecision::Deny),
+            Some("静态钩子拒绝"),
+        );
+        let good_perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["demo.>".into(), "legacy.tool".into()],
+                gate: vec!["demo.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 第二个插件有权声明 hook_point，但无权 gate 订阅 -> 发布第二项时失败并完整回滚第一项
+        let partial_fail_extra = r#"
+[[hook_points]]
+id = "bad.point"
+mode = "gate"
+
+[[hooks]]
+point = "bad.point"
+handler = "unauth-gate"
+"#;
+        let bad_f = HookResponderFactory::new("demo.bad", &log, None, None);
+        let bad_perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["bad.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let kernel = Kernel::builder()
+            .plugin(
+                PluginSpec::new(manifest("demo.good", good_extra), good_f.clone())
+                    .with_kernel_permissions(good_perms),
+            )
+            .plugin(
+                PluginSpec::new(manifest("demo.bad", partial_fail_extra), bad_f)
+                    .with_kernel_permissions(bad_perms),
+            )
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+
+        assert_eq!(kernel.state("demo.good"), Some(Active));
+        assert_eq!(kernel.state("demo.bad"), Some(Failed));
+        assert!(
+            kernel.ext().list_points(Some("bad.")).is_empty(),
+            "demo.bad 发布失败后不得残留先前登记的 Hook 点"
+        );
+
+        let points = kernel.ext().list_points(Some("demo."));
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].id, "demo.tool.before");
+        assert_eq!(points[0].timeout_ms, Some(1500));
+        assert_eq!(points[0].aliases, vec!["legacy.tool"]);
+
+        let subs = kernel.ext().list_subscriptions("demo.tool.before");
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].sub.handler, "self-guard");
+
+        let contribs = kernel.ext().list_contributions("demo.tools");
+        assert_eq!(contribs.len(), 1);
+        let expected_desc = cbor_wire::encode_json_value_canonical(&serde_json::json!({
+            "name": "grep",
+            "enabled": true,
+            "tags": ["search", "fast"],
+            "count": 3
+        }));
+        assert_eq!(contribs[0].descriptor, expected_desc);
+
+        // 触发静态声明的 Hook 点，确认回调进入 demo.good 的 zpf-hook-handle
+        let host_ctx = kernel.host_context();
+        let outcome = kernel
+            .ext()
+            .fire(
+                host_ctx.caller(),
+                &KernelPermissions::full_host(),
+                true,
+                "legacy.tool",
+                b"arg".to_vec(),
+                FireContext::default(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.decision.as_ref().map(|d| d.kind),
+            Some(Decision::Deny)
+        );
+        assert_eq!(good_f.hook_calls.load(SeqCst), 1);
+
+        // 卸载后所有静态扩展与贡献全部清除
+        kernel
+            .unload("demo.good", UnloadPolicy::Block)
+            .await
+            .unwrap();
+        assert!(kernel.ext().list_points(Some("demo.")).is_empty());
+        assert!(kernel
+            .ext()
+            .list_subscriptions("demo.tool.before")
+            .is_empty());
+        assert!(kernel.ext().list_contributions("demo.tools").is_empty());
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manifest_static_ext_republishes_after_restart() {
+        use crate::cbor_wire::WireDecision;
+        use crate::ext::{Decision, FireContext};
+        use crate::grants::HookPermissions;
+
+        let log = new_log();
+        let extra = r#"
+[[hook_points]]
+id = "restart.check"
+mode = "gate"
+
+[[hooks]]
+point = "restart.check"
+handler = "h"
+"#;
+        let f =
+            HookResponderFactory::new("demo.restart-ext", &log, Some(WireDecision::Allow), None);
+        let perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["restart.>".into()],
+                gate: vec!["restart.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let kernel = Kernel::builder()
+            .plugin(
+                PluginSpec::new(manifest("demo.restart-ext", extra), f.clone())
+                    .with_kernel_permissions(perms),
+            )
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        assert_eq!(kernel.ext().list_points(Some("restart.")).len(), 1);
+        assert_eq!(kernel.ext().list_subscriptions("restart.check").len(), 1);
+
+        // 重启后先回收旧实例根作用域再重建新实例，静态清单应精确重新发布一次
+        kernel.restart("demo.restart-ext").await.unwrap();
+        assert_eq!(kernel.state("demo.restart-ext"), Some(Active));
+        assert_eq!(kernel.ext().list_points(Some("restart.")).len(), 1);
+        assert_eq!(kernel.ext().list_subscriptions("restart.check").len(), 1);
+
+        let host_ctx = kernel.host_context();
+        let outcome = kernel
+            .ext()
+            .fire(
+                host_ctx.caller(),
+                &KernelPermissions::full_host(),
+                true,
+                "restart.check",
+                b"ok".to_vec(),
+                FireContext::default(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.decision.as_ref().map(|d| d.kind),
+            Some(Decision::Allow)
+        );
+        assert_eq!(f.hook_calls.load(SeqCst), 1);
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manifest_static_ext_lazy_prepublish_and_first_fire_activates_once() {
+        use crate::cbor_wire::WireDecision;
+        use crate::ext::{Decision, FailPolicy, FireContext, HookMode, HookPointSpec};
+        use crate::grants::HookPermissions;
+
+        let log = new_log();
+        let lazy_extra = r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[hooks]]
+point = "host.tool.before"
+handler = "lazy-guard"
+priority = 5
+"#;
+        let lazy_f = HookResponderFactory::new(
+            "demo.lazy-hook",
+            &log,
+            Some(WireDecision::Ask),
+            Some("懒激活闸门生效"),
+        );
+        let lazy_perms = KernelPermissions {
+            hooks: HookPermissions {
+                gate: vec!["host.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 另一个从未被触发的懒插件
+        let unused_lazy_extra = r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[hook_points]]
+id = "unused.evt"
+mode = "observe"
+
+[[hooks]]
+point = "unused.evt"
+handler = "never-called"
+"#;
+        let unused_f = HookResponderFactory::new("demo.unused-lazy", &log, None, None);
+        let unused_perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["unused.>".into()],
+                observe: vec!["unused.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 另一个权限不足的懒插件：有 declare 权但缺 gate 权 -> 预发布失败并回滚 hook_point
+        let bad_lazy_extra = r#"
+[runtime.lifecycle]
+activation = "lazy"
+
+[[hook_points]]
+id = "bad.lazy.point"
+mode = "gate"
+
+[[hooks]]
+point = "bad.lazy.point"
+handler = "denied-gate"
+"#;
+        let bad_lazy_f = HookResponderFactory::new("demo.bad-lazy", &log, None, None);
+        let bad_lazy_perms = KernelPermissions {
+            hooks: HookPermissions {
+                declare: vec!["bad.lazy.>".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let kernel = Kernel::builder()
+            .plugin(
+                PluginSpec::new(manifest("demo.lazy-hook", lazy_extra), lazy_f.clone())
+                    .with_kernel_permissions(lazy_perms),
+            )
+            .plugin(
+                PluginSpec::new(
+                    manifest("demo.unused-lazy", unused_lazy_extra),
+                    unused_f.clone(),
+                )
+                .with_kernel_permissions(unused_perms),
+            )
+            .plugin(
+                PluginSpec::new(manifest("demo.bad-lazy", bad_lazy_extra), bad_lazy_f)
+                    .with_kernel_permissions(bad_lazy_perms),
+            )
+            .build()
+            .unwrap();
+
+        let host_ctx = kernel.host_context();
+        let host_root = kernel.scopes().root_of(host_ctx.instance_id());
+        kernel
+            .ext()
+            .declare_point(
+                host_ctx.caller(),
+                host_root,
+                HookPointSpec {
+                    id: "host.tool.before".into(),
+                    mode: HookMode::Gate,
+                    payload_type: String::new(),
+                    matcher_field: None,
+                    timeout_ms: Some(2000),
+                    fail: FailPolicy::Closed,
+                    aliases: Vec::new(),
+                    doc: "宿主工具闸门".into(),
+                },
+                true,
+                &KernelPermissions::full_host(),
+            )
+            .unwrap();
+
+        kernel.start().await.unwrap();
+
+        // 刚启动时正常懒插件停在 Resolved，权限不足的懒插件直接 Failed 且回滚预发布项
+        assert_eq!(kernel.state("demo.lazy-hook"), Some(Resolved));
+        assert_eq!(kernel.state("demo.unused-lazy"), Some(Resolved));
+        assert_eq!(kernel.state("demo.bad-lazy"), Some(Failed));
+        assert!(
+            kernel.ext().list_points(Some("bad.lazy.")).is_empty(),
+            "懒插件预发布失败后不得残留先前登记的 Hook 点"
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(kernel.ext().list_subscriptions("host.tool.before").len(), 1);
+        assert_eq!(kernel.ext().list_points(Some("unused.")).len(), 1);
+
+        // 并发 5 次首次 fire 触发 demo.lazy-hook 单飞激活，仅初始化 1 次且 5 次均拿到 Ask 决策
+        let mut set = JoinSet::new();
+        for i in 0..5 {
+            let ext = kernel.ext().clone();
+            let caller = host_ctx.caller().clone();
+            set.spawn(async move {
+                ext.fire(
+                    &caller,
+                    &KernelPermissions::full_host(),
+                    true,
+                    "host.tool.before",
+                    format!("cmd-{i}").into_bytes(),
+                    FireContext::default(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .await
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let outcome = joined.unwrap().unwrap();
+            assert_eq!(
+                outcome.decision.as_ref().map(|d| d.kind),
+                Some(Decision::Ask)
+            );
+        }
+        assert_eq!(kernel.state("demo.lazy-hook"), Some(Active));
+        assert_eq!(lazy_f.hook_calls.load(SeqCst), 5);
+
+        // 激活转正后不得重复调用 publish_manifest_ext（订阅数仍为 1）
+        assert_eq!(kernel.ext().list_subscriptions("host.tool.before").len(), 1);
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|s| *s == "init:demo.lazy-hook")
+                .count(),
+            1
+        );
+
+        // 再次 fire 直接命中已激活实例，不再重复 init/start
+        let outcome2 = kernel
+            .ext()
+            .fire(
+                host_ctx.caller(),
+                &KernelPermissions::full_host(),
+                true,
+                "host.tool.before",
+                b"cmd2".to_vec(),
+                FireContext::default(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome2.decision.as_ref().map(|d| d.kind),
+            Some(Decision::Ask)
+        );
+        assert_eq!(lazy_f.hook_calls.load(SeqCst), 6);
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|s| *s == "init:demo.lazy-hook")
+                .count(),
+            1
+        );
+
+        // shutdown 后从未触发的懒插件全程未加载且其预发布点与订阅已被清理
+        kernel.shutdown().await;
+        assert_eq!(kernel.state("demo.unused-lazy"), Some(Unloaded));
+        assert_eq!(unused_f.hook_calls.load(SeqCst), 0);
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.ends_with(":demo.unused-lazy")),
+            "未触发的懒插件不应在停机时加载"
+        );
+        assert!(kernel.ext().list_points(Some("unused.")).is_empty());
     }
 }

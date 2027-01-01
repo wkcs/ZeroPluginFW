@@ -101,6 +101,13 @@ impl LoaderTable {
     pub fn get(&self, kind: &str) -> Option<Registration> {
         lock(&self.entries).get(kind.trim()).copied()
     }
+
+    /// 按字母序返回全部已登记加载器的 kind 列表（供宿主诊断与自省使用）。
+    pub fn registered_kinds(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = lock(&self.entries).keys().cloned().collect();
+        kinds.sort();
+        kinds
+    }
 }
 
 impl Default for LoaderTable {
@@ -127,5 +134,51 @@ unsafe fn read_vtable_size(vtable: *const ZLoaderVTable) -> Result<()> {
         ))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zpf_abi::{status, ZInstance, ZLoadRequest};
+
+    unsafe extern "C" fn noop_load(
+        _this: *mut c_void,
+        _req: *const ZLoadRequest,
+        _out: *mut ZInstance,
+    ) -> u32 {
+        status::OK
+    }
+
+    static DUMMY_VTABLE: ZLoaderVTable = ZLoaderVTable {
+        size: size_of::<ZLoaderVTable>(),
+        load: noop_load,
+    };
+
+    #[test]
+    fn registered_kinds_returns_sorted_kinds_and_tracks_removal() {
+        let table = LoaderTable::new();
+        assert!(table.registered_kinds().is_empty());
+
+        let owner_a = InstanceId::next();
+        let owner_b = InstanceId::next();
+
+        table
+            .register(owner_a, "wasm", std::ptr::null_mut(), &DUMMY_VTABLE)
+            .unwrap();
+        table
+            .register(owner_b, "proc", std::ptr::null_mut(), &DUMMY_VTABLE)
+            .unwrap();
+        table
+            .register(owner_a, "js", std::ptr::null_mut(), &DUMMY_VTABLE)
+            .unwrap();
+
+        assert_eq!(table.registered_kinds(), vec!["js", "proc", "wasm"]);
+
+        table.remove_owner(owner_a);
+        assert_eq!(table.registered_kinds(), vec!["proc"]);
+
+        table.remove_owner(owner_b);
+        assert!(table.registered_kinds().is_empty());
     }
 }
