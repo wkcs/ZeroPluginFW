@@ -5,7 +5,7 @@
 //! - **16 MiB 一元调用载荷约束**：通过 `writer.write` 分块流式写入并直接落盘，突破单次调用 `max_payload_size` 限制且内存恒定；
 //! - **多跳零拷贝与确定性回收**：跨插件传递仅传 8 字节 `own<blob>` / `borrow<blob>` 句柄；`$release` 回调自动清理遗弃的 writer 临时文件并递减 `live_handles`；
 //! - **命名空间隔离与抗竞态 GC**：基于内核不可伪造的 `Call.meta.caller` 隔离 `(caller, owner)` pin 集合，GC 仅回收无持久 pin 且无活跃句柄的对象；
-//! - **有状态蓝绿升级**：实现 `export_state` / `import_state`，热升级时无损承接存储目录配置与持久化索引。
+//! - **实例隔离与有状态蓝绿升级**：每个 `BlobStore` 独占 `tmp/inst-<pid>-<seq>/` 临时子目录与 `.alive` 文件锁，并实现 `export_state` / `import_state` 无损承接运行配置与索引。
 
 pub mod bindings {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
@@ -15,32 +15,15 @@ pub mod config;
 mod service;
 pub mod store;
 
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 use zpf_sdk::prelude::*;
 
 use bindings::zpf_blob::store::{self as wit_store, StoreServer};
 use config::BlobConfig;
-use service::{caller_name_from_meta, BlobStoreHandler, CALLER_PLUGIN};
+use service::{parse_caller_identity, BlobStoreHandler, CALLER_PLUGIN};
 use store::BlobStore;
-
-#[derive(Serialize, Deserialize)]
-struct PersistedBlobPluginState {
-    storage_dir: PathBuf,
-    compression_level: i32,
-    read_chunk_size: usize,
-    max_write_chunk_size: usize,
-    max_blob_size: u64,
-    #[serde(default)]
-    max_total_bytes: Option<u64>,
-    max_active_writers: usize,
-    fsync: bool,
-    managers: Vec<String>,
-    allow_any_gc: bool,
-}
 
 /// `zpf.blob` 官方插件实例。
 pub struct BlobPlugin {
@@ -52,15 +35,19 @@ pub struct BlobPlugin {
 #[zpf_sdk::async_trait]
 impl Plugin for BlobPlugin {
     async fn init(ctx: &HostContext) -> Result<Self> {
-        let cwd = std::env::current_dir()
-            .map_err(|e| Error::internal(format!("读取当前工作目录失败: {e}")))?;
-        let cfg = BlobConfig::from_toml_bytes(ctx.config(), |key| std::env::var(key).ok(), &cwd)
-            .map_err(Error::invalid_argument)?;
+        let raw_cfg = ctx.config().to_vec();
+        let store = tokio::task::spawn_blocking(move || -> Result<Arc<BlobStore>> {
+            let cwd = std::env::current_dir()
+                .map_err(|e| Error::internal(format!("读取当前工作目录失败: {e}")))?;
+            let cfg = BlobConfig::from_toml_bytes(&raw_cfg, |key| std::env::var(key).ok(), &cwd)
+                .map_err(Error::invalid_argument)?;
+            BlobStore::open(cfg)
+                .map_err(|e| Error::internal(format!("初始化 zpf.blob 存储目录失败: {e:?}")))
+        })
+        .await
+        .map_err(|e| Error::internal(format!("初始化阻塞任务失败: {e}")))??;
 
-        let store = BlobStore::open(cfg)
-            .map_err(|e| Error::internal(format!("初始化 zpf.blob 存储目录失败: {e:?}")))?;
         let shared = Arc::new(RwLock::new(store));
-
         ctx.register(wit_store::INTERFACE, &wit_store::register_attributes())?;
         let server = wit_store::serve_store(ctx, BlobStoreHandler::new(Arc::clone(&shared)));
         Ok(Self {
@@ -76,20 +63,7 @@ impl Plugin for BlobPlugin {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .config()
             .clone();
-        let snap = PersistedBlobPluginState {
-            storage_dir: cfg.storage_dir,
-            compression_level: cfg.compression_level,
-            read_chunk_size: cfg.read_chunk_size,
-            max_write_chunk_size: cfg.max_write_chunk_size,
-            max_blob_size: cfg.max_blob_size,
-            max_total_bytes: cfg.max_total_bytes,
-            max_active_writers: cfg.max_active_writers,
-            fsync: cfg.fsync,
-            managers: cfg.managers.into_iter().collect(),
-            allow_any_gc: cfg.allow_any_gc,
-        };
-        let encoded = toml::to_string(&snap)
-            .map_err(|e| Error::internal(format!("序列化 zpf.blob 升级状态失败: {e}")))?;
+        let encoded = cfg.to_state_toml().map_err(Error::internal)?;
         Ok(Bytes::from(encoded))
     }
 
@@ -97,17 +71,15 @@ impl Plugin for BlobPlugin {
         if data.is_empty() {
             return Ok(());
         }
-        let text = std::str::from_utf8(&data)
-            .map_err(|e| Error::invalid_argument(format!("导入状态非 UTF-8: {e}")))?;
-        // 先校验导出快照字段完整性，再复用 BlobConfig::from_toml_bytes 执行统一边界检查
-        let _snap: PersistedBlobPluginState = toml::from_str(text)
-            .map_err(|e| Error::invalid_argument(format!("反序列化 zpf.blob 状态失败: {e}")))?;
-        let cwd = std::env::current_dir()
-            .map_err(|e| Error::internal(format!("读取当前工作目录失败: {e}")))?;
-        let restored_cfg = BlobConfig::from_toml_bytes(&data, |_| None, &cwd)
-            .map_err(|e| Error::invalid_argument(format!("导入状态配置校验失败: {e}")))?;
-        let reopened = BlobStore::open(restored_cfg)
-            .map_err(|e| Error::internal(format!("有状态升级重挂载 BlobStore 失败: {e:?}")))?;
+        let restored_cfg =
+            BlobConfig::from_state_toml_bytes(&data).map_err(Error::invalid_argument)?;
+        let reopened = tokio::task::spawn_blocking(move || {
+            BlobStore::open(restored_cfg)
+                .map_err(|e| Error::internal(format!("有状态升级重挂载 BlobStore 失败: {e:?}")))
+        })
+        .await
+        .map_err(|e| Error::internal(format!("有状态升级重挂载阻塞任务失败: {e}")))??;
+
         *self
             .store
             .write()
@@ -116,14 +88,14 @@ impl Plugin for BlobPlugin {
     }
 
     async fn invoke(&self, call: Call) -> Result<Reply> {
-        let caller = caller_name_from_meta(&call.meta);
+        let caller = parse_caller_identity(&call.meta).ok();
         CALLER_PLUGIN
             .scope(caller, self.server.dispatch(call))
             .await
     }
 
     async fn open_stream(&self, call: Call, stream: StreamEnd) -> Result<()> {
-        let caller = caller_name_from_meta(&call.meta);
+        let caller = parse_caller_identity(&call.meta).ok();
         CALLER_PLUGIN
             .scope(caller, self.server.dispatch_stream(call, stream))
             .await

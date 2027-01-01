@@ -1,11 +1,11 @@
 //! `zpf.blob` 内容寻址存储引擎：BLAKE3 + zstd 落盘、原子去重、持久化 pin 与抗竞态 GC。
 
-use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,108 @@ use crate::config::{BlobConfig, DEFAULT_MIME};
 
 const META_SCHEMA_VERSION: u32 = 1;
 const PINS_SCHEMA_VERSION: u32 = 1;
+const INSTANCE_TMP_PREFIX: &str = "inst-";
+const ALIVE_LOCK_FILE: &str = ".alive";
+
+/// 进程内全局递增的实例临时子目录序号。
+static NEXT_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 进程内当前存活的 `BlobStore` 实例临时子目录集合（存储规范化路径，防止同进程多实例互删）。
+fn live_instance_tmp_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 单个 `BlobStore` 实例专属的临时目录租约。
+///
+/// 目录内 `.alive` 文件持有 OS 排他锁（进程崩溃或 SIGKILL 时自动释放），
+/// 同时在进程内 `live_instance_tmp_dirs` 登记，杜绝同进程热升级或跨进程双实例相互误删在途文件。
+struct InstanceTmpDir {
+    path: PathBuf,
+    key: PathBuf,
+    alive_lock: Option<File>,
+}
+
+impl InstanceTmpDir {
+    fn acquire(tmp_root: &Path) -> Result<Self, BlobError> {
+        let base_key = canonical_or_self(tmp_root);
+        let pid = std::process::id();
+        loop {
+            let seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{INSTANCE_TMP_PREFIX}{pid}-{seq}");
+            let path = tmp_root.join(&name);
+            let key = base_key.join(&name);
+
+            // 在进程内注册表锁内原子完成「登记 -> 创建目录 -> 创建并锁定 .alive」，消除同进程扫描竞态
+            let mut live = lock_mutex(live_instance_tmp_dirs());
+            if live.contains(&key) {
+                continue;
+            }
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(BlobError::Io(format!(
+                        "创建实例临时目录 {} 失败: {e}",
+                        path.display()
+                    )));
+                }
+            }
+            live.insert(key.clone());
+
+            let alive_path = path.join(ALIVE_LOCK_FILE);
+            let open_res = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&alive_path);
+            let file = match open_res {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&path);
+                    live.remove(&key);
+                    return Err(BlobError::Io(format!(
+                        "创建实例存活锁文件 {} 失败: {e}",
+                        alive_path.display()
+                    )));
+                }
+            };
+            if let Err(err) = file.try_lock() {
+                drop(file);
+                let _ = fs::remove_dir_all(&path);
+                live.remove(&key);
+                return Err(BlobError::Io(format!(
+                    "锁定实例存活锁文件 {} 失败: {err:?}",
+                    alive_path.display()
+                )));
+            }
+
+            return Ok(Self {
+                path,
+                key,
+                alive_lock: Some(file),
+            });
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for InstanceTmpDir {
+    fn drop(&mut self) {
+        // 先释放 .alive 排他锁再删除实例目录，最后摘除进程内登记避免并发扫描误撞
+        drop(self.alive_lock.take());
+        let _ = fs::remove_dir_all(&self.path);
+        lock_mutex(live_instance_tmp_dirs()).remove(&self.key);
+    }
+}
 
 fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -178,14 +280,14 @@ pub struct BlobStore {
     cfg: BlobConfig,
     objects_dir: PathBuf,
     pins_dir: PathBuf,
-    tmp_dir: PathBuf,
+    instance_tmp: InstanceTmpDir,
     next_seq: AtomicU64,
     active_writers: AtomicUsize,
     index: Mutex<StoreIndex>,
 }
 
 impl BlobStore {
-    /// 打开或初始化指定存储目录，自动清理残留临时文件并从磁盘恢复元数据与 pin 索引。
+    /// 打开或初始化指定存储目录，为本实例分配独立临时目录、安全清理崩溃残留并恢复索引。
     pub fn open(cfg: BlobConfig) -> Result<Arc<Self>, BlobError> {
         let objects_dir = cfg.storage_dir.join("objects");
         let pins_dir = cfg.storage_dir.join("pins");
@@ -196,8 +298,9 @@ impl BlobStore {
                 .map_err(|e| BlobError::Io(format!("创建存储目录 {} 失败: {e}", dir.display())))?;
         }
 
-        // 启动时清理上次进程异常退出遗留的未完成临时文件或待删 GC 文件
-        clear_dir_entries(&tmp_dir)?;
+        // 先分配并锁定本实例专属临时子目录，再清理其他已失活实例与顶层崩溃残留
+        let instance_tmp = InstanceTmpDir::acquire(&tmp_dir)?;
+        cleanup_stale_tmp_dir(&tmp_dir)?;
 
         let mut index = StoreIndex::default();
         recover_objects(&objects_dir, &mut index)?;
@@ -207,7 +310,7 @@ impl BlobStore {
             cfg,
             objects_dir,
             pins_dir,
-            tmp_dir,
+            instance_tmp,
             next_seq: AtomicU64::new(1),
             active_writers: AtomicUsize::new(0),
             index: Mutex::new(index),
@@ -236,8 +339,7 @@ impl BlobStore {
 
     fn next_tmp_path(&self, prefix: &str) -> PathBuf {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.tmp_dir
-            .join(format!("{prefix}-{}-{seq}.tmp", std::process::id()))
+        self.instance_tmp.path().join(format!("{prefix}-{seq}.tmp"))
     }
 
     /// 创建一个新的流式压缩写入会话。
@@ -394,10 +496,10 @@ impl BlobStore {
     ///
     /// 在索引锁内先将文件原子 `rename` 到 `tmp/` 并摘除条目，锁外再执行 `remove_file`，
     /// 彻底杜绝与同哈希并发重写的竞态。
-    pub fn gc(&self, caller: &str) -> Result<GcReport, BlobError> {
-        if !self.cfg.is_gc_allowed(caller) {
+    pub fn gc(&self, caller_name: &str, caller_key: &str) -> Result<GcReport, BlobError> {
+        if !self.cfg.is_gc_allowed(caller_name, caller_key) {
             return Err(BlobError::PermissionDenied(format!(
-                "调用方 `{caller}` 无权执行全局 Blob GC"
+                "调用方 `{caller_key}` 无权执行全局 Blob GC"
             )));
         }
 
@@ -840,15 +942,48 @@ impl Drop for BlobHandle {
     }
 }
 
-fn clear_dir_entries(dir: &Path) -> Result<(), BlobError> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| BlobError::Io(format!("读取临时目录 {} 失败: {e}", dir.display())))?;
+fn cleanup_stale_tmp_dir(tmp_root: &Path) -> Result<(), BlobError> {
+    let base_key = canonical_or_self(tmp_root);
+    let entries = fs::read_dir(tmp_root)
+        .map_err(|e| BlobError::Io(format!("读取临时目录 {} 失败: {e}", tmp_root.display())))?;
     for entry in entries {
         let entry = entry.map_err(|e| BlobError::Io(format!("遍历临时目录失败: {e}")))?;
         let file_type = entry
             .file_type()
             .map_err(|e| BlobError::Io(format!("读取临时目录项类型失败: {e}")))?;
         let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+
+        if file_type.is_dir() && name_str.starts_with(INSTANCE_TMP_PREFIX) {
+            let key = base_key.join(&name);
+            // 持有进程内锁检查存活集合；同进程活跃实例直接跳过，避免热升级期间互删在途临时文件
+            let is_live_in_process = lock_mutex(live_instance_tmp_dirs()).contains(&key);
+            if is_live_in_process {
+                continue;
+            }
+            let alive_path = path.join(ALIVE_LOCK_FILE);
+            let can_remove = match File::options().read(true).write(true).open(&alive_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {
+                        // 成功抢到排他锁说明原进程已退出，释放锁后安全清理残留目录
+                        drop(file);
+                        true
+                    }
+                    Err(TryLockError::WouldBlock) => false,
+                    Err(TryLockError::Error(_)) => false,
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                // 权限等非 NotFound 错误采用保守策略跳过，避免误删可能存活的实例目录
+                Err(_) => false,
+            };
+            if can_remove {
+                let _ = fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+
+        // 清理 tmp/ 顶层散落的非 inst-* 历史/崩溃残留文件与目录
         if file_type.is_dir() {
             let _ = fs::remove_dir_all(&path);
         } else {
@@ -1073,7 +1208,7 @@ mod tests {
         assert_eq!(store.live_handle_count(&expected_hash), 2);
 
         // 3) 即使未 pin，只要仍有活跃 BlobHandle，gc 绝不能删除对象
-        let report_busy = store.gc("host").unwrap();
+        let report_busy = store.gc("host", "host").unwrap();
         assert_eq!(report_busy.removed_blobs, 0);
 
         // 4) pin 命名空间隔离：plugin.a 与 plugin.b 各自 pin，plugin.a 无法 unpin plugin.b
@@ -1098,14 +1233,14 @@ mod tests {
 
         // 仍有 pin 时 gc 不回收；非管理员调 gc 被拒绝
         assert!(matches!(
-            reopened.gc("plugin.a"),
+            reopened.gc("plugin.a", "plugin.a#pub1"),
             Err(BlobError::PermissionDenied(_))
         ));
-        assert_eq!(reopened.gc("host").unwrap().removed_blobs, 0);
+        assert_eq!(reopened.gc("host", "host").unwrap().removed_blobs, 0);
 
         // 解除最后一个 pin 后，gc 彻底回收并释放磁盘空间
         reopened.unpin(&expected_hash, "plugin.b", "s1").unwrap();
-        let rep = reopened.gc("host").unwrap();
+        let rep = reopened.gc("host", "host").unwrap();
         assert_eq!(rep.removed_blobs, 1);
         assert!(rep.reclaimed_bytes > 0);
         assert!(matches!(
@@ -1146,10 +1281,13 @@ mod tests {
         drop(w1);
 
         assert_eq!(store.active_writer_count(), 0);
-        let tmp_entries: Vec<_> = std::fs::read_dir(root.join("tmp"))
+        let tmp_entries: Vec<_> = std::fs::read_dir(store.instance_tmp.path())
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.file_name() != ALIVE_LOCK_FILE)
+            .collect();
         assert!(tmp_entries.is_empty(), "遗弃的 writer 临时文件必须立即清理");
 
         // 超过 max_blob_size
@@ -1336,10 +1474,13 @@ mod tests {
         assert!(matches!(err, Some(BlobError::Io(_))));
 
         assert_eq!(store.active_writer_count(), 0);
-        let tmp_entries: Vec<_> = std::fs::read_dir(root.join("tmp"))
+        let tmp_entries: Vec<_> = std::fs::read_dir(store.instance_tmp.path())
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.file_name() != ALIVE_LOCK_FILE)
+            .collect();
         assert!(tmp_entries.is_empty(), "写入失败后临时文件必须立即删除");
         assert!(matches!(
             writer.write_chunk(b"after-error"),
@@ -1547,5 +1688,59 @@ mod tests {
         // 权限恢复后存储可正常打开且 pin 完整保留
         let recovered = BlobStore::open(test_config(&root)).unwrap();
         assert_eq!(recovered.stat(&hash).unwrap().pin_count, 1);
+    }
+
+    #[test]
+    fn instance_tmp_dir_isolates_live_instances_and_reclaims_stale_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let tmp_root = root.join("tmp");
+
+        // 1) 同目录双活跃实例：s1 在途写入不会被 s2.open() 清掉
+        let s1 = BlobStore::open(test_config(&root)).unwrap();
+        let mut w1 = s1.begin_write().unwrap();
+        let payload = b"in-flight-during-blue-green-upgrade".to_vec();
+        w1.write_chunk(&payload).unwrap();
+        let s1_tmp = s1.instance_tmp.path().to_path_buf();
+        assert!(w1.tmp_path.exists());
+
+        // 制造一个已失活（无锁）残留 inst-* 目录、一个带未锁定 .alive 的残留目录，以及一个顶层散落文件
+        let stale_empty_alive = tmp_root.join("inst-999999-1");
+        let stale_unlocked = tmp_root.join("inst-999999-2");
+        let stale_top = tmp_root.join("orphan-top.tmp");
+        std::fs::create_dir_all(&stale_empty_alive).unwrap();
+        std::fs::write(stale_empty_alive.join("dead.tmp"), b"dead").unwrap();
+        std::fs::create_dir_all(&stale_unlocked).unwrap();
+        std::fs::write(stale_unlocked.join(ALIVE_LOCK_FILE), b"").unwrap();
+        std::fs::write(stale_unlocked.join("dead2.tmp"), b"dead2").unwrap();
+        std::fs::write(&stale_top, b"orphan").unwrap();
+
+        let s2 = BlobStore::open(test_config(&root)).unwrap();
+        assert_ne!(s1.instance_tmp.path(), s2.instance_tmp.path());
+        assert!(s1_tmp.exists(), "活跃实例 s1 的临时目录绝不能被 s2 误删");
+        assert!(w1.tmp_path.exists(), "s1 在途写入临时文件必须完好保留");
+        assert!(!stale_empty_alive.exists(), "无 .alive 的残留目录应被清理");
+        assert!(
+            !stale_unlocked.exists(),
+            "持有未锁定 .alive 的残留目录应被清理"
+        );
+        assert!(!stale_top.exists(), "顶层散落残留文件应被清理");
+
+        // s1 的在途写入仍可正常 finish
+        let h1 = w1.finish("text/plain").unwrap();
+        let hash = h1.hash().to_string();
+
+        // s3 重新打开可读到 s1 已提交对象，且 s1/s2 的临时目录均已由 Drop 回收
+        let s2_tmp = s2.instance_tmp.path().to_path_buf();
+        drop(h1);
+        drop(s2);
+        assert!(!s2_tmp.exists(), "s2 Drop 后必须清理自身临时目录");
+
+        let s1_tmp_gone = s1.instance_tmp.path().to_path_buf();
+        drop(s1);
+        assert!(!s1_tmp_gone.exists(), "s1 Drop 后必须清理自身临时目录");
+
+        let s3 = BlobStore::open(test_config(&root)).unwrap();
+        assert_eq!(s3.stat(&hash).unwrap().size, payload.len() as u64);
     }
 }
