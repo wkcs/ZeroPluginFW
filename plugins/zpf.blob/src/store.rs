@@ -1,0 +1,1192 @@
+//! `zpf.blob` 内容寻址存储引擎：BLAKE3 + zstd 落盘、原子去重、持久化 pin 与抗竞态 GC。
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::bindings::zpf_blob::store::{BlobError, BlobMeta, GcReport};
+use crate::config::{BlobConfig, DEFAULT_MIME};
+
+const META_SCHEMA_VERSION: u32 = 1;
+const PINS_SCHEMA_VERSION: u32 = 1;
+
+fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// 校验 64 位小写十六进制 BLAKE3 哈希格式，杜绝路径穿越。
+pub fn validate_hash(hash: &str) -> Result<(), BlobError> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(BlobError::InvalidHash(format!(
+            "非法的 BLAKE3 哈希 `{hash}`（要求 64 位小写十六进制）"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_mime(mime: &str) -> String {
+    let trimmed = mime.trim();
+    if trimmed.is_empty() {
+        DEFAULT_MIME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sharded_file_path(root: &Path, hash: &str, suffix: &str) -> PathBuf {
+    root.join(&hash[0..2])
+        .join(&hash[2..4])
+        .join(format!("{hash}{suffix}"))
+}
+
+fn rename_if_exists(src: &Path, dst: &Path, label: &str) -> Result<bool, BlobError> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(BlobError::Io(format!(
+            "GC 移动{label}文件 {} 失败: {e}",
+            src.display()
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct PinKey {
+    caller: String,
+    owner: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskMeta {
+    schema: u32,
+    hash: String,
+    size: u64,
+    mime: String,
+    compressed_size: u64,
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskPins {
+    schema: u32,
+    pins: Vec<PinKey>,
+}
+
+#[derive(Debug, Clone)]
+struct BlobEntry {
+    size: u64,
+    mime: String,
+    compressed_size: u64,
+    created_at_ms: u64,
+    pins: BTreeSet<PinKey>,
+    live_handles: usize,
+}
+
+impl BlobEntry {
+    fn to_meta(&self, hash: &str) -> BlobMeta {
+        BlobMeta {
+            hash: hash.to_string(),
+            size: self.size,
+            mime: self.mime.clone(),
+            compressed_size: self.compressed_size,
+            created_at_ms: self.created_at_ms,
+            pin_count: u32::try_from(self.pins.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StoreIndex {
+    entries: HashMap<String, BlobEntry>,
+    total_raw_bytes: u64,
+}
+
+/// 不可变内容寻址 Blob 持久化存储引擎。
+pub struct BlobStore {
+    cfg: BlobConfig,
+    objects_dir: PathBuf,
+    pins_dir: PathBuf,
+    tmp_dir: PathBuf,
+    next_seq: AtomicU64,
+    active_writers: AtomicUsize,
+    index: Mutex<StoreIndex>,
+}
+
+impl BlobStore {
+    /// 打开或初始化指定存储目录，自动清理残留临时文件并从磁盘恢复元数据与 pin 索引。
+    pub fn open(cfg: BlobConfig) -> Result<Arc<Self>, BlobError> {
+        let objects_dir = cfg.storage_dir.join("objects");
+        let pins_dir = cfg.storage_dir.join("pins");
+        let tmp_dir = cfg.storage_dir.join("tmp");
+
+        for dir in [&cfg.storage_dir, &objects_dir, &pins_dir, &tmp_dir] {
+            fs::create_dir_all(dir)
+                .map_err(|e| BlobError::Io(format!("创建存储目录 {} 失败: {e}", dir.display())))?;
+        }
+
+        // 启动时清理上次进程异常退出遗留的未完成临时文件或待删 GC 文件
+        clear_dir_entries(&tmp_dir)?;
+
+        let mut index = StoreIndex::default();
+        recover_objects(&objects_dir, &mut index)?;
+        recover_pins(&pins_dir, &mut index)?;
+
+        Ok(Arc::new(Self {
+            cfg,
+            objects_dir,
+            pins_dir,
+            tmp_dir,
+            next_seq: AtomicU64::new(1),
+            active_writers: AtomicUsize::new(0),
+            index: Mutex::new(index),
+        }))
+    }
+
+    pub fn storage_dir(&self) -> &Path {
+        &self.cfg.storage_dir
+    }
+
+    pub fn config(&self) -> &BlobConfig {
+        &self.cfg
+    }
+
+    fn object_zst_path(&self, hash: &str) -> PathBuf {
+        sharded_file_path(&self.objects_dir, hash, ".zst")
+    }
+
+    fn object_meta_path(&self, hash: &str) -> PathBuf {
+        sharded_file_path(&self.objects_dir, hash, ".meta.json")
+    }
+
+    fn pins_file_path(&self, hash: &str) -> PathBuf {
+        sharded_file_path(&self.pins_dir, hash, ".pins.json")
+    }
+
+    fn next_tmp_path(&self, prefix: &str) -> PathBuf {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.tmp_dir
+            .join(format!("{prefix}-{}-{seq}.tmp", std::process::id()))
+    }
+
+    /// 创建一个新的流式压缩写入会话。
+    pub fn begin_write(self: &Arc<Self>) -> Result<WriteSession, BlobError> {
+        // 原子预占活跃写入器配额
+        loop {
+            let cur = self.active_writers.load(Ordering::Acquire);
+            if cur >= self.cfg.max_active_writers {
+                return Err(BlobError::QuotaExceeded(format!(
+                    "活跃写入器数量已达上限 {}",
+                    self.cfg.max_active_writers
+                )));
+            }
+            if self
+                .active_writers
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        let tmp_path = self.next_tmp_path("write");
+        let file = match File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.active_writers.fetch_sub(1, Ordering::AcqRel);
+                return Err(BlobError::Io(format!(
+                    "创建写入临时文件 {} 失败: {e}",
+                    tmp_path.display()
+                )));
+            }
+        };
+        let encoder = match zstd::stream::write::Encoder::new(
+            BufWriter::new(file),
+            self.cfg.compression_level,
+        ) {
+            Ok(enc) => enc,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                self.active_writers.fetch_sub(1, Ordering::AcqRel);
+                return Err(BlobError::Io(format!("初始化 zstd 编码器失败: {e}")));
+            }
+        };
+
+        Ok(WriteSession {
+            store: Arc::clone(self),
+            tmp_path,
+            encoder: Some(encoder),
+            hasher: blake3::Hasher::new(),
+            written_bytes: 0,
+            closed: false,
+        })
+    }
+
+    /// 打开已有 Blob 并递增内存活跃句柄计数（防止被并发 `gc` 回收）。
+    pub fn open_handle(self: &Arc<Self>, hash: &str) -> Result<BlobHandle, BlobError> {
+        validate_hash(hash)?;
+        let mut idx = lock_mutex(&self.index);
+        let Some(entry) = idx.entries.get_mut(hash) else {
+            return Err(BlobError::NotFound(hash.to_string()));
+        };
+        let zst_path = self.object_zst_path(hash);
+        if !zst_path.is_file() {
+            return Err(BlobError::Corrupted(format!(
+                "Blob `{hash}` 底层数据文件缺失: {}",
+                zst_path.display()
+            )));
+        }
+        entry.live_handles += 1;
+        let meta = entry.to_meta(hash);
+        Ok(BlobHandle {
+            store: Arc::clone(self),
+            hash: hash.to_string(),
+            size: meta.size,
+            mime: meta.mime,
+            compressed_size: meta.compressed_size,
+            created_at_ms: meta.created_at_ms,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    /// 查询元信息快照，不增加活跃句柄计数。
+    pub fn stat(&self, hash: &str) -> Result<BlobMeta, BlobError> {
+        validate_hash(hash)?;
+        let idx = lock_mutex(&self.index);
+        let Some(entry) = idx.entries.get(hash) else {
+            return Err(BlobError::NotFound(hash.to_string()));
+        };
+        Ok(entry.to_meta(hash))
+    }
+
+    /// 为指定 Blob 添加调用方命名空间下的持久 pin（同一 `(caller, owner)` 幂等）。
+    pub fn pin(&self, hash: &str, caller: &str, owner: &str) -> Result<(), BlobError> {
+        validate_hash(hash)?;
+        if owner.trim().is_empty() {
+            return Err(BlobError::InvalidArgument("pin owner 不能为空".to_string()));
+        }
+        let key = PinKey {
+            caller: caller.to_string(),
+            owner: owner.to_string(),
+        };
+        let mut idx = lock_mutex(&self.index);
+        let Some(entry) = idx.entries.get_mut(hash) else {
+            return Err(BlobError::NotFound(hash.to_string()));
+        };
+        if !entry.pins.insert(key.clone()) {
+            return Ok(());
+        }
+        if let Err(err) = self.persist_pins(hash, &entry.pins) {
+            entry.pins.remove(&key);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 移除调用方命名空间下的指定 owner pin（Blob 不存在报错；该 owner 未 pin 时幂等成功）。
+    pub fn unpin(&self, hash: &str, caller: &str, owner: &str) -> Result<(), BlobError> {
+        validate_hash(hash)?;
+        if owner.trim().is_empty() {
+            return Err(BlobError::InvalidArgument(
+                "unpin owner 不能为空".to_string(),
+            ));
+        }
+        let key = PinKey {
+            caller: caller.to_string(),
+            owner: owner.to_string(),
+        };
+        let mut idx = lock_mutex(&self.index);
+        let Some(entry) = idx.entries.get_mut(hash) else {
+            return Err(BlobError::NotFound(hash.to_string()));
+        };
+        if !entry.pins.remove(&key) {
+            return Ok(());
+        }
+        if let Err(err) = self.persist_pins(hash, &entry.pins) {
+            entry.pins.insert(key);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 回收所有无持久 pin 且无活跃句柄的 Blob。
+    ///
+    /// 在索引锁内先将文件原子 `rename` 到 `tmp/` 并摘除条目，锁外再执行 `remove_file`，
+    /// 彻底杜绝与同哈希并发重写的竞态。
+    pub fn gc(&self, caller: &str) -> Result<GcReport, BlobError> {
+        if !self.cfg.is_gc_allowed(caller) {
+            return Err(BlobError::PermissionDenied(format!(
+                "调用方 `{caller}` 无权执行全局 Blob GC"
+            )));
+        }
+
+        let mut staged_removals: Vec<PathBuf> = Vec::new();
+        let mut removed_blobs = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        let mut first_err: Option<BlobError> = None;
+
+        {
+            let mut idx = lock_mutex(&self.index);
+            let candidates: Vec<String> = idx
+                .entries
+                .iter()
+                .filter(|(_, e)| e.pins.is_empty() && e.live_handles == 0)
+                .map(|(h, _)| h.clone())
+                .collect();
+
+            for hash in candidates {
+                let zst = self.object_zst_path(&hash);
+                let meta = self.object_meta_path(&hash);
+                let pins = self.pins_file_path(&hash);
+                let mut candidate_moves: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(3);
+
+                let targets = [
+                    (zst, "gc-zst", "数据"),
+                    (meta, "gc-meta", "元信息"),
+                    (pins, "gc-pins", " pin "),
+                ];
+                for (orig, prefix, label) in targets {
+                    let dst = self.next_tmp_path(prefix);
+                    match rename_if_exists(&orig, &dst, label) {
+                        Ok(true) => candidate_moves.push((orig, dst)),
+                        Ok(false) => {}
+                        Err(err) => {
+                            // 回滚当前候选已移出的文件，避免索引与磁盘状态分裂
+                            for (rollback_orig, rollback_dst) in candidate_moves.drain(..).rev() {
+                                let _ = fs::rename(&rollback_dst, &rollback_orig);
+                            }
+                            first_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if first_err.is_some() {
+                    break;
+                }
+
+                staged_removals.extend(candidate_moves.into_iter().map(|(_, dst)| dst));
+                if let Some(removed) = idx.entries.remove(&hash) {
+                    idx.total_raw_bytes = idx.total_raw_bytes.saturating_sub(removed.size);
+                    removed_blobs = removed_blobs.saturating_add(1);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(removed.compressed_size);
+                }
+            }
+        }
+
+        // 在锁外清理已移入 tmp/ 的文件
+        for path in staged_removals {
+            let _ = fs::remove_file(path);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        Ok(GcReport {
+            removed_blobs,
+            reclaimed_bytes,
+        })
+    }
+
+    pub fn live_handle_count(&self, hash: &str) -> usize {
+        lock_mutex(&self.index)
+            .entries
+            .get(hash)
+            .map(|e| e.live_handles)
+            .unwrap_or(0)
+    }
+
+    pub fn active_writer_count(&self) -> usize {
+        self.active_writers.load(Ordering::Acquire)
+    }
+
+    fn decrement_live_handle(&self, hash: &str) {
+        let mut idx = lock_mutex(&self.index);
+        if let Some(entry) = idx.entries.get_mut(hash) {
+            entry.live_handles = entry.live_handles.saturating_sub(1);
+        }
+    }
+
+    fn commit_written(
+        self: &Arc<Self>,
+        tmp_path: PathBuf,
+        hash: String,
+        size: u64,
+        compressed_size: u64,
+        mime: String,
+    ) -> Result<BlobHandle, BlobError> {
+        let mut idx = lock_mutex(&self.index);
+        if let Some(existing) = idx.entries.get_mut(&hash) {
+            // 内容寻址命中去重：删除重复临时文件，保留既有不可变对象并递增活跃句柄数
+            let _ = fs::remove_file(&tmp_path);
+            existing.live_handles += 1;
+            let meta = existing.to_meta(&hash);
+            return Ok(BlobHandle {
+                store: Arc::clone(self),
+                hash,
+                size: meta.size,
+                mime: meta.mime,
+                compressed_size: meta.compressed_size,
+                created_at_ms: meta.created_at_ms,
+                released: AtomicBool::new(false),
+            });
+        }
+
+        if let Some(limit) = self.cfg.max_total_bytes {
+            let projected = idx.total_raw_bytes.checked_add(size).ok_or_else(|| {
+                let _ = fs::remove_file(&tmp_path);
+                BlobError::QuotaExceeded(format!("存储总大小累计溢出，超过配额上限 {limit} 字节"))
+            })?;
+            if projected > limit {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(BlobError::QuotaExceeded(format!(
+                    "存储总大小将达到 {projected} 字节，超过配额上限 {limit} 字节"
+                )));
+            }
+        }
+
+        let zst_path = self.object_zst_path(&hash);
+        let meta_path = self.object_meta_path(&hash);
+        if let Some(parent) = zst_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                BlobError::Io(format!("创建分片目录 {} 失败: {e}", parent.display()))
+            })?;
+        }
+
+        fs::rename(&tmp_path, &zst_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            BlobError::Io(format!(
+                "原子落盘 Blob 文件 {} 失败: {e}",
+                zst_path.display()
+            ))
+        })?;
+
+        let created_at_ms = now_ms();
+        let disk_meta = DiskMeta {
+            schema: META_SCHEMA_VERSION,
+            hash: hash.clone(),
+            size,
+            mime: mime.clone(),
+            compressed_size,
+            created_at_ms,
+        };
+        if let Err(err) = self.write_json_atomic(&meta_path, &disk_meta) {
+            // 元信息落盘失败时立即回滚已移动的 .zst，避免污染 objects/
+            let _ = fs::remove_file(&zst_path);
+            return Err(err);
+        }
+
+        idx.total_raw_bytes = idx.total_raw_bytes.saturating_add(size);
+        idx.entries.insert(
+            hash.clone(),
+            BlobEntry {
+                size,
+                mime: mime.clone(),
+                compressed_size,
+                created_at_ms,
+                pins: BTreeSet::new(),
+                live_handles: 1,
+            },
+        );
+
+        Ok(BlobHandle {
+            store: Arc::clone(self),
+            hash,
+            size,
+            mime,
+            compressed_size,
+            created_at_ms,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    fn persist_pins(&self, hash: &str, pins: &BTreeSet<PinKey>) -> Result<(), BlobError> {
+        let path = self.pins_file_path(hash);
+        if pins.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(BlobError::Io(format!(
+                        "删除空 pin 文件 {} 失败: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                BlobError::Io(format!("创建 pin 分片目录 {} 失败: {e}", parent.display()))
+            })?;
+        }
+        let disk = DiskPins {
+            schema: PINS_SCHEMA_VERSION,
+            pins: pins.iter().cloned().collect(),
+        };
+        self.write_json_atomic(&path, &disk)
+    }
+
+    fn write_json_atomic<T: Serialize>(&self, target: &Path, val: &T) -> Result<(), BlobError> {
+        let encoded = serde_json::to_vec(val)
+            .map_err(|e| BlobError::Io(format!("序列化 JSON 元数据失败: {e}")))?;
+        let tmp = self.next_tmp_path("json");
+        let mut file = File::create(&tmp).map_err(|e| {
+            BlobError::Io(format!("创建临时元数据文件 {} 失败: {e}", tmp.display()))
+        })?;
+        file.write_all(&encoded)
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                BlobError::Io(format!("写入元数据文件 {} 失败: {e}", tmp.display()))
+            })?;
+        if self.cfg.fsync {
+            file.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                BlobError::Io(format!("fsync 元数据文件 {} 失败: {e}", tmp.display()))
+            })?;
+        }
+        drop(file);
+        fs::rename(&tmp, target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            BlobError::Io(format!("原子替换元数据文件 {} 失败: {e}", target.display()))
+        })
+    }
+}
+
+/// 单个正在进行的流式分块写入会话；未提交即丢弃时自动删除临时文件并归还活跃写入器配额。
+pub struct WriteSession {
+    store: Arc<BlobStore>,
+    tmp_path: PathBuf,
+    encoder: Option<zstd::stream::write::Encoder<'static, BufWriter<File>>>,
+    hasher: blake3::Hasher,
+    written_bytes: u64,
+    closed: bool,
+}
+
+impl WriteSession {
+    /// 追加写入一块原始字节。
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), BlobError> {
+        if self.closed {
+            return Err(BlobError::WriterClosed);
+        }
+        let max_chunk = self.store.cfg.max_write_chunk_size;
+        if chunk.len() > max_chunk {
+            return Err(BlobError::ChunkTooLarge(max_chunk as u64));
+        }
+        let chunk_len = chunk.len() as u64;
+        let next_total = self.written_bytes.checked_add(chunk_len).ok_or_else(|| {
+            BlobError::QuotaExceeded(format!(
+                "单 Blob 大小累计溢出，超过上限 {} 字节",
+                self.store.cfg.max_blob_size
+            ))
+        })?;
+        if next_total > self.store.cfg.max_blob_size {
+            return Err(BlobError::QuotaExceeded(format!(
+                "单 Blob 大小将达到 {next_total} 字节，超过上限 {} 字节",
+                self.store.cfg.max_blob_size
+            )));
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let Some(enc) = self.encoder.as_mut() else {
+            return Err(BlobError::WriterClosed);
+        };
+        enc.write_all(chunk)
+            .map_err(|e| BlobError::Io(format!("写入压缩临时文件失败: {e}")))?;
+        self.hasher.update(chunk);
+        self.written_bytes = next_total;
+        Ok(())
+    }
+
+    pub fn written_bytes(&self) -> u64 {
+        self.written_bytes
+    }
+
+    /// 刷盘、计算 BLAKE3 摘要并原子落盘去重，返回受 `live_handles` 保护的只读 `BlobHandle`。
+    pub fn finish(mut self, mime: &str) -> Result<BlobHandle, BlobError> {
+        if self.closed {
+            return Err(BlobError::WriterClosed);
+        }
+        self.closed = true;
+        self.store.active_writers.fetch_sub(1, Ordering::AcqRel);
+
+        let Some(enc) = self.encoder.take() else {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(BlobError::WriterClosed);
+        };
+        let mut bw = enc.finish().map_err(|e| {
+            let _ = fs::remove_file(&self.tmp_path);
+            BlobError::Io(format!("结束 zstd 压缩帧失败: {e}"))
+        })?;
+        bw.flush().map_err(|e| {
+            let _ = fs::remove_file(&self.tmp_path);
+            BlobError::Io(format!("刷新写入缓冲失败: {e}"))
+        })?;
+        let file = bw.into_inner().map_err(|e| {
+            let _ = fs::remove_file(&self.tmp_path);
+            BlobError::Io(format!("释放写入缓冲失败: {}", e.into_error()))
+        })?;
+        if self.store.cfg.fsync {
+            file.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&self.tmp_path);
+                BlobError::Io(format!("fsync 临时文件失败: {e}"))
+            })?;
+        }
+        let compressed_size = file.metadata().map(|m| m.len()).map_err(|e| {
+            let _ = fs::remove_file(&self.tmp_path);
+            BlobError::Io(format!("读取压缩文件长度失败: {e}"))
+        })?;
+        drop(file);
+
+        let hash = self.hasher.finalize().to_hex().to_string();
+        let mime = normalize_mime(mime);
+        let tmp_path = std::mem::take(&mut self.tmp_path);
+        self.store
+            .commit_written(tmp_path, hash, self.written_bytes, compressed_size, mime)
+    }
+
+    /// 显式中止写入并立即清理临时文件（幂等）。
+    pub fn abort(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.encoder.take();
+        if !self.tmp_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+        self.store.active_writers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for WriteSession {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// 指向已落盘不可变 Blob 的活跃内存租约，释放时幂等递减 `live_handles`。
+pub struct BlobHandle {
+    store: Arc<BlobStore>,
+    hash: String,
+    size: u64,
+    mime: String,
+    compressed_size: u64,
+    created_at_ms: u64,
+    released: AtomicBool,
+}
+
+impl BlobHandle {
+    pub fn meta(&self) -> BlobMeta {
+        let pin_count = self
+            .store
+            .stat(&self.hash)
+            .map(|m| m.pin_count)
+            .unwrap_or(0);
+        BlobMeta {
+            hash: self.hash.clone(),
+            size: self.size,
+            mime: self.mime.clone(),
+            compressed_size: self.compressed_size,
+            created_at_ms: self.created_at_ms,
+            pin_count,
+        }
+    }
+
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    pub fn object_path(&self) -> PathBuf {
+        self.store.object_zst_path(&self.hash)
+    }
+
+    pub fn store(&self) -> &Arc<BlobStore> {
+        &self.store
+    }
+
+    /// 校验读取区间 `[offset, offset + len)` 并返回实际需读取的字节数。
+    pub fn validate_read_range(&self, offset: u64, len: Option<u64>) -> Result<u64, BlobError> {
+        if offset > self.size {
+            return Err(BlobError::InvalidArgument(format!(
+                "读取偏移量 offset={offset} 超出 Blob 大小 {}",
+                self.size
+            )));
+        }
+        let avail = self.size - offset;
+        let actual = match len {
+            Some(requested) => requested.min(avail),
+            None => avail,
+        };
+        debug_assert!(offset
+            .checked_add(actual)
+            .is_some_and(|end| end <= self.size));
+        Ok(actual)
+    }
+
+    /// 显式释放句柄租约（`$release` 回调入口，幂等）。
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.store.decrement_live_handle(&self.hash);
+        }
+    }
+}
+
+impl Drop for BlobHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn clear_dir_entries(dir: &Path) -> Result<(), BlobError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| BlobError::Io(format!("读取临时目录 {} 失败: {e}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| BlobError::Io(format!("遍历临时目录失败: {e}")))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+fn walk_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), BlobError> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(root)
+        .map_err(|e| BlobError::Io(format!("读取目录 {} 失败: {e}", root.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| BlobError::Io(format!("遍历目录失败: {e}")))?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn recover_objects(objects_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError> {
+    let mut files = Vec::new();
+    walk_files(objects_dir, &mut files)?;
+
+    let mut zst_files: Vec<PathBuf> = Vec::new();
+    for path in files {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(hash) = name.strip_suffix(".meta.json") {
+            if validate_hash(hash).is_err()
+                || path != sharded_file_path(objects_dir, hash, ".meta.json")
+            {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let zst = path.with_file_name(format!("{hash}.zst"));
+            if !zst.is_file() {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let raw = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+            };
+            let parsed: DiskMeta = match serde_json::from_slice::<DiskMeta>(&raw) {
+                Ok(m) if m.schema == META_SCHEMA_VERSION && m.hash == hash => m,
+                _ => {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+            };
+            index.total_raw_bytes = index.total_raw_bytes.saturating_add(parsed.size);
+            index.entries.insert(
+                parsed.hash,
+                BlobEntry {
+                    size: parsed.size,
+                    mime: parsed.mime,
+                    compressed_size: parsed.compressed_size,
+                    created_at_ms: parsed.created_at_ms,
+                    pins: BTreeSet::new(),
+                    live_handles: 0,
+                },
+            );
+        } else if name.ends_with(".zst") {
+            zst_files.push(path);
+        } else {
+            // 清理残留的 .meta.json.tmp 或未知孤儿文件
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    // 清理缺少对应合法 .meta.json 或分片位置非法的孤儿 .zst 文件
+    for zst in zst_files {
+        let Some(hash) = zst
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".zst"))
+        else {
+            let _ = fs::remove_file(&zst);
+            continue;
+        };
+        if validate_hash(hash).is_err()
+            || zst != sharded_file_path(objects_dir, hash, ".zst")
+            || !index.entries.contains_key(hash)
+        {
+            let _ = fs::remove_file(&zst);
+        }
+    }
+    Ok(())
+}
+
+fn recover_pins(pins_dir: &Path, index: &mut StoreIndex) -> Result<(), BlobError> {
+    let mut files = Vec::new();
+    walk_files(pins_dir, &mut files)?;
+
+    for path in files {
+        let Some(hash) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".pins.json"))
+        else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        if validate_hash(hash).is_err() || path != sharded_file_path(pins_dir, hash, ".pins.json") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Some(entry) = index.entries.get_mut(hash) else {
+            // 指向不存在 Blob 的孤儿 pin 文件直接清理
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let raw = match fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        match serde_json::from_slice::<DiskPins>(&raw) {
+            Ok(parsed) if parsed.schema == PINS_SCHEMA_VERSION => {
+                entry.pins.extend(parsed.pins);
+            }
+            _ => {
+                // 清理损坏或版本不匹配的 .pins.json，不阻断整个存储启动
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn test_config(dir: &Path) -> BlobConfig {
+        BlobConfig::from_toml_bytes(
+            format!("storage_dir = {:?}\n", dir).as_bytes(),
+            |_| None,
+            dir,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn write_dedup_pin_unpin_live_handle_protection_gc_and_restart_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        // 1) 分块流式写入并校验 BLAKE3 哈希与 zstd 压缩落盘
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let expected_hash = blake3::hash(&payload).to_hex().to_string();
+
+        let mut w1 = store.begin_write().unwrap();
+        assert_eq!(store.active_writer_count(), 1);
+        for chunk in payload.chunks(64 * 1024) {
+            w1.write_chunk(chunk).unwrap();
+        }
+        assert_eq!(w1.written_bytes(), payload.len() as u64);
+        let h1 = w1.finish("application/octet-stream").unwrap();
+        assert_eq!(store.active_writer_count(), 0);
+        assert_eq!(h1.hash(), expected_hash);
+        assert_eq!(h1.size(), payload.len() as u64);
+        assert_eq!(store.live_handle_count(&expected_hash), 1);
+
+        // 解压读取文件校验内容逐字节一致
+        let file = std::fs::File::open(h1.object_path()).unwrap();
+        let mut decoder = zstd::stream::read::Decoder::new(file).unwrap();
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        // 2) 内容寻址去重：写入相同内容不覆盖元信息，只递增活跃句柄计数
+        let mut w2 = store.begin_write().unwrap();
+        w2.write_chunk(&payload).unwrap();
+        let h2 = w2.finish("text/plain").unwrap();
+        assert_eq!(h2.hash(), expected_hash);
+        assert_eq!(h2.mime(), "application/octet-stream");
+        assert_eq!(store.live_handle_count(&expected_hash), 2);
+
+        // 3) 即使未 pin，只要仍有活跃 BlobHandle，gc 绝不能删除对象
+        let report_busy = store.gc("host").unwrap();
+        assert_eq!(report_busy.removed_blobs, 0);
+
+        // 4) pin 命名空间隔离：plugin.a 与 plugin.b 各自 pin，plugin.a 无法 unpin plugin.b
+        store.pin(&expected_hash, "plugin.a", "s1").unwrap();
+        store.pin(&expected_hash, "plugin.a", "s1").unwrap(); // 幂等
+        store.pin(&expected_hash, "plugin.b", "s1").unwrap();
+        assert_eq!(store.stat(&expected_hash).unwrap().pin_count, 2);
+
+        store.unpin(&expected_hash, "plugin.a", "s1").unwrap();
+        assert_eq!(store.stat(&expected_hash).unwrap().pin_count, 1);
+
+        // 释放全部内存句柄后重启存储引擎：对象与 plugin.b 的 pin 必须完整恢复
+        drop(h1);
+        drop(h2);
+        assert_eq!(store.live_handle_count(&expected_hash), 0);
+
+        // 制造残留 tmp 文件，验证重启恢复自动清理
+        std::fs::write(root.join("tmp/stale.tmp"), b"orphan").unwrap();
+        let reopened = BlobStore::open(test_config(&root)).unwrap();
+        assert!(!root.join("tmp/stale.tmp").exists());
+        assert_eq!(reopened.stat(&expected_hash).unwrap().pin_count, 1);
+
+        // 仍有 pin 时 gc 不回收；非管理员调 gc 被拒绝
+        assert!(matches!(
+            reopened.gc("plugin.a"),
+            Err(BlobError::PermissionDenied(_))
+        ));
+        assert_eq!(reopened.gc("host").unwrap().removed_blobs, 0);
+
+        // 解除最后一个 pin 后，gc 彻底回收并释放磁盘空间
+        reopened.unpin(&expected_hash, "plugin.b", "s1").unwrap();
+        let rep = reopened.gc("host").unwrap();
+        assert_eq!(rep.removed_blobs, 1);
+        assert!(rep.reclaimed_bytes > 0);
+        assert!(matches!(
+            reopened.stat(&expected_hash),
+            Err(BlobError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn abandoned_writer_cleans_up_temp_file_and_enforces_chunk_and_quota_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let cfg = BlobConfig::from_toml_bytes(
+            format!(
+                "storage_dir = {:?}\nmax_write_chunk_size = 2048\nmax_blob_size = 4096\nmax_total_bytes = 5000\nmax_active_writers = 1\n",
+                root
+            )
+            .as_bytes(),
+            |_| None,
+            tmp.path(),
+        )
+        .unwrap();
+        let store = BlobStore::open(cfg).unwrap();
+
+        let mut w1 = store.begin_write().unwrap();
+        // 并发 writer 超限
+        assert!(matches!(
+            store.begin_write(),
+            Err(BlobError::QuotaExceeded(_))
+        ));
+        // 单块超限
+        assert!(matches!(
+            w1.write_chunk(&vec![1u8; 2049]),
+            Err(BlobError::ChunkTooLarge(2048))
+        ));
+        // 写入合法块后直接 drop（模拟调用方崩溃未调 finish）
+        w1.write_chunk(&vec![7u8; 1024]).unwrap();
+        drop(w1);
+
+        assert_eq!(store.active_writer_count(), 0);
+        let tmp_entries: Vec<_> = std::fs::read_dir(root.join("tmp"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(tmp_entries.is_empty(), "遗弃的 writer 临时文件必须立即清理");
+
+        // 超过 max_blob_size
+        let mut w2 = store.begin_write().unwrap();
+        w2.write_chunk(&vec![1u8; 2048]).unwrap();
+        w2.write_chunk(&vec![2u8; 2048]).unwrap();
+        assert!(matches!(
+            w2.write_chunk(&[3u8]),
+            Err(BlobError::QuotaExceeded(_))
+        ));
+        let h_ok = w2.finish("application/octet-stream").unwrap();
+        drop(h_ok);
+
+        // 超过 max_total_bytes（已占 4096，再写 1000 超过 5000）
+        let mut w3 = store.begin_write().unwrap();
+        w3.write_chunk(&vec![9u8; 1000]).unwrap();
+        assert!(matches!(
+            w3.finish("application/octet-stream"),
+            Err(BlobError::QuotaExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn finish_rolls_back_orphan_zst_when_meta_write_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        let payload = b"rollback-on-meta-failure".to_vec();
+        let hash = blake3::hash(&payload).to_hex().to_string();
+        let shard = root.join("objects").join(&hash[0..2]).join(&hash[2..4]);
+        let meta_blocker = shard.join(format!("{hash}.meta.json"));
+        let zst_path = shard.join(format!("{hash}.zst"));
+        // 预先将 .meta.json 路径占为目录，确定性触发原子 rename 失败
+        std::fs::create_dir_all(&meta_blocker).unwrap();
+
+        let mut writer = store.begin_write().unwrap();
+        writer.write_chunk(&payload).unwrap();
+        assert!(matches!(
+            writer.finish("application/octet-stream"),
+            Err(BlobError::Io(_))
+        ));
+        assert!(!zst_path.exists(), "meta 写盘失败时必须回滚删除孤儿 .zst");
+        assert!(matches!(store.stat(&hash), Err(BlobError::NotFound(_))));
+        assert_eq!(store.active_writer_count(), 0);
+    }
+
+    #[test]
+    fn recovery_cleans_corrupted_and_orphan_files_without_failing_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        // 先写入两个合法对象（第一个带有效 pin，第二个后续植入损坏 .pins.json）
+        let valid_payload = b"valid-blob-survives-recovery".to_vec();
+        let valid_hash = blake3::hash(&valid_payload).to_hex().to_string();
+        let mut w = store.begin_write().unwrap();
+        w.write_chunk(&valid_payload).unwrap();
+        let h = w.finish("text/plain").unwrap();
+        store.pin(&valid_hash, "plugin.a", "keep").unwrap();
+        drop(h);
+
+        let valid_payload_2 = b"valid-blob-with-corrupt-pins".to_vec();
+        let valid_hash_2 = blake3::hash(&valid_payload_2).to_hex().to_string();
+        let mut w2 = store.begin_write().unwrap();
+        w2.write_chunk(&valid_payload_2).unwrap();
+        let h2 = w2.finish("text/plain").unwrap();
+        drop(h2);
+        drop(store);
+
+        // 制造孤儿 .zst、.meta.json.tmp、损坏 .meta.json、孤儿 .pins.json、损坏 .pins.json
+        let orphan_hash = blake3::hash(b"orphan").to_hex().to_string();
+        let orphan_obj_dir = sharded_file_path(&root.join("objects"), &orphan_hash, "")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let orphan_pin_dir = sharded_file_path(&root.join("pins"), &orphan_hash, "")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::create_dir_all(&orphan_obj_dir).unwrap();
+        std::fs::create_dir_all(&orphan_pin_dir).unwrap();
+        let orphan_zst = orphan_obj_dir.join(format!("{orphan_hash}.zst"));
+        let meta_tmp = orphan_obj_dir.join(format!("{orphan_hash}.meta.json.tmp"));
+        let orphan_pins = orphan_pin_dir.join(format!("{orphan_hash}.pins.json"));
+        std::fs::write(&orphan_zst, b"orphan-zst").unwrap();
+        std::fs::write(&meta_tmp, b"partial-meta").unwrap();
+        std::fs::write(&orphan_pins, b"[]").unwrap();
+
+        let bad_meta_hash = blake3::hash(b"bad-meta").to_hex().to_string();
+        let bad_meta_dir = sharded_file_path(&root.join("objects"), &bad_meta_hash, "")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::create_dir_all(&bad_meta_dir).unwrap();
+        let bad_meta_zst = bad_meta_dir.join(format!("{bad_meta_hash}.zst"));
+        let bad_meta_json = bad_meta_dir.join(format!("{bad_meta_hash}.meta.json"));
+        std::fs::write(&bad_meta_zst, b"zst-with-bad-meta").unwrap();
+        std::fs::write(&bad_meta_json, b"{not-json").unwrap();
+
+        let corrupt_pin_file = sharded_file_path(&root.join("pins"), &valid_hash_2, ".pins.json");
+        std::fs::create_dir_all(corrupt_pin_file.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt_pin_file, b"{corrupt").unwrap();
+
+        let reopened = BlobStore::open(test_config(&root)).unwrap();
+        assert!(!orphan_zst.exists());
+        assert!(!meta_tmp.exists());
+        assert!(!orphan_pins.exists());
+        assert!(!bad_meta_zst.exists());
+        assert!(!bad_meta_json.exists());
+        assert!(!corrupt_pin_file.exists());
+        assert_eq!(reopened.stat(&valid_hash).unwrap().pin_count, 1);
+        assert_eq!(reopened.stat(&valid_hash_2).unwrap().pin_count, 0);
+    }
+
+    #[test]
+    fn validate_read_range_and_hash_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::open(test_config(&root)).unwrap();
+
+        assert!(matches!(
+            validate_hash("../etc/passwd"),
+            Err(BlobError::InvalidHash(_))
+        ));
+        assert!(matches!(
+            validate_hash(&"A".repeat(64)),
+            Err(BlobError::InvalidHash(_))
+        ));
+        assert!(matches!(
+            validate_hash(&"a".repeat(63)),
+            Err(BlobError::InvalidHash(_))
+        ));
+
+        let mut w = store.begin_write().unwrap();
+        w.write_chunk(b"0123456789").unwrap();
+        let h = w.finish("text/plain").unwrap();
+
+        assert_eq!(h.validate_read_range(0, None).unwrap(), 10);
+        assert_eq!(h.validate_read_range(4, None).unwrap(), 6);
+        assert_eq!(h.validate_read_range(4, Some(3)).unwrap(), 3);
+        assert_eq!(h.validate_read_range(4, Some(u64::MAX)).unwrap(), 6);
+        assert_eq!(h.validate_read_range(10, None).unwrap(), 0);
+        assert_eq!(h.validate_read_range(10, Some(5)).unwrap(), 0);
+        assert!(matches!(
+            h.validate_read_range(11, Some(1)),
+            Err(BlobError::InvalidArgument(_))
+        ));
+    }
+}
