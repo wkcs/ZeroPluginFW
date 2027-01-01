@@ -498,6 +498,17 @@ max_frame_size = "32KiB"
             .unwrap(),
         WitResult::Ok(())
     );
+    let WitResult::Ok(meta_after_foreign_unpin) = store
+        .stat(hash.clone(), InvokeOpts::default())
+        .await
+        .unwrap()
+    else {
+        panic!("跨命名空间 unpin 后 stat 应成功");
+    };
+    assert_eq!(
+        meta_after_foreign_unpin.pin_count, 1,
+        "demo.harness 跨命名空间 unpin 不得影响 test.blobclient 的 pin 计数"
+    );
     let WitResult::Ok(rep_pinned) = store.gc(InvokeOpts::default()).await.unwrap() else {
         panic!("授权管理端调 gc 应成功");
     };
