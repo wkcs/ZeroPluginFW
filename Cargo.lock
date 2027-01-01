@@ -4044,6 +4044,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zpf-blob"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "zpf-bindgen",
+ "zpf-codec",
+ "zpf-contract",
+ "zpf-contract-kernel",
+ "zpf-kernel",
+ "zpf-sdk",
+ "zstd",
+]
+
+[[package]]
 name = "zpf-cli"
 version = "0.1.0"
 dependencies = [

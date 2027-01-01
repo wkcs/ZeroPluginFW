@@ -1,0 +1,23 @@
+schema = 1
+
+[plugin]
+name = "zpf.blob"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "zpf 官方不可变内容寻址大载荷 Blob 存储与流式读取插件（ADR-018 决策 2B）"
+
+[runtime]
+loader = "native"
+
+[runtime.lifecycle]
+upgrade = "stateful"
+
+[runtime.native.targets]
+"placeholder-target" = "placeholder/libzpf_blob"
+
+[permissions]
+"fs.read" = ["$DATA/blobs", "$PLUGIN_DATA"]
+"fs.write" = ["$DATA/blobs", "$PLUGIN_DATA"]
+
+[[provides]]
+interface = "zpf.blob/store@1.0.0"

@@ -1,0 +1,35 @@
+[package]
+name = "zpf-blob"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "官方不可变内容寻址大载荷 Blob 存储插件（zpf.blob，实现 zpf.blob/store@1.0.0，ADR-018 决策 2B）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+toml.workspace = true
+zpf-codec = { workspace = true, default-features = false }
+zpf-sdk.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }
+zpf-contract.workspace = true
+zpf-contract-kernel = { path = "../../crates/zpf-contract-kernel" }
+zpf-kernel = { path = "../../crates/zpf-kernel" }
+
+[build-dependencies]
+zpf-bindgen = { path = "../../crates/zpf-bindgen" }

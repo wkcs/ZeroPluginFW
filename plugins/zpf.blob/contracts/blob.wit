@@ -1,0 +1,114 @@
+/// zpf 官方不可变内容寻址 Blob 能力对象契约（ADR-018 决策 2B）。
+package zpf:blob@1.0.0;
+
+interface store {
+  /// Blob 业务错误（开放变体，ADR-015；后续 minor 版本可追加错误分支）。
+  /// @open
+  variant blob-error {
+    /// 找不到指定哈希对应的 Blob。
+    not-found(string),
+    /// 哈希格式不合法（要求 64 位小写十六进制 BLAKE3 摘要）。
+    invalid-hash(string),
+    /// 偏移量、长度或 owner 等参数不合法。
+    invalid-argument(string),
+    /// 单次写入分块超出服务端配置上限（附带允许的最大字节数）。
+    chunk-too-large(u64),
+    /// 写入器已经完成（finish）或中止（abort），不能再次写入或完成。
+    writer-closed,
+    /// 存储空间或单对象大小超出配额上限。
+    quota-exceeded(string),
+    /// 落盘内容损坏或解压后 BLAKE3 摘要与哈希不匹配。
+    corrupted(string),
+    /// 调用方无权执行该操作（例如未授权插件调用 gc）。
+    permission-denied(string),
+    /// 底层文件系统或压缩编解码 I/O 错误。
+    io(string),
+  }
+
+  /// Blob 只读元信息。
+  record blob-meta {
+    /// 64 位小写十六进制 BLAKE3 摘要。
+    hash: string,
+    /// 原始未压缩字节长度。
+    size: u64,
+    /// MIME 媒体类型（空字符串规范化为 application/octet-stream）。
+    mime: string,
+    /// zstd 压缩落盘后的字节长度。
+    compressed-size: u64,
+    /// 首次创建时间戳（Unix 毫秒）。
+    created-at-ms: u64,
+    /// 当前持久化 pin 数量。
+    pin-count: u32,
+  }
+
+  /// 垃圾回收统计报告。
+  record gc-report {
+    /// 本次回收移除的 Blob 对象数量。
+    removed-blobs: u64,
+    /// 本次回收释放的磁盘压缩字节数。
+    reclaimed-bytes: u64,
+  }
+
+  /// 不可变内容寻址 Blob 只读能力对象（释放最后一个 own 句柄时自动触发 $release 递减活跃句柄计数）。
+  resource blob {
+    /// 返回 64 位小写十六进制 BLAKE3 摘要。
+    /// @idempotent
+    hash: func() -> string;
+
+    /// 返回原始未压缩字节长度。
+    /// @idempotent
+    size: func() -> u64;
+
+    /// 返回 MIME 媒体类型。
+    /// @idempotent
+    mime: func() -> string;
+
+    /// 单次 RPC 获取完整元信息，减少跨运行时多跳往返。
+    /// @idempotent
+    meta: func() -> blob-meta;
+
+    /// 按区间流式分块读取原始字节（len 为 none 时读至末尾，每帧受流 max_frame_size 安全裕量约束）。
+    /// @timeout(none)
+    read: func(offset: u64, len: option<u64>) -> result<stream<list<u8>>, blob-error>;
+  }
+
+  /// 流式分块写入器能力对象（用于绕开单次一元调用 16 MiB max_payload_size 上限）。
+  resource writer {
+    /// 追加写入一块原始字节（受服务端 max_write_chunk_size 及内核 max_payload_size 限制）。
+    write: func(chunk: list<u8>) -> result<_, blob-error>;
+
+    /// 返回目前已写入的原始字节总数。
+    /// @idempotent
+    written-bytes: func() -> u64;
+
+    /// 刷盘并完成 zstd 压缩与 BLAKE3 内容寻址落盘（同哈希自动去重），返回只读 blob 能力对象。
+    /// @timeout(none)
+    finish: func(mime: string) -> result<own<blob>, blob-error>;
+
+    /// 显式中止写入并立即删除临时文件（幂等）。
+    /// @idempotent
+    abort: func();
+  }
+
+  /// 创建新的分块写入器。
+  create: func() -> result<own<writer>, blob-error>;
+
+  /// 按 BLAKE3 摘要打开已有 Blob 的只读能力对象。
+  open: func(hash: string) -> result<own<blob>, blob-error>;
+
+  /// 不创建能力对象句柄直接查询 Blob 元信息与当前 pin 数。
+  /// @idempotent
+  stat: func(hash: string) -> result<blob-meta, blob-error>;
+
+  /// 为指定 Blob 添加调用方命名空间下的持久 pin（同一 (caller, owner) 幂等），防止被 gc 回收。
+  /// @idempotent
+  pin: func(hash: string, owner: string) -> result<_, blob-error>;
+
+  /// 移除调用方命名空间下的指定 owner pin（Blob 不存在时返回 not-found；未 pin 时幂等成功）。
+  /// @idempotent
+  unpin: func(hash: string, owner: string) -> result<_, blob-error>;
+
+  /// 回收既无持久 pin 又无活跃 own<blob> 句柄的未引用对象（仅宿主或授权管理插件可调用）。
+  /// @timeout(none)
+  gc: func() -> result<gc-report, blob-error>;
+}
