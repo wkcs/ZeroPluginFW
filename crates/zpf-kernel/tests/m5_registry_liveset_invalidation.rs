@@ -298,6 +298,7 @@ publisher = "{PUB_A}"
                     kernel_manage: true,
                     host_stdio: false,
                     host_tty: false,
+                    ..Default::default()
                 },
             ),
         )

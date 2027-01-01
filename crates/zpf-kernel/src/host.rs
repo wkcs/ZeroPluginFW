@@ -105,18 +105,11 @@ impl HostCtx {
         self
     }
 
-    /// 标记为内核自身内部上下文（允许调用 `zpf.kernel/loader` 与 `zpf.kernel/source`）。
+    /// 标记为内核自身内部上下文（允许调用 `zpf.kernel/loader`、`zpf.kernel/source` 与 `zpf.kernel/hook-handler`）。
     pub(crate) fn into_kernel_internal(mut self) -> Self {
         self.is_kernel_internal = true;
-        self.router.set_caller_acl(
-            self.caller.instance,
-            KernelPermissions {
-                kernel_manage: true,
-                host_stdio: false,
-                host_tty: false,
-            },
-            true,
-        );
+        self.router
+            .set_caller_acl(self.caller.instance, KernelPermissions::full_host(), true);
         self
     }
 

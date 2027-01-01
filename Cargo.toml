@@ -70,6 +70,7 @@ libloading = "0.8"
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"
+regex = "1"
 ring = "0.17"
 rmp-serde = "1"
 semver = { version = "1", features = ["serde"] }

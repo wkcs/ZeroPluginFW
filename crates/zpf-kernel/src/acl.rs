@@ -4,10 +4,10 @@
 //! 1. `register(iface)`：`iface` 必须精确出现在本插件的 `[[provides]]` 中；
 //! 2. `lookup-*(iface)`：`iface` 出现在 `[[requires]]` 中，或属于本插件 / `[dependencies]` / `[contracts]` 声明包；
 //!    嵌入式宿主 `host_context()` 则只允许查找 `[host].requires` 声明的接口（及只读元契约）；
-//! 3. `zpf.kernel/loader` 与 `zpf.kernel/source`：**仅限内核自身**查找与调用，任何插件或嵌入式宿主调用一律拒绝；
+//! 3. `zpf.kernel/loader`、`zpf.kernel/source` 与 `zpf.kernel/hook-handler`：**仅限内核自身**查找与调用，任何插件或嵌入式宿主调用一律拒绝；
 //! 4. `zpf.kernel/lifecycle` 的管理操作（`install`、`unload`、`upgrade`、`restart`、`update-grants`）：
 //!    要求调用方生效权限包含 `kernel.manage`；
-//! 5. `lifecycle.update-grants`（ADR-016）：除 `kernel.manage` 外，目标不能是调用方自身、不能涉及 `kernel.*` / `host.*`、
+//! 5. `lifecycle.update-grants`（ADR-016）：除 `kernel.manage` 外，目标不能是调用方自身、不能涉及 `kernel.*` / `host.*` / `hooks.*`、
 //!    且新授权必须是目标清单 `[permissions]` 声明的子集；
 //! 6. 调用链深度上限 `MAX_CALL_DEPTH = 32`（07 章第 5 节）。
 
@@ -24,7 +24,7 @@ pub const LIFECYCLE_MGMT_METHODS: &[&str] =
     &["install", "unload", "upgrade", "restart", "update-grants"];
 
 /// 仅允许内核自身调用的元契约接口名集合（07 章第 4 节）。
-pub const KERNEL_INTERNAL_ONLY_INTERFACES: &[&str] = &["loader", "source"];
+pub const KERNEL_INTERNAL_ONLY_INTERFACES: &[&str] = &["loader", "source", "hook-handler"];
 
 /// 规则 1：检查插件是否声明过要注册的接口。
 pub fn check_register(manifest: &Manifest, interface: &InterfaceId) -> Result<()> {
@@ -171,7 +171,7 @@ pub fn resolve_host_lookup_publisher(
 /// 规则 4 & 规则 6：在每次 `invoke` / `open_stream` 入口校验目标接口与方法级权限。
 pub fn check_target_invocation(
     caller_plugin_name: &str,
-    caller_perms: KernelPermissions,
+    caller_perms: &KernelPermissions,
     is_kernel_internal: bool,
     target_pkg_iface: Option<&(String, String)>,
     method: &str,
@@ -283,7 +283,7 @@ fn linux_kernel_at_least(req_major: u32, req_minor: u32) -> bool {
 /// 规则 5（07 章第 3.4 & 4 节，ADR-016）：校验 `lifecycle.update-grants` 的完整前置 ACL。
 pub fn check_update_grants(
     caller_plugin_name: &str,
-    caller_perms: KernelPermissions,
+    caller_perms: &KernelPermissions,
     target_manifest: &Manifest,
     new_grants: &toml::Table,
 ) -> Result<()> {
@@ -300,7 +300,7 @@ pub fn check_update_grants(
 
 pub(crate) fn check_update_grants_with_context(
     caller_plugin_name: &str,
-    caller_perms: KernelPermissions,
+    caller_perms: &KernelPermissions,
     target_manifest: &Manifest,
     new_grants: &toml::Table,
     paths: Option<&crate::grants::Paths>,
@@ -322,10 +322,16 @@ pub(crate) fn check_update_grants_with_context(
         ));
     }
     for (k, v) in new_grants {
-        if k == "kernel" || k == "host" || k.starts_with("kernel.") || k.starts_with("host.") {
+        if k == "kernel"
+            || k == "host"
+            || k == "hooks"
+            || k.starts_with("kernel.")
+            || k.starts_with("host.")
+            || k.starts_with("hooks.")
+        {
             return Err(ZpfError::new(
                 ErrorCode::PermissionDenied,
-                format!("`{k}` 属于内核/宿主级权限，只能来自应用配置，禁止在运行期通过 `update-grants` 调整"),
+                format!("`{k}` 属于内核/宿主/Hook 级权限，只能来自应用配置，禁止在运行期通过 `update-grants` 调整"),
             ));
         }
         check_grant_entry_within_declared(
@@ -519,6 +525,71 @@ fn check_grant_entry_within_declared(
     }
 }
 
+/// 校验插件是否有权声明指定的 Hook 点（自身命名空间默认放行，外部命名空间需 `hooks.declare`）。
+pub fn check_hook_declare(
+    plugin_name: &str,
+    perms: &KernelPermissions,
+    is_kernel_internal: bool,
+    point_id: &str,
+) -> Result<()> {
+    if is_kernel_internal {
+        return Ok(());
+    }
+    let own_ns = point_id == plugin_name || point_id.starts_with(&format!("{plugin_name}."));
+    if own_ns || perms.hooks.matches_for("declare", point_id) {
+        Ok(())
+    } else {
+        Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "插件 `{plugin_name}` 缺少 `hooks.declare` 权限，不能声明外部命名空间 Hook 点 `{point_id}`"
+            ),
+        ))
+    }
+}
+
+/// 校验插件是否有权按指定模式订阅目标 Hook 点（需对应 `hooks.<mode>` 权限）。
+pub fn check_hook_subscribe_kind(
+    plugin_name: &str,
+    perms: &KernelPermissions,
+    is_kernel_internal: bool,
+    mode_str: &str,
+    point_id: &str,
+) -> Result<()> {
+    if is_kernel_internal || perms.hooks.matches_for(mode_str, point_id) {
+        Ok(())
+    } else {
+        Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!("插件 `{plugin_name}` 缺少 `hooks.{mode_str}` 权限，不能订阅 `{point_id}`"),
+        ))
+    }
+}
+
+/// 校验插件是否有权触发目标 Hook 点（仅限点声明者、持有 `hooks.fire` 或内核内部上下文）。
+pub fn check_hook_fire(
+    plugin_name: &str,
+    caller_instance: crate::slot::InstanceId,
+    point_owner: crate::slot::InstanceId,
+    perms: &KernelPermissions,
+    is_kernel_internal: bool,
+    point_id: &str,
+) -> Result<()> {
+    if is_kernel_internal
+        || caller_instance == point_owner
+        || perms.hooks.matches_for("fire", point_id)
+    {
+        Ok(())
+    } else {
+        Err(ZpfError::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "插件 `{plugin_name}` 不是 Hook 点 `{point_id}` 的声明者，且缺少 `hooks.fire` 权限"
+            ),
+        ))
+    }
+}
+
 /// 规则 3：调用链追加调用方之后的长度不得超过上限（32）。
 pub fn check_depth(inbound_chain_len: usize) -> Result<()> {
     if inbound_chain_len + 1 > MAX_CALL_DEPTH {
@@ -630,7 +701,7 @@ mod tests {
         for ro in ["status", "watch", "audit"] {
             assert!(check_target_invocation(
                 "demo.obs",
-                no_perm,
+                &no_perm,
                 false,
                 Some(&lifecycle_target),
                 ro
@@ -643,7 +714,7 @@ mod tests {
             assert_eq!(
                 check_target_invocation(
                     "demo.unpriv",
-                    no_perm,
+                    &no_perm,
                     false,
                     Some(&lifecycle_target),
                     mgmt
@@ -654,7 +725,7 @@ mod tests {
             );
             assert!(check_target_invocation(
                 "demo.admin",
-                with_manage,
+                &with_manage,
                 false,
                 Some(&lifecycle_target),
                 mgmt
@@ -665,10 +736,10 @@ mod tests {
         // update-grants 细粒度规则校验
         let target_m = manifest("[permissions]\nnet = [\"api.intra:443\"]\nenv = [\"TOKEN\"]");
         let ok_grants: toml::Table = toml::from_str("net = [\"api.intra:443\"]").unwrap();
-        assert!(check_update_grants("demo.admin", with_manage, &target_m, &ok_grants).is_ok());
+        assert!(check_update_grants("demo.admin", &with_manage, &target_m, &ok_grants).is_ok());
         // 禁止调整自身
         assert_eq!(
-            check_update_grants("test.me", with_manage, &target_m, &ok_grants)
+            check_update_grants("test.me", &with_manage, &target_m, &ok_grants)
                 .unwrap_err()
                 .code,
             ErrorCode::PermissionDenied
@@ -676,7 +747,7 @@ mod tests {
         // 禁止调整 kernel.* / host.*
         let forbidden_kernel: toml::Table = toml::from_str("kernel = [\"manage\"]").unwrap();
         assert_eq!(
-            check_update_grants("demo.admin", with_manage, &target_m, &forbidden_kernel)
+            check_update_grants("demo.admin", &with_manage, &target_m, &forbidden_kernel)
                 .unwrap_err()
                 .code,
             ErrorCode::PermissionDenied
@@ -684,7 +755,7 @@ mod tests {
         // 禁止超出声明子集
         let excess: toml::Table = toml::from_str("net = [\"evil.com:443\"]").unwrap();
         assert_eq!(
-            check_update_grants("demo.admin", with_manage, &target_m, &excess)
+            check_update_grants("demo.admin", &with_manage, &target_m, &excess)
                 .unwrap_err()
                 .code,
             ErrorCode::PermissionDenied
@@ -745,5 +816,99 @@ interface = "zeroflow.host/context@^1.0"
         assert!(check_depth(MAX_CALL_DEPTH - 1).is_ok());
         let err = check_depth(MAX_CALL_DEPTH).unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn hook_acl_enforces_namespace_mode_and_fire_ownership() {
+        let empty = KernelPermissions::default();
+        // 1) 插件默认只能声明以自身名称为前缀的 hook 点
+        assert!(check_hook_declare("demo.alpha", &empty, false, "demo.alpha.ready").is_ok());
+        assert!(check_hook_declare("demo.alpha", &empty, false, "demo.alpha").is_ok());
+        assert!(check_hook_declare("demo.alpha", &empty, false, "other.ready").is_err());
+        assert!(check_hook_declare("demo.alpha", &empty, false, "demo.alpha2.ready").is_err());
+        assert!(check_hook_declare("demo.alpha", &empty, true, "other.ready").is_ok());
+
+        let mut with_declare = KernelPermissions::default();
+        with_declare.hooks.declare = vec!["other.>".into()];
+        assert!(check_hook_declare("demo.alpha", &with_declare, false, "other.ready").is_ok());
+
+        // 2) 订阅不同模式校验对应 hooks.<mode> 权限
+        let mut sub_perms = KernelPermissions::default();
+        sub_perms.hooks.observe = vec!["demo.>".into()];
+        sub_perms.hooks.gate = vec!["demo.tool.pre".into()];
+        assert!(
+            check_hook_subscribe_kind("demo.sub", &sub_perms, false, "observe", "demo.a.b").is_ok()
+        );
+        assert!(
+            check_hook_subscribe_kind("demo.sub", &sub_perms, false, "gate", "demo.tool.pre")
+                .is_ok()
+        );
+        assert!(
+            check_hook_subscribe_kind("demo.sub", &sub_perms, false, "gate", "demo.tool.post")
+                .is_err()
+        );
+        assert!(
+            check_hook_subscribe_kind("demo.sub", &sub_perms, false, "transform", "demo.a")
+                .is_err()
+        );
+        assert!(check_hook_subscribe_kind("demo.sub", &empty, true, "transform", "demo.a").is_ok());
+
+        // 3) fire 仅限点声明者、持有 hooks.fire 或内核/宿主上下文
+        let owner = crate::slot::InstanceId::next();
+        let other = crate::slot::InstanceId::next();
+        assert!(check_hook_fire("demo.p", owner, owner, &empty, false, "demo.p.ev").is_ok());
+        assert!(check_hook_fire("demo.other", other, owner, &empty, false, "demo.p.ev").is_err());
+        assert!(check_hook_fire("demo.other", other, owner, &empty, true, "demo.p.ev").is_ok());
+        let mut with_fire = KernelPermissions::default();
+        with_fire.hooks.fire = vec!["demo.p.>".into()];
+        assert!(
+            check_hook_fire("demo.other", other, owner, &with_fire, false, "demo.p.ev").is_ok()
+        );
+
+        // 4) hook-handler 仅限内核自身查找与调用
+        let m = manifest("");
+        let err = resolve_lookup_publisher(&m, &req("zpf.kernel/hook-handler@^2")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(
+            resolve_lookup_publisher_with_privilege(&m, &req("zpf.kernel/hook-handler@^2"), true)
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_host_lookup_publisher(&[], &req("zpf.kernel/hook-handler@^2"))
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        let hh_target = ("zpf.kernel".to_string(), "hook-handler".to_string());
+        assert_eq!(
+            check_target_invocation("demo.other", &empty, false, Some(&hh_target), "invoke")
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(
+            check_target_invocation("zpf.kernel", &empty, true, Some(&hh_target), "invoke").is_ok()
+        );
+
+        // 5) update-grants 禁止运行期调整 hooks 与 hooks.*
+        let with_manage = KernelPermissions {
+            kernel_manage: true,
+            ..Default::default()
+        };
+        let target_m = manifest("[permissions]\n\"hooks.observe\" = [\"demo.>\"]");
+        for forbidden in [
+            "hooks = { observe = [\"demo.>\"] }",
+            "\"hooks.observe\" = [\"demo.>\"]",
+        ] {
+            let tbl: toml::Table = toml::from_str(forbidden).unwrap();
+            assert_eq!(
+                check_update_grants("demo.admin", &with_manage, &target_m, &tbl)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PermissionDenied,
+                "{forbidden}"
+            );
+        }
     }
 }

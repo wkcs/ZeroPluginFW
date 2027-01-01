@@ -573,6 +573,7 @@ net = ["api.example.com:443"]
                 kernel_manage: true,
                 host_stdio: false,
                 host_tty: false,
+                ..Default::default()
             }),
         )
         .plugin(PluginSpec::new(
@@ -829,6 +830,7 @@ interface = "demo.snooper/api@1.0.0"
                 kernel_manage: false,
                 host_stdio: false,
                 host_tty: true,
+                ..Default::default()
             }),
         )
         .plugin(PluginSpec::new(
@@ -886,6 +888,7 @@ interface = "demo.snooper/api@1.0.0"
                 kernel_manage: false,
                 host_stdio: false,
                 host_tty: true,
+                ..Default::default()
             }),
         )
         .await
@@ -986,6 +989,7 @@ interface = "demo.snooper/api@1.0.0"
                 kernel_manage: false,
                 host_stdio: false,
                 host_tty: true,
+                ..Default::default()
             }),
         )
         .await
@@ -1026,6 +1030,7 @@ interface = "demo.snooper/api@1.0.0"
                 kernel_manage: false,
                 host_stdio: false,
                 host_tty: true,
+                ..Default::default()
             }),
         )
         .await

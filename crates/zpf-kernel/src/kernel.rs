@@ -132,7 +132,7 @@ pub struct PluginSpec {
     pub factory: Option<Arc<dyn PluginFactory>>,
     /// 单插件并发/载荷/默认超时限额覆盖；`None` 时采用 [`KernelConfig::plugin_limits`]
     pub limits: Option<PluginLimits>,
-    /// 内核级生效权限（`kernel.manage`、`host.stdio`、`host.tty`）
+    /// 内核级生效权限（`kernel.manage`、`host.stdio`、`host.tty`、`hooks.*`）
     pub kernel_perms: KernelPermissions,
 }
 
@@ -2126,7 +2126,7 @@ impl Inner {
                 self.router.clone(),
             )
             .with_host_contract_packages(self.host_contract_packages.clone())
-            .with_kernel_permissions(n.kernel_perms)
+            .with_kernel_permissions(n.kernel_perms.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
             let created = self
@@ -2261,7 +2261,7 @@ impl Inner {
             )
             .with_host_contract_packages(self.host_contract_packages.clone())
             .with_permissions_override(n.pending_grants.lock().unwrap().clone())
-            .with_kernel_permissions(n.kernel_perms)
+            .with_kernel_permissions(n.kernel_perms.clone())
             .with_contracts(self.contracts.clone())
             .with_loaders(self.loaders.clone());
 
@@ -2368,7 +2368,7 @@ impl Inner {
         };
         if let Err(err) = acl::check_update_grants_with_context(
             caller_name,
-            caller_perms,
+            &caller_perms,
             &target_node.manifest,
             &new_grants_table,
             Some(&paths),
@@ -2999,7 +2999,7 @@ impl Inner {
         )
         .with_host_contract_packages(self.host_contract_packages.clone())
         .with_permissions_override(n.pending_grants.lock().unwrap().clone())
-        .with_kernel_permissions(n.kernel_perms)
+        .with_kernel_permissions(n.kernel_perms.clone())
         .with_contracts(self.contracts.clone())
         .with_loaders(self.loaders.clone());
 

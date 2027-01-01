@@ -4211,6 +4211,7 @@ dependencies = [
  "humantime-serde",
  "libloading",
  "proptest",
+ "regex",
  "semver",
  "serde",
  "serde_json",

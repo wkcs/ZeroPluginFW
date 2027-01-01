@@ -50,8 +50,129 @@ pub(crate) fn paths_for(
     })
 }
 
+/// 核级 Hook 权限集合（6 个维度均采用点分通配模式列表）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookPermissions {
+    pub declare: Vec<String>,
+    pub fire: Vec<String>,
+    pub gate: Vec<String>,
+    pub transform: Vec<String>,
+    pub collect: Vec<String>,
+    pub observe: Vec<String>,
+}
+
+impl HookPermissions {
+    /// 允许所有 Hook 点与全部 6 个权限维度。
+    pub fn allow_all() -> Self {
+        let all = vec!["*".to_string()];
+        Self {
+            declare: all.clone(),
+            fire: all.clone(),
+            gate: all.clone(),
+            transform: all.clone(),
+            collect: all.clone(),
+            observe: all,
+        }
+    }
+
+    /// 判定给定权限维度（`declare` / `fire` / `gate` / `transform` / `collect` / `observe`）是否覆盖目标 Hook 点。
+    pub fn matches_for(&self, kind: &str, point_id: &str) -> bool {
+        let list = match kind {
+            "declare" => &self.declare,
+            "fire" => &self.fire,
+            "gate" => &self.gate,
+            "transform" => &self.transform,
+            "collect" => &self.collect,
+            "observe" => &self.observe,
+            _ => return false,
+        };
+        list.iter().any(|pat| hook_pattern_matches(pat, point_id))
+    }
+}
+
+/// 点分 Hook ID 通配匹配：
+/// - `*`（单独）或 `>` / `#`（单独）匹配任意非空 ID；
+/// - 中间段的 `*` 匹配单个非空段；
+/// - 末尾段的 `>` 或 `#` 匹配零个或多个剩余段（如 `demo.>` 匹配 `demo`、`demo.a`、`demo.a.b`）。
+pub fn hook_pattern_matches(pattern: &str, target: &str) -> bool {
+    if target.is_empty() || pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" || pattern == ">" || pattern == "#" {
+        return true;
+    }
+    let pat_segs: Vec<&str> = pattern.split('.').collect();
+    let tgt_segs: Vec<&str> = target.split('.').collect();
+    for (idx, p) in pat_segs.iter().enumerate() {
+        if *p == ">" || *p == "#" {
+            return idx == pat_segs.len() - 1 && tgt_segs.len() >= idx;
+        }
+        let Some(t) = tgt_segs.get(idx) else {
+            return false;
+        };
+        if *p != "*" && p != t {
+            return false;
+        }
+    }
+    pat_segs.len() == tgt_segs.len()
+}
+
+/// 判定模式 `narrow` 是否被模式 `broad` 覆盖（用于 `declared ∩ granted` 单向收紧）。
+fn hook_pattern_covers(broad: &str, narrow: &str) -> bool {
+    if broad == narrow || broad == "*" || broad == ">" || broad == "#" {
+        return true;
+    }
+    if narrow == "*" || narrow == ">" || narrow == "#" {
+        return false;
+    }
+    if !narrow.contains('*') && !narrow.contains('>') && !narrow.contains('#') {
+        return hook_pattern_matches(broad, narrow);
+    }
+    // 两者均含通配符时：broad 必须以 `prefix.>` / `prefix.#` 结尾且 narrow 拥有相同段前缀
+    if let Some(prefix) = broad
+        .strip_suffix(".>")
+        .or_else(|| broad.strip_suffix(".#"))
+    {
+        return narrow == prefix || narrow.starts_with(&format!("{prefix}."));
+    }
+    false
+}
+
+fn read_hook_perm_list(table: &toml::Table, sub_key: &str) -> Vec<String> {
+    let dotted = format!("hooks.{sub_key}");
+    let val = table.get(&dotted).or_else(|| {
+        table
+            .get("hooks")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get(sub_key))
+    });
+    match val {
+        Some(toml::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        Some(toml::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn intersect_hook_patterns(declared: &[String], granted: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for g in granted {
+        if declared.iter().any(|d| hook_pattern_covers(d, g)) && !out.contains(g) {
+            out.push(g.clone());
+        }
+    }
+    for d in declared {
+        if granted.iter().any(|g| hook_pattern_covers(g, d)) && !out.contains(d) {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
 /// 内核自身在路由与生命周期层强制执行的权限开关（07 章第 3.2 & 4 节：无论 native 还是沙箱运行时均强制生效）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelPermissions {
     /// `kernel.manage`：允许调用 `zpf.kernel/lifecycle` 的管理操作。
     pub kernel_manage: bool,
@@ -59,6 +180,25 @@ pub struct KernelPermissions {
     pub host_stdio: bool,
     /// `host.tty`：允许访问宿主终端尺寸与信号转发。
     pub host_tty: bool,
+    /// `hooks.*`：6 维 Hook 权限集合。
+    pub hooks: HookPermissions,
+}
+
+impl KernelPermissions {
+    /// 宿主与内核内部上下文使用的全权限集（注：与 ZPF-C 合并后，`loopback_capture` 须保持默认 `false`）。
+    pub fn full_host() -> Self {
+        Self {
+            kernel_manage: true,
+            host_stdio: false,
+            host_tty: false,
+            hooks: HookPermissions::allow_all(),
+        }
+    }
+
+    /// 按清单自身声明授予全部内核级权限（供 Core 静态核心插件使用）。
+    pub fn from_declared(declared: &toml::Table) -> Self {
+        compute_kernel_permissions(declared, declared)
+    }
 }
 
 fn has_named_perm(table: &toml::Table, group: &str, item: &str) -> bool {
@@ -81,12 +221,39 @@ pub fn compute_kernel_permissions(
     declared: &toml::Table,
     granted: &toml::Table,
 ) -> KernelPermissions {
+    let hooks = HookPermissions {
+        declare: intersect_hook_patterns(
+            &read_hook_perm_list(declared, "declare"),
+            &read_hook_perm_list(granted, "declare"),
+        ),
+        fire: intersect_hook_patterns(
+            &read_hook_perm_list(declared, "fire"),
+            &read_hook_perm_list(granted, "fire"),
+        ),
+        gate: intersect_hook_patterns(
+            &read_hook_perm_list(declared, "gate"),
+            &read_hook_perm_list(granted, "gate"),
+        ),
+        transform: intersect_hook_patterns(
+            &read_hook_perm_list(declared, "transform"),
+            &read_hook_perm_list(granted, "transform"),
+        ),
+        collect: intersect_hook_patterns(
+            &read_hook_perm_list(declared, "collect"),
+            &read_hook_perm_list(granted, "collect"),
+        ),
+        observe: intersect_hook_patterns(
+            &read_hook_perm_list(declared, "observe"),
+            &read_hook_perm_list(granted, "observe"),
+        ),
+    };
     KernelPermissions {
         kernel_manage: has_named_perm(declared, "kernel", "manage")
             && has_named_perm(granted, "kernel", "manage"),
         host_stdio: has_named_perm(declared, "host", "stdio")
             && has_named_perm(granted, "host", "stdio"),
         host_tty: has_named_perm(declared, "host", "tty") && has_named_perm(granted, "host", "tty"),
+        hooks,
     }
 }
 
@@ -634,5 +801,78 @@ mod tests {
             Some("MATCH"),
             "短指纹相符的条目优先于只写插件名的条目"
         );
+    }
+
+    #[test]
+    fn hook_pattern_matching_and_permission_intersection() {
+        assert!(hook_pattern_matches("*", "demo.tool.pre"));
+        assert!(hook_pattern_matches(">", "demo.tool.pre"));
+        assert!(hook_pattern_matches("#", "demo.tool.pre"));
+        assert!(hook_pattern_matches("demo.*", "demo.tool"));
+        assert!(!hook_pattern_matches("demo.*", "demo.tool.pre"));
+        assert!(hook_pattern_matches("demo.>", "demo.tool.pre"));
+        assert!(hook_pattern_matches("demo.>", "demo"));
+        assert!(hook_pattern_matches("demo.#", "demo.tool.pre"));
+        assert!(hook_pattern_matches("demo.#", "demo"));
+        assert!(hook_pattern_matches("demo.tool.*", "demo.tool.pre"));
+        assert!(!hook_pattern_matches("demo.tool.*", "other.tool.pre"));
+        assert!(!hook_pattern_matches("demo.>.pre", "demo.tool.pre"));
+        assert!(!hook_pattern_matches("", "demo.tool.pre"));
+        assert!(!hook_pattern_matches("demo.>", ""));
+
+        let declared = toml_table(
+            r#"
+        "hooks.gate" = ["demo.tool.>"]
+        "hooks.observe" = ["*"]
+        "hooks.declare" = ["shared.>"]
+    "#,
+        );
+        let granted = toml_table(
+            r#"
+        "hooks.gate" = ["demo.tool.pre", "other.tool.pre"]
+        "hooks.observe" = ["demo.>"]
+    "#,
+        );
+        let perms = compute_kernel_permissions(&declared, &granted);
+        assert_eq!(perms.hooks.gate, vec!["demo.tool.pre"]);
+        assert_eq!(perms.hooks.observe, vec!["demo.>"]);
+        assert!(perms.hooks.declare.is_empty());
+
+        // 嵌套 [hooks] 表写法与单字符串写法
+        let nested_declared = toml_table(
+            r#"
+        [hooks]
+        fire = "demo.alpha.>"
+        collect = ["demo.collect.>"]
+    "#,
+        );
+        let nested_granted = toml_table(
+            r#"
+        [hooks]
+        fire = ["demo.alpha.ready", "demo.beta.ready"]
+        collect = "demo.collect.item"
+    "#,
+        );
+        let nested_perms = compute_kernel_permissions(&nested_declared, &nested_granted);
+        assert_eq!(nested_perms.hooks.fire, vec!["demo.alpha.ready"]);
+        assert_eq!(nested_perms.hooks.collect, vec!["demo.collect.item"]);
+
+        // full_host 与 from_declared
+        let host = KernelPermissions::full_host();
+        assert!(host.kernel_manage);
+        assert!(!host.host_stdio);
+        assert!(!host.host_tty);
+        assert!(host.hooks.matches_for("declare", "any.point"));
+        assert!(host.hooks.matches_for("fire", "any.point"));
+        assert!(host.hooks.matches_for("gate", "any.point"));
+        assert!(host.hooks.matches_for("transform", "any.point"));
+        assert!(host.hooks.matches_for("collect", "any.point"));
+        assert!(host.hooks.matches_for("observe", "any.point"));
+        assert!(!host.hooks.matches_for("unknown", "any.point"));
+
+        let from_decl = KernelPermissions::from_declared(&declared);
+        assert_eq!(from_decl.hooks.gate, vec!["demo.tool.>"]);
+        assert_eq!(from_decl.hooks.observe, vec!["*"]);
+        assert_eq!(from_decl.hooks.declare, vec!["shared.>"]);
     }
 }

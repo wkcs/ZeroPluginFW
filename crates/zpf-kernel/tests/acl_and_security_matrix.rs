@@ -130,6 +130,7 @@ loader = "native"
                     kernel_manage: true,
                     host_stdio: false,
                     host_tty: false,
+                    ..Default::default()
                 },
             ),
         )
@@ -359,6 +360,7 @@ async fn host_stdio_is_globally_exclusive_across_eager_and_lazy_plugins() {
         kernel_manage: false,
         host_stdio: true,
         host_tty: false,
+        ..Default::default()
     };
     let (f1, _) = EchoProviderFactory::new(&[], "first");
     let (f2, _) = EchoProviderFactory::new(&[], "second");
@@ -370,8 +372,8 @@ async fn host_stdio_is_globally_exclusive_across_eager_and_lazy_plugins() {
             PUB_A.to_string(),
             InterfaceReq::parse("demo.stdio.lazy/ui@^1.0").unwrap(),
         )])
-        .plugin(PluginSpec::new(m1, f1).with_kernel_permissions(stdio_perm))
-        .plugin(PluginSpec::new(m2, f2).with_kernel_permissions(stdio_perm))
+        .plugin(PluginSpec::new(m1, f1).with_kernel_permissions(stdio_perm.clone()))
+        .plugin(PluginSpec::new(m2, f2).with_kernel_permissions(stdio_perm.clone()))
         .plugin(PluginSpec::new(m3_ungranted, f3))
         .plugin(PluginSpec::new(m4_lazy, f4).with_kernel_permissions(stdio_perm))
         .build()

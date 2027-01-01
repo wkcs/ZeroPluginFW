@@ -1146,7 +1146,7 @@ impl Router {
             let (perms, internal) = bindings
                 .caller_acl
                 .get(&caller.instance)
-                .copied()
+                .cloned()
                 .unwrap_or((KernelPermissions::default(), false));
             match bindings.map.get(&handle) {
                 Some(b) if b.owner == caller.instance => (b.target.clone(), perms, internal),
@@ -1156,7 +1156,7 @@ impl Router {
         let target_iface = target.pkg_iface();
         if let Err(err) = acl::check_target_invocation(
             &caller.plugin.name,
-            caller_perms,
+            &caller_perms,
             is_kernel_internal,
             target_iface.as_ref(),
             method,
