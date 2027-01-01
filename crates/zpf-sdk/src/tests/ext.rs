@@ -585,3 +585,242 @@ fn subscribe_with_fn_registers_and_cleans_up_on_unsubscribe_or_error() {
     spec3.codec = codec::CBOR;
     assert_eq!(h.invoke(&spec3).wait().code, status::INVALID_ARGUMENT);
 }
+
+#[test]
+fn cbor_decoder_rejects_overflow_deep_nesting_and_float_bool_confusion() {
+    // 1. len = u64::MAX / u32::MAX 的字节串与文本串均安全返回 Err，绝不 panic
+    let max_u64_bytes = [0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let max_u64_text = [0x7b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let max_u32_bytes = [0x5a, 0xff, 0xff, 0xff, 0xff];
+    let max_u32_text = [0x7a, 0xff, 0xff, 0xff, 0xff];
+    for malicious in [
+        max_u64_bytes.as_slice(),
+        max_u64_text.as_slice(),
+        max_u32_bytes.as_slice(),
+        max_u32_text.as_slice(),
+    ] {
+        assert!(crate::ext::decode_hook_outcome_result(malicious).is_err());
+        assert!(crate::ext::decode_ext_event(malicious).is_err());
+    }
+
+    // 2. 嵌套深度超过 64 层返回 Err
+    let mut deep = vec![0x81; 65];
+    deep.push(0x00);
+    assert!(crate::ext::decode_hook_outcome_result(&deep).is_err());
+    let mut deep_ev = vec![0xa1, 0x61, b'x'];
+    deep_ev.extend(std::iter::repeat_n(0x81, 64));
+    deep_ev.push(0x00);
+    assert!(crate::ext::decode_ext_event(&deep_ev).is_err());
+
+    // 3. 半精度浮点 0xf9 0x00 0x15 不得误判为 Bool(true)
+    let bad_bool = vec![
+        0xa4, // map(4)
+        0x63, b'c', b't', b'x', 0xa2, 0x65, b'a', b't', b't', b'r', b's', 0x80, 0x6f, b'a', b'w',
+        b'a', b'i', b't', b'-', b'o', b'b', b's', b'e', b'r', b'v', b'e', b'r', b's', 0xf9, 0x00,
+        0x15, 0x67, b'h', b'a', b'n', b'd', b'l', b'e', b'r', 0x61, b'h', 0x67, b'p', b'a', b'y',
+        b'l', b'o', b'a', b'd', 0x40, 0x65, b'p', b'o', b'i', b'n', b't', 0x61, b'p',
+    ];
+    assert!(
+        crate::ext::decode_hook_handle_args(&bad_bool).is_err(),
+        "半精度浮点 0xf9 0x00 0x15 不得被解析为 Bool(true)"
+    );
+    // 1 字节 simple value < 32（0xf8 0x15）同样非法
+    let mut bad_simple = bad_bool;
+    let f16_pos = bad_simple
+        .windows(3)
+        .position(|w| w == [0xf9, 0x00, 0x15])
+        .unwrap();
+    bad_simple.splice(f16_pos..f16_pos + 3, [0xf8, 0x15]);
+    assert!(crate::ext::decode_hook_handle_args(&bad_simple).is_err());
+    // 直接验证 0xf8 0x15 在 unknown 分支内也被拒绝
+    assert!(crate::ext::decode_ext_event(&[0xa1, 0x61, b'u', 0xf8, 0x15]).is_err());
+}
+
+#[test]
+fn ext_event_unknown_open_variant_and_rejects_handle_tag() {
+    // 1. 无载荷 Text 分支
+    let unit_bytes = crate::ext::encode_ext_event(&ExtEvent::Unknown {
+        tag: "future-ping".into(),
+        payload: None,
+    });
+    assert_eq!(
+        crate::ext::decode_ext_event(&unit_bytes).unwrap(),
+        ExtEvent::Unknown {
+            tag: "future-ping".into(),
+            payload: None,
+        }
+    );
+
+    // 2. 单键 Map 分支：保留原始 CBOR 载荷字节（含 f16 浮点 0xf9 0x00 0x15 与 simple(32) 0xf8 0x20）
+    let raw_payload = vec![0x82, 0xf9, 0x00, 0x15, 0xf8, 0x20];
+    let map_bytes = crate::ext::encode_ext_event(&ExtEvent::Unknown {
+        tag: "future-rich".into(),
+        payload: Some(raw_payload.clone()),
+    });
+    assert_eq!(
+        crate::ext::decode_ext_event(&map_bytes).unwrap(),
+        ExtEvent::Unknown {
+            tag: "future-rich".into(),
+            payload: Some(raw_payload),
+        }
+    );
+
+    // 3. 未知分支载荷内嵌 Tag 40101 句柄必须被拒绝（直接及嵌套数组/Map）
+    let direct_handle = [0xa1, 0x61, b'x', 0xd9, 0x9c, 0xa5, 0x00];
+    assert!(crate::ext::decode_ext_event(&direct_handle).is_err());
+    let nested_handle = [
+        0xa1, 0x61, b'x', 0x81, 0xa1, 0x61, b'h', 0xd9, 0x9c, 0xa5, 0x01,
+    ];
+    assert!(crate::ext::decode_ext_event(&nested_handle).is_err());
+}
+
+#[test]
+fn subscribe_with_fn_preserves_explicit_and_reused_handlers_and_cleans_with_scopes() {
+    let id = "t.ext-scope-cleanup@1.0.0";
+    let h = started(id);
+    let ctx = env(id).ctx();
+
+    let fail_sub = Arc::new(AtomicBool::new(false));
+    let fail_sub_cb = fail_sub.clone();
+    let next_sub = Arc::new(AtomicUsize::new(1));
+    let next_sub_cb = next_sub.clone();
+    h.kernel
+        .set_invoke_hook(move |_st, call, done| match call.method.as_str() {
+            "root" => done.ok_with_handles(&cbor_handle_slot_0(), codec::CBOR, &[801]),
+            "scope.child" => done.ok_with_handles(&cbor_handle_slot_0(), codec::CBOR, &[802]),
+            "subscribe" => {
+                if fail_sub_cb.load(Ordering::SeqCst) {
+                    done.ok(
+                        &cbor_err_kernel(status::PERMISSION_DENIED as u8, "denied"),
+                        codec::CBOR,
+                    );
+                } else {
+                    let sub_id = next_sub_cb.fetch_add(1, Ordering::SeqCst) as u8;
+                    done.ok(&cbor_ok_small_u64(sub_id), codec::CBOR);
+                }
+            }
+            "unsubscribe" => done.ok(&cbor_ok_unit(), codec::CBOR),
+            other => done.err(status::INVALID_ARGUMENT, other),
+        });
+
+    let invoke_hook = |call_id: u64, handler: &str| {
+        let args =
+            crate::ext::encode_hook_handle_args("demo.pt", handler, b"", &FireContext::default());
+        let mut spec = CallSpec::new(call_id, "zpf-hook-handle", &args);
+        spec.codec = codec::CBOR;
+        h.invoke(&spec).wait()
+    };
+
+    // 1. 订阅失败时必须保留既有显式 register_hook_handler 处理器
+    ctx.register_hook_handler("shared", |_req| async move {
+        Ok(HookOutcome {
+            message: Some("explicit".into()),
+            ..HookOutcome::default()
+        })
+    });
+    fail_sub.store(true, Ordering::SeqCst);
+    assert!(block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("failed-override".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .is_err());
+    let out = invoke_hook(100, "shared");
+    assert_eq!(out.code, status::OK);
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&out.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("explicit")
+    );
+
+    // 2. 同一显式名复用两次 subscribe_with_fn：退订其一时不破坏另一条，最后一条退订恢复显式处理器
+    fail_sub.store(false, Ordering::SeqCst);
+    let sub1 = block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("sub1".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .unwrap();
+    let sub2 = block_on(ctx.ext().subscribe_with_fn(
+        SubscriptionSpec::new("demo.pt", "shared"),
+        None,
+        |_req| async move {
+            Ok(HookOutcome {
+                message: Some("sub2".into()),
+                ..HookOutcome::default()
+            })
+        },
+    ))
+    .unwrap();
+
+    block_on(ctx.ext().unsubscribe(sub1)).unwrap();
+    let still_active = invoke_hook(101, "shared");
+    assert_eq!(still_active.code, status::OK);
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&still_active.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("sub2")
+    );
+
+    block_on(ctx.ext().unsubscribe(sub2)).unwrap();
+    let restored = invoke_hook(102, "shared");
+    assert_eq!(restored.code, status::OK);
+    assert_eq!(
+        crate::ext::decode_hook_outcome_result(&restored.payload)
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("explicit")
+    );
+
+    // 3. drop(child_scope) 自动清理绑定到 child_scope 的本地回调
+    block_on(async {
+        let root = ctx.scope_root(Some("root")).await.unwrap();
+        let child = root.child("child").await.unwrap();
+        ctx.ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "child-only"),
+                Some(&child),
+                |_req| async move { Ok(HookOutcome::allow()) },
+            )
+            .await
+            .unwrap();
+        assert!(ctx.hook_dispatcher().has_handler("child-only"));
+        drop(child);
+        assert!(!ctx.hook_dispatcher().has_handler("child-only"));
+        drop(root);
+    });
+
+    // 4. drop(parent_scope) 级联清理仍存活的 child_scope 上绑定的本地回调
+    let (parent, child) = block_on(async {
+        let parent = ctx.scope_root(Some("parent")).await.unwrap();
+        let child = parent.child("child-alive").await.unwrap();
+        ctx.ext()
+            .subscribe_with_fn(
+                SubscriptionSpec::new("demo.pt", "cascade-only"),
+                Some(&child),
+                |_req| async move { Ok(HookOutcome::allow()) },
+            )
+            .await
+            .unwrap();
+        (parent, child)
+    });
+    assert!(ctx.hook_dispatcher().has_handler("cascade-only"));
+    drop(parent);
+    assert!(!ctx.hook_dispatcher().has_handler("cascade-only"));
+    drop(child);
+}

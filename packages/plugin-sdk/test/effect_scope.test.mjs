@@ -285,3 +285,107 @@ test("EffectScope.add 重复登记同一函数时取消句柄精确定位自身�
   cancelFirst();
   assert.equal(calls, 2);
 });
+
+test("ctx.unsubscribe(id) 同步清理本地 handler 与作用域挂载，disposeEffects 不重复退订", async () => {
+  const c2s = new TransformStream();
+  const s2c = new TransformStream();
+  const state = { subscribed: [], unsubscribed: [], released: [] };
+  let capturedCtx = null;
+  let fallbackHits = 0;
+
+  const plugin = definePlugin({
+    async init(ctx) {
+      capturedCtx = ctx;
+      return {
+        invoke(call) {
+          fallbackHits += 1;
+          return {
+            payload: encodeCborValue({ k: "string" }, `fallback:${call.method}`),
+            codec: Codec.CBOR,
+          };
+        },
+      };
+    },
+  });
+
+  const hostConn = new ZppConnection(c2s.readable, s2c.writable, {
+    codec: "msgpack",
+    isChild: false,
+    initialCredit: 4,
+  });
+  hostConn.requestHandler = createMockExtHostHandler(state);
+
+  const sessionTask = runPluginSession({
+    readable: s2c.readable,
+    writable: c2s.writable,
+    pluginId: "npm:@demo/unsub-clean@1.0.0",
+    pluginDef: plugin,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  await hostConn.request(ZppMethod.PLUGIN_INIT, { config: new Uint8Array(0) });
+
+  const off = await capturedCtx.hook("demo.pt", { handler: "direct-unsub" }, async () => ({
+    message: "hit",
+  }));
+  await capturedCtx.unsubscribe(off.id);
+  assert.deepEqual(state.unsubscribed, [1n]);
+
+  // 本地 handler 已被清理，入站 zpf-hook-handle 必须回落 invoke
+  const hookArgsDesc = {
+    k: "record",
+    fields: [
+      { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+      { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+      { wit: "payload", js: "payload", ty: { k: "bytes" }, optional: false },
+      {
+        wit: "ctx",
+        js: "ctx",
+        ty: {
+          k: "record",
+          fields: [
+            {
+              wit: "attrs",
+              js: "attrs",
+              ty: {
+                k: "list",
+                elem: {
+                  k: "record",
+                  fields: [
+                    { wit: "key", js: "key", ty: { k: "string" }, optional: false },
+                    { wit: "value", js: "value", ty: { k: "string" }, optional: false },
+                  ],
+                },
+              },
+              optional: false,
+            },
+            { wit: "await-observers", js: "awaitObservers", ty: { k: "bool" }, optional: false },
+          ],
+        },
+        optional: false,
+      },
+    ],
+  };
+  await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 1n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(hookArgsDesc, {
+      point: "demo.pt",
+      handler: "direct-unsub",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(fallbackHits, 1);
+
+  // PLUGIN_STOP -> disposeEffects() 不应再重复发送 unsubscribe
+  await hostConn.request(ZppMethod.PLUGIN_STOP, {});
+  assert.deepEqual(state.unsubscribed, [1n]);
+
+  await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+  await sessionTask;
+});

@@ -382,6 +382,8 @@ function normalizeOptionalU64(val) {
   throw new TypeError("超时时间必须是非负整数或 null");
 }
 
+const VALID_DECISIONS = new Set(["allow", "ask", "defer", "deny"]);
+
 function normalizeHookOutcome(raw) {
   if (raw === null || raw === undefined) {
     return {
@@ -399,8 +401,15 @@ function normalizeHookOutcome(raw) {
   }
   let decision = null;
   if (raw.decision !== null && raw.decision !== undefined) {
+    if (typeof raw.decision !== "object" || Array.isArray(raw.decision)) {
+      throw ZpfError.invalidArgument("HookOutcome.decision 必须是对象");
+    }
+    const kind = String(raw.decision.kind);
+    if (!VALID_DECISIONS.has(kind)) {
+      throw ZpfError.invalidArgument(`未知的 decision.kind: ${kind}（支持 allow、ask、defer、deny）`);
+    }
     decision = {
-      kind: String(raw.decision.kind),
+      kind,
       reason: raw.decision.reason !== undefined && raw.decision.reason !== null ? String(raw.decision.reason) : null,
     };
   }
@@ -460,16 +469,69 @@ export class KernelScope {
     this.#ctx = ctx;
     this.#handle = handle;
     this.#disposed = false;
+    this.#localCleanups = [];
+    this.#detachFromParent = null;
   }
   #ctx;
   #handle;
   #disposed;
+  #localCleanups;
+  #detachFromParent;
 
   _requireHandle() {
     if (this.#disposed || !this.#handle) {
       throw ZpfError.unavailable("KernelScope 已被释放");
     }
     return this.#handle;
+  }
+
+  _setDetachFromParent(fn) {
+    this.#detachFromParent = typeof fn === "function" ? fn : null;
+  }
+
+  /** 注册仅作用于本地状态的清理回调；返回幂等摘除句柄（不会触发执行）。 */
+  _addLocalCleanup(fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("KernelScope._addLocalCleanup 需要传入清理函数");
+    }
+    if (this.#disposed) {
+      try {
+        const ret = fn();
+        if (ret && typeof ret.then === "function") {
+          void Promise.resolve(ret).catch(() => {});
+        }
+      } catch {
+        // 已释放作用域上的兜底本地清理不抛错
+      }
+      return () => {};
+    }
+    const entry = { fn };
+    this.#localCleanups.push(entry);
+    return () => {
+      const idx = this.#localCleanups.indexOf(entry);
+      if (idx >= 0) {
+        this.#localCleanups.splice(idx, 1);
+      }
+    };
+  }
+
+  async _runLocalCleanups() {
+    const list = this.#localCleanups.splice(0).reverse();
+    for (const entry of list) {
+      try {
+        await entry.fn();
+      } catch {
+        // 单条本地清理异常不阻塞后续级联清理
+      }
+    }
+  }
+
+  async _cascadeDisposeLocal() {
+    this.#disposed = true;
+    const detach = this.#detachFromParent;
+    this.#detachFromParent = null;
+    if (detach) detach();
+    await this._runLocalCleanups();
   }
 
   handle() {
@@ -489,7 +551,10 @@ export class KernelScope {
       encodeCborValue(SCOPE_CHILD_ARGS_DESC, { label: String(label) }),
       Codec.CBOR,
     );
-    return decodeScopeFromReply(this.#ctx, rep);
+    const childScope = decodeScopeFromReply(this.#ctx, rep);
+    const detach = this._addLocalCleanup(() => childScope._cascadeDisposeLocal());
+    childScope._setDetachFromParent(detach);
+    return childScope;
   }
 
   /** 查询当前作用域全局唯一 ID。 */
@@ -528,14 +593,21 @@ export class KernelScope {
     unwrapUnitResult(rep.payload, "scope.bind-registration 失败");
   }
 
-  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树。 */
+  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树并级联执行本地清理。 */
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    const detach = this.#detachFromParent;
+    this.#detachFromParent = null;
+    if (detach) detach();
     const h = this.#handle;
     this.#handle = null;
-    if (h) {
-      await h.release();
+    try {
+      if (h) {
+        await h.release();
+      }
+    } finally {
+      await this._runLocalCleanups();
     }
   }
 }
@@ -585,7 +657,7 @@ const CAP_EVENT_DESC = {
 };
 
 function toAttrMap(attrList) {
-  const attrs = {};
+  const attrs = Object.create(null);
   if (Array.isArray(attrList)) {
     for (const kv of attrList) {
       if (kv && typeof kv === "object") {
@@ -749,6 +821,8 @@ export class HostContext {
     this.#boundServers = [];
     this.#scope = new EffectScope();
     this.#hookHandlers = new Map();
+    this.#explicitHookHandlers = new Map();
+    this.#hookSubscriptions = new Map();
     this.#nextHookSeq = 0;
   }
   #conn;
@@ -758,6 +832,8 @@ export class HostContext {
   #boundServers;
   #scope;
   #hookHandlers;
+  #explicitHookHandlers;
+  #hookSubscriptions;
   #nextHookSeq;
 
   _setConfig(bytes) {
@@ -797,15 +873,16 @@ export class HostContext {
    * 1. `await ctx.register(implementProvider({ ... }), { vendor: "openai" })`
    * 2. `await ctx.register("demo.echo/echo@1.0.0", { ... })`
    */
-  async register(interfaceOrBound, attributes = {}) {
+  async #registerInternal(interfaceOrBound, attributes = {}) {
     let interfaceId;
     let mergedAttrs = {};
+    let server = null;
     if (
       interfaceOrBound &&
       typeof interfaceOrBound === "object" &&
       interfaceOrBound.__zpfBoundService === true
     ) {
-      const server = contractNs.createServer(this, interfaceOrBound.spec, interfaceOrBound.impl);
+      server = contractNs.createServer(this, interfaceOrBound.spec, interfaceOrBound.impl);
       this.#boundServers.push(server);
       interfaceId = interfaceOrBound.spec.interfaceId;
       Object.assign(mergedAttrs, interfaceOrBound.spec.attributes);
@@ -822,11 +899,24 @@ export class HostContext {
     }
 
     const attrPairs = Object.entries(mergedAttrs);
-    const res = await this.#conn.request(ZppMethod.HOST_REGISTER, {
-      interface: interfaceId,
-      attributes: attrPairs,
-    });
-    return BigInt(res.registration);
+    try {
+      const res = await this.#conn.request(ZppMethod.HOST_REGISTER, {
+        interface: interfaceId,
+        attributes: attrPairs,
+      });
+      return { regId: BigInt(res.registration), server };
+    } catch (err) {
+      if (server !== null) {
+        const idx = this.#boundServers.indexOf(server);
+        if (idx >= 0) this.#boundServers.splice(idx, 1);
+      }
+      throw err;
+    }
+  }
+
+  async register(interfaceOrBound, attributes = {}) {
+    const { regId } = await this.#registerInternal(interfaceOrBound, attributes);
+    return regId;
   }
 
   async unregister(registration) {
@@ -1130,7 +1220,7 @@ export class HostContext {
   }
 
   /**
-   * 注册能力并将其绑定到指定 KernelScope；若绑定失败则立即自动 unregister 回滚。
+   * 注册能力并将其绑定到指定 KernelScope；若绑定失败则立即按精确对象引用移除 bound server 并 unregister 回滚。
    * @param {KernelScope} scope
    * @param {string | any} interfaceOrBound
    * @param {Record<string, string> | Array<[string, string]>} [attributes]
@@ -1140,14 +1230,14 @@ export class HostContext {
     if (!(scope instanceof KernelScope)) {
       throw new TypeError("registerScoped 第一个参数必须是 KernelScope 实例");
     }
-    const prevServerCount = this.#boundServers.length;
-    const regId = await this.register(interfaceOrBound, attributes);
+    const { regId, server } = await this.#registerInternal(interfaceOrBound, attributes);
     try {
       await scope.bindRegistration(regId);
       return regId;
     } catch (err) {
-      if (this.#boundServers.length > prevServerCount) {
-        this.#boundServers.length = prevServerCount;
+      if (server !== null) {
+        const idx = this.#boundServers.indexOf(server);
+        if (idx >= 0) this.#boundServers.splice(idx, 1);
       }
       await this.unregister(regId).catch(() => {});
       throw err;
@@ -1195,6 +1285,24 @@ export class HostContext {
     unwrapUnitResult(rep.payload, "declare-point 失败");
   }
 
+  #releaseHookHandler(handlerName, fn, fallbackHandler = undefined) {
+    if (this.#hookHandlers.get(handlerName) !== fn) {
+      return;
+    }
+    for (const active of this.#hookSubscriptions.values()) {
+      if (active.handlerName === handlerName && active.fn === fn) {
+        return;
+      }
+    }
+    if (fallbackHandler !== undefined) {
+      this.#hookHandlers.set(handlerName, fallbackHandler);
+    } else if (this.#explicitHookHandlers.has(handlerName)) {
+      this.#hookHandlers.set(handlerName, this.#explicitHookHandlers.get(handlerName));
+    } else {
+      this.#hookHandlers.delete(handlerName);
+    }
+  }
+
   /**
    * 登记一个命名异步 Hook 处理器（供清单 `[[hooks]]` 静态声明绑定或显式 subscribe 使用）。
    * 返回幂等注销函数。
@@ -1209,8 +1317,12 @@ export class HostContext {
     if (typeof handler !== "function") {
       throw new TypeError("registerHookHandler 需要传入处理函数");
     }
+    this.#explicitHookHandlers.set(name, handler);
     this.#hookHandlers.set(name, handler);
     return () => {
+      if (this.#explicitHookHandlers.get(name) === handler) {
+        this.#explicitHookHandlers.delete(name);
+      }
       if (this.#hookHandlers.get(name) === handler) {
         this.#hookHandlers.delete(name);
       }
@@ -1219,7 +1331,9 @@ export class HostContext {
 
   /**
    * 登记 JS 异步回调并向内核 `zpf.kernel/ext@^2` 订阅指定 Hook 点。
-   * 返回幂等异步取消函数（含只读 `.id` 属性），并自动纳入插件根 EffectScope 以便 stop 时自动退订。
+   * 返回幂等异步取消函数（含只读 `.id` 属性）。
+   * 若传入 `opts.scope`（子 `KernelScope`），仅将本地清理挂到该子作用域，随作用域销毁时不再重复发内核退订 RPC；
+   * 否则纳入插件根 `EffectScope`，在 `disposeEffects()` 时退订并清理本地映射。
    */
   async hook(point, optsOrHandler, maybeHandler) {
     const isTwoArg = typeof optsOrHandler === "function";
@@ -1232,6 +1346,7 @@ export class HostContext {
       throw new TypeError("HostContext.hook 需要传入处理函数");
     }
 
+    const scope = opts.scope ?? null;
     const handlerName =
       typeof opts.handler === "string" && opts.handler.length > 0
         ? opts.handler
@@ -1256,30 +1371,39 @@ export class HostContext {
       const { payload, wireHandles } = encodeWithOptionalScope(
         SUBSCRIBE_ARGS_DESC,
         { sub: subRecord },
-        opts.scope ?? null,
+        scope,
       );
       const rep = await this.#invokeExt("subscribe", payload, {}, wireHandles);
       subId = unwrapU64Result(rep.payload, "subscribe 失败");
     } catch (err) {
-      if (this.#hookHandlers.get(handlerName) === fn) {
-        if (prevHandler !== undefined) {
-          this.#hookHandlers.set(handlerName, prevHandler);
-        } else {
-          this.#hookHandlers.delete(handlerName);
-        }
-      }
+      this.#releaseHookHandler(handlerName, fn, prevHandler);
       throw err;
     }
 
-    let cancelled = false;
-    let removeFromScope = () => {};
+    let entry = null;
+    const cleanupLocal = () => {
+      if (!entry || entry.cleaned) return;
+      entry.cleaned = true;
+      entry.cancelled = true;
+      this.#hookSubscriptions.delete(subId);
+      this.#releaseHookHandler(handlerName, fn);
+      entry.detachScope();
+    };
+    entry = {
+      subId,
+      handlerName,
+      fn,
+      cleaned: false,
+      cancelled: false,
+      detachScope: () => {},
+      cleanupLocal,
+    };
+    this.#hookSubscriptions.set(subId, entry);
+
     const unsubscribe = async () => {
-      if (cancelled) return;
-      cancelled = true;
-      removeFromScope();
-      if (this.#hookHandlers.get(handlerName) === fn) {
-        this.#hookHandlers.delete(handlerName);
-      }
+      if (entry.cancelled) return;
+      entry.cancelled = true;
+      cleanupLocal();
       try {
         await this.unsubscribe(subId);
       } catch (err) {
@@ -1296,20 +1420,34 @@ export class HostContext {
       configurable: false,
     });
 
-    removeFromScope = this.#scope.add(() => unsubscribe());
+    if (scope instanceof KernelScope) {
+      // 绑定到子 KernelScope 时，作用域释放仅需清理本地映射，避免重复发送内核 unsubscribe RPC
+      entry.detachScope = scope._addLocalCleanup(cleanupLocal);
+    } else if (scope === null) {
+      entry.detachScope = this.#scope.add(() => unsubscribe());
+    }
     return unsubscribe;
   }
 
   /**
-   * 取消一条内核 Hook 订阅。
+   * 取消一条内核 Hook 订阅，并在成功或订阅已不存在时同步清理本地回调与作用域挂载项。
    * @param {bigint | number} id
    */
   async unsubscribe(id) {
-    const rep = await this.#invokeExt(
-      "unsubscribe",
-      encodeCborValue(ID_ARGS_DESC, { id: BigInt(id) }),
-    );
-    unwrapUnitResult(rep.payload, "unsubscribe 失败");
+    const subId = BigInt(id);
+    try {
+      const rep = await this.#invokeExt(
+        "unsubscribe",
+        encodeCborValue(ID_ARGS_DESC, { id: subId }),
+      );
+      unwrapUnitResult(rep.payload, "unsubscribe 失败");
+    } catch (err) {
+      if (err instanceof ZpfError && err.code === ErrorCode.NOT_FOUND) {
+        this.#hookSubscriptions.get(subId)?.cleanupLocal();
+      }
+      throw err;
+    }
+    this.#hookSubscriptions.get(subId)?.cleanupLocal();
   }
 
   /**
@@ -1453,6 +1591,14 @@ export class HostContext {
    */
   async *watchExt(prefix = null, opts = {}) {
     const extSvc = await this.lookupOne(EXT_INTERFACE_REQ, "", "rebindable");
+    const invokeOpts = { ...opts };
+    if (
+      invokeOpts.timeoutMs === undefined &&
+      invokeOpts.deadlineMs === undefined &&
+      invokeOpts.noDeadline === undefined
+    ) {
+      invokeOpts.noDeadline = true;
+    }
     let session;
     try {
       session = await this.openStream(
@@ -1462,7 +1608,7 @@ export class HostContext {
           prefix: prefix !== undefined && prefix !== null ? String(prefix) : null,
         }),
         Codec.CBOR,
-        { ...opts, noDeadline: true },
+        invokeOpts,
       );
     } finally {
       await this.releaseQuietly(extSvc.id);

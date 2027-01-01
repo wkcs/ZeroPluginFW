@@ -483,6 +483,291 @@ mod tests {
     }
 
     #[test]
+    fn wasm_sdk_cbor_security_unknown_event_and_scope_hook_cleanup() {
+        use crate::ext::{ExtEvent, FireContext, HookOutcome, SubscriptionSpec};
+        use std::sync::atomic::AtomicBool;
+
+        // 1. CBOR 边界安全：len = u64::MAX / u32::MAX 不 panic、嵌套深度超 64、f16 0xf9 0x00 0x15 不误判为 Bool
+        let max_u64_bytes = [0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let max_u64_text = [0x7b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let max_u32_bytes = [0x5a, 0xff, 0xff, 0xff, 0xff];
+        let max_u32_text = [0x7a, 0xff, 0xff, 0xff, 0xff];
+        for malicious in [
+            max_u64_bytes.as_slice(),
+            max_u64_text.as_slice(),
+            max_u32_bytes.as_slice(),
+            max_u32_text.as_slice(),
+        ] {
+            assert!(crate::ext::decode_hook_outcome_result(malicious).is_err());
+            assert!(crate::ext::decode_ext_event(malicious).is_err());
+        }
+
+        let mut deep = vec![0x81; 65];
+        deep.push(0x00);
+        assert!(crate::ext::decode_hook_outcome_result(&deep).is_err());
+
+        let bad_bool = [
+            0xa4, 0x63, b'c', b't', b'x', 0xa2, 0x65, b'a', b't', b't', b'r', b's', 0x80, 0x6f,
+            b'a', b'w', b'a', b'i', b't', b'-', b'o', b'b', b's', b'e', b'r', b'v', b'e', b'r',
+            b's', 0xf9, 0x00, 0x15, 0x67, b'h', b'a', b'n', b'd', b'l', b'e', b'r', 0x61, b'h',
+            0x67, b'p', b'a', b'y', b'l', b'o', b'a', b'd', 0x40, 0x65, b'p', b'o', b'i', b'n',
+            b't', 0x61, b'p',
+        ];
+        assert!(crate::ext::decode_hook_handle_args(&bad_bool).is_err());
+        assert!(crate::ext::decode_ext_event(&[0xa1, 0x61, b'u', 0xf8, 0x15]).is_err());
+
+        // 2. ExtEvent::Unknown（无载荷 Text、带载荷单键 Map、拒绝内嵌 Tag 40101 句柄）
+        let unit_ev = crate::ext::encode_ext_event(&ExtEvent::Unknown {
+            tag: "future-empty".into(),
+            payload: None,
+        });
+        assert_eq!(
+            crate::ext::decode_ext_event(&unit_ev).unwrap(),
+            ExtEvent::Unknown {
+                tag: "future-empty".into(),
+                payload: None,
+            }
+        );
+
+        let raw_payload = vec![0x82, 0xf9, 0x00, 0x15, 0xf8, 0x20];
+        let map_ev = crate::ext::encode_ext_event(&ExtEvent::Unknown {
+            tag: "future-data".into(),
+            payload: Some(raw_payload.clone()),
+        });
+        assert_eq!(
+            crate::ext::decode_ext_event(&map_ev).unwrap(),
+            ExtEvent::Unknown {
+                tag: "future-data".into(),
+                payload: Some(raw_payload),
+            }
+        );
+        assert!(crate::ext::decode_ext_event(&[0xa1, 0x61, b'x', 0xd9, 0x9c, 0xa5, 0x00]).is_err());
+        assert!(crate::ext::decode_ext_event(&[
+            0xa1, 0x61, b'x', 0x81, 0xa1, 0x61, b'h', 0xd9, 0x9c, 0xa5, 0x01
+        ])
+        .is_err());
+
+        // 3. 失败回滚、复用显式 handler 名、drop(child_scope) 与 drop(parent_scope) 级联清理
+        struct CleanupMockBackend {
+            fail_sub: AtomicBool,
+            next_sub: AtomicUsize,
+        }
+
+        impl GuestBackend for CleanupMockBackend {
+            fn register(&self, _interface: &str, _attrs: &[(&str, &str)]) -> Result<u64> {
+                Ok(1)
+            }
+            fn register_anonymous(&self, _token: u64) -> Result<u64> {
+                Ok(1)
+            }
+            fn unregister(&self, _h: u64) -> Result<()> {
+                Ok(())
+            }
+            fn lookup_one(&self, interface_req: &str, _selector: Option<&str>) -> Result<u64> {
+                match interface_req {
+                    "zpf.kernel/scope@^2" => Ok(10),
+                    "zpf.kernel/ext@^2" => Ok(20),
+                    _ => Err(Error::not_found(interface_req)),
+                }
+            }
+            fn lookup_all(
+                &self,
+                _interface_req: &str,
+                _selector: Option<&str>,
+            ) -> Result<Vec<u64>> {
+                Ok(vec![])
+            }
+            fn release(&self, _h: u64) {}
+            fn invoke(
+                &self,
+                _target: u64,
+                _call_id: u64,
+                method: &str,
+                _payload: &[u8],
+                _codec: Codec,
+                _handles: &[u64],
+                _meta: Option<&WireOutMeta>,
+            ) -> Result<WireReply> {
+                let slot_0 = vec![0xd9, 0x9c, 0xa5, 0x00];
+                let ok_unit = vec![0xa1, 0x62, b'o', b'k', 0xf6];
+                match method {
+                    "root" => Ok(WireReply {
+                        payload: Bytes::from(slot_0),
+                        codec: Codec::Cbor,
+                        handles: vec![401],
+                    }),
+                    "scope.child" => Ok(WireReply {
+                        payload: Bytes::from(slot_0),
+                        codec: Codec::Cbor,
+                        handles: vec![402],
+                    }),
+                    "subscribe" => {
+                        if self.fail_sub.load(Ordering::SeqCst) {
+                            let mut out = vec![0xa1, 0x63, b'e', b'r', b'r', 0xa4];
+                            out.extend_from_slice(&[0x64, b'c', b'o', b'd', b'e', 3]);
+                            out.extend_from_slice(&[
+                                0x67, b'd', b'e', b't', b'a', b'i', b'l', b's', 0xf6,
+                            ]);
+                            out.extend_from_slice(&[
+                                0x67, b'm', b'e', b's', b's', b'a', b'g', b'e', 0x64, b'd', b'e',
+                                b'n', b'y',
+                            ]);
+                            out.extend_from_slice(&[
+                                0x69, b'r', b'e', b't', b'r', b'y', b'a', b'b', b'l', b'e', 0xf4,
+                            ]);
+                            Ok(WireReply {
+                                payload: Bytes::from(out),
+                                codec: Codec::Cbor,
+                                handles: vec![],
+                            })
+                        } else {
+                            let id = self.next_sub.fetch_add(1, Ordering::SeqCst) as u8;
+                            Ok(WireReply {
+                                payload: Bytes::from(vec![0xa1, 0x62, b'o', b'k', id]),
+                                codec: Codec::Cbor,
+                                handles: vec![],
+                            })
+                        }
+                    }
+                    "unsubscribe" => Ok(WireReply {
+                        payload: Bytes::from(ok_unit),
+                        codec: Codec::Cbor,
+                        handles: vec![],
+                    }),
+                    other => Err(Error::invalid_argument(other)),
+                }
+            }
+            fn cancel(&self, _call_id: u64) {}
+            fn stream_open(
+                &self,
+                _target: u64,
+                _call_id: u64,
+                _method: &str,
+                _payload: &[u8],
+                _codec: Codec,
+                _meta: Option<&WireOutMeta>,
+            ) -> Result<u64> {
+                Ok(1)
+            }
+            fn stream_read(&self, _sid: u64) -> Result<Frame> {
+                Ok(Frame::End)
+            }
+            fn stream_write(&self, _sid: u64, _frame: &Frame) -> Result<()> {
+                Ok(())
+            }
+            fn stream_cancel(&self, _sid: u64) {}
+            fn log(&self, _level: LogLevel, _message: &str) {}
+        }
+
+        let mock = Arc::new(CleanupMockBackend {
+            fail_sub: AtomicBool::new(true),
+            next_sub: AtomicUsize::new(1),
+        });
+        let ctx = HostContext::with_backend(mock.clone(), "demo.wasm.cleanup", Bytes::new());
+
+        let call_dispatch = |name: &str| {
+            let args =
+                crate::ext::encode_hook_handle_args("demo.pt", name, b"", &FireContext::default());
+            runtime::block_on(ctx.try_dispatch_hook(&Call {
+                method: crate::ext::HOOK_HANDLE_METHOD.into(),
+                payload: Bytes::from(args),
+                codec: Codec::Cbor,
+                meta: Metadata::default(),
+                handles: vec![],
+                object_id: 0,
+            }))
+            .unwrap()
+            .map(|r| crate::ext::decode_hook_outcome_result(&r.payload).unwrap())
+        };
+
+        ctx.register_hook_handler("shared", |_req| async move {
+            Ok(HookOutcome {
+                message: Some("explicit".into()),
+                ..HookOutcome::default()
+            })
+        });
+        assert!(runtime::block_on(ctx.ext().subscribe_with_fn(
+            SubscriptionSpec::new("demo.pt", "shared"),
+            None,
+            |_req| async move {
+                Ok(HookOutcome {
+                    message: Some("fail".into()),
+                    ..HookOutcome::default()
+                })
+            },
+        ))
+        .is_err());
+        assert_eq!(
+            call_dispatch("shared").unwrap().message.as_deref(),
+            Some("explicit")
+        );
+
+        mock.fail_sub.store(false, Ordering::SeqCst);
+        let sub1 = runtime::block_on(ctx.ext().subscribe_with_fn(
+            SubscriptionSpec::new("demo.pt", "shared"),
+            None,
+            |_req| async move {
+                Ok(HookOutcome {
+                    message: Some("sub1".into()),
+                    ..HookOutcome::default()
+                })
+            },
+        ))
+        .unwrap();
+        let sub2 = runtime::block_on(ctx.ext().subscribe_with_fn(
+            SubscriptionSpec::new("demo.pt", "shared"),
+            None,
+            |_req| async move {
+                Ok(HookOutcome {
+                    message: Some("sub2".into()),
+                    ..HookOutcome::default()
+                })
+            },
+        ))
+        .unwrap();
+        runtime::block_on(ctx.ext().unsubscribe(sub1)).unwrap();
+        assert_eq!(
+            call_dispatch("shared").unwrap().message.as_deref(),
+            Some("sub2")
+        );
+        runtime::block_on(ctx.ext().unsubscribe(sub2)).unwrap();
+        assert_eq!(
+            call_dispatch("shared").unwrap().message.as_deref(),
+            Some("explicit")
+        );
+
+        runtime::block_on(async {
+            let root = ctx.scope_root(Some("r")).await.unwrap();
+            let child = root.child("c").await.unwrap();
+            ctx.ext()
+                .subscribe_with_fn(
+                    SubscriptionSpec::new("demo.pt", "child-local"),
+                    Some(&child),
+                    |_req| async move { Ok(HookOutcome::allow()) },
+                )
+                .await
+                .unwrap();
+            assert!(ctx.hook_dispatcher().has_handler("child-local"));
+            drop(child);
+            assert!(!ctx.hook_dispatcher().has_handler("child-local"));
+
+            let child2 = root.child("c2").await.unwrap();
+            ctx.ext()
+                .subscribe_with_fn(
+                    SubscriptionSpec::new("demo.pt", "cascade-local"),
+                    Some(&child2),
+                    |_req| async move { Ok(HookOutcome::allow()) },
+                )
+                .await
+                .unwrap();
+            assert!(ctx.hook_dispatcher().has_handler("cascade-local"));
+            drop(root);
+            assert!(!ctx.hook_dispatcher().has_handler("cascade-local"));
+            drop(child2);
+        });
+    }
+
+    #[test]
     fn host_unit_test_invoke_handle_drop_and_local_loopback_stream() {
         let mock = Arc::new(MockBackend::default());
         let ctx =

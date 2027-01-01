@@ -1,4 +1,7 @@
-//! 真实 `zpf-kernel` + `zpf-sdk`（`scope@2.0.0`、`ext@2.0.0`、`zpf-hook-handle` 自动分发）端到端集成测试。
+//! 真实 `zpf-kernel` + Native `zpf-sdk`（`scope@2.0.0`、`ext@2.0.0`、`zpf-hook-handle` 自动分发）端到端集成测试。
+//!
+//! 说明：本测试借用 `zpf-sdk-wasm` 已有的 `zpf-kernel` 开发依赖，验证 Native `zpf-sdk` 与真实 `zpf-kernel` 的端到端闭环；
+//! 真实 `wasm32-wasip2` 组件端到端联调由后续 `zpf-conformance` 测试覆盖。
 //!
 //! 零 mock 验证三件事：
 //! 1. `zpf-sdk::ext` 的确定性 CBOR 编码与真实内核 `cbor_wire` 100% 逐字节互通（含 Tag 40101、s32 负优先级、option/result/tuple/stream）；

@@ -1327,3 +1327,405 @@ test("KernelScope / registerScoped / ext@2.0.0 全部方法、watchExt 流与 zp
   await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
   await sessionTask;
 });
+
+test("registerScoped 并发回滚、子作用域本地级联清理、decision 校验、watchExt noDeadline:false 与 toAttrMap 防污染", async () => {
+  const c2s = new TransformStream();
+  const s2c = new TransformStream();
+  let capturedCtx = null;
+  let fallbackCount = 0;
+
+  const plugin = definePlugin({
+    async init(ctx) {
+      capturedCtx = ctx;
+      return {
+        invoke(call) {
+          fallbackCount += 1;
+          return {
+            payload: encodeCborValue({ k: "string" }, `fallback:${call.method}`),
+            codec: Codec.CBOR,
+          };
+        },
+      };
+    },
+  });
+
+  const KERNEL_ERR_DESC = {
+    k: "record",
+    fields: [
+      { wit: "code", js: "code", ty: { k: "u32" }, optional: false },
+      { wit: "message", js: "message", ty: { k: "string" }, optional: false },
+      { wit: "details", js: "details", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+      { wit: "retryable", js: "retryable", ty: { k: "bool" }, optional: false },
+    ],
+  };
+  const KV_LIST_DESC = {
+    k: "list",
+    elem: {
+      k: "record",
+      fields: [
+        { wit: "key", js: "key", ty: { k: "string" }, optional: false },
+        { wit: "value", js: "value", ty: { k: "string" }, optional: false },
+      ],
+    },
+  };
+  const FIRE_CTX_DESC = {
+    k: "record",
+    fields: [
+      { wit: "attrs", js: "attrs", ty: KV_LIST_DESC, optional: false },
+      { wit: "await-observers", js: "awaitObservers", ty: { k: "bool" }, optional: false },
+    ],
+  };
+  const HOOK_HANDLE_ARGS_DESC = {
+    k: "record",
+    fields: [
+      { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+      { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+      { wit: "payload", js: "payload", ty: { k: "bytes" }, optional: false },
+      { wit: "ctx", js: "ctx", ty: FIRE_CTX_DESC, optional: false },
+    ],
+  };
+  const HOOK_OUTCOME_DESC = {
+    k: "record",
+    fields: [
+      {
+        wit: "decision",
+        js: "decision",
+        ty: {
+          k: "option",
+          inner: {
+            k: "record",
+            fields: [
+              { wit: "kind", js: "kind", ty: { k: "enum", open: false, cases: ["allow", "ask", "defer", "deny"] }, optional: false },
+              { wit: "reason", js: "reason", ty: { k: "option", inner: { k: "string" } }, optional: true },
+            ],
+          },
+        },
+        optional: true,
+      },
+      { wit: "replace", js: "replace", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+      { wit: "patch", js: "patch", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "updated-input", js: "updatedInput", ty: { k: "option", inner: { k: "bytes" } }, optional: true },
+      { wit: "context", js: "context", ty: { k: "list", elem: { k: "bytes" } }, optional: false },
+      { wit: "halt", js: "halt", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "message", js: "message", ty: { k: "option", inner: { k: "string" } }, optional: true },
+    ],
+  };
+  const HOOK_OUTCOME_RES_DESC = { k: "result", ok: HOOK_OUTCOME_DESC, err: KERNEL_ERR_DESC };
+  const SUB_DESC = {
+    k: "record",
+    fields: [
+      { wit: "point", js: "point", ty: { k: "string" }, optional: false },
+      { wit: "handler", js: "handler", ty: { k: "string" }, optional: false },
+      { wit: "matcher", js: "matcher", ty: { k: "option", inner: { k: "string" } }, optional: true },
+      { wit: "filter", js: "filter", ty: KV_LIST_DESC, optional: false },
+      { wit: "priority", js: "priority", ty: { k: "s32" }, optional: false },
+      { wit: "timeout-ms", js: "timeoutMs", ty: { k: "option", inner: { k: "u64" } }, optional: true },
+    ],
+  };
+
+  const hostConn = new ZppConnection(c2s.readable, s2c.writable, {
+    codec: "msgpack",
+    isChild: false,
+    initialCredit: 4,
+  });
+
+  const unsubscribed = [];
+  const unregistered = [];
+  const watchDeadlines = [];
+  let nextReg = 1n;
+  let nextSub = 1n;
+  let nextScopeHandle = 500n;
+  let releaseBindGate;
+  const bindGate = new Promise((resolve) => {
+    releaseBindGate = resolve;
+  });
+
+  hostConn.requestHandler = async (method, params) => {
+    if (method === ZppMethod.ZPP_HELLO) {
+      return {
+        protocol_version: 1,
+        codec: "msgpack",
+        max_frame_size: 1024 * 1024,
+        initial_credit: 4,
+        plugin_id: params.plugin_id,
+        worker_threads: 1,
+      };
+    }
+    if (method === ZppMethod.HOST_REGISTER) {
+      return { registration: nextReg++ };
+    }
+    if (method === ZppMethod.HOST_UNREGISTER) {
+      unregistered.push(BigInt(params.registration));
+      return {};
+    }
+    if (method === ZppMethod.HOST_LOOKUP_ONE) {
+      if (params.interface_req === "zpf.kernel/scope@^2") return { handle: 100n };
+      if (params.interface_req === "zpf.kernel/ext@^2") return { handle: 200n };
+      throw ZpfError.notFound(params.interface_req);
+    }
+    if (method === ZppMethod.HOST_RELEASE) {
+      return {};
+    }
+    if (method === ZppMethod.HOST_INVOKE) {
+      const target = BigInt(params.target);
+      if (target === 100n && params.method === "root") {
+        return {
+          payload: new Uint8Array([0xd9, 0x9c, 0xa5, 0x00]),
+          codec: Codec.CBOR,
+          handles: [nextScopeHandle++],
+        };
+      }
+      if (target >= 500n && params.method === "scope.child") {
+        return {
+          payload: new Uint8Array([0xd9, 0x9c, 0xa5, 0x00]),
+          codec: Codec.CBOR,
+          handles: [nextScopeHandle++],
+        };
+      }
+      if (target >= 500n && params.method === "scope.bind-registration") {
+        // 等待并发的另一个 ctx.register 完成后再让 bind-registration 失败
+        await bindGate;
+        return {
+          payload: encodeCborValue(
+            { k: "result", ok: null, err: KERNEL_ERR_DESC },
+            { tag: "err", val: { code: ErrorCode.NOT_FOUND, message: "bind-failed", details: null, retryable: false } },
+          ),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if (target === 200n && params.method === "subscribe") {
+        return {
+          payload: encodeCborValue({ k: "result", ok: { k: "u64" }, err: KERNEL_ERR_DESC }, { tag: "ok", val: nextSub++ }),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if (target === 200n && params.method === "unsubscribe") {
+        const { id } = decodeCborValue(
+          { k: "record", fields: [{ wit: "id", js: "id", ty: { k: "u64" }, optional: false }] },
+          params.payload,
+        );
+        unsubscribed.push(BigInt(id));
+        return {
+          payload: encodeCborValue({ k: "result", ok: null, err: KERNEL_ERR_DESC }, { tag: "ok", val: null }),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+      if (target === 200n && params.method === "list-subscriptions") {
+        return {
+          payload: encodeCborValue(
+            {
+              k: "list",
+              elem: {
+                k: "record",
+                fields: [
+                  { wit: "id", js: "id", ty: { k: "u64" }, optional: false },
+                  { wit: "subscriber", js: "subscriber", ty: { k: "string" }, optional: false },
+                  { wit: "sub", js: "sub", ty: SUB_DESC, optional: false },
+                  { wit: "dormant", js: "dormant", ty: { k: "bool" }, optional: false },
+                ],
+              },
+            },
+            [
+              {
+                id: 1n,
+                subscriber: "demo.js@1.0.0",
+                sub: {
+                  point: "demo.pt",
+                  handler: "h",
+                  matcher: null,
+                  filter: [
+                    { key: "__proto__", value: "polluted" },
+                    { key: "env", value: "prod" },
+                  ],
+                  priority: 0,
+                  timeoutMs: null,
+                },
+                dormant: false,
+              },
+            ],
+          ),
+          codec: Codec.CBOR,
+          handles: [],
+        };
+      }
+    }
+    if (method === ZppMethod.STREAM_OPEN) {
+      watchDeadlines.push(params.meta?.deadline_ms);
+      const sid = BigInt(params.sid);
+      setTimeout(() => {
+        void hostConn.notify(ZppMethod.STREAM_FRAME, { sid, kind: "end" });
+      }, 5);
+      return { initial_credit: 4, max_frame_size: 65536 };
+    }
+    throw ZpfError.notFound(method);
+  };
+
+  const sessionTask = runPluginSession({
+    readable: s2c.readable,
+    writable: c2s.writable,
+    pluginId: "demo.js.fixes@1.0.0",
+    pluginDef: plugin,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  await hostConn.request(ZppMethod.PLUGIN_INIT, { config: new Uint8Array(0) });
+
+  // 1. registerScoped 与另一 ctx.register(boundServer) 并发且前者 bindRegistration 失败时，后者 bound server 仍完好保留
+  const rootScope = await capturedCtx.createScope("root");
+  const failingBound = {
+    __zpfBoundService: true,
+    spec: {
+      interfaceId: "demo.svc/fail@1.0.0",
+      attributes: {},
+      methods: [{ kind: "unary", kernel: "fail-op", js: "failOp", params: [], ret: { k: "string" } }],
+      resources: [],
+    },
+    impl: { failOp: async () => "fail" },
+  };
+  const survivingBound = {
+    __zpfBoundService: true,
+    spec: {
+      interfaceId: "demo.svc/keep@1.0.0",
+      attributes: {},
+      methods: [{ kind: "unary", kernel: "keep-op", js: "keepOp", params: [], ret: { k: "string" } }],
+      resources: [],
+    },
+    impl: { keepOp: async () => "survived" },
+  };
+
+  const pScoped = capturedCtx.registerScoped(rootScope, failingBound);
+  const pKeep = capturedCtx.register(survivingBound);
+  await pKeep;
+  releaseBindGate();
+  await assert.rejects(() => pScoped, /bind-failed/);
+  assert.deepEqual(unregistered, [1n]);
+
+  const keepRes = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 1n,
+    object_id: 0n,
+    method: "keep-op",
+    payload: new Uint8Array([0xa0]),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "tester", origin: [], headers: [] },
+  });
+  assert.equal(decodeCborValue({ k: "string" }, keepRes.payload), "survived");
+  assert.equal(fallbackCount, 0);
+
+  // 2. childScope.dispose() 与 parentScope.dispose() 自动清理本地 handler，不补发多余 unsubscribe
+  const childA = await rootScope.child("child-a");
+  await capturedCtx.hook("demo.pt", { handler: "h-child-a", scope: childA }, async () => ({
+    message: "from-child-a",
+  }));
+  await childA.dispose();
+  assert.deepEqual(unsubscribed, []);
+
+  await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 2n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "h-child-a",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(fallbackCount, 1);
+
+  const childB = await rootScope.child("child-b");
+  await capturedCtx.hook("demo.pt", { handler: "h-child-b", scope: childB }, async () => ({
+    message: "from-child-b",
+  }));
+  await rootScope.dispose();
+  assert.deepEqual(unsubscribed, []);
+
+  await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 3n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "h-child-b",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(fallbackCount, 2);
+
+  // 3. _dispatchHook 返回非法 decision.kind 时返回契约 result.err(INVALID_ARGUMENT) 而非抛 RPC 异常
+  capturedCtx.registerHookHandler("bad-decision", async () => ({
+    decision: { kind: "maybe-later", reason: "nope" },
+  }));
+  const badDecRep = await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 4n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "bad-decision",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  const badDecRes = decodeCborValue(HOOK_OUTCOME_RES_DESC, badDecRep.payload);
+  assert.equal(badDecRes.tag, "err");
+  assert.equal(badDecRes.val.code, ErrorCode.INVALID_ARGUMENT);
+
+  // 4. watchExt 尊重显式 noDeadline: false
+  for await (const _ of capturedCtx.watchExt("demo.")) {
+    // 仅验证默认参数
+  }
+  for await (const _ of capturedCtx.watchExt("demo.", { noDeadline: false })) {
+    // 仅验证显式 noDeadline: false
+  }
+  assert.equal(BigInt(watchDeadlines[0]), DEADLINE_NONE);
+  assert.equal(watchDeadlines[1], undefined);
+
+  // 5. toAttrMap 含 __proto__ 键安全无污染（覆盖 listSubscriptions 与 zpf-hook-handle req.ctx.attrs）
+  const subs = await capturedCtx.listSubscriptions("demo.pt");
+  assert.equal(Object.getPrototypeOf(subs[0].sub.filter), null);
+  assert.equal(subs[0].sub.filter["__proto__"], "polluted");
+  assert.equal({}.polluted, undefined);
+
+  let seenProtoAttr = null;
+  let seenProtoOf = "unset";
+  capturedCtx.registerHookHandler("proto-check", async (req) => {
+    seenProtoAttr = req.ctx.attrs["__proto__"];
+    seenProtoOf = Object.getPrototypeOf(req.ctx.attrs);
+    return { message: "ok" };
+  });
+  await hostConn.request(ZppMethod.PLUGIN_INVOKE, {
+    call_id: 5n,
+    object_id: 0n,
+    method: "zpf-hook-handle",
+    payload: encodeCborValue(HOOK_HANDLE_ARGS_DESC, {
+      point: "demo.pt",
+      handler: "proto-check",
+      payload: new Uint8Array(0),
+      ctx: { attrs: [{ key: "__proto__", value: "polluted" }], awaitObservers: false },
+    }),
+    codec: Codec.CBOR,
+    handles: [],
+    meta: { caller: "zpf.kernel@2.0.0", origin: [], headers: [] },
+  });
+  assert.equal(seenProtoOf, null);
+  assert.equal(seenProtoAttr, "polluted");
+  assert.equal({}.polluted, undefined);
+
+  await hostConn.request(ZppMethod.PLUGIN_STOP, {});
+  await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
+  await sessionTask;
+});

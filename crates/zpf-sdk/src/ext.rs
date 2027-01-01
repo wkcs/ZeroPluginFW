@@ -260,6 +260,7 @@ pub struct HookRequest {
 
 /// 扩展点与 Hook 总线变更事件（对应 `zpf:kernel/ext@2.0.0.ext-event`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExtEvent {
     PointDeclared(HookPointSpec),
     PointRemoved(String),
@@ -267,20 +268,85 @@ pub enum ExtEvent {
     Unsubscribed(u64),
     Contributed(u64, String),
     Withdrawn(u64),
+    /// 未知扩展事件分支（ADR-015 `@open` 前向兼容，载荷已拒绝携带 Tag `40101` 句柄）。
+    Unknown {
+        tag: String,
+        payload: Option<Vec<u8>>,
+    },
 }
 
 // ---------------------------------------------------------------------------
 // ScopeHandle（层级效应作用域句柄）
 // ---------------------------------------------------------------------------
 
+type ScopeCleanup = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct ScopeCleanups {
+    items: Vec<(u64, ScopeCleanup)>,
+    disposed: bool,
+    next_id: u64,
+}
+
+impl ScopeCleanups {
+    fn add(&mut self, cleanup: ScopeCleanup) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.items.push((id, cleanup));
+        id
+    }
+
+    fn remove(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(idx) = self.items.iter().position(|(item_id, _)| *item_id == id) {
+            let _ = self.items.remove(idx);
+        }
+    }
+}
+
+fn run_scope_cleanups(cleanups: &Mutex<ScopeCleanups>) {
+    let items = {
+        let mut guard = lock(cleanups);
+        if guard.disposed {
+            return;
+        }
+        guard.disposed = true;
+        std::mem::take(&mut guard.items)
+    };
+    // 在锁外按 LIFO 逆序执行本地清理回调，避免重入死锁。
+    for (_, cleanup) in items.into_iter().rev() {
+        cleanup();
+    }
+}
+
 /// 内核层级效应作用域句柄（对应 `zpf:kernel/scope@2.0.0.scope`）。
 ///
-/// 丢弃 [`ScopeHandle`] 时，底层 [`Handle`] 会自动向内核发送 `$release`，
-/// 按 LIFO 递归撤销本作用域及全部子作用域关联的 Hook 点、订阅、贡献与受管注册能力。
-#[derive(Debug)]
+/// 丢弃 [`ScopeHandle`] 时，会先按 LIFO 触发本作用域及未释放子作用域的本地清理回调，
+/// 再由底层 [`Handle`] 向内核发送 `$release`，按 LIFO 递归撤销关联的 Hook 点、订阅、贡献与受管注册能力。
 pub struct ScopeHandle {
     ctx: HostContext,
     handle: Handle,
+    local_cleanups: Arc<Mutex<ScopeCleanups>>,
+    parent_detach: Option<(Arc<Mutex<ScopeCleanups>>, u64)>,
+}
+
+impl std::fmt::Debug for ScopeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeHandle")
+            .field("handle", &self.handle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ScopeHandle {
+    fn drop(&mut self) {
+        if let Some((parent_cleanups, entry_id)) = self.parent_detach.take() {
+            lock(&parent_cleanups).remove(entry_id);
+        }
+        run_scope_cleanups(&self.local_cleanups);
+    }
 }
 
 impl ScopeHandle {
@@ -296,7 +362,19 @@ impl ScopeHandle {
         Ok(Self {
             ctx: ctx.clone(),
             handle,
+            local_cleanups: Arc::default(),
+            parent_detach: None,
         })
+    }
+
+    pub(crate) fn add_local_cleanup(&self, cleanup: impl FnOnce() + Send + 'static) {
+        let mut guard = lock(&self.local_cleanups);
+        if guard.disposed {
+            drop(guard);
+            cleanup();
+            return;
+        }
+        guard.add(Box::new(cleanup));
     }
 
     /// 在当前作用域下创建一个嵌套子作用域。
@@ -313,9 +391,26 @@ impl ScopeHandle {
             )
             .await?;
         let handle = take_scope_handle_from_reply(reply)?;
+        let child_cleanups: Arc<Mutex<ScopeCleanups>> = Arc::default();
+        let child_for_parent = Arc::clone(&child_cleanups);
+        let parent_entry_id = {
+            let mut guard = lock(&self.local_cleanups);
+            if guard.disposed {
+                drop(guard);
+                run_scope_cleanups(&child_for_parent);
+                0
+            } else {
+                guard.add(Box::new(move || {
+                    run_scope_cleanups(&child_for_parent);
+                }))
+            }
+        };
         Ok(Self {
             ctx: self.ctx.clone(),
             handle,
+            local_cleanups: child_cleanups,
+            parent_detach: (parent_entry_id != 0)
+                .then(|| (Arc::clone(&self.local_cleanups), parent_entry_id)),
         })
     }
 
@@ -397,11 +492,22 @@ pub type BoxHookFuture = Pin<Box<dyn Future<Output = Result<HookOutcome>> + Send
 /// Hook 异步回调闭包类型。
 pub type HookHandlerFn = Arc<dyn Fn(HookRequest) -> BoxHookFuture + Send + Sync>;
 
+struct SubHandlerEntry {
+    name: String,
+    handler: HookHandlerFn,
+}
+
+#[derive(Default)]
+struct HookDispatcherState {
+    handlers: HashMap<String, HookHandlerFn>,
+    explicit_handlers: HashMap<String, HookHandlerFn>,
+    auto_subs: HashMap<u64, SubHandlerEntry>,
+}
+
 /// 插件实例内的 Hook 回调分发表（挂在 `HostInner` 上跨 `HostContext` 克隆共享）。
 #[derive(Default)]
 pub struct HookDispatcher {
-    handlers: Mutex<HashMap<String, HookHandlerFn>>,
-    auto_subs: Mutex<HashMap<u64, String>>,
+    state: Mutex<HookDispatcherState>,
     next_seq: AtomicU64,
 }
 
@@ -413,21 +519,27 @@ impl HookDispatcher {
         Fut: Future<Output = Result<HookOutcome>> + Send + 'static,
     {
         let boxed: HookHandlerFn = Arc::new(move |req| Box::pin(f(req)));
-        lock(&self.handlers).insert(name.into(), boxed);
+        let name = name.into();
+        let mut st = lock(&self.state);
+        st.explicit_handlers.insert(name.clone(), boxed.clone());
+        st.handlers.insert(name, boxed);
     }
 
     /// 注销指定名称的 Hook 处理器，返回是否原本存在。
     pub fn unregister_handler(&self, name: &str) -> bool {
-        lock(&self.handlers).remove(name).is_some()
+        let mut st = lock(&self.state);
+        let removed_explicit = st.explicit_handlers.remove(name).is_some();
+        let removed_active = st.handlers.remove(name).is_some();
+        removed_explicit || removed_active
     }
 
     /// 检查是否已登记指定名称的处理器。
     pub fn has_handler(&self, name: &str) -> bool {
-        lock(&self.handlers).contains_key(name)
+        lock(&self.state).handlers.contains_key(name)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        lock(&self.handlers).is_empty()
+        lock(&self.state).handlers.is_empty()
     }
 
     pub(crate) fn next_auto_handler_name(&self) -> String {
@@ -435,13 +547,84 @@ impl HookDispatcher {
         format!("__zpf_sdk_hook_{seq}")
     }
 
-    pub(crate) fn bind_subscription_handler(&self, sub_id: u64, handler_name: String) {
-        lock(&self.auto_subs).insert(sub_id, handler_name);
+    pub(crate) fn install_subscription_handler(
+        &self,
+        name: &str,
+        handler: HookHandlerFn,
+    ) -> Option<HookHandlerFn> {
+        lock(&self.state).handlers.insert(name.to_string(), handler)
+    }
+
+    pub(crate) fn rollback_subscription_handler(
+        &self,
+        name: &str,
+        installed: &HookHandlerFn,
+        prev: Option<HookHandlerFn>,
+    ) {
+        let mut st = lock(&self.state);
+        let matches_current = st
+            .handlers
+            .get(name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, installed));
+        if !matches_current {
+            return;
+        }
+        let still_used = st
+            .auto_subs
+            .values()
+            .any(|entry| entry.name == name && Arc::ptr_eq(&entry.handler, installed));
+        if still_used {
+            return;
+        }
+        match prev {
+            Some(old) => {
+                st.handlers.insert(name.to_string(), old);
+            }
+            None => {
+                st.handlers.remove(name);
+            }
+        }
+    }
+
+    pub(crate) fn bind_subscription_handler(
+        &self,
+        sub_id: u64,
+        handler_name: String,
+        handler: HookHandlerFn,
+    ) {
+        lock(&self.state).auto_subs.insert(
+            sub_id,
+            SubHandlerEntry {
+                name: handler_name,
+                handler,
+            },
+        );
     }
 
     pub(crate) fn cleanup_subscription_handler(&self, sub_id: u64) {
-        if let Some(name) = lock(&self.auto_subs).remove(&sub_id) {
-            lock(&self.handlers).remove(&name);
+        let mut st = lock(&self.state);
+        let Some(removed) = st.auto_subs.remove(&sub_id) else {
+            return;
+        };
+        // 若仍有其他活跃订阅复用同名处理器，不得移除正在使用的处理器。
+        if st
+            .auto_subs
+            .values()
+            .any(|entry| entry.name == removed.name)
+        {
+            return;
+        }
+        let matches_current = st
+            .handlers
+            .get(&removed.name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &removed.handler));
+        if !matches_current {
+            return;
+        }
+        if let Some(explicit) = st.explicit_handlers.get(&removed.name).cloned() {
+            st.handlers.insert(removed.name, explicit);
+        } else {
+            st.handlers.remove(&removed.name);
         }
     }
 
@@ -451,7 +634,7 @@ impl HookDispatcher {
             return Ok(None);
         }
         let req = decode_hook_handle_args(&call.payload)?;
-        let handler = lock(&self.handlers).get(&req.handler).cloned();
+        let handler = lock(&self.state).handlers.get(&req.handler).cloned();
         let Some(handler) = handler else {
             return Ok(None);
         };
@@ -537,7 +720,8 @@ impl ExtClient {
 
     /// 登记异步回调并订阅指定 Hook 点；若 `sub.handler` 为空则自动生成唯一处理器名。
     ///
-    /// 若向内核订阅失败，会自动撤销刚登记的本地处理器。
+    /// 若向内核订阅失败，仅在当前槽位仍指向本次安装闭包时恢复先前处理器（或移除）。
+    /// 若传入 `scope`，作用域丢弃时会自动清理本条订阅对应的本地回调。
     pub async fn subscribe_with_fn<F, Fut>(
         &self,
         mut sub: SubscriptionSpec,
@@ -552,16 +736,30 @@ impl ExtClient {
             sub.handler = self.ctx.hook_dispatcher().next_auto_handler_name();
         }
         let handler_name = sub.handler.clone();
-        self.ctx.register_hook_handler(handler_name.clone(), f);
+        let handler_arc: HookHandlerFn = Arc::new(move |req| Box::pin(f(req)));
+        let prev = self
+            .ctx
+            .hook_dispatcher()
+            .install_subscription_handler(&handler_name, Arc::clone(&handler_arc));
         match self.subscribe(&sub, scope).await {
             Ok(id) => {
                 self.ctx
                     .hook_dispatcher()
-                    .bind_subscription_handler(id, handler_name);
+                    .bind_subscription_handler(id, handler_name, handler_arc);
+                if let Some(s) = scope {
+                    let ctx = self.ctx.clone();
+                    s.add_local_cleanup(move || {
+                        ctx.hook_dispatcher().cleanup_subscription_handler(id);
+                    });
+                }
                 Ok(id)
             }
             Err(err) => {
-                self.ctx.unregister_hook_handler(&handler_name);
+                self.ctx.hook_dispatcher().rollback_subscription_handler(
+                    &handler_name,
+                    &handler_arc,
+                    prev,
+                );
                 Err(err)
             }
         }
@@ -1029,6 +1227,9 @@ fn encode_point_args(point: &str) -> Bytes {
 // CBOR 解码器
 // ---------------------------------------------------------------------------
 
+/// CBOR 最大嵌套深度上限，防止恶意构造深层嵌套载荷引发栈溢出。
+const MAX_CBOR_DEPTH: usize = 64;
+
 #[derive(Debug, Clone)]
 enum CVal {
     Uint(u64),
@@ -1040,9 +1241,11 @@ enum CVal {
     Tag(u64, Box<CVal>),
     Bool(bool),
     Null,
+    Simple(#[allow(dead_code)] u8),
+    Float,
 }
 
-fn read_head(input: &[u8], pos: &mut usize) -> Result<(u8, u64)> {
+fn read_head(input: &[u8], pos: &mut usize) -> Result<(u8, u8, u64)> {
     if *pos >= input.len() {
         return Err(Error::invalid_argument("CBOR 载荷意外截断"));
     }
@@ -1053,73 +1256,82 @@ fn read_head(input: &[u8], pos: &mut usize) -> Result<(u8, u64)> {
     let arg = match info {
         0..=23 => u64::from(info),
         24 => {
-            if *pos >= input.len() {
-                return Err(Error::invalid_argument("CBOR u8 长度截断"));
-            }
+            let end = pos
+                .checked_add(1)
+                .filter(|&e| e <= input.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR u8 长度截断"))?;
             let v = input[*pos];
-            *pos += 1;
+            *pos = end;
             u64::from(v)
         }
         25 => {
-            if *pos + 2 > input.len() {
-                return Err(Error::invalid_argument("CBOR u16 长度截断"));
-            }
+            let end = pos
+                .checked_add(2)
+                .filter(|&e| e <= input.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR u16 长度截断"))?;
             let v = u16::from_be_bytes([input[*pos], input[*pos + 1]]);
-            *pos += 2;
+            *pos = end;
             u64::from(v)
         }
         26 => {
-            if *pos + 4 > input.len() {
-                return Err(Error::invalid_argument("CBOR u32 长度截断"));
-            }
+            let end = pos
+                .checked_add(4)
+                .filter(|&e| e <= input.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR u32 长度截断"))?;
             let v = u32::from_be_bytes([
                 input[*pos],
                 input[*pos + 1],
                 input[*pos + 2],
                 input[*pos + 3],
             ]);
-            *pos += 4;
+            *pos = end;
             u64::from(v)
         }
         27 => {
-            if *pos + 8 > input.len() {
-                return Err(Error::invalid_argument("CBOR u64 长度截断"));
-            }
+            let end = pos
+                .checked_add(8)
+                .filter(|&e| e <= input.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR u64 长度截断"))?;
             let mut arr = [0u8; 8];
-            arr.copy_from_slice(&input[*pos..*pos + 8]);
-            *pos += 8;
+            arr.copy_from_slice(&input[*pos..end]);
+            *pos = end;
             u64::from_be_bytes(arr)
         }
         _ => return Err(Error::invalid_argument("不支持不定长或保留 CBOR 头")),
     };
-    Ok((major, arg))
+    Ok((major, info, arg))
 }
 
-fn read_val(input: &[u8], pos: &mut usize) -> Result<CVal> {
-    let (major, arg) = read_head(input, pos)?;
+fn read_val(input: &[u8], pos: &mut usize, depth: usize) -> Result<CVal> {
+    if depth > MAX_CBOR_DEPTH {
+        return Err(Error::invalid_argument("CBOR 嵌套深度超出上限"));
+    }
+    let (major, info, arg) = read_head(input, pos)?;
     match major {
         0 => Ok(CVal::Uint(arg)),
         1 => Ok(CVal::NegInt(arg)),
         2 => {
             let len =
                 usize::try_from(arg).map_err(|_| Error::invalid_argument("CBOR 字节串长度溢出"))?;
-            if *pos + len > input.len() {
-                return Err(Error::invalid_argument("CBOR 字节串内容截断"));
-            }
-            let out = input[*pos..*pos + len].to_vec();
-            *pos += len;
+            let end = pos
+                .checked_add(len)
+                .filter(|&e| e <= input.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR 字节串内容截断"))?;
+            let out = input[*pos..end].to_vec();
+            *pos = end;
             Ok(CVal::Bytes(out))
         }
         3 => {
             let len =
                 usize::try_from(arg).map_err(|_| Error::invalid_argument("CBOR 字符串长度溢出"))?;
-            if *pos + len > input.len() {
-                return Err(Error::invalid_argument("CBOR 字符串内容截断"));
-            }
-            let s = std::str::from_utf8(&input[*pos..*pos + len])
+            let end = pos
+                .checked_add(len)
+                .filter(|&e| e <= input.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR 字符串内容截断"))?;
+            let s = std::str::from_utf8(&input[*pos..end])
                 .map_err(|_| Error::invalid_argument("CBOR 字符串不是合法 UTF-8"))?
                 .to_string();
-            *pos += len;
+            *pos = end;
             Ok(CVal::Text(s))
         }
         4 => {
@@ -1127,7 +1339,7 @@ fn read_val(input: &[u8], pos: &mut usize) -> Result<CVal> {
                 usize::try_from(arg).map_err(|_| Error::invalid_argument("CBOR 数组长度溢出"))?;
             let mut items = Vec::with_capacity(len.min(256));
             for _ in 0..len {
-                items.push(read_val(input, pos)?);
+                items.push(read_val(input, pos, depth + 1)?);
             }
             Ok(CVal::Array(items))
         }
@@ -1136,23 +1348,32 @@ fn read_val(input: &[u8], pos: &mut usize) -> Result<CVal> {
                 usize::try_from(arg).map_err(|_| Error::invalid_argument("CBOR Map 长度溢出"))?;
             let mut entries = Vec::with_capacity(len.min(64));
             for _ in 0..len {
-                let k = match read_val(input, pos)? {
+                let k = match read_val(input, pos, depth + 1)? {
                     CVal::Text(s) => s,
                     _ => return Err(Error::invalid_argument("CBOR Map 键必须是字符串")),
                 };
-                let v = read_val(input, pos)?;
+                let v = read_val(input, pos, depth + 1)?;
                 entries.push((k, v));
             }
             Ok(CVal::Map(entries))
         }
         6 => {
-            let inner = read_val(input, pos)?;
+            let inner = read_val(input, pos, depth + 1)?;
             Ok(CVal::Tag(arg, Box::new(inner)))
         }
-        7 => match arg {
+        7 => match info {
             20 => Ok(CVal::Bool(false)),
             21 => Ok(CVal::Bool(true)),
             22 => Ok(CVal::Null),
+            24 => {
+                let v = u8::try_from(arg)
+                    .map_err(|_| Error::invalid_argument("CBOR simple 值超出 u8 范围"))?;
+                if v < 32 {
+                    return Err(Error::invalid_argument("CBOR 1 字节 simple 值必须 >= 32"));
+                }
+                Ok(CVal::Simple(v))
+            }
+            25..=27 => Ok(CVal::Float),
             _ => Err(Error::invalid_argument("不支持的 CBOR simple 值")),
         },
         _ => Err(Error::invalid_argument("不支持的 CBOR 主类型")),
@@ -1161,7 +1382,7 @@ fn read_val(input: &[u8], pos: &mut usize) -> Result<CVal> {
 
 fn parse_full(bytes: &[u8]) -> Result<CVal> {
     let mut pos = 0;
-    let val = read_val(bytes, &mut pos)?;
+    let val = read_val(bytes, &mut pos, 0)?;
     if pos != bytes.len() {
         return Err(Error::invalid_argument("CBOR 载荷末尾存在多余字节"));
     }
@@ -1555,41 +1776,98 @@ fn decode_tuple_u64_string(val: &CVal, label: &str) -> Result<(u64, String)> {
     Ok((id, s.clone()))
 }
 
-fn decode_ext_event(bytes: &[u8]) -> Result<ExtEvent> {
-    let CVal::Map(entries) = parse_full(bytes)? else {
-        return Err(Error::internal("ext-event 必须是单键 Map"));
-    };
-    if entries.len() != 1 {
-        return Err(Error::internal("ext-event 必须恰好包含 1 个分支键"));
-    }
-    let (ref tag, ref val) = entries[0];
-    match tag.as_str() {
-        "point-declared" => Ok(ExtEvent::PointDeclared(decode_hook_point_val(val)?)),
-        "point-removed" => match val {
-            CVal::Text(s) => Ok(ExtEvent::PointRemoved(s.clone())),
-            _ => Err(Error::internal("point-removed 载荷必须是字符串")),
-        },
-        "subscribed" => {
-            let (id, sub) = decode_tuple_u64_string(val, "subscribed")?;
-            Ok(ExtEvent::Subscribed(id, sub))
+fn ensure_no_handle_tag(val: &CVal) -> Result<()> {
+    match val {
+        CVal::Tag(tag, _) if *tag == HANDLE_TAG => Err(Error::invalid_argument(format!(
+            "未知 ext-event 分支载荷禁止携带句柄标签 {HANDLE_TAG}（ADR-015）"
+        ))),
+        CVal::Tag(_, inner) => ensure_no_handle_tag(inner),
+        CVal::Array(items) => {
+            for item in items {
+                ensure_no_handle_tag(item)?;
+            }
+            Ok(())
         }
-        "unsubscribed" => match val {
-            CVal::Uint(id) => Ok(ExtEvent::Unsubscribed(*id)),
-            _ => Err(Error::internal("unsubscribed 载荷必须是 u64")),
-        },
-        "contributed" => {
-            let (id, point) = decode_tuple_u64_string(val, "contributed")?;
-            Ok(ExtEvent::Contributed(id, point))
+        CVal::Map(entries) => {
+            for (_, v) in entries {
+                ensure_no_handle_tag(v)?;
+            }
+            Ok(())
         }
-        "withdrawn" => match val {
-            CVal::Uint(id) => Ok(ExtEvent::Withdrawn(*id)),
-            _ => Err(Error::internal("withdrawn 载荷必须是 u64")),
-        },
-        other => Err(Error::internal(format!("未知的 ext-event 分支 `{other}`"))),
+        _ => Ok(()),
     }
 }
 
-fn decode_hook_handle_args(bytes: &[u8]) -> Result<HookRequest> {
+pub(crate) fn decode_ext_event(bytes: &[u8]) -> Result<ExtEvent> {
+    let mut pos = 0;
+    let (major, _info, arg) = read_head(bytes, &mut pos)?;
+    match major {
+        3 => {
+            let len =
+                usize::try_from(arg).map_err(|_| Error::invalid_argument("CBOR 字符串长度溢出"))?;
+            let end = pos
+                .checked_add(len)
+                .filter(|&e| e <= bytes.len())
+                .ok_or_else(|| Error::invalid_argument("CBOR 字符串内容截断"))?;
+            let tag = std::str::from_utf8(&bytes[pos..end])
+                .map_err(|_| Error::invalid_argument("CBOR 字符串不是合法 UTF-8"))?
+                .to_string();
+            if end != bytes.len() {
+                return Err(Error::invalid_argument("CBOR 载荷末尾存在多余字节"));
+            }
+            Ok(ExtEvent::Unknown { tag, payload: None })
+        }
+        5 => {
+            if arg != 1 {
+                return Err(Error::internal("ext-event 必须恰好包含 1 个分支键"));
+            }
+            let CVal::Text(tag) = read_val(bytes, &mut pos, 1)? else {
+                return Err(Error::invalid_argument("CBOR Map 键必须是字符串"));
+            };
+            let val_start = pos;
+            let val = read_val(bytes, &mut pos, 1)?;
+            let val_end = pos;
+            if pos != bytes.len() {
+                return Err(Error::invalid_argument("CBOR 载荷末尾存在多余字节"));
+            }
+            match tag.as_str() {
+                "point-declared" => Ok(ExtEvent::PointDeclared(decode_hook_point_val(&val)?)),
+                "point-removed" => match val {
+                    CVal::Text(s) => Ok(ExtEvent::PointRemoved(s)),
+                    _ => Err(Error::internal("point-removed 载荷必须是字符串")),
+                },
+                "subscribed" => {
+                    let (id, sub) = decode_tuple_u64_string(&val, "subscribed")?;
+                    Ok(ExtEvent::Subscribed(id, sub))
+                }
+                "unsubscribed" => match val {
+                    CVal::Uint(id) => Ok(ExtEvent::Unsubscribed(id)),
+                    _ => Err(Error::internal("unsubscribed 载荷必须是 u64")),
+                },
+                "contributed" => {
+                    let (id, point) = decode_tuple_u64_string(&val, "contributed")?;
+                    Ok(ExtEvent::Contributed(id, point))
+                }
+                "withdrawn" => match val {
+                    CVal::Uint(id) => Ok(ExtEvent::Withdrawn(id)),
+                    _ => Err(Error::internal("withdrawn 载荷必须是 u64")),
+                },
+                _ => {
+                    ensure_no_handle_tag(&val)?;
+                    Ok(ExtEvent::Unknown {
+                        tag,
+                        payload: Some(bytes[val_start..val_end].to_vec()),
+                    })
+                }
+            }
+        }
+        _ => Err(Error::internal(
+            "ext-event 必须是单键 Map 或无载荷字符串分支",
+        )),
+    }
+}
+
+pub(crate) fn decode_hook_handle_args(bytes: &[u8]) -> Result<HookRequest> {
     let CVal::Map(entries) = parse_full(bytes)? else {
         return Err(Error::invalid_argument(
             "zpf-hook-handle 请求载荷必须是 Map",
@@ -1688,6 +1966,11 @@ pub(crate) fn encode_ext_event(ev: &ExtEvent) -> Vec<u8> {
         ExtEvent::Withdrawn(id) => {
             sorted_map_bytes(vec![(text_bytes("withdrawn"), u64_bytes(*id))])
         }
+        ExtEvent::Unknown { tag, payload: None } => text_bytes(tag),
+        ExtEvent::Unknown {
+            tag,
+            payload: Some(raw),
+        } => sorted_map_bytes(vec![(text_bytes(tag), raw.clone())]),
     }
 }
 

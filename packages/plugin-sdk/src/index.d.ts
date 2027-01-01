@@ -173,6 +173,7 @@ export declare class ContractResource<TImpl = unknown> {
   );
   handle(): Handle | null;
   service(): ServiceRef | null;
+  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树并级联清理本作用域及子作用域的本地回调。 */
   dispose(): Promise<void>;
   [Symbol.dispose](): void;
   protected _callTarget(): { ctx: HostContext; svc: ServiceRef };
@@ -198,6 +199,7 @@ export declare class EffectScope {
   /** 登记清理函数，返回幂等取消句柄；立即取消时会触发该清理。 */
   add(disposeFn: () => void | Promise<void>): () => void;
   /** 按 LIFO 逆序执行作用域内全部清理函数（幂等）。 */
+  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树并级联清理本作用域及子作用域的本地回调。 */
   dispose(): Promise<void>;
 }
 
@@ -325,6 +327,7 @@ export declare class KernelScope {
   id(): Promise<bigint>;
   label(): Promise<string>;
   bindRegistration(regId: bigint | number): Promise<void>;
+  /** 幂等释放作用域句柄，触发内核按 LIFO 递归回收整棵子树并级联清理本作用域及子作用域的本地回调。 */
   dispose(): Promise<void>;
 }
 
@@ -379,10 +382,10 @@ export declare class HostContext {
   declareHookPoint(spec: HookPointSpec, opts?: { scope?: KernelScope | null }): Promise<void>;
   /** 登记命名异步 Hook 处理器（供静态 `[[hooks]]` 或显式订阅绑定）。 */
   registerHookHandler(name: string, handler: HookHandlerFn): () => void;
-  /** 登记 JS 异步回调并向内核 `zpf.kernel/ext@^2` 订阅 Hook 点，返回幂等退订函数并纳入 EffectScope。 */
+  /** 登记 JS 异步回调并向内核 `zpf.kernel/ext@^2` 订阅 Hook 点；传 `opts.scope` 时仅挂到子作用域本地清理，否则纳入根 EffectScope。 */
   hook(point: string, handler: HookHandlerFn): Promise<HookUnsubscribe>;
   hook(point: string, opts: HookSubscriptionOpts, handler: HookHandlerFn): Promise<HookUnsubscribe>;
-  /** 取消一条内核 Hook 订阅。 */
+  /** 取消一条内核 Hook 订阅并同步清理对应本地回调与作用域挂载项。 */
   unsubscribe(id: bigint | number): Promise<void>;
   /** 通过内核 `zpf.kernel/ext@^2` 触发指定 Hook 点。 */
   fire(point: string, payload?: Uint8Array | string | null, opts?: FireOpts): Promise<HookOutcome>;
